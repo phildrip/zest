@@ -673,6 +673,22 @@ test "kfd: live AMD KFD full suite (topology, hardening, USERPTR Layer 0, SAXPY,
         .{ n, batch_us },
     );
 
+    // --- 6b. AGENT-scoped intra-GPU chain (SYSTEM acquire -> AGENT barrier -> SYSTEM release) ---
+    for (0..n) |i| {
+        tmp_f32[i] = 10.0;
+        z_f32[i] = 2.0;
+    }
+    const sig_agent = try dev.allocSignal();
+    try dev.enqueueScoped(saxpy_kern, .{ n, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&args1), false, .system, .agent, null);
+    try dev.enqueueScoped(saxpy_kern, .{ n, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&args2), true, .agent, .system, sig_agent);
+    try dev.submitAndWait(sig_agent);
+    for (0..n) |i| {
+        const exp_tmp: f32 = a_scalar * x_f32[i] + 10.0;
+        const exp_z: f32 = b_scalar * exp_tmp + 2.0;
+        try testing.expectEqual(@as(u32, @bitCast(exp_tmp)), @as(u32, @bitCast(tmp_f32[i])));
+        try testing.expectEqual(@as(u32, @bitCast(exp_z)), @as(u32, @bitCast(z_f32[i])));
+    }
+
     // --- 7. Post-`deinit()` safety check: `mod.deinit(&dev)` and `freeBuffer` must be no-ops ---
     var post_deinit_gtt = try dev.allocGtt(4096);
     var post_deinit_mod = try dev.loadHsaco(hsaco_bytes);
@@ -739,4 +755,20 @@ test "kfd: releaseSignal and discardPendingBatch roll back unsubmitted batches s
     // Releasing an unsubmitted signal clears value back to 0 so the pool never exhausts.
     dev.releaseSignal(sig);
     try testing.expectEqual(@as(i64, 0), sig.cpu_ptr.value);
+}
+
+test "kfd: aqlKernelHeader encodes exact HSA 2.11 barrier and fence scope bits" {
+    // type = 2 (KERNEL_DISPATCH), bit 8 = barrier, bits 10:9 = acquire, bits 12:11 = release.
+    try testing.expectEqual(@as(u16, 0x1502), kfd.aqlKernelHeader(true, .system, .system));
+    try testing.expectEqual(@as(u16, 0x1402), kfd.aqlKernelHeader(false, .system, .system));
+    try testing.expectEqual(kfd.aql_header_barrier, kfd.aqlKernelHeader(true, .system, .system));
+    try testing.expectEqual(kfd.aql_header_no_barrier, kfd.aqlKernelHeader(false, .system, .system));
+
+    // AGENT-scoped headers stay in GPU L2 without system flush/invalidate.
+    try testing.expectEqual(@as(u16, 0x0b02), kfd.aqlKernelHeader(true, .agent, .agent));
+    try testing.expectEqual(@as(u16, 0x0a02), kfd.aqlKernelHeader(false, .agent, .agent));
+    try testing.expectEqual(@as(u16, 0x0d02), kfd.aqlKernelHeader(true, .system, .agent));
+    try testing.expectEqual(@as(u16, 0x1302), kfd.aqlKernelHeader(true, .agent, .system));
+    try testing.expectEqual(@as(u16, 0x0002), kfd.aqlKernelHeader(false, .none, .none));
+    try testing.expectEqual(@as(u16, 0x0102), kfd.aqlKernelHeader(true, .none, .none));
 }

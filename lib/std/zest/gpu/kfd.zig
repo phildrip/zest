@@ -202,11 +202,33 @@ pub const amd_signal_kind_user: i64 = 1;
 /// `KFD_IOC_QUEUE_TYPE_COMPUTE_AQL`.
 const kfd_queue_type_compute_aql: u32 = 2;
 
+/// HSA AQL packet memory fence scope (HSA Platform System Architecture spec 2.11).
+///
+/// - `.none` (`0`): no cache acquire/release fence.
+/// - `.agent` (`1`): GPU-agent coherent (L1 <-> L2 visibility within the GPU,
+///   avoiding unnecessary system-memory flush/invalidate on intra-GPU chains).
+/// - `.system` (`2`): system-wide coherent (GPU <-> CPU host memory visibility).
+pub const FenceScope = enum(u2) {
+    none = 0,
+    agent = 1,
+    system = 2,
+};
+
+/// Builds a 16-bit HSA `KERNEL_DISPATCH` AQL packet header for the given barrier flag
+/// and acquire/release fence scopes (`bits[7:0]=type(2)`, `bit[8]=barrier`,
+/// `bits[10:9]=acquire`, `bits[12:11]=release`).
+pub inline fn aqlKernelHeader(barrier: bool, acquire: FenceScope, release: FenceScope) u16 {
+    return 2 |
+        (@as(u16, @intFromBool(barrier)) << 8) |
+        (@as(u16, @intFromEnum(acquire)) << 9) |
+        (@as(u16, @intFromEnum(release)) << 11);
+}
+
 /// AQL packet header constants (HSA Platform System Architecture spec 2.11):
 /// `type = 2 (KERNEL_DISPATCH)`, `acquire = 2 (SYSTEM)`, `release = 2 (SYSTEM)`.
 pub const aql_header_invalid: u16 = 1;
-pub const aql_header_barrier: u16 = 2 | (1 << 8) | (2 << 9) | (2 << 11); // 5378
-pub const aql_header_no_barrier: u16 = 2 | (0 << 8) | (2 << 9) | (2 << 11); // 5122
+pub const aql_header_barrier: u16 = aqlKernelHeader(true, .system, .system); // 5378
+pub const aql_header_no_barrier: u16 = aqlKernelHeader(false, .system, .system); // 5122
 
 /// Ring, kernarg slab, and signal slab geometry matching `kfd_gpu.mojo`.
 pub const ring_capacity: usize = 1024;
@@ -899,8 +921,7 @@ pub const KfdDevice = struct {
     }
 
     /// Writes an `AqlDispatchPacket` into the AQL ring without ringing the doorbell,
-    /// enabling multi-packet batching (optionally chained with `barrier = true`)
-    /// committed with a single `ringDoorbell()` or `submitAndWait()`.
+    /// using `.system` acquire and release fence scopes (full CPU <-> GPU coherence).
     ///
     /// Note: per the HSA AQL specification, `grid_xyz` is in total work-items
     /// (threads), NOT workgroup count.
@@ -911,6 +932,27 @@ pub const KfdDevice = struct {
         workgroup_xyz: [3]u32,
         kernargs_bytes: []const u8,
         barrier: bool,
+        signal: ?KfdSignal,
+    ) KfdError!void {
+        return self.enqueueScoped(kernel, grid_xyz, workgroup_xyz, kernargs_bytes, barrier, .system, .system, signal);
+    }
+
+    /// Writes an `AqlDispatchPacket` into the AQL ring with explicit HSA acquire/release
+    /// `FenceScope` bits (`none`, `agent`, or `system`).
+    ///
+    /// Why: Chained intra-GPU compute graphs only need `.system` acquire on the first
+    /// dispatch reading host-written inputs and `.system` release on the final dispatch
+    /// producing host-read outputs (or completion signals); intermediate dispatches stay
+    /// GPU-L2 resident via `.agent` scopes without flushing/invalidating system memory.
+    pub fn enqueueScoped(
+        self: *KfdDevice,
+        kernel: HsacoKernel,
+        grid_xyz: [3]u32,
+        workgroup_xyz: [3]u32,
+        kernargs_bytes: []const u8,
+        barrier: bool,
+        acquire_scope: FenceScope,
+        release_scope: FenceScope,
         signal: ?KfdSignal,
     ) KfdError!void {
         try validateDispatchArgs(kernel, grid_xyz, workgroup_xyz, kernargs_bytes);
@@ -941,7 +983,7 @@ pub const KfdDevice = struct {
         else
             1;
 
-        const pkt_header = if (barrier) aql_header_barrier else aql_header_no_barrier;
+        const pkt_header = aqlKernelHeader(barrier, acquire_scope, release_scope);
         const ring_slot_addr: usize = @as(usize, @intCast(self.ring_buf.cpu_addr)) + slot * @sizeOf(AqlDispatchPacket);
         const pkt_ptr: *align(64) AqlDispatchPacket = @ptrFromInt(ring_slot_addr);
 

@@ -215,8 +215,11 @@ pub const enc = struct {
         pub const xor_b64: u7 = 17;
         pub const andn2_b64: u7 = 19;
         pub const lshl_b32: u7 = 28;
+        pub const lshl_b64: u7 = 29;
         pub const lshr_b32: u7 = 30;
+        pub const lshr_b64: u7 = 31;
         pub const ashr_i32: u7 = 32;
+        pub const ashr_i64: u7 = 33;
         pub const mul_i32: u7 = 36;
     };
 
@@ -1444,12 +1447,34 @@ const RegKind = enum(u8) {
     vgpr32,
     vgpr64, // even-aligned VGPR pair
     mask64, // even-aligned SGPR pair holding per-lane i1 mask
+    /// 32-bit compile-time constant representable as a GCN5 inline constant (`128..247`).
+    /// Occupies zero SGPRs and zero VGPRs; `ValLoc.reg` stores the 8-bit inline operand code.
+    imm_inline32,
 };
 
 const ValLoc = struct {
     kind: RegKind = .none,
     reg: u8 = 0,
 };
+
+/// Returns a register-free `.imm_inline32` location when `inst` is a 32-bit-or-narrower
+/// constant whose exact bit pattern fits GCN5's hardware inline-constant encoding (`-16..64`,
+/// `+/-0.5, +/-1.0, +/-2.0, +/-4.0`). Eliminates persistent register allocation and `v_mov`
+/// copies for loop shift counts, bitmasks, and scalar constants.
+fn inlineConstLoc(inst: *const Inst) ?ValLoc {
+    if (inst.op != .iconst and inst.op != .fconst) return null;
+    switch (inst.ty) {
+        .i8, .i16, .i32, .f32 => {},
+        else => return null,
+    }
+    const bits: u32 = @truncate(inst.data.imm64);
+    const ic = enc.inlineConst(bits) orelse return null;
+    return .{ .kind = .imm_inline32, .reg = ic };
+}
+
+inline fn isScalar32OrInline(loc: ValLoc) bool {
+    return loc.kind == .sgpr32 or loc.kind == .imm_inline32;
+}
 
 const LoopPlan = struct {
     header: BlockId,
@@ -1486,12 +1511,21 @@ const Compiler = struct {
 
     // Per-loop metadata indexed by `LoopId`.
     loop_plans: []LoopPlan,
-    // Marks blocks whose emitted values or params must reside in VGPRs.
+    // Backend wave-uniformity flags (strictly after `gpu_uniformity.check()` has passed):
+    // true iff a block/value can differ across active lanes within a Wave64 wavefront.
+    blk_wave_div: []bool,
+    val_wave_div: []bool,
+    // Marks blocks whose emitted params must reside in VGPRs.
     div_loop_block: []bool,
-    // Whether each SSA value is allocated in VGPRs (false => SGPR / mask64).
+    // Whether each SSA value is allocated in VGPRs (false => SGPR / mask64 / imm_inline32).
     val_is_vgpr: []bool,
     // Allocated physical locations per SSA value.
     locs: []ValLoc,
+
+    // Per-block scheduled instruction order (hoisted independent VMEM loads, alias-safe).
+    sched_insts: []InstId,
+    sched_block_start: []u32,
+    sched_block_len: []u32,
 
     // Structured emission order computed by simulating structured traversal before regalloc.
     emit_order: std.ArrayListUnmanaged(BlockId) = .empty,
@@ -1509,7 +1543,8 @@ const Compiler = struct {
     sc_v0: u8 = 0, // even VGPR pair 0
     sc_v1: u8 = 0, // even VGPR pair 1
     sc_v2: u8 = 0, // even VGPR pair 2
-    sc_v3: u8 = 0, // even VGPR pair 3 (used by IEEE fdiv and exact u32 div/rem)
+    sc_v3: u8 = 0, // even VGPR pair 3 (only reserved for IEEE fdiv, exact u32 div/rem, or trace_waves)
+    needs_sc_v3: bool = false,
     total_sgprs: u32 = 0,
     total_vgprs: u32 = 0,
 
@@ -1518,14 +1553,19 @@ const Compiler = struct {
     block_code_off: []u32,
     emitted_blocks: []bool,
 
-    // Pending `s_waitcnt` hazard state (conservative per-register + store-to-load flags).
+    // Pending `s_waitcnt` hazard state:
+    // - LGKM (SMEM/LDS): conservative per-register + store-to-load flags (`lgkmcnt(0)`).
+    // - VMEM (`global_load`/`global_store`): exact monotonic FIFO sequence numbers enabling
+    //   deferred `s_waitcnt vmcnt(N)` (`0..62`) while falling back to `vmcnt(0)` whenever a
+    //   `global_store` is ordered after a pending load.
     sgpr_lgkm_pending: [102]bool = @splat(false),
     vgpr_lgkm_pending: [256]bool = @splat(false),
-    vgpr_vm_pending: [256]bool = @splat(false),
     store_lgkm_pending: bool = false,
-    store_vm_pending: bool = false,
     any_lgkm_pending: bool = false,
-    any_vm_pending: bool = false,
+    vmem_seq: u64 = 0,
+    vmem_min_completed_seq: u64 = 0,
+    vmem_store_seq: u64 = 0,
+    vgpr_vmem_seq: [256]u64 = @splat(0),
 
     // Dedicated dominating SGPR holding `workgroup_size_x` (reserved iff any builtin needs it),
     // and flag enabling `enable_sgpr_workgroup_id_y` (`s5`) in the `.kd` descriptor.
@@ -1567,6 +1607,12 @@ const Compiler = struct {
 
         const loop_plans = try gpa.alloc(LoopPlan, num_loops);
         errdefer gpa.free(loop_plans);
+        const blk_wave_div = try gpa.alloc(bool, num_blocks);
+        errdefer gpa.free(blk_wave_div);
+        @memset(blk_wave_div, false);
+        const val_wave_div = try gpa.alloc(bool, num_insts);
+        errdefer gpa.free(val_wave_div);
+        @memset(val_wave_div, false);
         const div_loop_block = try gpa.alloc(bool, num_blocks);
         errdefer gpa.free(div_loop_block);
         @memset(div_loop_block, false);
@@ -1578,6 +1624,24 @@ const Compiler = struct {
         const locs = try gpa.alloc(ValLoc, num_insts);
         errdefer gpa.free(locs);
         @memset(locs, .{});
+
+        var total_blk_insts: usize = 0;
+        for (func.blocks.items) |*blk| total_blk_insts += blk.insts.items.len;
+        const sched_insts = try gpa.alloc(InstId, total_blk_insts);
+        errdefer gpa.free(sched_insts);
+        const sched_block_start = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(sched_block_start);
+        const sched_block_len = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(sched_block_len);
+        {
+            var off: usize = 0;
+            for (func.blocks.items, 0..) |*blk, bi| {
+                sched_block_start[bi] = @intCast(off);
+                sched_block_len[bi] = @intCast(blk.insts.items.len);
+                @memcpy(sched_insts[off .. off + blk.insts.items.len], blk.insts.items);
+                off += blk.insts.items.len;
+            }
+        }
 
         const block_start_pos = try gpa.alloc(u32, num_blocks);
         errdefer gpa.free(block_start_pos);
@@ -1615,9 +1679,14 @@ const Compiler = struct {
             .num_insts = num_insts,
             .num_blocks = num_blocks,
             .loop_plans = loop_plans,
+            .blk_wave_div = blk_wave_div,
+            .val_wave_div = val_wave_div,
             .div_loop_block = div_loop_block,
             .val_is_vgpr = val_is_vgpr,
             .locs = locs,
+            .sched_insts = sched_insts,
+            .sched_block_start = sched_block_start,
+            .sched_block_len = sched_block_len,
             .block_start_pos = block_start_pos,
             .block_end_pos = block_end_pos,
             .inst_pos = inst_pos,
@@ -1629,9 +1698,14 @@ const Compiler = struct {
 
     fn deinit(self: *Compiler) void {
         self.gpa.free(self.loop_plans);
+        self.gpa.free(self.blk_wave_div);
+        self.gpa.free(self.val_wave_div);
         self.gpa.free(self.div_loop_block);
         self.gpa.free(self.val_is_vgpr);
         self.gpa.free(self.locs);
+        self.gpa.free(self.sched_insts);
+        self.gpa.free(self.sched_block_start);
+        self.gpa.free(self.sched_block_len);
         self.emit_order.deinit(self.gpa);
         self.gpa.free(self.block_start_pos);
         self.gpa.free(self.block_end_pos);
@@ -1644,8 +1718,15 @@ const Compiler = struct {
         self.active_loops.deinit(self.gpa);
     }
 
+    inline fn blockInsts(self: *const Compiler, bb: BlockId) []const InstId {
+        const bi = bb.index();
+        const s = self.sched_block_start[bi];
+        return self.sched_insts[s .. s + self.sched_block_len[bi]];
+    }
+
     fn compile(self: *Compiler) EmitError!EmitResult {
         try self.analyzeLoopsAndUniformity();
+        try self.scheduleBlockLoads();
         try self.computeStructuredOrder();
         try self.allocateRegisters();
 
@@ -1808,9 +1889,168 @@ const Compiler = struct {
         try self.patchBranch(skip_br, self.code.items.len);
     }
 
-    /// Discovers single-exit metadata for every natural loop and computes conservative
-    /// `val_is_vgpr` flags so divergent control flow never clobbers scalar SGPR state.
+    /// Computes backend wave-uniformity (`blk_wave_div`, `val_wave_div`) after static
+    /// `gpu_uniformity.check()` has already validated barriers/collectives.
+    ///
+    /// Why: Unlike `gpu_uniformity` (which conservatively classifies every global load as
+    /// `.divergent` for workgroup-barrier soundness), a non-atomic, non-volatile global load
+    /// from a wave-uniform address inside wave-uniform control flow returns the exact same
+    /// value for all active lanes in a Wave64 wavefront and can be broadcast into an SGPR via
+    /// `v_readfirstlane_b32`, keeping downstream row bases and guards in SGPRs.
+    fn analyzeWaveUniformity(self: *Compiler) Allocator.Error!void {
+        // Seed intrinsically lane-varying sources.
+        for (self.cfg.rpo) |bb| {
+            for (self.func.blockConst(bb).insts.items) |iid| {
+                const inst = self.func.instConst(iid);
+                const seed_div = switch (inst.op) {
+                    .gpu_builtin => switch (inst.data.gpu_builtin) {
+                        .group_id_x, .group_id_y, .workgroup_size_x, .subgroup_size, .num_subgroups => false,
+                        else => true,
+                    },
+                    .gpu_subgroup => true,
+                    .load => self.ptr_is_shared[inst.data.load.ptr.index()] or
+                        inst.data.load.flags.is_atomic or
+                        inst.data.load.flags.is_volatile,
+                    else => false,
+                };
+                if (seed_div) self.val_wave_div[iid.index()] = true;
+            }
+        }
+
+        // Fixed-point propagation across operands, block params, hammock ipdom control
+        // dependence, and divergent loop exits.
+        var changed = true;
+        var guard: usize = 0;
+        const max_iters = @as(usize, self.num_insts) + @as(usize, self.num_blocks) + 16;
+        while (changed and guard < max_iters) : (guard += 1) {
+            changed = false;
+            for (self.cfg.rpo) |bb| {
+                const bi = bb.index();
+                const b_div = self.blk_wave_div[bi];
+                const blk = self.func.blockConst(bb);
+
+                for (blk.insts.items) |iid| {
+                    const inst = self.func.instConst(iid);
+                    if (inst.op.isTerminator() or inst.ty == .void) continue;
+                    if (self.val_wave_div[iid.index()]) continue;
+                    if (inst.op == .iconst or inst.op == .fconst or inst.op == .undef) continue;
+
+                    var is_div = false;
+                    if (inst.op == .load) {
+                        if (b_div or self.val_wave_div[inst.data.load.ptr.index()]) is_div = true;
+                    } else {
+                        const OCtx = struct { div: []const bool, hit: *bool };
+                        var ocx: OCtx = .{ .div = self.val_wave_div, .hit = &is_div };
+                        try self.func.forEachOperand(inst, &ocx, error{}, struct {
+                            fn cb(x: *OCtx, op_id: InstId) error{}!void {
+                                if (op_id == .none) return;
+                                if (x.div[op_id.index()]) x.hit.* = true;
+                            }
+                        }.cb);
+                    }
+                    if (is_div) {
+                        self.val_wave_div[iid.index()] = true;
+                        changed = true;
+                    }
+                }
+
+                const term_id = blk.terminator() orelse continue;
+                const term = self.func.instConst(term_id);
+
+                // Propagate edge args into target block parameters.
+                const ECtx = struct { func: *const Func, div: []bool, b_div: bool, changed: *bool };
+                var ecx: ECtx = .{ .func = self.func, .div = self.val_wave_div, .b_div = b_div, .changed = &changed };
+                try self.func.forEachSuccEdge(term, &ecx, error{}, struct {
+                    fn cb(x: *ECtx, tgt: BlockId, args_r: ExtraRange) error{}!void {
+                        const args = x.func.extraInsts(args_r);
+                        const params = x.func.blockConst(tgt).params.items;
+                        for (params, args) |pid, aid| {
+                            if (!x.div[pid.index()] and (x.b_div or x.div[aid.index()])) {
+                                x.div[pid.index()] = true;
+                                x.changed.* = true;
+                            }
+                        }
+                    }
+                }.cb);
+
+                if (term.op == .br_if) {
+                    const br = self.func.getBrIf(term.data.br_if.payload);
+                    const cond_div = b_div or self.val_wave_div[term.data.br_if.cond.index()];
+                    if (cond_div) {
+                        const stop = self.ipdom[bi];
+                        const succs = [_]BlockId{ br.then_bb, br.else_bb };
+                        for (succs) |s| {
+                            var cur: u32 = s.index();
+                            var steps: u32 = 0;
+                            while (cur != stop and cur < self.num_blocks and steps < self.num_blocks) : (steps += 1) {
+                                if (!self.blk_wave_div[cur]) {
+                                    self.blk_wave_div[cur] = true;
+                                    changed = true;
+                                }
+                                cur = self.ipdom[cur];
+                            }
+                        }
+                        if (stop < self.num_blocks) {
+                            for (self.func.blockConst(BlockId.fromIndex(stop)).params.items) |pid| {
+                                if (!self.val_wave_div[pid.index()]) {
+                                    self.val_wave_div[pid.index()] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If any loop exit condition is wave-divergent, every block inside that loop
+            // executes under narrowing `exec` and its exit block params are wave-divergent.
+            for (self.cfg.loops, 0..) |lp, li| {
+                const loop_blocks = self.cfg.loop_blocks_buf[lp.blocks_start .. lp.blocks_start + lp.blocks_len];
+                var exit_div = false;
+                var exit_bb: BlockId = .none;
+                for (loop_blocks) |lb| {
+                    const tid = self.func.blockConst(lb).terminator() orelse continue;
+                    const term = self.func.instConst(tid);
+                    const LCtx = struct { c: *Compiler, li: usize, lb: BlockId, term: *const Inst, exit_div: *bool, exit_bb: *BlockId };
+                    var lcx: LCtx = .{ .c = self, .li = li, .lb = lb, .term = term, .exit_div = &exit_div, .exit_bb = &exit_bb };
+                    try self.func.forEachSuccEdge(term, &lcx, error{}, struct {
+                        fn cb(x: *LCtx, tgt: BlockId, _: ExtraRange) error{}!void {
+                            if (x.c.isInLoop(tgt, x.li)) return;
+                            x.exit_bb.* = tgt;
+                            if (x.c.blk_wave_div[x.lb.index()]) {
+                                x.exit_div.* = true;
+                            } else if (x.term.op == .br_if and x.c.val_wave_div[x.term.data.br_if.cond.index()]) {
+                                x.exit_div.* = true;
+                            }
+                        }
+                    }.cb);
+                }
+                if (exit_div) {
+                    for (loop_blocks) |lb| {
+                        if (!self.blk_wave_div[lb.index()]) {
+                            self.blk_wave_div[lb.index()] = true;
+                            changed = true;
+                        }
+                    }
+                    if (exit_bb != .none) {
+                        for (self.func.blockConst(exit_bb).params.items) |pid| {
+                            if (!self.val_wave_div[pid.index()]) {
+                                self.val_wave_div[pid.index()] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Discovers single-exit metadata for every natural loop and computes `val_is_vgpr`
+    /// flags so divergent values/phis reside in VGPRs while wave-uniform values (including
+    /// uniform-address global loads and pure uniform math inside divergent blocks) stay in SGPRs.
     fn analyzeLoopsAndUniformity(self: *Compiler) EmitError!void {
+        try self.analyzeWaveUniformity();
+
         // Compute loop exit blocks and whether each loop has a divergent exit condition.
         for (self.cfg.loops, 0..) |lp, li| {
             const loop_blocks = self.cfg.loop_blocks_buf[lp.blocks_start .. lp.blocks_start + lp.blocks_len];
@@ -1850,10 +2090,10 @@ const Compiler = struct {
                         if (cx.src_bb == cx.c.cfg.loops[cx.loop_id].header) {
                             cx.exit_in_header.* = true;
                         }
-                        if (cx.c.uni.ctrl_uni[cx.src_bb.index()] == .divergent) {
+                        if (cx.c.blk_wave_div[cx.src_bb.index()]) {
                             cx.exit_divergent.* = true;
                         } else if (cx.term.op == .br_if) {
-                            if (cx.c.uni.val_uni[cx.term.data.br_if.cond.index()] == .divergent) {
+                            if (cx.c.val_wave_div[cx.term.data.br_if.cond.index()]) {
                                 cx.exit_divergent.* = true;
                             }
                         }
@@ -1888,16 +2128,20 @@ const Compiler = struct {
             }
         }
 
-        // Fixed-point propagation of `val_is_vgpr` (any instruction depending on a VGPR,
-        // living in divergent control flow, or belonging to a divergent loop becomes VGPR).
+        // Fixed-point propagation of `val_is_vgpr`:
+        // - Block params in divergent blocks/loops or with divergent values must be VGPRs.
+        // - Inline constants (`.imm_inline32`) never allocate SGPRs or VGPRs.
+        // - Global loads at wave-uniform addresses in wave-uniform blocks promote to SGPRs
+        //   via `v_readfirstlane_b32`, while pure scalar-capable ops with uniform operands
+        //   remain SGPRs even inside divergent control flow.
         for (self.cfg.rpo) |bb| {
             const bi = bb.index();
-            const blk_div = self.uni.ctrl_uni[bi] == .divergent or self.div_loop_block[bi];
+            const blk_div = self.blk_wave_div[bi] or self.div_loop_block[bi];
             const blk = self.func.blockConst(bb);
             for (blk.params.items) |pid| {
                 const p = self.func.instConst(pid);
                 if (p.ty == .i1) continue; // always `mask64` SGPR pair
-                if (blk_div or self.uni.val_uni[pid.index()] == .divergent) {
+                if (blk_div or self.val_wave_div[pid.index()]) {
                     self.val_is_vgpr[pid.index()] = true;
                 }
             }
@@ -1910,12 +2154,22 @@ const Compiler = struct {
                         else => {},
                     }
                 }
+                if (inst.op == .fdiv or inst.op == .div_u or inst.op == .rem_u) {
+                    self.needs_sc_v3 = true;
+                }
                 if (inst.ty == .void or inst.ty == .i1) continue;
-                const force_vgpr = blk_div or
-                    self.uni.val_uni[iid.index()] == .divergent or
+                if (inlineConstLoc(inst) != null) continue;
+                if (inst.op == .load) {
+                    const is_uniform_global_load = !self.ptr_is_shared[inst.data.load.ptr.index()] and
+                        !blk_div and
+                        !self.val_wave_div[iid.index()];
+                    if (!is_uniform_global_load) self.val_is_vgpr[iid.index()] = true;
+                    continue;
+                }
+                const force_vgpr = self.val_wave_div[iid.index()] or
                     switch (inst.op) {
-                        .load, .gpu_subgroup, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .fsqrt, .fexp, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fmin, .fmax, .div_u, .rem_u => true,
-                        .mul, .shl, .shr_u, .shr_s => inst.ty == .i64,
+                        .gpu_subgroup, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .fsqrt, .fexp, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fmin, .fmax, .div_u, .rem_u => true,
+                        .mul => inst.ty == .i64,
                         .gpu_builtin => switch (inst.data.gpu_builtin) {
                             .global_id_x, .local_id_x, .subgroup_lane_id, .subgroup_id => true,
                             else => false,
@@ -1925,12 +2179,14 @@ const Compiler = struct {
                 if (force_vgpr) self.val_is_vgpr[iid.index()] = true;
             }
         }
-        // Any block param whose predecessor passes a VGPR arg must also be VGPR (unless `i1`).
+        // Any non-uniform-load instruction or block param reading a VGPR becomes VGPR (unless `i1`).
         var changed = true;
         var guard: usize = 0;
         while (changed and guard < @as(usize, self.num_insts) + 4) : (guard += 1) {
             changed = false;
             for (self.cfg.rpo) |bb| {
+                const bi = bb.index();
+                const blk_div = self.blk_wave_div[bi] or self.div_loop_block[bi];
                 const term_id = self.func.blockConst(bb).terminator() orelse continue;
                 const term = self.func.instConst(term_id);
                 // First propagate through non-terminator instructions.
@@ -1938,6 +2194,12 @@ const Compiler = struct {
                     const inst = self.func.instConst(iid);
                     if (inst.op.isTerminator() or inst.ty == .void or inst.ty == .i1) continue;
                     if (self.val_is_vgpr[iid.index()]) continue;
+                    if (inlineConstLoc(inst) != null) continue;
+                    // Wave-uniform global loads broadcast via `v_readfirstlane_b32`, so a
+                    // wave-uniform `vgpr64` address (e.g. from `i64` mul) still produces an SGPR.
+                    if (inst.op == .load and !self.ptr_is_shared[inst.data.load.ptr.index()] and !blk_div and !self.val_wave_div[iid.index()]) {
+                        continue;
+                    }
                     var any_v = false;
                     const Ctx = struct { c: *Compiler, any_v: *bool };
                     var cx: Ctx = .{ .c = self, .any_v = &any_v };
@@ -1968,6 +2230,274 @@ const Compiler = struct {
                     }
                 }.cb);
             }
+        }
+    }
+
+    /// Returns true for pure, non-trapping integer/pointer address-computation opcodes
+    /// safe to hoist together with an independent vector `global_load` inside a pure segment.
+    fn isHoistableAddrOp(op: ir.Opcode) bool {
+        return switch (op) {
+            .iconst,
+            .fconst,
+            .add,
+            .sub,
+            .mul,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .shr_u,
+            .shr_s,
+            .neg,
+            .bit_not,
+            .ptr_add,
+            .zext,
+            .sext,
+            .trunc,
+            .bitcast,
+            .ptr_to_int,
+            .int_to_ptr,
+            .select,
+            => true,
+            else => false,
+        };
+    }
+
+    /// Alias-safe, bounded-window intra-block VMEM load-hoisting scheduler.
+    ///
+    /// Why: Unrolled kernels (e.g. `x[0..7]` sum + 8-row Q4_0 GEMV) naturally interleave
+    /// each `global_load` with its immediate consumer (`load x0; sum += x0; load x1; ...`),
+    /// serializing DRAM fetches into 1-to-1 `s_waitcnt vmcnt(0)` stalls. Partitioning each
+    /// basic block at memory/control barriers (`store`, `gpu_barrier`, `gpu_subgroup`,
+    /// `.shared` loads, uniform SGPR loads) and hoisting up to `max_hoist_window` independent
+    /// vector `global_load`s (along with their pure address chains) ahead of consumers unlocks
+    /// hardware memory-level parallelism and deferred `s_waitcnt vmcnt(N)` without blowing up
+    /// VGPR pressure.
+    fn scheduleBlockLoads(self: *Compiler) Allocator.Error!void {
+        const max_hoist_window: u32 = 8;
+        const max_addr_chain_ops: usize = 24;
+
+        const inst_to_seg = try self.gpa.alloc(u32, self.num_insts);
+        defer self.gpa.free(inst_to_seg);
+        @memset(inst_to_seg, std.math.maxInt(u32));
+
+        var out_buf: std.ArrayListUnmanaged(InstId) = .empty;
+        defer out_buf.deinit(self.gpa);
+        var is_vload: std.ArrayListUnmanaged(bool) = .empty;
+        defer is_vload.deinit(self.gpa);
+        var emitted: std.ArrayListUnmanaged(bool) = .empty;
+        defer emitted.deinit(self.gpa);
+        var load_consumed: std.ArrayListUnmanaged(bool) = .empty;
+        defer load_consumed.deinit(self.gpa);
+        var dep_stack: std.ArrayListUnmanaged(u32) = .empty;
+        defer dep_stack.deinit(self.gpa);
+        var dep_list: std.ArrayListUnmanaged(u32) = .empty;
+        defer dep_list.deinit(self.gpa);
+
+        for (self.cfg.rpo) |bb| {
+            const bi = bb.index();
+            const b_start = self.sched_block_start[bi];
+            const b_len = self.sched_block_len[bi];
+            if (b_len <= 2) continue;
+            const orig = self.sched_insts[b_start .. b_start + b_len];
+
+            // Exclude trailing terminator from scheduling.
+            var non_term_len: usize = orig.len;
+            if (non_term_len > 0 and self.func.instConst(orig[non_term_len - 1]).op.isTerminator()) {
+                non_term_len -= 1;
+            }
+            if (non_term_len <= 2) continue;
+
+            out_buf.clearRetainingCapacity();
+            try out_buf.ensureTotalCapacity(self.gpa, orig.len);
+
+            var seg_start: usize = 0;
+            while (seg_start < non_term_len) {
+                // Find end of pure segment (stop at any store, barrier, subgroup, shared/uniform load, or trap).
+                var seg_end: usize = seg_start;
+                var vload_count: usize = 0;
+                while (seg_end < non_term_len) : (seg_end += 1) {
+                    const iid = orig[seg_end];
+                    const inst = self.func.instConst(iid);
+                    const is_barrier = switch (inst.op) {
+                        .store, .gpu_barrier, .gpu_subgroup, .trap, .unreach => true,
+                        .load => self.ptr_is_shared[inst.data.load.ptr.index()] or
+                            !self.val_is_vgpr[iid.index()] or
+                            inst.data.load.flags.is_atomic or
+                            inst.data.load.flags.is_volatile,
+                        else => false,
+                    };
+                    if (is_barrier) break;
+                    if (inst.op == .load) vload_count += 1;
+                }
+
+                const seg = orig[seg_start..seg_end];
+                if (vload_count >= 2) {
+                    const m = seg.len;
+                    is_vload.clearRetainingCapacity();
+                    emitted.clearRetainingCapacity();
+                    load_consumed.clearRetainingCapacity();
+                    try is_vload.resize(self.gpa, m);
+                    try emitted.resize(self.gpa, m);
+                    try load_consumed.resize(self.gpa, m);
+                    @memset(emitted.items, false);
+                    @memset(load_consumed.items, false);
+
+                    for (seg, 0..) |iid, idx| {
+                        inst_to_seg[iid.index()] = @intCast(idx);
+                        is_vload.items[idx] = self.func.instConst(iid).op == .load;
+                    }
+
+                    var in_flight: u32 = 0;
+
+                    for (0..m) |cursor| {
+                        if (emitted.items[cursor]) continue;
+
+                        // Check if `seg[cursor]` is a load or consumes an emitted unconsumed load.
+                        var triggers_hoist = is_vload.items[cursor];
+                        if (!triggers_hoist) {
+                            const c_inst = self.func.instConst(seg[cursor]);
+                            const CheckUse = struct {
+                                map: []const u32,
+                                is_vl: []const bool,
+                                em: []const bool,
+                                cons: []const bool,
+                                hit: *bool,
+                            };
+                            var cu: CheckUse = .{
+                                .map = inst_to_seg,
+                                .is_vl = is_vload.items,
+                                .em = emitted.items,
+                                .cons = load_consumed.items,
+                                .hit = &triggers_hoist,
+                            };
+                            try self.func.forEachOperand(c_inst, &cu, error{}, struct {
+                                fn cb(x: *CheckUse, op_id: InstId) error{}!void {
+                                    if (op_id == .none) return;
+                                    const si = x.map[op_id.index()];
+                                    if (si != std.math.maxInt(u32) and x.is_vl[si] and x.em[si] and !x.cons[si]) {
+                                        x.hit.* = true;
+                                    }
+                                }
+                            }.cb);
+                        }
+
+                        if (triggers_hoist) {
+                            // Before stalling on a consumer, hoist ready independent loads up to `max_hoist_window`.
+                            var cand: usize = cursor;
+                            while (in_flight < max_hoist_window and cand < m) : (cand += 1) {
+                                if (emitted.items[cand] or !is_vload.items[cand]) continue;
+
+                                // Collect transitive unemitted dependencies of `cand` within `seg`.
+                                dep_stack.clearRetainingCapacity();
+                                dep_list.clearRetainingCapacity();
+                                var hoistable = true;
+
+                                const ld_inst = self.func.instConst(seg[cand]);
+                                const ptr_si = inst_to_seg[ld_inst.data.load.ptr.index()];
+                                if (ptr_si != std.math.maxInt(u32) and !emitted.items[ptr_si]) {
+                                    try dep_stack.append(self.gpa, ptr_si);
+                                }
+                                while (dep_stack.pop()) |di| {
+                                    if (emitted.items[di]) continue;
+                                    // Avoid duplicate visits in DAG address expressions.
+                                    var dup = false;
+                                    for (dep_list.items) |prev| {
+                                        if (prev == di) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (dup) continue;
+                                    const d_inst = self.func.instConst(seg[di]);
+                                    if (!isHoistableAddrOp(d_inst.op) or dep_list.items.len >= max_addr_chain_ops) {
+                                        hoistable = false;
+                                        break;
+                                    }
+                                    try dep_list.append(self.gpa, di);
+                                    const PushDep = struct {
+                                        gpa: Allocator,
+                                        map: []const u32,
+                                        em: []const bool,
+                                        st: *std.ArrayListUnmanaged(u32),
+                                    };
+                                    var pd: PushDep = .{ .gpa = self.gpa, .map = inst_to_seg, .em = emitted.items, .st = &dep_stack };
+                                    try self.func.forEachOperand(d_inst, &pd, Allocator.Error, struct {
+                                        fn cb(x: *PushDep, op_id: InstId) Allocator.Error!void {
+                                            if (op_id == .none) return;
+                                            const si = x.map[op_id.index()];
+                                            if (si != std.math.maxInt(u32) and !x.em[si]) {
+                                                try x.st.append(x.gpa, si);
+                                            }
+                                        }
+                                    }.cb);
+                                }
+                                if (!hoistable) continue;
+
+                                // Emit address dependencies in original SSA topological order, then emit the load.
+                                std.mem.sort(u32, dep_list.items, {}, std.sort.asc(u32));
+                                for (dep_list.items) |di| {
+                                    if (!emitted.items[di]) {
+                                        emitted.items[di] = true;
+                                        out_buf.appendAssumeCapacity(seg[di]);
+                                    }
+                                }
+                                emitted.items[cand] = true;
+                                out_buf.appendAssumeCapacity(seg[cand]);
+                                in_flight += 1;
+                            }
+                        }
+
+                        if (emitted.items[cursor]) continue;
+
+                        // Emit `seg[cursor]` and mark any consumed unconsumed loads.
+                        emitted.items[cursor] = true;
+                        out_buf.appendAssumeCapacity(seg[cursor]);
+                        const cur_inst = self.func.instConst(seg[cursor]);
+                        const MarkCons = struct {
+                            map: []const u32,
+                            is_vl: []const bool,
+                            cons: []bool,
+                            in_fl: *u32,
+                        };
+                        var mc: MarkCons = .{
+                            .map = inst_to_seg,
+                            .is_vl = is_vload.items,
+                            .cons = load_consumed.items,
+                            .in_fl = &in_flight,
+                        };
+                        try self.func.forEachOperand(cur_inst, &mc, error{}, struct {
+                            fn cb(x: *MarkCons, op_id: InstId) error{}!void {
+                                if (op_id == .none) return;
+                                const si = x.map[op_id.index()];
+                                if (si != std.math.maxInt(u32) and x.is_vl[si] and !x.cons[si]) {
+                                    x.cons[si] = true;
+                                    if (x.in_fl.* > 0) x.in_fl.* -= 1;
+                                }
+                            }
+                        }.cb);
+                        if (is_vload.items[cursor]) in_flight += 1;
+                    }
+
+                    // Clean up `inst_to_seg` entries touched by this segment.
+                    for (seg) |iid| inst_to_seg[iid.index()] = std.math.maxInt(u32);
+                } else {
+                    out_buf.appendSliceAssumeCapacity(seg);
+                }
+
+                if (seg_end < non_term_len) {
+                    out_buf.appendAssumeCapacity(orig[seg_end]);
+                    seg_start = seg_end + 1;
+                } else {
+                    break;
+                }
+            }
+
+            if (non_term_len < orig.len) {
+                out_buf.appendAssumeCapacity(orig[non_term_len]);
+            }
+            assert(out_buf.items.len == orig.len);
+            @memcpy(orig, out_buf.items);
         }
     }
 
@@ -2006,7 +2536,7 @@ const Compiler = struct {
                 self.inst_pos[pid.index()] = pos;
                 pos += 1;
             }
-            for (blk.insts.items) |iid| {
+            for (self.blockInsts(bb)) |iid| {
                 self.inst_pos[iid.index()] = pos;
                 pos += 1;
             }
@@ -2106,8 +2636,8 @@ const Compiler = struct {
                             }
                         }
                     }
-                    const cond_div = self.uni.val_uni[term.data.br_if.cond.index()] == .divergent or
-                        self.uni.ctrl_uni[cur.index()] == .divergent;
+                    const cond_div = self.val_wave_div[term.data.br_if.cond.index()] or
+                        self.blk_wave_div[cur.index()];
                     const inner_stop = merge_bb orelse stop_bb;
                     const then_has_ret = try self.regionMayReturn(br.then_bb, inner_stop);
                     const need_else = (br.else_bb != merge_bb and br.else_bb != br.then_bb) or
@@ -2218,7 +2748,7 @@ const Compiler = struct {
             for (blk.params.items) |pid| {
                 setBit(d_row, pid.index());
             }
-            for (blk.insts.items) |iid| {
+            for (self.blockInsts(bb)) |iid| {
                 const inst = self.func.instConst(iid);
                 const UCtx = struct { u: []u64, d: []u64 };
                 var ucx: UCtx = .{ .u = u_row, .d = d_row };
@@ -2307,7 +2837,7 @@ const Compiler = struct {
                 start_pos[pi] = @min(start_pos[pi], b_start);
                 end_pos[pi] = @max(end_pos[pi], b_start + 1);
             }
-            for (blk.insts.items) |iid| {
+            for (self.blockInsts(bb)) |iid| {
                 const inst = self.func.instConst(iid);
                 const ip = self.inst_pos[iid.index()];
                 if (inst.ty != .void) {
@@ -2389,6 +2919,26 @@ const Compiler = struct {
             }
         }
 
+        // Pre-assign zero-register `.imm_inline32` locations to inline-constant instructions.
+        for (self.emit_order.items) |bb| {
+            for (self.blockInsts(bb)) |iid| {
+                const inst = self.func.instConst(iid);
+                if (inlineConstLoc(inst)) |ic_loc| {
+                    self.locs[iid.index()] = ic_loc;
+                }
+            }
+        }
+
+        // Coalesce single-use in-place loop-accumulator updates (`hdr_p -> next_p`) and
+        // loop-exit parameters (`exit_p -> hdr_p`) onto the same physical VGPR.
+        // Why: Eliminates 2x-3x duplicate accumulator VGPRs (e.g. 24 -> 8 VGPRs for 8-row
+        // GEMV/MoE loops) and elides both exit and backedge `v_mov` copies; hardware `exec`
+        // predication automatically preserves exited lanes' VGPR values across remaining iters.
+        const coalesce_target = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(coalesce_target);
+        @memset(coalesce_target, std.math.maxInt(u32));
+        try self.coalesceLoopAccums(live_in, words, start_pos, end_pos, coalesce_target);
+
         var sgpr_intervals: std.ArrayListUnmanaged(Interval) = .empty;
         defer sgpr_intervals.deinit(self.gpa);
         var vgpr_intervals: std.ArrayListUnmanaged(Interval) = .empty;
@@ -2399,20 +2949,322 @@ const Compiler = struct {
             for (blk.params.items) |pid| {
                 const pi = pid.index();
                 if (start_pos[pi] == std.math.maxInt(u32)) continue;
+                if (coalesce_target[pi] != std.math.maxInt(u32)) continue;
                 try self.appendInterval(&sgpr_intervals, &vgpr_intervals, pi, start_pos[pi], end_pos[pi]);
             }
-            for (blk.insts.items) |iid| {
+            for (self.blockInsts(bb)) |iid| {
                 const inst = self.func.instConst(iid);
                 if (inst.ty == .void) continue;
                 const ii = iid.index();
+                if (self.locs[ii].kind == .imm_inline32) continue;
                 if (start_pos[ii] == std.math.maxInt(u32)) continue;
+                if (coalesce_target[ii] != std.math.maxInt(u32)) continue;
                 try self.appendInterval(&sgpr_intervals, &vgpr_intervals, ii, start_pos[ii], end_pos[ii]);
             }
         }
 
         const sgpr_hi = try self.linearScan(sgpr_intervals.items, sgpr_start, sgpr_limit);
         const vgpr_hi = try self.linearScan(vgpr_intervals.items, vgpr_alloc_start, vgpr_limit);
+        // Copy physical locations onto coalesced values (chasing to root for nested loops).
+        for (0..n_i) |idx| {
+            if (coalesce_target[idx] != std.math.maxInt(u32)) {
+                var root = coalesce_target[idx];
+                while (coalesce_target[root] != std.math.maxInt(u32)) {
+                    root = coalesce_target[root];
+                }
+                self.locs[idx] = self.locs[root];
+            }
+        }
         try self.finalizeRegisterBudget(sgpr_hi, vgpr_hi);
+    }
+
+    /// Returns true if `op` emits a single 32-bit VGPR ALU instruction where `dst == src`
+    /// is hardware-safe in place (no multi-instruction read-after-write hazard).
+    fn isInPlaceVgpr32Alu(op: ir.Opcode) bool {
+        return switch (op) {
+            .fadd, .fsub, .fmul, .fmin, .fmax, .fma, .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s => true,
+            else => false,
+        };
+    }
+
+    /// Coalesces VGPR32 loop-header accumulators with their in-place body update (`next_p`)
+    /// and matching single-exit block parameter (`exit_p`) when provably non-interfering.
+    fn coalesceLoopAccums(
+        self: *const Compiler,
+        live_in: []const u64,
+        words: usize,
+        start_pos: []u32,
+        end_pos: []u32,
+        coalesce_target: []u32,
+    ) Allocator.Error!void {
+        if (self.cfg.loops.len == 0) return;
+        const n_i: usize = self.num_insts;
+        const none_u32 = std.math.maxInt(u32);
+
+        // Precompute non-terminator use counts, single-use consumer ID, and defining block per inst.
+        const use_count = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(use_count);
+        @memset(use_count, 0);
+        const single_user = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(single_user);
+        @memset(single_user, none_u32);
+        const def_block = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(def_block);
+        @memset(def_block, none_u32);
+        const claimed_hdr = try self.gpa.alloc(bool, n_i);
+        defer self.gpa.free(claimed_hdr);
+        @memset(claimed_hdr, false);
+
+        for (self.emit_order.items) |bb| {
+            const bi = bb.index();
+            for (self.func.blockConst(bb).params.items) |pid| {
+                def_block[pid.index()] = bi;
+            }
+            for (self.blockInsts(bb)) |iid| {
+                const inst = self.func.instConst(iid);
+                def_block[iid.index()] = bi;
+                if (inst.op.isTerminator()) continue;
+                const UCtx = struct { cnt: []u32, usr: []u32, consumer: u32 };
+                var ucx: UCtx = .{ .cnt = use_count, .usr = single_user, .consumer = iid.index() };
+                try self.func.forEachOperand(inst, &ucx, error{}, struct {
+                    fn cb(x: *UCtx, op_id: InstId) error{}!void {
+                        if (op_id == .none) return;
+                        const idx = op_id.index();
+                        x.cnt[idx] +|= 1;
+                        if (x.cnt[idx] == 1) x.usr[idx] = x.consumer;
+                    }
+                }.cb);
+            }
+        }
+
+        // Count terminator edge uses across the function to detect escapes outside the loop.
+        const edge_use_count = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(edge_use_count);
+        @memset(edge_use_count, 0);
+        for (self.emit_order.items) |bb| {
+            const term_id = self.func.blockConst(bb).terminator() orelse continue;
+            const term = self.func.instConst(term_id);
+            const ECtx = struct { func: *const Func, cnt: []u32 };
+            var ecx: ECtx = .{ .func = self.func, .cnt = edge_use_count };
+            try self.func.forEachSuccEdge(term, &ecx, error{}, struct {
+                fn cb(x: *ECtx, _: BlockId, args_r: ExtraRange) error{}!void {
+                    for (x.func.extraInsts(args_r)) |aid| {
+                        x.cnt[aid.index()] +|= 1;
+                    }
+                }
+            }.cb);
+        }
+
+        for (self.cfg.loops, 0..) |lp, li| {
+            const exit_bb = self.loop_plans[li].exit_bb;
+            const hdr_params = self.func.blockConst(lp.header).params.items;
+            const exit_params = self.func.blockConst(exit_bb).params.items;
+            const exit_live_in = live_in[@as(usize, exit_bb.index()) * words .. (@as(usize, exit_bb.index()) + 1) * words];
+            const loop_blocks = self.cfg.loop_blocks_buf[lp.blocks_start .. lp.blocks_start + lp.blocks_len];
+
+            // Reject `exit_p -> hdr_p` coalescing whenever `exit_bb` also receives control
+            // from any reachable predecessor outside loop `li` (e.g. a bypass edge writing
+            // `exit_p` before `lp.header` even starts).
+            var exit_has_ext_pred = false;
+            for (self.cfg.preds(exit_bb)) |pred_bb| {
+                if (self.cfg.isReachable(pred_bb) and !self.isInLoop(pred_bb, li)) {
+                    exit_has_ext_pred = true;
+                    break;
+                }
+            }
+
+            for (hdr_params, 0..) |hdr_id, hp_idx| {
+                const hp = hdr_id.index();
+                const hp_ty = self.func.instConst(hdr_id).ty;
+                if (!self.val_is_vgpr[hp] or hp_ty == .i64 or hp_ty == .ptr or hp_ty == .i1) continue;
+                if (claimed_hdr[hp] or coalesce_target[hp] != none_u32) continue;
+                if (testBit(exit_live_in, hp)) continue;
+
+                // Candidate A: single non-terminator ALU update `next_p = op(hdr_p, ...)` in loop `li`.
+                var next_p_opt: ?u32 = null;
+                if (use_count[hp] == 1) {
+                    const cand = single_user[hp];
+                    const cand_bb_idx = def_block[cand];
+                    if (cand != none_u32 and cand_bb_idx != none_u32 and
+                        self.cfg.block_loop[cand_bb_idx].index() == li and
+                        self.val_is_vgpr[cand] and
+                        self.func.instConst(InstId.fromIndex(cand)).ty == hp_ty and
+                        isInPlaceVgpr32Alu(self.func.instConst(InstId.fromIndex(cand)).op) and
+                        use_count[cand] == 0 and
+                        coalesce_target[cand] == none_u32 and
+                        !testBit(exit_live_in, cand))
+                    {
+                        // Verify all backedges to `lp.header` pass `cand` or `hp` for `hp_idx`,
+                        // and neither `hp` nor `cand` is passed to any other header param slot,
+                        // and every edge use of `hp`/`cand` stays on `lp.header` backedges or `exit_bb`.
+                        var back_ok = true;
+                        var saw_back_cand = false;
+                        var accounted_hp_edges: u32 = 0;
+                        var accounted_cand_edges: u32 = 0;
+
+                        const CheckBack = struct {
+                            c: *const Compiler,
+                            hdr: BlockId,
+                            exit_b: BlockId,
+                            src_term_pos: u32,
+                            cand_pos: u32,
+                            hp_slot: usize,
+                            hp: u32,
+                            cand: u32,
+                            ok: *bool,
+                            saw_cand: *bool,
+                            acc_hp: *u32,
+                            acc_cand: *u32,
+                        };
+                        var cb_ctx: CheckBack = .{
+                            .c = self,
+                            .hdr = lp.header,
+                            .exit_b = exit_bb,
+                            .src_term_pos = 0,
+                            .cand_pos = self.inst_pos[cand],
+                            .hp_slot = hp_idx,
+                            .hp = hp,
+                            .cand = cand,
+                            .ok = &back_ok,
+                            .saw_cand = &saw_back_cand,
+                            .acc_hp = &accounted_hp_edges,
+                            .acc_cand = &accounted_cand_edges,
+                        };
+                        for (loop_blocks) |lb| {
+                            const tid = self.func.blockConst(lb).terminator() orelse continue;
+                            const term = self.func.instConst(tid);
+                            cb_ctx.src_term_pos = self.term_pos[lb.index()];
+                            try self.func.forEachSuccEdge(term, &cb_ctx, error{}, struct {
+                                fn cb(x: *CheckBack, tgt: BlockId, args_r: ExtraRange) error{}!void {
+                                    const args = x.c.func.extraInsts(args_r);
+                                    if (tgt == x.hdr) {
+                                        for (args, 0..) |aid, slot| {
+                                            if (slot == x.hp_slot) {
+                                                if (aid.index() == x.cand) {
+                                                    if (x.src_term_pos <= x.cand_pos) x.ok.* = false;
+                                                    x.saw_cand.* = true;
+                                                    x.acc_cand.* += 1;
+                                                } else if (aid.index() == x.hp) {
+                                                    // Any backedge reading old `hp` must execute strictly
+                                                    // before `cand` overwrites `hp` in place.
+                                                    if (x.src_term_pos >= x.cand_pos) x.ok.* = false;
+                                                    x.acc_hp.* += 1;
+                                                } else {
+                                                    x.ok.* = false;
+                                                }
+                                            } else if (aid.index() == x.hp or aid.index() == x.cand) {
+                                                x.ok.* = false;
+                                            }
+                                        }
+                                    } else if (tgt == x.exit_b) {
+                                        for (args) |aid| {
+                                            if (aid.index() == x.hp) x.acc_hp.* += 1;
+                                            if (aid.index() == x.cand) x.acc_cand.* += 1;
+                                        }
+                                    }
+                                }
+                            }.cb);
+                        }
+                        if (back_ok and saw_back_cand and
+                            accounted_hp_edges == edge_use_count[hp] and
+                            accounted_cand_edges == edge_use_count[cand])
+                        {
+                            next_p_opt = cand;
+                        }
+                    }
+                }
+
+                // Check whether a unique `exit_p` in `exit_bb.params` matches `(hp, next_p_opt)`.
+                var matched_exit_p: ?u32 = null;
+                var exit_conflict = false;
+                const next_pos: u32 = if (next_p_opt) |np| self.inst_pos[np] else std.math.maxInt(u32);
+
+                for (exit_params, 0..) |ep_id, ep_idx| {
+                    const ep = ep_id.index();
+                    var ep_uses_pair = false;
+                    var ep_all_valid = true;
+
+                    const CheckExit = struct {
+                        c: *const Compiler,
+                        exit_b: BlockId,
+                        src_term_pos: u32,
+                        ep_slot: usize,
+                        hp: u32,
+                        np_opt: ?u32,
+                        np_pos: u32,
+                        uses_pair: *bool,
+                        all_valid: *bool,
+                    };
+                    for (loop_blocks) |lb| {
+                        const tid = self.func.blockConst(lb).terminator() orelse continue;
+                        const term = self.func.instConst(tid);
+                        var ce: CheckExit = .{
+                            .c = self,
+                            .exit_b = exit_bb,
+                            .src_term_pos = self.term_pos[lb.index()],
+                            .ep_slot = ep_idx,
+                            .hp = hp,
+                            .np_opt = next_p_opt,
+                            .np_pos = next_pos,
+                            .uses_pair = &ep_uses_pair,
+                            .all_valid = &ep_all_valid,
+                        };
+                        try self.func.forEachSuccEdge(term, &ce, error{}, struct {
+                            fn cb(x: *CheckExit, tgt: BlockId, args_r: ExtraRange) error{}!void {
+                                if (tgt != x.exit_b) return;
+                                const aid = x.c.func.extraInsts(args_r)[x.ep_slot].index();
+                                if (aid == x.hp) {
+                                    x.uses_pair.* = true;
+                                    // If `next_p` overwrites `hp` in place, any exit passing old `hp`
+                                    // must execute strictly before `next_p`.
+                                    if (x.np_opt != null and x.src_term_pos >= x.np_pos) {
+                                        x.all_valid.* = false;
+                                    }
+                                } else if (x.np_opt != null and aid == x.np_opt.?) {
+                                    x.uses_pair.* = true;
+                                    if (x.src_term_pos <= x.np_pos) {
+                                        x.all_valid.* = false;
+                                    }
+                                } else {
+                                    x.all_valid.* = false;
+                                }
+                            }
+                        }.cb);
+                    }
+
+                    if (ep_uses_pair) {
+                        if (!ep_all_valid) {
+                            exit_conflict = true;
+                        } else if (!exit_has_ext_pred and start_pos[ep] >= start_pos[hp]) {
+                            const ep_ty = self.func.instConst(ep_id).ty;
+                            const ep_ok = self.val_is_vgpr[ep] and
+                                ep_ty == hp_ty and
+                                coalesce_target[ep] == none_u32 and
+                                self.headerLoopId(exit_bb) == null;
+                            if (!ep_ok or matched_exit_p != null) {
+                                exit_conflict = true;
+                            } else {
+                                matched_exit_p = ep;
+                            }
+                        }
+                    }
+                }
+
+                if (exit_conflict) continue;
+
+                // Commit in-place `next_p` and/or `exit_p` coalescing onto `hp`.
+                if (next_p_opt) |np| {
+                    coalesce_target[np] = hp;
+                    claimed_hdr[hp] = true;
+                }
+                if (matched_exit_p) |ep| {
+                    coalesce_target[ep] = hp;
+                    start_pos[hp] = @min(start_pos[hp], start_pos[ep]);
+                    end_pos[hp] = @max(end_pos[hp], end_pos[ep]);
+                    claimed_hdr[hp] = true;
+                }
+            }
+        }
     }
 
     fn appendInterval(
@@ -2526,14 +3378,15 @@ const Compiler = struct {
         self.total_sgprs = s_end;
 
         const v_base: u16 = (vgpr_hi + 1) & ~@as(u16, 1);
-        const v_end: u16 = v_base + 8;
+        const scratch_vgprs: u16 = if (self.needs_sc_v3 or self.opts.trace_waves) 8 else 6;
+        const v_end: u16 = v_base + scratch_vgprs;
         if (v_end > vgpr_limit) {
             return failWhy(self.opts, error.OutOfRegisters, "VGPR scratch budget exceeded");
         }
         self.sc_v0 = @intCast(v_base);
         self.sc_v1 = @intCast(v_base + 2);
         self.sc_v2 = @intCast(v_base + 4);
-        self.sc_v3 = @intCast(v_base + 6);
+        self.sc_v3 = if (scratch_vgprs >= 8) @intCast(v_base + 6) else @intCast(v_base + 4);
         self.total_vgprs = v_end;
     }
 
@@ -2563,27 +3416,44 @@ const Compiler = struct {
     }
 
     fn flushVm(self: *Compiler) Allocator.Error!void {
-        if (!self.any_vm_pending and !self.store_vm_pending) return;
+        if (self.vmem_seq <= self.vmem_min_completed_seq) return;
         try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0, 7, 0xf)));
-        @memset(&self.vgpr_vm_pending, false);
-        self.any_vm_pending = false;
-        self.store_vm_pending = false;
+        self.vmem_min_completed_seq = self.vmem_seq;
     }
 
     fn flushAllWaits(self: *Compiler) Allocator.Error!void {
         const need_lgkm = self.any_lgkm_pending or self.store_lgkm_pending;
-        const need_vm = self.any_vm_pending or self.store_vm_pending;
+        const need_vm = self.vmem_seq > self.vmem_min_completed_seq;
         if (!need_lgkm and !need_vm) return;
         const vmcnt: u6 = if (need_vm) 0 else 0x3f;
         const lgkmcnt: u4 = if (need_lgkm) 0 else 0xf;
         try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(vmcnt, 7, lgkmcnt)));
-        @memset(&self.sgpr_lgkm_pending, false);
-        @memset(&self.vgpr_lgkm_pending, false);
-        @memset(&self.vgpr_vm_pending, false);
-        self.store_lgkm_pending = false;
-        self.any_lgkm_pending = false;
-        self.any_vm_pending = false;
-        self.store_vm_pending = false;
+        if (need_lgkm) {
+            @memset(&self.sgpr_lgkm_pending, false);
+            @memset(&self.vgpr_lgkm_pending, false);
+            self.store_lgkm_pending = false;
+            self.any_lgkm_pending = false;
+        }
+        if (need_vm) {
+            self.vmem_min_completed_seq = self.vmem_seq;
+        }
+    }
+
+    /// Waits for VMEM FIFO sequence `req_seq` using exact 6-bit `s_waitcnt vmcnt(N)` (`0..62`).
+    ///
+    /// Why: Keeping newer in-flight `global_load`s running (`N = vmem_seq - req_seq`) overlaps
+    /// DRAM latency with VALU compute. Falls back to `vmcnt(0)` whenever a `global_store` was
+    /// issued strictly after `req_seq`, since GFX9 VMEM store acknowledgements can decrement
+    /// `vmcnt` before older loads return data.
+    fn waitVmemSeq(self: *Compiler, req_seq: u64) Allocator.Error!void {
+        if (req_seq <= self.vmem_min_completed_seq) return;
+        const keep_u64: u64 = if (self.vmem_store_seq > req_seq)
+            0
+        else
+            @min(self.vmem_seq - req_seq, @as(u64, 62));
+        const keep: u6 = @intCast(keep_u64);
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(keep, 7, 0xf)));
+        self.vmem_min_completed_seq = self.vmem_seq - keep_u64;
     }
 
     fn waitSgpr(self: *Compiler, s: u7, width: u8) Allocator.Error!void {
@@ -2594,10 +3464,12 @@ const Compiler = struct {
     }
 
     fn waitVgpr(self: *Compiler, v: u8, width: u8) Allocator.Error!void {
-        if (self.any_vm_pending) {
-            if (self.vgpr_vm_pending[v] or (width == 2 and self.vgpr_vm_pending[v + 1])) {
-                try self.flushVm();
-            }
+        const req_seq = if (width == 2)
+            @max(self.vgpr_vmem_seq[v], self.vgpr_vmem_seq[v + 1])
+        else
+            self.vgpr_vmem_seq[v];
+        if (req_seq > self.vmem_min_completed_seq) {
+            try self.waitVmemSeq(req_seq);
         }
         if (self.any_lgkm_pending) {
             if (self.vgpr_lgkm_pending[v] or (width == 2 and self.vgpr_lgkm_pending[v + 1])) {
@@ -2612,7 +3484,7 @@ const Compiler = struct {
             .sgpr64, .mask64 => try self.waitSgpr(@intCast(loc.reg), 2),
             .vgpr32 => try self.waitVgpr(loc.reg, 1),
             .vgpr64 => try self.waitVgpr(loc.reg, 2),
-            .none => {},
+            .none, .imm_inline32 => {},
         }
     }
 
@@ -2629,9 +3501,14 @@ const Compiler = struct {
     }
 
     fn markVgprVm(self: *Compiler, v: u8, width: u8) void {
-        self.vgpr_vm_pending[v] = true;
-        if (width == 2) self.vgpr_vm_pending[v + 1] = true;
-        self.any_vm_pending = true;
+        self.vmem_seq += 1;
+        self.vgpr_vmem_seq[v] = self.vmem_seq;
+        if (width == 2) self.vgpr_vmem_seq[v + 1] = self.vmem_seq;
+    }
+
+    fn markStoreVm(self: *Compiler) void {
+        self.vmem_seq += 1;
+        self.vmem_store_seq = self.vmem_seq;
     }
 
     // --- Structured emission ---
@@ -2736,8 +3613,8 @@ const Compiler = struct {
 
                     const ipd_u32 = self.ipdom[cur.index()];
                     const merge_bb: ?BlockId = if (ipd_u32 < self.num_blocks) BlockId.fromIndex(ipd_u32) else null;
-                    const cond_div = self.uni.val_uni[term.data.br_if.cond.index()] == .divergent or
-                        self.uni.ctrl_uni[cur.index()] == .divergent;
+                    const cond_div = self.val_wave_div[term.data.br_if.cond.index()] or
+                        self.blk_wave_div[cur.index()];
                     const inner_stop = merge_bb orelse stop_bb;
 
                     if (!cond_div) {
@@ -3088,7 +3965,7 @@ const Compiler = struct {
                     .mask64 => .{ .kind = .mask64, .reg = self.sc_s0 },
                     .vgpr32 => .{ .kind = .vgpr32, .reg = self.sc_v0 },
                     .vgpr64 => .{ .kind = .vgpr64, .reg = self.sc_v0 },
-                    .none => unreachable,
+                    .none, .imm_inline32 => unreachable,
                 };
                 try self.emitCopy(tmp_loc, first.dst);
                 const old_dst = first.dst;
@@ -3105,6 +3982,7 @@ const Compiler = struct {
     }
 
     fn locsOverlap(a: ValLoc, b: ValLoc) bool {
+        if (a.kind == .none or b.kind == .none or a.kind == .imm_inline32 or b.kind == .imm_inline32) return false;
         const a_is_v = (a.kind == .vgpr32 or a.kind == .vgpr64);
         const b_is_v = (b.kind == .vgpr32 or b.kind == .vgpr64);
         if (a_is_v != b_is_v) return false;
@@ -3135,7 +4013,7 @@ const Compiler = struct {
             },
             .sgpr32 => {
                 const s: u8 = switch (src.kind) {
-                    .sgpr32 => src.reg,
+                    .sgpr32, .imm_inline32 => src.reg,
                     else => return failWhy(self.opts, error.Unsupported, "cannot copy VGPR to SGPR"),
                 };
                 try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), s));
@@ -3150,6 +4028,7 @@ const Compiler = struct {
             .vgpr32 => {
                 const s: u9 = switch (src.kind) {
                     .sgpr32 => enc.sgpr(@intCast(src.reg)),
+                    .imm_inline32 => @as(u9, src.reg),
                     .vgpr32 => enc.vgpr(src.reg),
                     else => return failWhy(self.opts, error.Unsupported, "invalid vgpr32 copy source"),
                 };
@@ -3168,7 +4047,7 @@ const Compiler = struct {
                     else => return failWhy(self.opts, error.Unsupported, "invalid vgpr64 copy source"),
                 }
             },
-            .none => {},
+            .none, .imm_inline32 => {},
         }
     }
 
@@ -3179,8 +4058,7 @@ const Compiler = struct {
         self.preserve_inactive_mask64 = self.div_loop_block[bb.index()];
         defer self.preserve_inactive_mask64 = prev_preserve;
 
-        const blk = self.func.blockConst(bb);
-        for (blk.insts.items) |iid| {
+        for (self.blockInsts(bb)) |iid| {
             const inst = self.func.instConst(iid);
             if (inst.op.isTerminator()) break;
             const dst = self.locs[iid.index()];
@@ -3285,7 +4163,7 @@ const Compiler = struct {
     }
 
     fn emitConst(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
-        if (dst.kind == .none) return;
+        if (dst.kind == .none or dst.kind == .imm_inline32) return;
         const val = inst.data.imm64;
         switch (dst.kind) {
             .mask64 => {
@@ -3311,7 +4189,7 @@ const Compiler = struct {
                 try self.emitMovLitV(dst.reg, @truncate(val));
                 try self.emitMovLitV(dst.reg + 1, @truncate(val >> 32));
             },
-            .none => {},
+            .none, .imm_inline32 => {},
         }
     }
 
@@ -3336,17 +4214,22 @@ const Compiler = struct {
     fn locToSrc9(self: *const Compiler, loc: ValLoc) EmitError!u9 {
         return switch (loc.kind) {
             .sgpr32 => enc.sgpr(@intCast(loc.reg)),
+            .imm_inline32 => @as(u9, loc.reg),
             .vgpr32 => enc.vgpr(loc.reg),
             else => failWhy(self.opts, error.Unsupported, "expected 32-bit operand"),
         };
     }
 
-    /// Ensures `loc` resides in a VGPR (copying into `scratch` if it lives in an SGPR).
+    /// Ensures `loc` resides in a VGPR (copying into `scratch` if it lives in an SGPR or inline const).
     fn toVgpr32(self: *Compiler, loc: ValLoc, scratch: u8) EmitError!u9 {
         return switch (loc.kind) {
             .vgpr32 => enc.vgpr(loc.reg),
             .sgpr32 => {
                 try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, scratch, enc.sgpr(@intCast(loc.reg))));
+                return enc.vgpr(scratch);
+            },
+            .imm_inline32 => {
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, scratch, @as(u9, loc.reg)));
                 return enc.vgpr(scratch);
             },
             else => failWhy(self.opts, error.Unsupported, "expected 32-bit operand for VGPR"),
@@ -3668,27 +4551,62 @@ const Compiler = struct {
             return;
         }
 
-        const av: u9 = if ((inst.ty == .i8 or inst.ty == .i16) and (inst.op == .shr_u or inst.op == .shr_s))
-            try self.normalizeSub32V(a, inst.ty, inst.op == .shr_s, self.sc_v0)
-        else
-            try self.toVgpr32(a, self.sc_v0);
-        const bv = try self.toVgpr32(b, self.sc_v0 + 1);
-        const v_a: u8 = @intCast(av - 256);
-        const v_b: u8 = @intCast(bv - 256);
+        // Direct VOP2/VOP3A lowering avoiding unnecessary `v_mov` copies for inline constants
+        // and SGPRs in `src0` (respecting GCN5's single constant-bus rule).
         switch (inst.op) {
-            .add => try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, dst.reg, av, v_b)),
-            .sub => try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, dst.reg, av, v_b)),
+            .add, .bit_and, .bit_or, .bit_xor => {
+                const vop: u6 = switch (inst.op) {
+                    .add => enc.Vop2.add_u32,
+                    .bit_and => enc.Vop2.and_b32,
+                    .bit_or => enc.Vop2.or_b32,
+                    .bit_xor => enc.Vop2.xor_b32,
+                    else => unreachable,
+                };
+                if (a.kind == .vgpr32 and b.kind != .vgpr32) {
+                    try self.code.append(self.gpa, enc.vop2(vop, dst.reg, try self.locToSrc9(b), a.reg));
+                } else if (b.kind == .vgpr32) {
+                    try self.code.append(self.gpa, enc.vop2(vop, dst.reg, try self.locToSrc9(a), b.reg));
+                } else {
+                    const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+                    try self.code.append(self.gpa, enc.vop2(vop, dst.reg, try self.locToSrc9(a), @intCast(bv - 256)));
+                }
+            },
+            .sub => {
+                if (b.kind == .vgpr32) {
+                    try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, dst.reg, try self.locToSrc9(a), b.reg));
+                } else if (a.kind == .vgpr32) {
+                    try self.code.append(self.gpa, enc.vop2(enc.Vop2.subrev_u32, dst.reg, try self.locToSrc9(b), a.reg));
+                } else {
+                    const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+                    try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, dst.reg, try self.locToSrc9(a), @intCast(bv - 256)));
+                }
+            },
             .mul => {
-                const w = enc.vop3a(enc.Vop3.mul_lo_u32, dst.reg, av, bv, 0);
+                const sa: u9 = try self.locToSrc9(a);
+                const sb: u9 = if (a.kind == .sgpr32 and b.kind == .sgpr32)
+                    try self.toVgpr32(b, self.sc_v0 + 1)
+                else
+                    try self.locToSrc9(b);
+                const w = enc.vop3a(enc.Vop3.mul_lo_u32, dst.reg, sa, sb, 0);
                 try self.code.appendSlice(self.gpa, &w);
             },
-            .bit_and => try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, dst.reg, av, v_b)),
-            .bit_or => try self.code.append(self.gpa, enc.vop2(enc.Vop2.or_b32, dst.reg, av, v_b)),
-            .bit_xor => try self.code.append(self.gpa, enc.vop2(enc.Vop2.xor_b32, dst.reg, av, v_b)),
-            // AMDGCN `v_*rev` takes `(shift_amt, value)` operand order!
-            .shl => try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshlrev_b32, dst.reg, bv, v_a)),
-            .shr_u => try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshrrev_b32, dst.reg, bv, v_a)),
-            .shr_s => try self.code.append(self.gpa, enc.vop2(enc.Vop2.ashrrev_i32, dst.reg, bv, v_a)),
+            // AMDGCN `v_*rev` takes `(shift_amt_src0, value_vsrc1)` — `shift_amt` can be an
+            // inline constant or SGPR directly in `src0` with zero `v_mov` copies!
+            .shl, .shr_u, .shr_s => {
+                const av: u9 = if ((inst.ty == .i8 or inst.ty == .i16) and (inst.op == .shr_u or inst.op == .shr_s))
+                    try self.normalizeSub32V(a, inst.ty, inst.op == .shr_s, self.sc_v0)
+                else
+                    try self.toVgpr32(a, self.sc_v0);
+                const v_a: u8 = @intCast(av - 256);
+                const sh_src: u9 = try self.locToSrc9(b);
+                const vop: u6 = switch (inst.op) {
+                    .shl => enc.Vop2.lshlrev_b32,
+                    .shr_u => enc.Vop2.lshrrev_b32,
+                    .shr_s => enc.Vop2.ashrrev_i32,
+                    else => unreachable,
+                };
+                try self.code.append(self.gpa, enc.vop2(vop, dst.reg, sh_src, v_a));
+            },
             else => unreachable,
         }
     }
@@ -3756,13 +4674,27 @@ const Compiler = struct {
                 }
             },
             .shl, .shr_u, .shr_s => {
+                if (dst.kind == .sgpr64) {
+                    const sop: u7 = switch (op) {
+                        .shl => enc.Sop2.lshl_b64,
+                        .shr_u => enc.Sop2.lshr_b64,
+                        .shr_s => enc.Sop2.ashr_i64,
+                        else => unreachable,
+                    };
+                    const sh_s: u8 = switch (b.kind) {
+                        .sgpr32, .sgpr64, .imm_inline32 => b.reg,
+                        else => return failWhy(self.opts, error.Unsupported, "expected scalar shift amount for sgpr64"),
+                    };
+                    try self.code.append(self.gpa, enc.sop2(sop, @intCast(dst.reg), a.reg, sh_s));
+                    return;
+                }
                 const av = try self.toVgpr64(a, self.sc_v0);
                 const sh_lo: ValLoc = switch (b.kind) {
                     .sgpr64 => .{ .kind = .sgpr32, .reg = b.reg },
                     .vgpr64 => .{ .kind = .vgpr32, .reg = b.reg },
                     else => b,
                 };
-                const sh = try self.toVgpr32(sh_lo, self.sc_v1);
+                const sh = try self.locToSrc9(sh_lo);
                 const vop: u10 = switch (op) {
                     .shl => enc.Vop3.lshlrev_b64,
                     .shr_u => enc.Vop3.lshrrev_b64,
@@ -3850,18 +4782,32 @@ const Compiler = struct {
         const b = self.locs[inst.data.bin.b.index()];
         try self.waitLoc(a);
         try self.waitLoc(b);
-        const av = try self.toVgpr32(a, self.sc_v0);
-        const bv = try self.toVgpr32(b, self.sc_v0 + 1);
-        const v_b: u8 = @intCast(bv - 256);
+        if (inst.op == .fsub) {
+            if (b.kind == .vgpr32) {
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_f32, dst.reg, try self.locToSrc9(a), b.reg));
+            } else if (a.kind == .vgpr32) {
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.subrev_f32, dst.reg, try self.locToSrc9(b), a.reg));
+            } else {
+                const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_f32, dst.reg, try self.locToSrc9(a), @intCast(bv - 256)));
+            }
+            return;
+        }
         const op: u6 = switch (inst.op) {
             .fadd => enc.Vop2.add_f32,
-            .fsub => enc.Vop2.sub_f32,
             .fmul => enc.Vop2.mul_f32,
             .fmin => enc.Vop2.min_f32,
             .fmax => enc.Vop2.max_f32,
             else => unreachable,
         };
-        try self.code.append(self.gpa, enc.vop2(op, dst.reg, av, v_b));
+        if (a.kind == .vgpr32 and b.kind != .vgpr32) {
+            try self.code.append(self.gpa, enc.vop2(op, dst.reg, try self.locToSrc9(b), a.reg));
+        } else if (b.kind == .vgpr32) {
+            try self.code.append(self.gpa, enc.vop2(op, dst.reg, try self.locToSrc9(a), b.reg));
+        } else {
+            const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+            try self.code.append(self.gpa, enc.vop2(op, dst.reg, try self.locToSrc9(a), @intCast(bv - 256)));
+        }
     }
 
     /// Normalizes a sub-32-bit integer operand into `dst_v` (zero- or sign-extended).
@@ -3910,8 +4856,8 @@ const Compiler = struct {
             if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
             return;
         }
-        // Fast scalar compare when both operands are uniform SGPR32 `i32`.
-        if (a_ty == .i32 and a.kind == .sgpr32 and b.kind == .sgpr32) {
+        // Fast scalar compare when both operands are uniform SGPR32/inline-const `i32`.
+        if (a_ty == .i32 and isScalar32OrInline(a) and isScalar32OrInline(b)) {
             try self.code.append(self.gpa, enc.sopc(enc.sopcICmp32(ic.cond), a.reg, b.reg));
             try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b64, raw, enc.src_neg1, enc.src_zero));
             if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
@@ -4102,7 +5048,7 @@ const Compiler = struct {
                 if (inst.ty == .i1) {
                     const d: u7 = @intCast(dst.reg);
                     const raw: u7 = if (self.preserve_inactive_mask64) self.sc_s0 else d;
-                    if (lo_src.kind == .sgpr32) {
+                    if (isScalar32OrInline(lo_src)) {
                         try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b32, self.sc_s0, lo_src.reg, enc.inlineConst(1).?));
                         try self.code.append(self.gpa, enc.sopc(enc.Sopc.lg_u32, self.sc_s0, enc.src_zero));
                         try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b64, raw, enc.src_neg1, enc.src_zero));
@@ -4178,7 +5124,9 @@ const Compiler = struct {
     fn emitGlobalLoad(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
         if (dst.kind == .none) return;
         // Order potential same-lane store-to-load aliasing strictly.
-        if (self.store_vm_pending) try self.flushVm();
+        if (self.vmem_store_seq > self.vmem_min_completed_seq) {
+            try self.waitVmemSeq(self.vmem_store_seq);
+        }
         const ld = inst.data.load;
         const addr = try self.prepareGlobalAddr(self.locs[ld.ptr.index()], ld.off);
         const op: u8 = switch (inst.ty) {
@@ -4189,6 +5137,20 @@ const Compiler = struct {
             else => return failWhy(self.opts, error.Unsupported, "unsupported load type"),
         };
         const width: u8 = if (inst.ty == .i64 or inst.ty == .ptr) 2 else 1;
+        if (dst.kind == .sgpr32 or dst.kind == .sgpr64) {
+            // Wave-uniform global load: load via VMEM into `sc_v0` (full L1/L2 coherence
+            // with any prior global stores), wait for it, then broadcast via `v_readfirstlane_b32`.
+            try self.waitVgpr(self.sc_v0, width);
+            const w = enc.globalLoad(op, self.sc_v0, addr.vaddr, saddr_off, addr.imm13);
+            try self.code.appendSlice(self.gpa, &w);
+            self.markVgprVm(self.sc_v0, width);
+            try self.waitVgpr(self.sc_v0, width);
+            try self.code.append(self.gpa, enc.vop1ReadFirstLane(@intCast(dst.reg), self.sc_v0));
+            if (width == 2) {
+                try self.code.append(self.gpa, enc.vop1ReadFirstLane(@intCast(dst.reg + 1), self.sc_v0 + 1));
+            }
+            return;
+        }
         const w = enc.globalLoad(op, dst.reg, addr.vaddr, saddr_off, addr.imm13);
         try self.code.appendSlice(self.gpa, &w);
         self.markVgprVm(dst.reg, width);
@@ -4213,7 +5175,7 @@ const Compiler = struct {
         };
         const w = enc.globalStore(op, addr.vaddr, data_v, saddr_off, addr.imm13);
         try self.code.appendSlice(self.gpa, &w);
-        self.store_vm_pending = true;
+        self.markStoreVm();
     }
 
     /// Prepares a 32-bit VGPR LDS byte address and unsigned 16-bit immediate offset for DS ops.
