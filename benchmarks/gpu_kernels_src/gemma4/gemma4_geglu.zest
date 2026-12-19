@@ -1,0 +1,49 @@
+//! 100% Core Zest (`-fzest`-verified) elementwise quick-GeGLU kernel for Gemma-4 26B-A4B MoE:
+//! `out[i] = (gate[i] / (1.0 + exp(-1.702 * gate[i]))) * up[i]`.
+//!
+//! Why: Matches `model_speculative_moe.mojo` using only `std.zest.gpu.kernel` safe wrappers
+//! plus `@exp` — zero `@ptrFromInt`, zero `[*]T`, zero `@extern`, and zero `addrspace(...)`
+//! in user code. Compiled zero-LLVM via `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
+//!
+//! Push root layout (56 bytes exact, zero implicit padding):
+//! - `gate`: `ConstGlobalSlice(f32)` (16 B, offset 0)
+//! - `up`:   `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `out`:  `GlobalSlice(f32)`      (16 B, offset 32)
+//! - `n`:    `u32`                   (4 B, offset 48)
+//! - `pad`:  `u32`                   (4 B, offset 52)
+//!
+//! Invariants enforced by the single structured exit guard:
+//! `idx < n`, `n <= gate.length()`, `n <= up.length()`, and `n <= out.length()`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const Gemma4GeGluPush = extern struct {
+    gate: gk.ConstGlobalSlice(f32),
+    up: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n: u32,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Gemma4GeGluPush) != 56) @compileError("Gemma4GeGluPush must be 56 bytes");
+}
+
+const pc = gk.PushRoot(Gemma4GeGluPush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const idx = gk.Dispatch.globalIdX();
+    const n = pc.field("n");
+    const gate = pc.field("gate");
+    const up = pc.field("up");
+    const out = pc.field("out");
+    const bad = (@intFromBool(idx >= n) |
+        @intFromBool(n > gate.length()) |
+        @intFromBool(n > up.length()) |
+        @intFromBool(n > out.length())) != 0;
+    if (bad) return;
+
+    const g = gate.load(idx);
+    const sig = 1.0 / (1.0 + @exp(-1.702 * g));
+    out.store(idx, (g * sig) * up.load(idx));
+}

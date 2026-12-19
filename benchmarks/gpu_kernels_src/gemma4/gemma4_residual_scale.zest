@@ -1,0 +1,54 @@
+//! 100% Core Zest (`-fzest`-verified) elementwise residual add with optional scalar
+//! multiply loaded from device memory (`scalar[0]`, e.g. Gemma-4's `layer_scalar`).
+//!
+//! Why: Safe for in-place execution (`a == out` or `b == out`) because each invocation
+//! reads and writes only its own index `idx`. Uses only `std.zest.gpu.kernel` wrappers:
+//! zero `@ptrFromInt`, zero `[*]T`, zero `@extern`, and zero `addrspace(...)` in user code.
+//!
+//! Push root layout (72 bytes exact, zero implicit padding):
+//! - `a`:          `ConstGlobalSlice(f32)` (16 B, offset 0)
+//! - `b`:          `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `scalar`:     `ConstGlobalSlice(f32)` (16 B, offset 32)
+//! - `out`:        `GlobalSlice(f32)`      (16 B, offset 48)
+//! - `n`:          `u32`                   (4 B, offset 64)
+//! - `use_scalar`: `u32`                   (4 B, offset 68)
+//!
+//! Invariants enforced by the single structured exit guard:
+//! `idx < n`, `n <= a.length()`, `n <= b.length()`, `n <= out.length()`, and when
+//! `use_scalar != 0`, `scalar.length() >= 1`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const Gemma4ResidualScalePush = extern struct {
+    a: gk.ConstGlobalSlice(f32),
+    b: gk.ConstGlobalSlice(f32),
+    scalar: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n: u32,
+    use_scalar: u32,
+};
+
+comptime {
+    if (@sizeOf(Gemma4ResidualScalePush) != 72) @compileError("Gemma4ResidualScalePush must be 72 bytes");
+}
+
+const pc = gk.PushRoot(Gemma4ResidualScalePush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const idx = gk.Dispatch.globalIdX();
+    const n = pc.field("n");
+    const use_scalar = pc.field("use_scalar");
+    const a = pc.field("a");
+    const b = pc.field("b");
+    const scalar = pc.field("scalar");
+    const out = pc.field("out");
+    const bad = (@intFromBool(idx >= n) |
+        @intFromBool(n > a.length()) |
+        @intFromBool(n > b.length()) |
+        @intFromBool(n > out.length()) |
+        (@intFromBool(use_scalar != 0) & @intFromBool(scalar.length() == 0))) != 0;
+    if (bad) return;
+
+    const sum = a.load(idx) + b.load(idx);
+    out.store(idx, if (use_scalar != 0) sum * scalar.load(0) else sum);
+}

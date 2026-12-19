@@ -1,0 +1,98 @@
+//! 100% Core Zest (`-fzest`-verified) Gemma-4 RMSNorm compute kernel supporting direct
+//! weights (`v * factor * w`), unit-weight mode (`has_weight == 0`), and a fused post-scale
+//! (`extra_scale`, e.g. `1 / sqrt(2816)` for router input).
+//!
+//! Why: Safe for in-place execution (`x == out`) because every invocation only reads and
+//! writes its own disjoint strided indices across both passes. Uses only `std.zest.gpu.kernel`
+//! safe wrappers: zero `@ptrFromInt`, zero `[*]T`, zero `@extern`, zero `addrspace(...)`.
+//!
+//! Push root layout (64 bytes exact, zero implicit padding):
+//! - `x`:           `ConstGlobalSlice(f32)` (16 B, offset 0)
+//! - `w`:           `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `out`:         `GlobalSlice(f32)`      (16 B, offset 32)
+//! - `n`:           `u32`                   (4 B, offset 48)
+//! - `eps`:         `f32`                   (4 B, offset 52)
+//! - `has_weight`:  `u32`                   (4 B, offset 56)
+//! - `extra_scale`: `f32`                   (4 B, offset 60)
+//!
+//! Invariants enforced by the single structured exit guard:
+//! `n > 0`, `eps >= 0` (non-NaN), `1 <= numSubgroups <= 16`, `w.length() >= n` when
+//! `has_weight != 0`, and `(row + 1) * n <= x.length()` and `<= out.length()` in `u64`
+//! (cannot overflow `u64` because both `row` and `n` are `u32`).
+
+const gk = @import("std").zest.gpu.kernel;
+
+const Gemma4RmsNormPush = extern struct {
+    x: gk.ConstGlobalSlice(f32),
+    w: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n: u32,
+    eps: f32,
+    has_weight: u32,
+    extra_scale: f32,
+};
+
+comptime {
+    if (@sizeOf(Gemma4RmsNormPush) != 64) @compileError("Gemma4RmsNormPush must be 64 bytes");
+}
+
+const pc = gk.PushRoot(Gemma4RmsNormPush, "pc");
+const smem = gk.SharedBuf(f32, 16, "smem");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const row = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+    const n = pc.field("n");
+    const eps = pc.field("eps");
+    const has_weight = pc.field("has_weight");
+    const extra_scale = pc.field("extra_scale");
+    const x = pc.field("x");
+    const w = pc.field("w");
+    const out = pc.field("out");
+
+    const row_end: u64 = (@as(u64, row) +% 1) *% @as(u64, n);
+    const bad = (@intFromBool(n == 0) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(!(eps >= 0.0)) |
+        (@intFromBool(has_weight != 0) & @intFromBool(w.length() < n)) |
+        @intFromBool(row_end > @as(u64, x.length())) |
+        @intFromBool(row_end > @as(u64, out.length()))) != 0;
+    if (bad) return;
+
+    // Wrapping arithmetic keeps `-OReleaseSafe`/`-ODebug` free of divergent `@trap()` edges.
+    const row_base = row *% n;
+    var ss: f32 = 0.0;
+    var i: u32 = tid;
+    while (i < n) {
+        const v = x.load(row_base +% i);
+        ss += v * v;
+        if (n -% i <= wg_size) break;
+        i +%= wg_size;
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(ss);
+    if (gk.Dispatch.laneId() == 0) {
+        smem.store(gk.Dispatch.subgroupId(), sg_sum);
+    }
+    gk.Dispatch.barrierWorkgroup();
+
+    var total: f32 = 0.0;
+    var s: u32 = 0;
+    while (s < n_sg) : (s +%= 1) {
+        total += smem.load(s);
+    }
+    const denom: f32 = total / @as(f32, @floatFromInt(n)) + eps;
+    const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
+    const factor: f32 = inv_rms * extra_scale;
+
+    i = tid;
+    while (i < n) {
+        const v = x.load(row_base +% i) * factor;
+        out.store(row_base +% i, if (has_weight != 0) v * w.load(i) else v);
+        if (n -% i <= wg_size) break;
+        i +%= wg_size;
+    }
+}

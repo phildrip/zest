@@ -398,6 +398,11 @@ pub const Dispatch = struct {
         return @workGroupId(0);
     }
 
+    /// Returns the Y workgroup index within the dispatch grid.
+    pub inline fn groupIdY() u32 {
+        return @workGroupId(1);
+    }
+
     /// Returns the X local invocation index within the current workgroup.
     pub inline fn localIdX() u32 {
         return @workItemId(0);

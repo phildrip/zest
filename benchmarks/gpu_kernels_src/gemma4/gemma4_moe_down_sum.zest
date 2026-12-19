@@ -1,0 +1,176 @@
+//! 100% Core Zest (`-fzest`-verified) fused dynamic Top-K expert Down-projection +
+//! weighted sum kernel for Gemma-4 26B-A4B MoE, compiled zero-LLVM via
+//! `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
+//!
+//! Why: Eliminates the `[top_k][embed_dim]` intermediate buffer, atomic adds, and a
+//! separate combine dispatch by accumulating all active winning experts for
+//! `rows_per_wg = 8` output channels directly in registers in deterministic `slot` order.
+//!
+//! How: Reads `top_idx[slot]` and `top_weights[slot]` from device memory. Pruned slots
+//! (`w_e == 0.0`) or out-of-range expert IDs are skipped with zero weight DRAM traffic.
+//! Each lane streams consecutive `u32` weight words (stride-1 coalesced).
+//!
+//! Push root layout (112 bytes exact, zero implicit padding):
+//! - `packed_w`:       `ConstGlobalSlice(u32)` (16 B, offset 0)
+//! - `scales`:         `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `act`:            `ConstGlobalSlice(f32)` (16 B, offset 32)
+//! - `top_idx`:        `ConstGlobalSlice(u32)` (16 B, offset 48)
+//! - `top_weights`:    `ConstGlobalSlice(f32)` (16 B, offset 64)
+//! - `out`:            `GlobalSlice(f32)`      (16 B, offset 80)
+//! - `embed_dim`:      `u32`                   (4 B, offset 96)
+//! - `expert_mlp_dim`: `u32`                   (4 B, offset 100)
+//! - `top_k`:          `u32`                   (4 B, offset 104)
+//! - `num_experts`:    `u32`                   (4 B, offset 108)
+//!
+//! Invariants enforced by the single structured exit guard:
+//! `row_base < embed_dim`, `expert_mlp_dim > 0`, `expert_mlp_dim % 32 == 0`,
+//! `1 <= numSubgroups <= 16`, and all packed/scale/activation/routing table byte spans fit
+//! within their slice lengths and `u32` word/block offset limits.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const MoeDownSumPush = extern struct {
+    packed_w: gk.ConstGlobalSlice(u32),
+    scales: gk.ConstGlobalSlice(f32),
+    act: gk.ConstGlobalSlice(f32),
+    top_idx: gk.ConstGlobalSlice(u32),
+    top_weights: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    embed_dim: u32,
+    expert_mlp_dim: u32,
+    top_k: u32,
+    num_experts: u32,
+};
+
+comptime {
+    if (@sizeOf(MoeDownSumPush) != 112) @compileError("MoeDownSumPush must be 112 bytes");
+}
+
+const pc = gk.PushRoot(MoeDownSumPush, "pc");
+const rows_per_wg: u32 = 8;
+const smem = gk.SharedBuf(f32, 128, "smem");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const wg_id = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+    const embed_dim = pc.field("embed_dim");
+    const expert_mlp_dim = pc.field("expert_mlp_dim");
+    const top_k = pc.field("top_k");
+    const num_experts = pc.field("num_experts");
+    const packed_w = pc.field("packed_w");
+    const scales = pc.field("scales");
+    const act = pc.field("act");
+    const top_idx = pc.field("top_idx");
+    const top_weights = pc.field("top_weights");
+    const out = pc.field("out");
+
+    const row_base_64: u64 = @as(u64, wg_id) *% rows_per_wg;
+    const row_words = expert_mlp_dim >> 3;
+    const n_blocks = expert_mlp_dim >> 5;
+    const exp_word_stride_64: u64 = @as(u64, embed_dim) *% @as(u64, row_words);
+    const exp_blk_stride_64: u64 = @as(u64, embed_dim) *% @as(u64, n_blocks);
+    const exp_fits = (@intFromBool(exp_word_stride_64 <= 0xffff_ffff) &
+        @intFromBool(exp_blk_stride_64 <= 0xffff_ffff)) != 0;
+    const total_words_64: u64 = if (exp_fits) @as(u64, num_experts) *% exp_word_stride_64 else 0xffff_ffff_ffff_ffff;
+    const total_blks_64: u64 = if (exp_fits) @as(u64, num_experts) *% exp_blk_stride_64 else 0xffff_ffff_ffff_ffff;
+    const act_needed_64: u64 = @as(u64, top_k) *% @as(u64, expert_mlp_dim);
+
+    const bad = (@intFromBool(row_base_64 >= @as(u64, embed_dim)) |
+        @intFromBool(expert_mlp_dim == 0) |
+        @intFromBool((expert_mlp_dim & 31) != 0) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(!exp_fits) |
+        @intFromBool(total_words_64 > @as(u64, packed_w.length())) |
+        @intFromBool(total_blks_64 > @as(u64, scales.length())) |
+        @intFromBool(act_needed_64 > @as(u64, act.length())) |
+        @intFromBool(top_k > top_idx.length()) |
+        @intFromBool(top_k > top_weights.length()) |
+        @intFromBool(embed_dim > out.length())) != 0;
+    if (bad) return;
+
+    const row_base: u32 = wg_id *% rows_per_wg;
+    const max_row = embed_dim -% 1;
+    const tail_rem = max_row -% row_base;
+    const exp_word_stride = embed_dim *% row_words;
+    const exp_blk_stride = embed_dim *% n_blocks;
+
+    var acc: [rows_per_wg]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    var slot: u32 = 0;
+    while (slot < top_k) : (slot +%= 1) {
+        const w_e = top_weights.load(slot);
+        const expert_id = top_idx.load(slot);
+        const active = (@intFromBool(w_e != 0.0) & @intFromBool(expert_id < num_experts)) != 0;
+        if (active) {
+            const exp_word_base = expert_id *% exp_word_stride;
+            const exp_blk_base = expert_id *% exp_blk_stride;
+            const act_slot_base = slot *% expert_mlp_dim;
+
+            var row_word_bases: [rows_per_wg]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            var row_blk_bases: [rows_per_wg]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            inline for (0..rows_per_wg) |r| {
+                const rr = if (tail_rem < @as(u32, r)) max_row else row_base +% @as(u32, r);
+                row_word_bases[r] = exp_word_base +% rr *% row_words;
+                row_blk_bases[r] = exp_blk_base +% rr *% n_blocks;
+            }
+
+            var slot_acc: [rows_per_wg]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            var w_idx: u32 = tid;
+            while (w_idx < row_words) {
+                const blk = w_idx >> 2;
+                const x_base = act_slot_base +% (w_idx << 3);
+                var xv: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+                var x_sum: f32 = 0.0;
+                inline for (0..8) |j| {
+                    const v = act.load(x_base +% @as(u32, j));
+                    xv[j] = v;
+                    x_sum += v;
+                }
+                const neg_8_x = 8.0 * x_sum;
+
+                inline for (0..rows_per_wg) |r| {
+                    const packed_q = packed_w.load(row_word_bases[r] +% w_idx);
+                    const scale = scales.load(row_blk_bases[r] +% blk);
+                    var q_dot: f32 = 0.0;
+                    inline for (0..8) |j| {
+                        const q: f32 = @floatFromInt((packed_q >> @as(u5, j * 4)) & 0xf);
+                        q_dot += q * xv[j];
+                    }
+                    slot_acc[r] += (q_dot - neg_8_x) * scale;
+                }
+                if (row_words -% w_idx <= wg_size) break;
+                w_idx +%= wg_size;
+            }
+
+            inline for (0..rows_per_wg) |r| {
+                acc[r] += w_e * slot_acc[r];
+            }
+        }
+    }
+
+    const sg_id = gk.Dispatch.subgroupId();
+    const lane = gk.Dispatch.laneId();
+    inline for (0..rows_per_wg) |r| {
+        const sg_sum = gk.Dispatch.subgroupAdd(acc[r]);
+        if (lane == 0) {
+            smem.store(@as(u32, r) *% 16 +% sg_id, sg_sum);
+        }
+    }
+    gk.Dispatch.barrierWorkgroup();
+
+    if (tid == 0) {
+        inline for (0..rows_per_wg) |r| {
+            if (@as(u32, r) <= tail_rem) {
+                const row = row_base +% @as(u32, r);
+                var total: f32 = 0.0;
+                var s: u32 = 0;
+                while (s < n_sg) : (s +%= 1) {
+                    total += smem.load(@as(u32, r) *% 16 +% s);
+                }
+                out.store(row, total);
+            }
+        }
+    }
+}

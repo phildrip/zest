@@ -1,0 +1,158 @@
+//! 100% Core Zest (`-fzest`-verified) single-token GQA decode attention kernel
+//! matching `model_speculative_moe.mojo`, compiled zero-LLVM via
+//! `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
+//!
+//! Why: Gemma-4 uses pre-normalized Q/K heads with attention logit scale `1.0` and
+//! softmax denominator `sum_exp + 1e-10`. Uses only `std.zest.gpu.kernel` wrappers:
+//! zero `@ptrFromInt`, zero `[*]T`, zero `@extern`, zero `addrspace(...)` in user code.
+//!
+//! How: One workgroup per query head; `smem_scores[1024]` holds attention scores and
+//! probabilities across `seq_len <= 1024`, while disjoint slices of `smem_red`
+//! (`[0..16)` for max, `[16..32)` for sum) eliminate inter-phase races.
+//!
+//! Push root layout (88 bytes exact, zero implicit padding):
+//! - `q`:           `ConstGlobalSlice(f32)` (16 B, offset 0)
+//! - `k_cache`:     `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `v_cache`:     `ConstGlobalSlice(f32)` (16 B, offset 32)
+//! - `out`:         `GlobalSlice(f32)`      (16 B, offset 48)
+//! - `n_heads`:     `u32`                   (4 B, offset 64)
+//! - `n_kv_heads`:  `u32`                   (4 B, offset 68)
+//! - `head_dim`:    `u32`                   (4 B, offset 72)
+//! - `seq_len`:     `u32`                   (4 B, offset 76)
+//! - `scale`:       `f32`                   (4 B, offset 80)
+//! - `softmax_eps`: `f32`                   (4 B, offset 84)
+//!
+//! Invariants enforced by the single structured exit guard:
+//! `q_head < n_heads`, `head_dim > 0`, `1 <= seq_len <= 1024`, `1 <= n_kv_heads <= n_heads`,
+//! `n_heads % n_kv_heads == 0`, `1 <= numSubgroups <= 16`,
+//! `n_heads * head_dim <= min(q.length(), out.length())`, and
+//! `seq_len * n_kv_heads * head_dim <= min(k_cache.length(), v_cache.length())` (fits `u32`).
+
+const gk = @import("std").zest.gpu.kernel;
+
+const Gemma4AttnDecodePush = extern struct {
+    q: gk.ConstGlobalSlice(f32),
+    k_cache: gk.ConstGlobalSlice(f32),
+    v_cache: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    seq_len: u32,
+    scale: f32,
+    softmax_eps: f32,
+};
+
+comptime {
+    if (@sizeOf(Gemma4AttnDecodePush) != 88) @compileError("Gemma4AttnDecodePush must be 88 bytes");
+}
+
+const pc = gk.PushRoot(Gemma4AttnDecodePush, "pc");
+const smem_scores = gk.SharedBuf(f32, 1024, "smem_scores");
+const smem_red = gk.SharedBuf(f32, 32, "smem_red");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const q_head = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+    const n_heads = pc.field("n_heads");
+    const n_kv_heads = pc.field("n_kv_heads");
+    const head_dim = pc.field("head_dim");
+    const seq_len = pc.field("seq_len");
+    const scale = pc.field("scale");
+    const softmax_eps = pc.field("softmax_eps");
+    const q = pc.field("q");
+    const k_cache = pc.field("k_cache");
+    const v_cache = pc.field("v_cache");
+    const out = pc.field("out");
+
+    const safe_n_kv = @max(n_kv_heads, 1);
+    const q_needed: u64 = @as(u64, n_heads) *% @as(u64, head_dim);
+    const kv_dim_64: u64 = @as(u64, n_kv_heads) *% @as(u64, head_dim);
+    const kv_dim_fits = kv_dim_64 <= 0xffff_ffff;
+    const kv_needed: u64 = if (kv_dim_fits) @as(u64, seq_len) *% kv_dim_64 else 0xffff_ffff_ffff_ffff;
+    const bad = (@intFromBool(q_head >= n_heads) |
+        @intFromBool(head_dim == 0) |
+        @intFromBool(head_dim > 4096) |
+        @intFromBool(seq_len == 0) |
+        @intFromBool(seq_len > 1024) |
+        @intFromBool(n_kv_heads == 0) |
+        @intFromBool(n_kv_heads > n_heads) |
+        @intFromBool((n_heads % safe_n_kv) != 0) |
+        @intFromBool(wg_size == 0) |
+        @intFromBool(wg_size > 1024) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(q_needed > @as(u64, q.length())) |
+        @intFromBool(q_needed > @as(u64, out.length())) |
+        @intFromBool(!kv_dim_fits) |
+        @intFromBool(kv_needed > @as(u64, k_cache.length())) |
+        @intFromBool(kv_needed > @as(u64, v_cache.length()))) != 0;
+    if (bad) return;
+
+    const group_ratio = n_heads / n_kv_heads;
+    const kv_head = q_head / group_ratio;
+    const kv_dim = n_kv_heads *% head_dim;
+    const q_base = q_head *% head_dim;
+    const kv_head_off = kv_head *% head_dim;
+
+    // Guard guarantees `seq_len <= 1024`, `head_dim <= 4096`, and `wg_size <= 1024`,
+    // so single-exit strided loops with `+%` cannot wrap `u32`.
+    var local_max: f32 = -3.402823466e+38;
+    var t: u32 = tid;
+    while (t < seq_len) : (t +%= wg_size) {
+        const k_base = t *% kv_dim +% kv_head_off;
+        var dot: f32 = 0.0;
+        var d: u32 = 0;
+        while (d < head_dim) : (d +%= 1) {
+            dot += q.load(q_base +% d) * k_cache.load(k_base +% d);
+        }
+        const score = dot * scale;
+        smem_scores.store(t, score);
+        local_max = @max(local_max, score);
+    }
+
+    const sg_max = gk.Dispatch.subgroupMax(local_max);
+    if (gk.Dispatch.laneId() == 0) {
+        smem_red.store(gk.Dispatch.subgroupId(), sg_max);
+    }
+    gk.Dispatch.barrierWorkgroup();
+
+    var global_max: f32 = -3.402823466e+38;
+    var s: u32 = 0;
+    while (s < n_sg) : (s +%= 1) {
+        global_max = @max(global_max, smem_red.load(s));
+    }
+
+    var local_sum: f32 = 0.0;
+    t = tid;
+    while (t < seq_len) : (t +%= wg_size) {
+        const e = @exp(smem_scores.load(t) - global_max);
+        smem_scores.store(t, e);
+        local_sum += e;
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(local_sum);
+    if (gk.Dispatch.laneId() == 0) {
+        smem_red.store(16 +% gk.Dispatch.subgroupId(), sg_sum);
+    }
+    gk.Dispatch.barrierWorkgroup();
+
+    var total_sum: f32 = 0.0;
+    s = 0;
+    while (s < n_sg) : (s +%= 1) {
+        total_sum += smem_red.load(16 +% s);
+    }
+    const inv_sum: f32 = 1.0 / (total_sum + softmax_eps);
+
+    var d: u32 = tid;
+    while (d < head_dim) : (d +%= wg_size) {
+        var acc: f32 = 0.0;
+        var ti: u32 = 0;
+        while (ti < seq_len) : (ti +%= 1) {
+            acc += smem_scores.load(ti) * v_cache.load(ti *% kv_dim +% kv_head_off +% d);
+        }
+        out.store(q_base +% d, acc * inv_sum);
+    }
+}
