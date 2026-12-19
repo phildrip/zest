@@ -743,6 +743,7 @@ fn runInfraSuite(
         .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
         .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
         .{ .name = "zest_build_default_prefix_zest_out", .func = infraBuildDefaultPrefixZestOut },
+        .{ .name = "zest_build_windows_coff_no_pdb_crash", .func = infraBuildWindowsCoffNoPdbCrash },
         .{ .name = "zest_ssa_coff_zst_const_ptrs", .func = infraZestSsaCoffZstConstPtrs },
     };
 
@@ -3909,6 +3910,70 @@ fn infraBuildDefaultPrefixZestOut(_: mem.Allocator, arena: mem.Allocator, io: Io
     Dir.cwd().access(io, custom_bin, .{}) catch {
         std.debug.print("[build -p custom-out] expected binary at {s}\n", .{custom_bin});
         return error.MissingCustomPrefixArtifact;
+    };
+}
+
+/// Regression test for Windows non-LLVM COFF builds (`-Dtarget=x86_64-windows`) where
+/// `std.Build.Step.Compile.producesPdbFile()` returns `true` for default `use_llvm = null`,
+/// while `src/Compilation/Config.zig` resolves `use_llvm = false` and `src/link/Coff.zig`
+/// emits no `.pdb`. `InstallArtifact` must skip the absent `.pdb` instead of failing with
+/// `FileNotFound`, install `zest-out/bin/<name>.exe`, never create `zig-out/`, and keep
+/// incremental rebuilds succeeding cleanly.
+fn infraBuildWindowsCoffNoPdbCrash(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const proj_dir = try Dir.path.join(arena, &.{ dir, "win_proj" });
+    try Dir.cwd().createDirPath(io, proj_dir);
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+
+    // 1. Scaffold a Core .zest starter project (its build.zig leaves `use_llvm == null`).
+    const init_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "init", "--zest" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (init_res.term != .exited or init_res.term.exited != 0) {
+        std.debug.print("[win coff init --zest] failed:\n{s}\n", .{init_res.stderr});
+        return error.InitFailed;
+    }
+
+    // 2. First cross-build for x86_64-windows must not crash trying to install a non-existent `.pdb`.
+    const build1_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j4", "-Dtarget=x86_64-windows" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (build1_res.term != .exited or build1_res.term.exited != 0) {
+        std.debug.print("[win coff build #1] failed:\n{s}\n", .{build1_res.stderr});
+        return error.WindowsBuildFailed;
+    }
+
+    const expected_exe = try Dir.path.join(arena, &.{ proj_dir, "zest-out", "bin", "win_proj.exe" });
+    Dir.cwd().access(io, expected_exe, .{}) catch {
+        std.debug.print("[win coff build #1] expected installed exe at {s}\n", .{expected_exe});
+        return error.MissingWindowsExe;
+    };
+
+    const legacy_out = try Dir.path.join(arena, &.{ proj_dir, "zig-out" });
+    if (Dir.cwd().access(io, legacy_out, .{})) |_| {
+        std.debug.print("[win coff build #1] unexpected legacy directory created at {s}\n", .{legacy_out});
+        return error.UnexpectedZigOutDir;
+    } else |_| {}
+
+    // 3. Second (incremental/cached) build must also succeed cleanly.
+    const build2_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j4", "-Dtarget=x86_64-windows" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (build2_res.term != .exited or build2_res.term.exited != 0) {
+        std.debug.print("[win coff build #2] failed:\n{s}\n", .{build2_res.stderr});
+        return error.WindowsIncrementalBuildFailed;
+    }
+    Dir.cwd().access(io, expected_exe, .{}) catch {
+        std.debug.print("[win coff build #2] expected installed exe at {s}\n", .{expected_exe});
+        return error.MissingWindowsExeAfterRebuild;
     };
 }
 

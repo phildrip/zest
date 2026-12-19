@@ -72,8 +72,31 @@ pub fn make(
 
     if (conf_ia.pdb_dir.value) |pdb_dir| {
         if (conf_comp.generated_pdb.value) |generated_pdb| {
-            const p = try maker.installGenerated(arena, generated_pdb, pdb_dir, step_index);
-            all_cached = all_cached and p == .fresh;
+            // `std.Build.Step.Compile.producesPdbFile()` conservatively enables
+            // PDB installation whenever `use_llvm` is left at its default
+            // (`.default` / `null` in `build.zig`), because the configurer does
+            // not know whether `src/Compilation/Config.zig` will resolve
+            // `use_llvm = false` (always true for zero-LLVM Zest builds, and
+            // also for Windows Debug builds using the self-hosted backend).
+            // Since the self-hosted COFF linker (`src/link/Coff.zig`) does not
+            // emit `.pdb` files, skip only `error.FileNotFound` when
+            // `use_llvm != .true`. Explicit `use_llvm == .true` builds still
+            // fail loudly if the expected `.pdb` is missing, and any other I/O
+            // error falls through to `maker.installGenerated` so Maker reports
+            // the real failure cleanly.
+            const install_pdb = if (conf_comp.flags2.use_llvm == .true) true else blk: {
+                const src_path = maker.generatedPath(generated_pdb);
+                src_path.root_dir.handle.access(io, src_path.sub_path, .{}) catch |err| switch (err) {
+                    error.FileNotFound => break :blk false,
+                    error.Canceled => return error.Canceled,
+                    else => break :blk true,
+                };
+                break :blk true;
+            };
+            if (install_pdb) {
+                const p = try maker.installGenerated(arena, generated_pdb, pdb_dir, step_index);
+                all_cached = all_cached and p == .fresh;
+            }
         }
     }
 
