@@ -30,6 +30,9 @@ pub const sim_gpu = @import("gpu/sim_gpu.zig");
 /// Pure-Zig dynamic Vulkan 1.2/1.3/1.4 `bufferDeviceAddress` + push-constant backend.
 pub const vulkan = @import("gpu/vulkan.zig");
 
+/// Pure-Zig bare-metal AMD `/dev/kfd` userspace compute runtime (zero ROCm/HIP/libc).
+pub const kfd = @import("gpu/kfd.zig");
+
 /// Backend-neutral allocation metadata returned by raw buffer allocators.
 pub const RawBuffer = struct {
     /// Generational backend registry handle used to release or validate the allocation.
