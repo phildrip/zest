@@ -1,7 +1,7 @@
 //! Unit and live AMD RADV integration tests for Gemma-4 26B-A4B MoE Layer 0.
 //!
 //! Run with:
-//!   timeout -k 2s 180s ./zig-out/bin/zig test -O ReleaseFast --zig-lib-dir lib \
+//!   timeout -k 2s 180s ./zest-out/bin/zest test -O ReleaseFast --zig-lib-dir lib \
 //!     --dep gemma4_moe_layer0 \
 //!     -Mroot=src/zest_ssa/arch/spirv/gemma4_moe_layer0_test.zig \
 //!     -Mgemma4_moe_layer0=benchmarks/gemma4_moe_layer0.zig

@@ -676,7 +676,7 @@ pub fn main(init: process.Init.Minimal) !void {
             .sub_path = "/usr",
         } else .{
             .root_dir = graph.build_root_directory,
-            .sub_path = "zig-out",
+            .sub_path = "zest-out",
         };
         break :blk .{
             .prefix = prefix,
@@ -2067,7 +2067,7 @@ fn cacheCatOne(input_hex_digest: []const u8, contents: []const u8, writer: *Io.W
 }
 
 const usage_cache_cat =
-    \\Usage: zig cache-cat <paths>
+    \\Usage: zest cache-cat <paths>
     \\
     \\   Prints .zig-cache/h/* manifest files in text form.
     \\
@@ -2078,8 +2078,8 @@ const usage_cache_cat =
 ;
 
 const usage_fetch =
-    \\Usage: zig fetch [options] <url>
-    \\Usage: zig fetch [options] <path>
+    \\Usage: zest fetch [options] <url>
+    \\Usage: zest fetch [options] <path>
     \\
     \\    Copy a package into the global cache and print its hash.
     \\    <url> must point to one of the following:
@@ -2107,9 +2107,9 @@ const usage_fetch =
 ;
 
 const usage_init =
-    \\Usage: zig init
+    \\Usage: zest init
     \\
-    \\   Initializes a `zig build` project in the current working
+    \\   Initializes a `zest build` project in the current working
     \\   directory.
     \\
     \\Options:
@@ -2121,14 +2121,14 @@ const usage_init =
 ;
 
 const usage_libc =
-    \\Usage: zig libc
+    \\Usage: zest libc
     \\
     \\    Detect the native libc installation and print the resulting
     \\    paths to stdout. You can save this into a file and then edit
     \\    the paths to create a cross compilation libc kit. Then you
     \\    can pass `--libc [file]` for Zig to use it.
     \\
-    \\Usage: zig libc [paths_file]
+    \\Usage: zest libc [paths_file]
     \\
     \\    Parse a libc installation text file and validate it.
     \\

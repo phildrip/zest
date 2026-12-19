@@ -4,7 +4,7 @@
 //! (Lexer, HashMap, AST Eval, Sort/Merge, InternPool, JSON Parse, LZ4 Codec, MatMul).
 //!
 //! Run with:
-//!   ./zig-out/bin/zig build-exe -OReleaseFast -fno-llvm zest-tests/bench.zig -femit-bin=/tmp/zest_bench && /tmp/zest_bench
+//!   ./zest-out/bin/zest build-exe -OReleaseFast -fno-llvm zest-tests/bench.zig -femit-bin=/tmp/zest_bench && /tmp/zest_bench
 //!   zig build-exe -OReleaseFast -fllvm zest-tests/bench.zig -femit-bin=/tmp/llvm_bench && /tmp/llvm_bench
 
 const std = @import("std");

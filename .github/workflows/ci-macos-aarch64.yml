@@ -56,28 +56,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zig build -j"${ZEST_JOBS}" -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
-          ./zig-out/bin/zig version
-          ./zig-out/bin/zig env
+          zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          ./zest-out/bin/zest version
+          ./zest-out/bin/zest env
 
       - name: Run ZestSSA unit tests (including AArch64 emitMir suite)
         shell: bash
         run: |
           set -euo pipefail
-          ./zig-out/bin/zig test -j"${ZEST_JOBS}" src/zest_ssa/test.zig
-          ./zig-out/bin/zig build test-unit -j"${ZEST_JOBS}" -Duse-llvm=false -Dtest-filter="AArch64 emitMir"
+          ./zest-out/bin/zest test -j"${ZEST_JOBS}" src/zest_ssa/test.zig
+          ./zest-out/bin/zest build test-unit -j"${ZEST_JOBS}" -Duse-llvm=false -Dtest-filter="AArch64 emitMir"
 
       - name: Run std.zest.kqueue live Darwin kqueue unit tests
         shell: bash
         run: |
           set -euo pipefail
-          ./zig-out/bin/zig test -j"${ZEST_JOBS}" --zig-lib-dir lib lib/std/zest/kqueue_test.zig
+          ./zest-out/bin/zest test -j"${ZEST_JOBS}" --zig-lib-dir lib lib/std/zest/kqueue_test.zig
 
       - name: Run benchmarks/kernels.zig bit-exact verification (ReleaseFast, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          ZEST_SSA=1 ./zig-out/bin/zig run -OReleaseFast \
+          ZEST_SSA=1 ./zest-out/bin/zest run -OReleaseFast \
             --dep kernels_core \
             -Mroot=benchmarks/kernels.zig \
             -Mkernels_core=benchmarks/kernels_core.zig
@@ -86,17 +86,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./zig-out/bin/zig test -j"${ZEST_JOBS}" scripts/package_release.zig
+          ./zest-out/bin/zest test -j"${ZEST_JOBS}" scripts/package_release.zig
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == zest-* ]]; then
             RELEASE_VERSION="${GITHUB_REF_NAME#zest-}"
           else
-            RAW_VER="$(./zig-out/bin/zig version)"
+            RAW_VER="$(./zest-out/bin/zest version)"
             RELEASE_VERSION="${RAW_VER%%+*}"
           fi
-          ./zig-out/bin/zig run -OReleaseFast scripts/package_release.zig -- \
+          ./zest-out/bin/zest run -OReleaseFast scripts/package_release.zig -- \
             --version "${RELEASE_VERSION}" \
             --target aarch64-macos \
-            --compiler ./zig-out/bin/zig \
+            --compiler ./zest-out/bin/zest \
             --repo-root . \
             --out-dir dist \
             --xz-threads "${ZEST_JOBS}"

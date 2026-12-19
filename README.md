@@ -72,7 +72,7 @@ Measured on AMD Ryzen 7 5700G (Linux `x86_64`, `-mcpu=native`) with the pure-Zes
 - **10-kernel `ReleaseFast` compute suite (Wave P4, `benchmarks/run_all.zig`):** `ZestSSA` reaches **1.18× faster total runtime** and **1.28×–1.32× geomean speedup** vs Upstream Zig `0.17.1` LLVM (10/10 bit-exact checksum parity).
 - **50k-LOC real-world compile speed (`winnow`, cold build, `-j6`):** **3.6× faster** than LLVM (`39.2 s` vs `141.7 s`) while matching or beating LLVM runtime (`hb-static.cc`: `0.98%` faster than LLVM, `1.761 s` vs `1.778 s`).
 - **Zero safety tax:** Enabling `-fzest` on `kernels_core.zig` adds zero runtime penalty and accelerates `matmul_f64` and `dot_f64` via static `noalias` proofs.
-- **Reproduce locally (zero Python required):** `./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig` (or `--quick` / `--only safety`). See [docs/under-the-bonnet/benchmarks.md](docs/under-the-bonnet/benchmarks.md) for full methodology and tables.
+- **Reproduce locally (zero Python required):** `./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig` (or `--quick` / `--only safety`). See [docs/under-the-bonnet/benchmarks.md](docs/under-the-bonnet/benchmarks.md) for full methodology and tables.
 
 ---
 
@@ -202,28 +202,28 @@ Zest separates its own release version from its upstream Zig compatibility basel
 
 ```bash
 # Version and environment
-./zig-out/bin/zig version
-./zig-out/bin/zig env
+./zest-out/bin/zest version
+./zest-out/bin/zest env
 
 # Scaffold a new Core .zest project (build.zig with .zest = true, src/main.zest, src/root.zest)
 zest init --zest
 zest build test && zest build run
 
 # Check a .zest file without emitting a binary
-./zig-out/bin/zig check path/to/file.zest
+./zest-out/bin/zest check path/to/file.zest
 
 # Check a plain .zig module with -fzest
-./zig-out/bin/zig test -fno-emit-bin -fzest src/core.zig
+./zest-out/bin/zest test -fno-emit-bin -fzest src/core.zig
 
 # Machine-readable JSON diagnostics
-./zig-out/bin/zig check --error-format=json path/to/file.zest
+./zest-out/bin/zest check --error-format=json path/to/file.zest
 
 # Idiomatic C -> Zig translation
-./zig-out/bin/zig translate-c -fidiomatic -lc path/to/file.c > out.zig
+./zest-out/bin/zest translate-c -fidiomatic -lc path/to/file.c > out.zig
 
 # Idiomatic C++20 -> Zig translation
 # (If Zest was built without LLVM, pass --zig-exe /path/to/llvm-zig or set ZEST_CLANG_ZIG.)
-./zig-out/bin/zig translate-cpp path/to/file.cpp -I path/to/include -o out.zig
+./zest-out/bin/zest translate-cpp path/to/file.cpp -I path/to/include -o out.zig
 ```
 
 In `build.zig`, set `.zest = true` on any `std.Build.Module` you want checked.
@@ -244,25 +244,25 @@ zest version
 To package a local release tarball yourself (pure Zig, zero Python):
 
 ```bash
-./zig-out/bin/zig run -OReleaseFast scripts/package_release.zig -- --out-dir dist
+./zest-out/bin/zest run -OReleaseFast scripts/package_release.zig -- --out-dir dist
 ```
 
 ## Building from Source
 
-Requires Zig `0.17.1` (or an existing Zest binary) in `PATH`.
+Requires Zig `0.17.1` (or an existing Zest binary) in `PATH`. When bootstrapping with upstream `zig 0.17.1`, pass `-p zest-out` (`zest build` defaults to `zest-out/` automatically).
 
 ```bash
 # Self-hosted ReleaseFast build (uses the native backend; no -Dversion-string needed)
-zig build -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
 
 # Safety-checked compiler build
-zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
 
 # Fast development build during compiler work
-zig build -Ddev=x86_64-linux -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Ddev=x86_64-linux -Duse-llvm=false -Dno-langref
 ```
 
-The compiler binary is written to `./zig-out/bin/zig`.
+The compiler binary is written to `./zest-out/bin/zest` (`.\zest-out\bin\zest.exe` on Windows).
 
 ---
 
@@ -272,25 +272,25 @@ See [zest-tests/README.md](zest-tests/README.md) for test directives and layout.
 
 ```bash
 # Compile-pass / compile-fail safety corpus (42 `.zest` files in zest-tests/cases/)
-./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
 
-# CLI, cycle-safety, std.Io, structured async, and diagnostic tests (43 tests)
-./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
+# CLI, cycle-safety, std.Io, structured async, and diagnostic tests (45 tests)
+./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
 
 # std.zest, SimIo & pprof unit and chaos tests
-./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
+./zest-out/bin/zest test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
 
 # Verify baseline cases compile under stock Zig 0.17.1
-./zig-out/bin/zig run zest-tests/runner.zig -- --verify-baseline
+./zest-out/bin/zest run zest-tests/runner.zig -- --verify-baseline
 
 # Filtered inner-loop runs
-./zig-out/bin/zig run zest-tests/runner.zig -- --pass 2
-./zig-out/bin/zig run zest-tests/runner.zig -- --infra --filter reader
+./zest-out/bin/zest run zest-tests/runner.zig -- --pass 2
+./zest-out/bin/zest run zest-tests/runner.zig -- --infra --filter reader
 
 # Translator and versioning suites
 zig test lib/compiler/translate-cpp/cpp_test.zig
 zig test --dep aro -Mroot=lib/compiler/translate-c/idiomatic_test.zig -Maro=lib/compiler/aro/aro.zig
-./zig-out/bin/zig test src/zest_version.zig
+./zest-out/bin/zest test src/zest_version.zig
 ```
 
 ---

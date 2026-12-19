@@ -73,7 +73,7 @@ var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 var stdout_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 
 const normal_usage =
-    \\Usage: zig [command] [options]
+    \\Usage: zest [command] [options]
     \\
     \\Commands:
     \\
@@ -532,13 +532,13 @@ fn mainArgs(
 }
 
 const compile_usage =
-    \\Usage: zig build-exe   [options] [files]
-    \\       zig build-lib   [options] [files]
-    \\       zig build-obj   [options] [files]
-    \\       zig check       [options] [files]
-    \\       zig test        [options] [files]
-    \\       zig run         [options] [files] [-- [args]]
-    \\       zig translate-c [options] [file]
+    \\Usage: zest build-exe   [options] [files]
+    \\       zest build-lib   [options] [files]
+    \\       zest build-obj   [options] [files]
+    \\       zest check       [options] [files]
+    \\       zest test        [options] [files]
+    \\       zest run         [options] [files] [-- [args]]
+    \\       zest translate-c [options] [file]
     \\
     \\Supported file types:
     \\                         .zig    Zig source code
@@ -5675,7 +5675,7 @@ fn parseCodeModel(arg: []const u8) std.lang.CodeModel {
 }
 
 const usage_ast_check =
-    \\Usage: zig ast-check [file]
+    \\Usage: zest ast-check [file]
     \\
     \\    Given a .zig source file or .zon file, reports any compile errors
     \\    that can be ascertained on the basis of the source code alone,

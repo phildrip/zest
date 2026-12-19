@@ -1,6 +1,6 @@
 //! End-to-end Zig source -> ZIR -> AIR -> ZestSSA -> SPIR-V 1.6 -> live AMD RADV test suite.
 //!
-//! Compiles real plain-Zig compute kernels with `./zig-out/bin/zig build-obj
+//! Compiles real plain-Zig compute kernels with `./zest-out/bin/zest build-obj
 //! -target spirv64-vulkan-none -O ReleaseFast` (zero LLVM) under `ZEST_SSA_SPIRV=1`,
 //! verifies SPIR-V 1.6 headers/capabilities/execution modes, and executes the
 //! emitted `.spv` binaries live through `std.zest.gpu.Device`.
@@ -63,7 +63,7 @@ const CompileResult = struct {
     }
 };
 
-/// Invokes `./zig-out/bin/zig build-obj -target spirv64-vulkan-none -O ReleaseFast`
+/// Invokes `./zest-out/bin/zest build-obj -target spirv64-vulkan-none -O ReleaseFast`
 /// on `src_path`, returning aligned little-endian SPIR-V words and elapsed compile time.
 fn compileKernelSpv(
     gpa: std.mem.Allocator,
@@ -86,7 +86,7 @@ fn compileKernelSpv(
     const t0 = nowNs();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             "spirv64-vulkan-none",
@@ -153,7 +153,7 @@ fn compileKernelExpectFail(
 
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             "spirv64-vulkan-none",
@@ -181,7 +181,7 @@ fn compileKernelExpectFail(
     return res.stderr;
 }
 
-/// Runs `./zig-out/bin/zig build-obj -target spirv64-vulkan-none -O ReleaseFast` with stats enabled
+/// Runs `./zest-out/bin/zest build-obj -target spirv64-vulkan-none -O ReleaseFast` with stats enabled
 /// and returns stderr regardless of exit code so fallback reasons can be asserted directly.
 fn runCompileStats(
     gpa: std.mem.Allocator,
@@ -203,7 +203,7 @@ fn runCompileStats(
 
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             "spirv64-vulkan-none",

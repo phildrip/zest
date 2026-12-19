@@ -18,7 +18,7 @@ const ClangAst = @import("ClangAst.zig");
 const CppTranslator = @import("CppTranslator.zig");
 
 pub const usage_text =
-    \\Usage: zig translate-cpp <input.cpp> [<input2.cpp> ...] [options]
+    \\Usage: zest translate-cpp <input.cpp> [<input2.cpp> ...] [options]
     \\
     \\Options:
     \\  -o <file.zig>           Write translated Zig output to file (default: stdout)

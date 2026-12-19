@@ -1,8 +1,8 @@
 //! Runtime correctness test suite for ZestOpt (AIR-level self-hosted optimizer).
 //!
 //! Run with:
-//!   ./zig-out/bin/zig test -OReleaseFast -fno-llvm zest-tests/opt_runtime_test.zig
-//!   ./zig-out/bin/zig test -OReleaseFast -fno-llvm -fzest zest-tests/opt_runtime_test.zig
+//!   ./zest-out/bin/zest test -OReleaseFast -fno-llvm zest-tests/opt_runtime_test.zig
+//!   ./zest-out/bin/zest test -OReleaseFast -fno-llvm -fzest zest-tests/opt_runtime_test.zig
 
 const std = @import("std");
 const testing = std.testing;

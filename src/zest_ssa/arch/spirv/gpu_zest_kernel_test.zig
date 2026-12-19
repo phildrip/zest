@@ -107,7 +107,7 @@ fn compileZestKernelSpvMode(
     const t0 = nowNs();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             "spirv64-vulkan-none",
@@ -187,7 +187,7 @@ fn runZestCompileStderrTarget(
 
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             target,

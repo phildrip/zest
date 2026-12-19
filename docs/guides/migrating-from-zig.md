@@ -6,11 +6,11 @@ Plain `.zig` files compile identically under Zest and stock Zig 0.17.1 (`builtin
 
 ## Step 1: Drop In the Zest Compiler
 
-Build your existing Zig 0.17.1 project with Zest's `zig` binary without changing any code:
+Build your existing Zig 0.17.1 project with Zest's `zest` binary without changing any code:
 
 ```bash
-/path/to/zest/zig build
-/path/to/zest/zig build test
+/path/to/zest/zest build
+/path/to/zest/zest build test
 ```
 
 Your existing `build.zig`, `build.zig.zon`, and `.zig` modules work as-is, and `ReleaseSafe`/`ReleaseFast` `x86_64` builds immediately benefit from `ZestSSA`'s compile speed.

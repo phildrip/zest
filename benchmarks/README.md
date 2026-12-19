@@ -13,18 +13,18 @@ A reproducible, scientifically fair showcase comparing **Zest** (`ZestSSA` `-fno
 
 ## How to Run
 
-From the repository root (zero hardcoded paths; auto-discovers `./zig-out/bin/zig`, `./lib`, and `zig` on `PATH`):
+From the repository root (zero hardcoded paths; auto-discovers `./zest-out/bin/zest`, `./lib`, and `zig` on `PATH`):
 
 ```bash
 # Full benchmark run (3 clean project compiles, 1 warmup + 5 timed runs)
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig
 
 # Fast CI / smoke verification (1 clean project compile, 1 warmup + 2 timed runs)
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --quick
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --quick
 
 # Explicit compiler paths & JSON/Markdown output
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- \
-  --zest ./zig-out/bin/zig \
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- \
+  --zest ./zest-out/bin/zest \
   --zest-lib ./lib \
   --upstream /path/to/zig-0.17.1 \
   --cache-dir .zig-cache/bench-work \
@@ -33,7 +33,7 @@ From the repository root (zero hardcoded paths; auto-discovers `./zig-out/bin/zi
 
 # Run selected pillar(s) (`kernels`, `safety`, `async`, or `cpp`)
 # Note: `--only async` does not require upstream Zig to be installed.
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --only async
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --only async
 ```
 
 ## Layout
@@ -48,7 +48,7 @@ From the repository root (zero hardcoded paths; auto-discovers `./zig-out/bin/zi
 
 ## Verified Reference Results
 
-Measured with `./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig` (full mode: 3 clean local-cache compiles with warm toolchain cache, 1 warmup + 5 timed pure-compute runs):
+Measured with `./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig` (full mode: 3 clean local-cache compiles with warm toolchain cache, 1 warmup + 5 timed pure-compute runs):
 
 - **CPU:** AMD Ryzen 7 5700G with Radeon Graphics (16 logical cores, 59.4 GiB RAM)
 - **OS:** Linux 7.0.0 (`x86_64`)

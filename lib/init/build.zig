@@ -84,8 +84,8 @@ pub fn build(b: *std.Build) void {
     });
 
     // This declares intent for the executable to be installed into the
-    // install prefix when running `zig build` (i.e. when executing the default
-    // step). By default the install prefix is `zig-out/` but can be overridden
+    // install prefix when running `zest build` (i.e. when executing the default
+    // step). By default the install prefix is `zest-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
 

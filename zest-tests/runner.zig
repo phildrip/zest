@@ -90,8 +90,8 @@ pub fn main(init: std.process.Init) !void {
             pass_filter = std.fmt.parseInt(u32, args[i], 10) catch fatal("invalid --pass value: {s}", .{args[i]});
         } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
             std.debug.print(
-                \\Usage: zig run zest-tests/runner.zig -- [options]
-                \\  --compiler <path>    Path to compiler binary (default: ./zig-out/bin/zig)
+                \\Usage: zest run zest-tests/runner.zig -- [options]
+                \\  --compiler <path>    Path to compiler binary (default: ./zest-out/bin/zest)
                 \\  --core               (Alias; Core Zest is now the default mode)
                 \\  --infra              Run CLI/infra tests (check, .zest imports, JSON diagnostics)
                 \\  --verify-baseline    Verify all .zest cases compile cleanly as plain Zig 0.17.1
@@ -123,11 +123,11 @@ pub fn main(init: std.process.Init) !void {
             }
             break :blk c; // PATH lookup e.g. "zig"
         }
-        const default_bin = try Dir.path.join(arena, &.{ cwd_path, "zig-out", "bin", "zig" });
+        const default_bin = try Dir.path.join(arena, &.{ cwd_path, "zest-out", "bin", "zest" });
         if (Dir.cwd().access(io, default_bin, .{})) |_| {
             break :blk default_bin;
         } else |_| {
-            break :blk "zig";
+            break :blk "zest";
         }
     };
 
@@ -742,6 +742,7 @@ fn runInfraSuite(
         .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
         .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
         .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
+        .{ .name = "zest_build_default_prefix_zest_out", .func = infraBuildDefaultPrefixZestOut },
     };
 
     var passed: usize = 0;
@@ -3827,6 +3828,87 @@ fn infraFzestNeonR1StaticPtrBaseForged(_: mem.Allocator, arena: mem.Allocator, i
             return error.BuildFailed;
         }
     }
+}
+
+/// Verifies that `zest build` defaults its install prefix to `zest-out/` (never creating
+/// `zig-out/`), reports `default: zest-out` in `zest build --help`, and honors `-p <path>`.
+fn infraBuildDefaultPrefixZestOut(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const proj_dir = try Dir.path.join(arena, &.{ dir, "proj" });
+    try Dir.cwd().createDirPath(io, proj_dir);
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+
+    // 1. Scaffold a Core .zest starter project via `zest init --zest`.
+    const init_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "init", "--zest" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (init_res.term != .exited or init_res.term.exited != 0) {
+        std.debug.print("[init --zest] failed:\n{s}\n", .{init_res.stderr});
+        return error.InitFailed;
+    }
+
+    // 2. `zest build --help` must advertise `default: zest-out` (not `default: zig-out`).
+    const help_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "--help" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (help_res.term != .exited or help_res.term.exited != 0) {
+        std.debug.print("[build --help] failed:\n{s}\n", .{help_res.stderr});
+        return error.BuildHelpFailed;
+    }
+    if (mem.indexOf(u8, help_res.stdout, "default: zest-out") == null) {
+        std.debug.print("[build --help] missing 'default: zest-out', got:\n{s}\n", .{help_res.stdout});
+        return error.MissingZestOutDefault;
+    }
+    if (mem.indexOf(u8, help_res.stdout, "default: zig-out") != null) {
+        std.debug.print("[build --help] unexpected 'default: zig-out' in:\n{s}\n", .{help_res.stdout});
+        return error.LegacyZigOutDefault;
+    }
+
+    // 3. `zest build` without `-p` must install into `zest-out/bin/` and NOT create `zig-out/`.
+    const build_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j2" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (build_res.term != .exited or build_res.term.exited != 0) {
+        std.debug.print("[build] failed:\n{s}\n", .{build_res.stderr});
+        return error.BuildFailed;
+    }
+
+    const exe_name = if (@import("builtin").os.tag == .windows) "proj.exe" else "proj";
+    const expected_bin = try Dir.path.join(arena, &.{ proj_dir, "zest-out", "bin", exe_name });
+    Dir.cwd().access(io, expected_bin, .{}) catch {
+        std.debug.print("[build] expected installed binary at {s}\n", .{expected_bin});
+        return error.MissingZestOutArtifact;
+    };
+
+    const legacy_out = try Dir.path.join(arena, &.{ proj_dir, "zig-out" });
+    if (Dir.cwd().access(io, legacy_out, .{})) |_| {
+        std.debug.print("[build] unexpected legacy directory created at {s}\n", .{legacy_out});
+        return error.UnexpectedZigOutDir;
+    } else |_| {}
+
+    // 4. Explicit `-p custom-out` must still override the install prefix.
+    const custom_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j2", "-p", "custom-out" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (custom_res.term != .exited or custom_res.term.exited != 0) {
+        std.debug.print("[build -p custom-out] failed:\n{s}\n", .{custom_res.stderr});
+        return error.CustomPrefixBuildFailed;
+    }
+    const custom_bin = try Dir.path.join(arena, &.{ proj_dir, "custom-out", "bin", exe_name });
+    Dir.cwd().access(io, custom_bin, .{}) catch {
+        std.debug.print("[build -p custom-out] expected binary at {s}\n", .{custom_bin});
+        return error.MissingCustomPrefixArtifact;
+    };
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {

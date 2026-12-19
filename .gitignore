@@ -10,6 +10,7 @@
 # -andrewrk
 
 .zig-cache/
+zest-out/
 zig-out/
 /release/
 /debug/
@@ -26,5 +27,6 @@ zig-out/
 
 # Built website WebAssembly artifact (rebuilt by website/wasm/build.sh and CI)
 website/wasm/zest_demo.wasm
+website/zest-out/
 website/zig-out/
 website/.zig-cache/

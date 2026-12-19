@@ -19,7 +19,7 @@ const elf = std.elf;
 const zest_root = "/home/phil/git/zest";
 const winnow_root = "/home/phil/git/winnow";
 const native_root = "/home/phil/git/fp/platform/native";
-const default_zest_bin = zest_root ++ "/zig-out/bin/zig";
+const default_zest_bin = zest_root ++ "/zest-out/bin/zest";
 const default_zig_bin = "zig";
 const default_work_dir = "/home/phil/scratch/zest-work/winnow-bench";
 const default_history_path = zest_root ++ "/benchmarks/winnow_vs_llvm_history.jsonl";
@@ -538,7 +538,7 @@ fn parsePositiveU32(text: []const u8) !u32 {
 fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
         \\Usage: winnow_vs_llvm [options]
-        \\  --zest-bin <path>   Zest compiler binary (default: /home/phil/git/zest/zig-out/bin/zig)
+        \\  --zest-bin <path>   Zest compiler binary (default: /home/phil/git/zest/zest-out/bin/zest)
         \\  --zig-bin <path>    Upstream Zig compiler binary (default: zig)
         \\  -j, --jobs <n>      Parallel jobs for build and multi-lib benchmark (default: 6)
         \\  --runs <n>          Runs per single-TU benchmark; median reported (default: 3)
@@ -679,7 +679,7 @@ fn buildWinnow(
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ compiler, "build", jobs_flag, "-Doptimize=ReleaseFast" });
+    try argv.appendSlice(gpa, &.{ compiler, "build", jobs_flag, "-p", "zig-out", "-Doptimize=ReleaseFast" });
 
     if (cold_cache_dir) |cache_dir| {
         try std.Io.Dir.cwd().deleteTree(io, cache_dir);

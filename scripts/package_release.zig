@@ -23,6 +23,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// Directory names skipped during recursive staging of `lib/` and `docs/`.
 const excluded_dir_names = [_][]const u8{
     ".zig-cache",
+    "zest-out",
     "zig-out",
     ".git",
 };
@@ -55,11 +56,11 @@ pub const Config = struct {
     /// Target platform triple embedded in the archive name (default `"x86_64-linux"`).
     target: []const u8 = "x86_64-linux",
     /// Path to the compiled Zest compiler binary to package as `bin/zest`.
-    compiler: []const u8 = "zig-out/bin/zig",
+    compiler: []const u8 = "zest-out/bin/zest",
     /// Path to the repository root containing `lib/`, `docs/`, `LICENSE`, and `README.md`.
     repo_root: []const u8 = ".",
     /// Output directory where the tarball and `SHA256SUMS.txt` are written.
-    out_dir: []const u8 = "zig-out/release",
+    out_dir: []const u8 = "zest-out/release",
     /// Compression level passed to `xz` (`0..9`, default `6`).
     xz_level: u4 = 6,
     /// Maximum worker threads passed to `xz -T<N>` (default `6`, matching the 6-core cap).
@@ -410,7 +411,7 @@ fn queryCompilerVersion(gpa: Allocator, io: Io, compiler_path: []const u8) ![]u8
 }
 
 const usage =
-    \\Usage: zig run scripts/package_release.zig -- [options]
+    \\Usage: zest run scripts/package_release.zig -- [options]
     \\
     \\Stages and packages a self-contained Zest release tarball (.tar.xz) and
     \\pure-Zig SHA256SUMS.txt.
@@ -418,9 +419,9 @@ const usage =
     \\Options:
     \\  --version <ver>      Release version string without '+' (default: `<compiler> version` stripped)
     \\  --target <triple>    Target triple (default: x86_64-linux)
-    \\  --compiler <path>    Path to Zest binary (alias: --zest-bin; default: zig-out/bin/zig)
+    \\  --compiler <path>    Path to Zest binary (alias: --zest-bin; default: zest-out/bin/zest)
     \\  --repo-root <path>   Repository root (default: .)
-    \\  --out-dir <path>     Output directory (default: zig-out/release)
+    \\  --out-dir <path>     Output directory (default: zest-out/release)
     \\  --xz-level <0..9>    xz compression level (default: 6)
     \\  --xz-threads <N>     xz thread cap (default: 6)
     \\  --keep-staging       Keep uncompressed staging directory after archiving
@@ -611,7 +612,8 @@ test "parseArgs defaults, overrides, and invalid input rejection" {
     const def = try parseArgs(&.{});
     try std.testing.expectEqual(@as(?[]const u8, null), def.version);
     try std.testing.expectEqualStrings("x86_64-linux", def.target);
-    try std.testing.expectEqualStrings("zig-out/bin/zig", def.compiler);
+    try std.testing.expectEqualStrings("zest-out/bin/zest", def.compiler);
+    try std.testing.expectEqualStrings("zest-out/release", def.out_dir);
     try std.testing.expectEqual(@as(u4, 6), def.xz_level);
     try std.testing.expectEqual(@as(u8, 6), def.xz_threads);
     try std.testing.expect(!def.keep_staging);
@@ -680,6 +682,7 @@ test "stripBuildMetadata and isPathInside helpers" {
 
 test "shouldExcludeEntry mirrors build.zig exclusions" {
     try std.testing.expect(shouldExcludeEntry(".zig-cache", .directory, true));
+    try std.testing.expect(shouldExcludeEntry("zest-out", .directory, true));
     try std.testing.expect(shouldExcludeEntry("zig-out", .directory, true));
     try std.testing.expect(shouldExcludeEntry(".git", .directory, false));
     try std.testing.expect(!shouldExcludeEntry("std", .directory, true));

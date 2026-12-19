@@ -1,7 +1,7 @@
 //! Unit tests for `std.zest.gpu.trace`.
 //!
 //! Run:
-//!   timeout -k 2s 120s ./zig-out/bin/zig test -OReleaseFast --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
+//!   timeout -k 2s 120s ./zest-out/bin/zest test -OReleaseFast --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
 
 const std = @import("std");
 const testing = std.testing;

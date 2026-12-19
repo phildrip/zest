@@ -324,7 +324,7 @@ pub fn printUsage(sc: *const ScannedConfig, graph: *Graph, w: *Writer) !void {
         \\  -h, --help                   Print this help to stdout and exit
         \\  -l, --list-steps             Print available steps to stdout and exit
         \\
-        \\  -p, --prefix [path]          Where to install files (default: zig-out)
+        \\  -p, --prefix [path]          Where to install files (default: zest-out)
         \\  --prefix-lib-dir [path]      Where to install libraries
         \\  --prefix-exe-dir [path]      Where to install executables
         \\  --prefix-include-dir [path]  Where to install C header files

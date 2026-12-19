@@ -2,7 +2,7 @@
 //!
 //! Zig forbids relative `@import("../../ir.zig")` from escaping a standalone root file's
 //! directory, so this shim lets:
-//!   `timeout -k 2s 120s ./zig-out/bin/zig test --zig-lib-dir lib src/zest_ssa/amdgcn_test.zig`
+//!   `timeout -k 2s 120s ./zest-out/bin/zest test --zig-lib-dir lib src/zest_ssa/amdgcn_test.zig`
 //! execute the full zero-libc, zero-Vulkan, zero-LLVM AMDGCN (`gfx90c`) backend and
 //! live `/dev/kfd` suite without modifying `src/zest_ssa/test.zig`.
 

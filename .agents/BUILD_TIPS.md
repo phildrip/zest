@@ -5,7 +5,7 @@
 Use Zig's self-hosted x86_64 backend + native-only dev env + `-Dno-lib` during compiler development (`src/Zest*.zig`):
 
 ```bash
-zig build -Doptimize=ReleaseFast -Denable-llvm=false -Duse-llvm=false -Ddev=x86_64-linux -Dno-lib -Dversion-string=0.17.1-zest
+zest build -Doptimize=ReleaseFast -Denable-llvm=false -Duse-llvm=false -Ddev=x86_64-linux -Dno-lib
 ```
 
 - **Build time:** ~9.6s (vs ~11m52s for full LLVM `ReleaseFast`)
@@ -17,12 +17,12 @@ zig build -Doptimize=ReleaseFast -Denable-llvm=false -Duse-llvm=false -Ddev=x86_
 Only needed when cutting a final multi-target LLVM-optimized binary (runs the 479-check suite in ~1.4s):
 
 ```bash
-zig build -Doptimize=ReleaseFast -Denable-llvm=false -Dno-langref -Dversion-string=0.17.1-zest
+zest build -Doptimize=ReleaseFast -Denable-llvm=false -Dno-langref
 ```
 
 ## Running Tests
 
 ```bash
-./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
-./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
+./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
 ```

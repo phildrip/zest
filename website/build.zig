@@ -5,7 +5,7 @@ const std = @import("std");
 ///
 /// Usage (from `website/`):
 ///   zest build test   # run strict `-fzest` unit tests on `wasm/zest_demo.zest`
-///   zest build        # assemble the complete static site in `zig-out/site/`
+///   zest build        # assemble the complete static site in `zest-out/site/`
 pub fn build(b: *std.Build) void {
     const host_target = b.standardTargetOptions(.{});
     const wasm_target = b.resolveTargetQuery(.{
@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
     wasm_exe.rdynamic = true;
     wasm_exe.bundle_compiler_rt = false;
 
-    // Stage the complete static site into `zig-out/site/` (zero binaries tracked in git).
+    // Stage the complete static site into `zest-out/site/` (zero binaries tracked in git).
     const static_files = [_][]const u8{
         "index.html",
         "safety.html",

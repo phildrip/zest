@@ -304,7 +304,7 @@ def cmd_version(argv: list[str], env: dict[str, str]) -> str:
 def discover_tools(args: argparse.Namespace) -> dict[str, Any]:
     repo_root = BENCH_DIR.parents[1]
 
-    zest_bin = Path(args.zest) if args.zest else (repo_root / "zig-out" / "bin" / "zig")
+    zest_bin = Path(args.zest) if args.zest else (repo_root / "zest-out" / "bin" / "zest")
     if not zest_bin.exists():
         found = shutil.which("zest") or shutil.which("zig")
         if found:

@@ -558,7 +558,7 @@ fn runHarness(
     const zest_exe = if (cfg.zest_bin) |p|
         try resolvePath(gpa, cwd, p)
     else
-        try std.fs.path.join(gpa, &.{ repo_root, "zig-out", "bin", "zig" });
+        try std.fs.path.join(gpa, &.{ repo_root, "zest-out", "bin", "zest" });
     defer gpa.free(zest_exe);
 
     const zest_lib = if (cfg.zest_lib) |p|
@@ -853,7 +853,7 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  --compile-runs <n>    Override clean compile runs per config (default: 3; quick: 1)
         \\  --warmup-runs <n>     Override warmup runs before timing (default: 1)
         \\  --quick               Fast verification mode (1 compile, 1 warmup, 2 runtime runs)
-        \\  --zest <path>         Path to Zest compiler binary (default: ./zig-out/bin/zig)
+        \\  --zest <path>         Path to Zest compiler binary (default: ./zest-out/bin/zest)
         \\  --zest-lib <path>     Path to Zest lib directory (default: ./lib)
         \\  --upstream <path>     Path to upstream Zig 0.17.1 binary (alias: --upstream-zig)
         \\  --cache-dir <path>    Working directory for caches/outputs (default: ./.zig-cache/bench-work)

@@ -60,15 +60,15 @@ Positive tests use `// EXPECT-OK` (with optional `// CHECKS: <N>` for compacted 
 
 ```bash
 # Run Zest safety verification (32 files / 472 checks, ~1.4s):
-./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
 
 # Run CLI/infra tests (13 tests: check, .zest imports, JSON diagnostics, -fzest):
-./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
 
 # Verify every non-CORE-ONLY test compiles cleanly as plain Zig 0.17.1:
-./zig-out/bin/zig run zest-tests/runner.zig -- --verify-baseline --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --verify-baseline --compiler ./zest-out/bin/zest
 
 # Filter by pass or substring for fast inner-loop iteration:
-./zig-out/bin/zig run zest-tests/runner.zig -- --pass 1
-./zig-out/bin/zig run zest-tests/runner.zig -- --filter mutex
+./zest-out/bin/zest run zest-tests/runner.zig -- --pass 1
+./zest-out/bin/zest run zest-tests/runner.zig -- --filter mutex
 ```

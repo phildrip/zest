@@ -8,7 +8,7 @@ const Color = std.zig.Color;
 const fatal = std.process.fatal;
 
 const usage_fmt =
-    \\Usage: zig fmt [file]...
+    \\Usage: zest fmt [file]...
     \\
     \\   Formats the input files and modifies them in-place.
     \\   Arguments can be files or directories, which are searched

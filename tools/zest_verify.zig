@@ -646,11 +646,11 @@ fn resolveLakeBin(arena: Allocator, io: Io, env_map: *const std.process.Environ.
 }
 
 fn resolveZigBin(arena: Allocator, io: Io, repo_root: []const u8) []const u8 {
-    const local = std.fmt.allocPrint(arena, "{s}/zig-out/bin/zig", .{repo_root}) catch return "zig";
+    const local = std.fmt.allocPrint(arena, "{s}/zest-out/bin/zest", .{repo_root}) catch return "zest";
     if (Dir.cwd().statFile(io, local, .{})) |_| {
         return local;
     } else |_| {}
-    return "zig";
+    return "zest";
 }
 
 /// Parses `DIFF_OK cases=<N> funcs=<M>` from `diff_lean.zig` stdout.

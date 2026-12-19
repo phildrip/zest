@@ -1,5 +1,5 @@
 //! End-to-end Transformer Decode Layer compiled from real `.zig` source kernels
-//! via `./zig-out/bin/zig` (AIR -> ZestSSA -> SPIR-V 1.6, zero LLVM) and executed
+//! via `./zest-out/bin/zest` (AIR -> ZestSSA -> SPIR-V 1.6, zero LLVM) and executed
 //! live on AMD Radeon Graphics (RADV RENOIR) in a single chained `std.zest.gpu` `CmdBuf`.
 //!
 //! Pipeline recorded into one command buffer (12 dispatches, 8 compute barriers):
@@ -132,7 +132,7 @@ fn compileKernelSpv(
     const t0 = nowNs();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             "spirv64-vulkan-none",
@@ -199,7 +199,7 @@ fn runCompileStats(
 
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             "spirv64-vulkan-none",

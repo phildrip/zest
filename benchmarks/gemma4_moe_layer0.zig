@@ -306,7 +306,7 @@ pub const kernel_names = [_][]const u8{
     "gemma4_residual_scale",
 };
 
-/// Compiles a `.zig` kernel source file via `ZEST_SSA_SPIRV=1 ./zig-out/bin/zig build-obj`
+/// Compiles a `.zig` kernel source file via `ZEST_SSA_SPIRV=1 ./zest-out/bin/zest build-obj`
 /// (zero LLVM) and validates that `ZEST_SSA_STATS=1` reports ZestSSA SPIR-V emission.
 pub fn compileKernelSpv(
     gpa: std.mem.Allocator,
@@ -327,7 +327,7 @@ pub fn compileKernelSpv(
     const t0 = nowNs();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{
-            "./zig-out/bin/zig",
+            "./zest-out/bin/zest",
             "build-obj",
             "-target",
             "spirv64-vulkan-none",

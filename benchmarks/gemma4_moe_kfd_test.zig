@@ -9,7 +9,7 @@
 //! expert IDs — with zero Vulkan, zero ROCm, zero LLVM, and zero libc.
 //!
 //! Run:
-//!   timeout -k 2s 120s ./zig-out/bin/zig test -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_test.zig
+//!   timeout -k 2s 120s ./zest-out/bin/zest test -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_test.zig
 
 const std = @import("std");
 const builtin = @import("builtin");

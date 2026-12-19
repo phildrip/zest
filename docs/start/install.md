@@ -10,36 +10,36 @@ Zest `v0.1.0` targets **Linux `x86_64`** as its primary verified platform (with 
 
 ## Building from Source
 
-Clone the repository and build the self-hosted compiler without LLVM:
+Clone the repository and build the self-hosted compiler without LLVM (pass `-p zest-out` when bootstrapping with upstream `zig 0.17.1`; `zest build` defaults to `zest-out/` automatically):
 
 ```bash
 # ReleaseFast compiler (fast compile times, native ZestSSA backend)
-zig build -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
 ```
 
 Alternative build profiles:
 
 ```bash
 # Safety-checked compiler build (helpful when reporting compiler bugs)
-zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
 
 # Fast inner-loop development build during compiler work
-zig build -Ddev=x86_64-linux -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Ddev=x86_64-linux -Duse-llvm=false -Dno-langref
 ```
 
-The built compiler binary is written to `./zig-out/bin/zig`.
+The built compiler binary is written to `./zest-out/bin/zest` (`.\zest-out\bin\zest.exe` on Windows).
 
 ## Verifying Your Installation
 
 ```bash
-./zig-out/bin/zig version
-./zig-out/bin/zig env
+./zest-out/bin/zest version
+./zest-out/bin/zest env
 ```
 
 Zest maintains dual versioning ([`src/zest_version.zig`](../../src/zest_version.zig)):
 
-- `zig version`, `builtin.zest_version`, and `builtin.zest_version_string` report Zest's release version (`0.1.0+zig.0.17.1` on tagged releases, or `0.1.0-dev.<N>+zig.0.17.1.<sha>` on dev commits).
-- `builtin.zig_version` and `zig env`'s `.version` stay at `"0.17.1"` so existing `lib/std`, `build.zig.zon` packages, and ZLS work seamlessly. `zig env` also prints `.zest_version`.
+- `zest version`, `builtin.zest_version`, and `builtin.zest_version_string` report Zest's release version (`0.1.0+zig.0.17.1` on tagged releases, or `0.1.0-dev.<N>+zig.0.17.1.<sha>` on dev commits).
+- `builtin.zig_version` and `zest env`'s `.version` stay at `"0.17.1"` so existing `lib/std`, `build.zig.zon` packages, and ZLS work seamlessly. `zest env` also prints `.zest_version`.
 
 ## Running the Test Suites
 
@@ -47,13 +47,13 @@ To verify your build end-to-end, run the Zest test suites sequentially:
 
 ```bash
 # Static safety corpus (compile-pass and compile-fail checks)
-./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
 
 # CLI, cycle-safety, std.Io, structured async, and diagnostics
-./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
 
 # std.zest, SimIo & pprof unit and chaos tests
-./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
+./zest-out/bin/zest test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
 ```
 
 ## Next Step

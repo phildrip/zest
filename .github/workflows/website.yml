@@ -41,25 +41,25 @@ jobs:
 
       - name: Build Zest compiler (zero-LLVM)
         run: |
-          zig build -j"${ZEST_JOBS}" -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
 
       - name: Build & test website via website/build.zig
         working-directory: website
         run: |
-          ../zig-out/bin/zig build -j"${ZEST_JOBS}" test
-          ../zig-out/bin/zig build -j"${ZEST_JOBS}"
+          ../zest-out/bin/zest build -j"${ZEST_JOBS}" test
+          ../zest-out/bin/zest build -j"${ZEST_JOBS}"
 
       - name: Verify JS, WASM exports, HTML structure, and zero external URLs
         run: |
-          node --check website/zig-out/site/zest.js
-          if grep -rnE "https?://" website/zig-out/site/ --exclude="*.wasm" --exclude="*.woff2"; then
+          node --check website/zest-out/site/zest.js
+          if grep -rnE "https?://" website/zest-out/site/ --exclude="*.wasm" --exclude="*.woff2"; then
             echo "ERROR: external URL found in built site"
             exit 1
           fi
           node -e '
             const fs = require("fs");
             (async () => {
-              const bytes = fs.readFileSync("website/zig-out/site/wasm/zest_demo.wasm");
+              const bytes = fs.readFileSync("website/zest-out/site/wasm/zest_demo.wasm");
               const { instance } = await WebAssembly.instantiate(bytes);
               const w = instance.exports;
               w.slotmap_reset();
@@ -87,7 +87,7 @@ jobs:
                   if t in VOID: return
                   if not self.st or self.st[-1]!=t: self.errs.append((t,self.st[-3:]))
                   else: self.st.pop()
-          for p in sorted(glob.glob("website/zig-out/site/*.html")):
+          for p in sorted(glob.glob("website/zest-out/site/*.html")):
               pr = P(); pr.feed(open(p).read())
               assert not pr.errs and not pr.st, (p, pr.errs, pr.st)
           print("HTML balance OK")
@@ -97,7 +97,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
-          path: website/zig-out/site
+          path: website/zest-out/site
 
   deploy:
     name: Deploy to GitHub Pages

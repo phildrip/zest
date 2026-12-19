@@ -14,10 +14,10 @@
 //! AFTER `dev.deinit()` destroys the hardware AQL queue and closes `/dev/kfd`.
 //!
 //! Test (fast unit tests, no 15 GiB load):
-//!   timeout -k 2s 120s ./zig-out/bin/zig test -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_run.zig
+//!   timeout -k 2s 120s ./zest-out/bin/zest test -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_run.zig
 //!
 //! Build:
-//!   timeout -k 2s 120s ./zig-out/bin/zig build-exe -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_run.zig -femit-bin=/home/phil/scratch/zest-work/gemma4_kfd_zest/gemma4_moe_kfd_run
+//!   timeout -k 2s 120s ./zest-out/bin/zest build-exe -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_run.zig -femit-bin=/home/phil/scratch/zest-work/gemma4_kfd_zest/gemma4_moe_kfd_run
 
 const std = @import("std");
 const builtin = @import("builtin");

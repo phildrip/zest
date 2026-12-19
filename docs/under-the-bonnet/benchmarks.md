@@ -15,8 +15,8 @@ Reference hardware for all tables below:
 
 Reproduce with:
 ```bash
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig              # Full run (3 clean compiles, 1 warmup + 5 timed runs)
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --quick   # Fast CI smoke pass
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig              # Full run (3 clean compiles, 1 warmup + 5 timed runs)
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --quick   # Fast CI smoke pass
 ```
 
 ### Pillar 1 — Clean Project Compile Time & 10-Kernel Runtime (`benchmarks/kernels.zig`)

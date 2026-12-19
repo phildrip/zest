@@ -2,7 +2,7 @@
 //! Zest's pure-Zig, zero-LLVM, zero-Mesa, zero-ROCm `ZestSSA -> AMDGCN (gfx90c)` backend.
 //!
 //! Runs with zero `-lc`, zero Vulkan, and zero external assembler:
-//!   `timeout -k 2s 120s ./zig-out/bin/zig test --zig-lib-dir lib src/zest_ssa/amdgcn_test.zig`
+//!   `timeout -k 2s 120s ./zest-out/bin/zest test --zig-lib-dir lib src/zest_ssa/amdgcn_test.zig`
 
 const std = @import("std");
 const builtin = @import("builtin");

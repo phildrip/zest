@@ -27,7 +27,7 @@ const Token = std.zig.Token;
 const Blake3 = std.crypto.hash.Blake3;
 
 const usage_lsp =
-    \\Usage: zig lsp [options]
+    \\Usage: zest lsp [options]
     \\
     \\  Start the in-tree Zest Language Server (LSP over JSON-RPC 2.0 stdio).
     \\

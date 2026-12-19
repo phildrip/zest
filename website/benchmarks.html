@@ -291,18 +291,18 @@
     <details class="disclosure">
       <summary>Reproducing Locally</summary>
       <div class="disclosure-body">
-        <p>Build <code>./zig-out/bin/zig</code> from source first (see <a href="install.html">Install</a>), then run:</p>
+        <p>Build <code>./zest-out/bin/zest</code> from source first (see <a href="install.html">Install</a>), then run:</p>
         <div class="code-block">
           <div class="code-block-header">
             <span>shell</span>
             <span>In-repo benchmark harnesses</span>
           </div>
           <pre><code class="lang-sh"># Full benchmark suite (compile time, 10 kernels, safety checks, SimIo)
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig
 
 # Fast smoke pass or single pillar
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --quick
-./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --only safety
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --quick
+./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --only safety
 
 # 5-way async HTTP &amp; micro-suite (Zest, Zig, Rust, Go, C)
 python3 benchmarks/async_bench/run_async_bench.py --cache-dir .async_bench_cache

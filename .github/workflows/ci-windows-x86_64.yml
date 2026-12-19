@@ -48,44 +48,44 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          zig build "-j$env:ZEST_JOBS" -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
-          .\zig-out\bin\zig.exe version
-          .\zig-out\bin\zig.exe env
+          zig build "-j$env:ZEST_JOBS" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          .\zest-out\bin\zest.exe version
+          .\zest-out\bin\zest.exe env
 
       - name: Run ZestSSA unit tests (including Win64 ABI suite)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\zig-out\bin\zig.exe test "-j$env:ZEST_JOBS" src\zest_ssa\test.zig
+          .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" src\zest_ssa\test.zig
 
       - name: Run std.zest.iocp live Windows IOCP unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\zig-out\bin\zig.exe test "-j$env:ZEST_JOBS" --zig-lib-dir lib lib\std\zest\iocp_test.zig
+          .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" --zig-lib-dir lib lib\std\zest\iocp_test.zig
 
       - name: Run benchmarks/kernels.zig bit-exact verification (ReleaseFast, ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $env:ZEST_SSA = "1"
-          .\zig-out\bin\zig.exe run -OReleaseFast --dep kernels_core -Mroot=benchmarks\kernels.zig -Mkernels_core=benchmarks\kernels_core.zig
+          .\zest-out\bin\zest.exe run -OReleaseFast --dep kernels_core -Mroot=benchmarks\kernels.zig -Mkernels_core=benchmarks\kernels_core.zig
 
       - name: Test & run pure-Zig Windows release packager (.zip)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\zig-out\bin\zig.exe test "-j$env:ZEST_JOBS" scripts\package_release.zig
+          .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" scripts\package_release.zig
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -like "zest-*") {
             $releaseVersion = $env:GITHUB_REF_NAME.Substring(5)
           } else {
-            $rawVer = (& .\zig-out\bin\zig.exe version).Trim()
+            $rawVer = (& .\zest-out\bin\zest.exe version).Trim()
             $releaseVersion = ($rawVer -split '\+')[0]
           }
-          .\zig-out\bin\zig.exe run -OReleaseFast scripts\package_release.zig -- `
+          .\zest-out\bin\zest.exe run -OReleaseFast scripts\package_release.zig -- `
             --version $releaseVersion `
             --target x86_64-windows `
-            --compiler .\zig-out\bin\zig.exe `
+            --compiler .\zest-out\bin\zest.exe `
             --repo-root . `
             --out-dir dist
           Get-ChildItem dist

@@ -48,30 +48,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 900s zig build -j"${ZEST_JOBS}" -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
-          ./zig-out/bin/zig version
-          ./zig-out/bin/zig env
+          timeout -k 2s 900s zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          ./zest-out/bin/zest version
+          ./zest-out/bin/zest env
 
       - name: Run ZestSSA unit tests
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 300s ./zig-out/bin/zig test src/zest_ssa/test.zig
+          timeout -k 2s 300s ./zest-out/bin/zest test src/zest_ssa/test.zig
 
       - name: Run std.zest.pprof unit tests
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 180s ./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
+          timeout -k 2s 180s ./zest-out/bin/zest test --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
 
       - name: Run benchmarks/run_all.zig unit tests & safety pillar
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 120s ./zig-out/bin/zig test benchmarks/run_all.zig
-          timeout -k 2s 180s ./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- \
+          timeout -k 2s 120s ./zest-out/bin/zest test benchmarks/run_all.zig
+          timeout -k 2s 180s ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- \
             --only safety \
-            --zest ./zig-out/bin/zig \
+            --zest ./zest-out/bin/zest \
             --zest-lib ./lib \
             --upstream "$(which zig)" \
             --cache-dir "${RUNNER_TEMP}/bench-safety-cache"
@@ -81,26 +81,26 @@ jobs:
         run: |
           set -euo pipefail
           cd test/standalone/elf_symbol_visibility
-          timeout -k 2s 120s ../../../zig-out/bin/zig build test -j"${ZEST_JOBS}"
+          timeout -k 2s 120s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}"
 
       - name: Test & run pure-Zig release packager
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 60s ./zig-out/bin/zig test scripts/package_release.zig
+          timeout -k 2s 60s ./zest-out/bin/zest test scripts/package_release.zig
           # Derive a '+'-free semver version (e.g. `zest-0.1.0` -> `0.1.0`, or
           # `0.1.0-dev.185+zig.0.17.1...` -> `0.1.0-dev.185`) so GitHub Releases
           # never rewrites '+' to '.' and `sha256sum -c SHA256SUMS.txt` always passes.
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == zest-* ]]; then
             RELEASE_VERSION="${GITHUB_REF_NAME#zest-}"
           else
-            RAW_VER="$(./zig-out/bin/zig version)"
+            RAW_VER="$(./zest-out/bin/zest version)"
             RELEASE_VERSION="${RAW_VER%%+*}"
           fi
-          timeout -k 2s 300s ./zig-out/bin/zig run -OReleaseFast scripts/package_release.zig -- \
+          timeout -k 2s 300s ./zest-out/bin/zest run -OReleaseFast scripts/package_release.zig -- \
             --version "${RELEASE_VERSION}" \
             --target x86_64-linux \
-            --compiler ./zig-out/bin/zig \
+            --compiler ./zest-out/bin/zest \
             --repo-root . \
             --out-dir dist \
             --xz-threads "${ZEST_JOBS}"

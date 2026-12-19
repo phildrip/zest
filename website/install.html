@@ -115,7 +115,7 @@ zest build run</code></pre>
 
     <h2>Build From Source &amp; Run Tests</h2>
     <p>
-      Requires a compatible Zig or Zest compiler in <code>PATH</code> and a local clone of the repository. Building from source produces <code>./zig-out/bin/zig</code>, which is packaged as <code>zest</code> in release archives.
+      Requires a compatible Zig or Zest compiler in <code>PATH</code> and a local clone of the repository. Building from source produces <code>./zest-out/bin/zest</code> (<code>.\zest-out\bin\zest.exe</code> on Windows). When bootstrapping with upstream <code>zig 0.17.1</code>, pass <code>-p zest-out</code> (<code>zest build</code> defaults to <code>zest-out/</code> automatically).
     </p>
     <details class="disclosure">
       <summary>Build the Compiler From Source (~35s)</summary>
@@ -126,12 +126,12 @@ zest build run</code></pre>
             <span>Native ZestSSA backend</span>
           </div>
           <pre><code class="lang-sh"># Optimized ReleaseFast compiler (native ZestSSA backend; skip HTML docs with -Dno-langref)
-zig build -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
 
 # Runtime-checked ReleaseSafe compiler (recommended for bug reports; skip HTML docs with -Dno-langref)
-zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
+zig build -p zest-out -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
 
-./zig-out/bin/zig version</code></pre>
+./zest-out/bin/zest version</code></pre>
         </div>
       </div>
     </details>
@@ -145,11 +145,11 @@ zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
             <span>Safety tests, std.zest tests, and Lean 4</span>
           </div>
           <pre><code class="lang-sh"># Static safety test suite + compiler infrastructure tests
-./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
-./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
+./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
+./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
 
 # std.zest, SimIo (deterministic I/O simulator) &amp; pprof unit/chaos tests
-./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
+./zest-out/bin/zest test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
 
 # Optional: verify Lean 4 formal proofs (50 theorems, 0 skipped proofs)
 cd proofs/lean4 &amp;&amp; lake build</code></pre>
