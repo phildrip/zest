@@ -1544,8 +1544,12 @@ const LowerCtx = struct {
                 return .{ .scalar = ptr_id };
             },
             .nav => |nav| {
-                if (ip.getNav(nav).resolved) |res| {
-                    if (res.@"threadlocal") return self.fail("const_ptr_tls");
+                const nav_obj = ip.getNav(nav);
+                const resolved = nav_obj.resolved orelse return self.fail("const_ptr_nav_unresolved");
+                if (resolved.@"threadlocal") return self.fail("const_ptr_tls");
+                const nav_ty: Type = .fromInterned(resolved.type);
+                if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and nav_obj.getExtern(ip) == null) {
+                    return self.emitDanglingZstPtr(zcu.navAlignment(nav), total_off);
                 }
                 const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
                     .sym = .{ .kind = .nav, .id = @backingInt(nav) },
@@ -1553,6 +1557,11 @@ const LowerCtx = struct {
                 return .{ .scalar = try self.emitPtrAddConst(base_id, total_off) };
             },
             .uav => |uav| {
+                const uav_ty = Value.fromInterned(uav.val).typeOf(zcu);
+                if (!uav_ty.isRuntimeFnOrHasRuntimeBits(zcu)) {
+                    const alignment = Type.fromInterned(uav.orig_ty).ptrAlignment(zcu);
+                    return self.emitDanglingZstPtr(alignment, total_off);
+                }
                 const uav_idx = try self.func.addUav(self.gpa, @backingInt(uav.val), @backingInt(uav.orig_ty));
                 const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
                     .sym = .{ .kind = .uav, .id = uav_idx },
@@ -1599,6 +1608,34 @@ const LowerCtx = struct {
             },
             else => return self.fail("const_ptr_base"),
         }
+    }
+
+    /// Emits an aligned `0xaa...` dangling pointer immediate for a zero-sized `.nav` or `.uav`
+    /// constant pointer (matching upstream `codegen.lowerValue`). Linkers (especially COFF) never
+    /// allocate storage or symbol nodes for zero-bit values, so emitting `.sym_addr` relocations
+    /// to them causes undefined-symbol errors or crashes during relocation resolution.
+    fn emitDanglingZstPtr(
+        self: *LowerCtx,
+        alignment: InternPool.Alignment,
+        byte_off: u64,
+    ) LowerError!LoweredVal {
+        const ptr_bits = self.target.ptr_bits;
+        if (ptr_bits == 32 and byte_off > std.math.maxInt(u32)) return self.fail("const_ptr_zst_off32");
+        const eff_align: InternPool.Alignment = if (alignment == .none) .@"1" else alignment;
+        // Require `log2_align <= ptr_bits - 2` so `eff_align.forward(0xaa...)` cannot overflow
+        // `u64` or wrap a 32-bit pointer to 0 (Zig's max language alignment is `1 << 29`).
+        if (ptr_bits < 2 or @backingInt(eff_align) >= ptr_bits - 1) return self.fail("const_ptr_zst_align");
+        // Create the `0xaa...` bit pattern (0xaaaaaaaa for 32-bit, 0xaaaaaaaaaaaaaaaa for 64-bit),
+        // align forward to `eff_align`, then apply any derived constant byte offset.
+        const undef_ptr_bits: u64 = @intCast((@as(u66, 1) << @intCast(ptr_bits + 1)) / 3);
+        const aligned_base = eff_align.forward(undef_ptr_bits);
+        const addr: u64 = if (ptr_bits == 32)
+            @as(u32, @truncate(aligned_base)) +% @as(u32, @truncate(byte_off))
+        else
+            aligned_base +% byte_off;
+        const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), addr);
+        const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
+        return .{ .scalar = ptr_id };
     }
 
     fn emitPtrAddConst(self: *LowerCtx, base: InstId, byte_off: u64) LowerError!InstId {

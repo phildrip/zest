@@ -81,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           timeout -k 2s 300s ./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
-          timeout -k 2s 300s ./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
+          timeout -k 2s 600s ./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
 
       - name: Run std.zest.gpu SimGpu & trace unit tests
         shell: bash

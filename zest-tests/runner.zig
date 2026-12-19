@@ -743,6 +743,7 @@ fn runInfraSuite(
         .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
         .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
         .{ .name = "zest_build_default_prefix_zest_out", .func = infraBuildDefaultPrefixZestOut },
+        .{ .name = "zest_ssa_coff_zst_const_ptrs", .func = infraZestSsaCoffZstConstPtrs },
     };
 
     var passed: usize = 0;
@@ -3909,6 +3910,207 @@ fn infraBuildDefaultPrefixZestOut(_: mem.Allocator, arena: mem.Allocator, io: Io
         std.debug.print("[build -p custom-out] expected binary at {s}\n", .{custom_bin});
         return error.MissingCustomPrefixArtifact;
     };
+}
+
+/// Regression test for zero-sized `.nav` and `.uav` constant pointers in `ZestSSA`:
+/// 1. Cross-compiles to `x86_64-windows` COFF (`-OReleaseSafe -fno-llvm` with `ZEST_SSA=1`),
+///    where emitting `.sym_addr` relocations for zero-bit symbols crashes COFF or fails with
+///    undefined symbol errors (matching the `zest init --zest` / `allFeaturesList` failure).
+/// 2. Compiles and runs natively to verify aligned non-null `0xaa...` dangling pointers,
+///    derived pointer offsets, optional non-null checks, and `Arch.allFeaturesList`.
+fn infraZestSsaCoffZstConstPtrs(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "zst_ptrs.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\
+        \\const EmptyStruct = struct {};
+        \\const empty_arr: [0]u64 = .{};
+        \\const aligned_empty: [0]u8 align(64) = .{};
+        \\const void_nav: void = {};
+        \\const empty_struct: EmptyStruct = .{};
+        \\const empty_z: [0:0]u8 = .{};
+        \\
+        \\noinline fn getEmptyArrNav() *const [0]u64 {
+        \\    return &empty_arr;
+        \\}
+        \\
+        \\noinline fn getAlignedEmptyNav() *align(64) const [0]u8 {
+        \\    return &aligned_empty;
+        \\}
+        \\
+        \\noinline fn getVoidNav() *const void {
+        \\    return &void_nav;
+        \\}
+        \\
+        \\noinline fn getEmptyStructNav() *const EmptyStruct {
+        \\    return &empty_struct;
+        \\}
+        \\
+        \\noinline fn getEmptyUavPtr() *const [0]u64 {
+        \\    return &[0]u64{};
+        \\}
+        \\
+        \\noinline fn getEmptyUavSlice() []const u64 {
+        \\    return &.{};
+        \\}
+        \\
+        \\noinline fn getOffsetZstPtr() [*]const u64 {
+        \\    const base: [*]const u64 = &empty_arr;
+        \\    return base + 3;
+        \\}
+        \\
+        \\noinline fn getOptZstNav() ?*const [0]u64 {
+        \\    return &empty_arr;
+        \\}
+        \\
+        \\noinline fn getEmptySentinelNav() *const [0:0]u8 {
+        \\    return &empty_z;
+        \\}
+        \\
+        \\noinline fn getArchFeatures(arch: std.Target.Cpu.Arch) []const std.Target.Cpu.Feature {
+        \\    return arch.allFeaturesList();
+        \\}
+        \\
+        \\pub fn main() void {
+        \\    const p_nav = getEmptyArrNav();
+        \\    if (@intFromPtr(p_nav) == 0 or (@intFromPtr(p_nav) % 8) != 0) @panic("bad empty_arr nav ptr");
+        \\
+        \\    const p_aligned = getAlignedEmptyNav();
+        \\    if (@intFromPtr(p_aligned) == 0 or (@intFromPtr(p_aligned) % 64) != 0) @panic("bad aligned_empty nav ptr");
+        \\
+        \\    const p_void = getVoidNav();
+        \\    if (@intFromPtr(p_void) == 0) @panic("bad void nav ptr");
+        \\
+        \\    const p_struct = getEmptyStructNav();
+        \\    if (@intFromPtr(p_struct) == 0) @panic("bad empty_struct nav ptr");
+        \\
+        \\    const p_uav = getEmptyUavPtr();
+        \\    if (@intFromPtr(p_uav) == 0 or (@intFromPtr(p_uav) % 8) != 0) @panic("bad empty uav ptr");
+        \\
+        \\    const s_uav = getEmptyUavSlice();
+        \\    if (s_uav.len != 0 or @intFromPtr(s_uav.ptr) == 0 or (@intFromPtr(s_uav.ptr) % 8) != 0) @panic("bad empty uav slice");
+        \\
+        \\    const p_off = getOffsetZstPtr();
+        \\    if (@intFromPtr(p_off) -% @intFromPtr(p_nav) != 24) @panic("bad offset zst ptr");
+        \\
+        \\    if (getOptZstNav() == null) @panic("opt zst nav must be non-null");
+        \\
+        \\    // Sentinel-only `[0:0]u8` occupies 1 runtime byte and must still emit a real `.sym_addr`.
+        \\    if (getEmptySentinelNav()[0] != 0) @panic("bad sentinel-only nav");
+        \\
+        \\    // Exercise all architectures (including zero-feature arches like `lanai`, `xcore`, and `generic`-family).
+        \\    var total: usize = 0;
+        \\    for (std.meta.tags(std.Target.Cpu.Arch)) |a| {
+        \\        const feats = getArchFeatures(a);
+        \\        if (@intFromPtr(feats.ptr) == 0) @panic("null features ptr");
+        \\        total += feats.len;
+        \\    }
+        \\    if (total == 0) @panic("expected features");
+        \\}
+        \\
+        ,
+    });
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    try env_map.put("ZEST_SSA", "1");
+    try env_map.put("ZEST_SSA_NO_CACHE", "1");
+    try env_map.put("ZEST_SSA_STATS", "1");
+
+    const expected_compiled_fqns = [_][]const u8{
+        "zst_ptrs.getEmptyArrNav",
+        "zst_ptrs.getAlignedEmptyNav",
+        "zst_ptrs.getVoidNav",
+        "zst_ptrs.getEmptyStructNav",
+        "zst_ptrs.getEmptyUavPtr",
+        "zst_ptrs.getEmptyUavSlice",
+        "zst_ptrs.getOffsetZstPtr",
+        "zst_ptrs.getOptZstNav",
+        "zst_ptrs.getEmptySentinelNav",
+        "Target.Cpu.Arch.allFeaturesList",
+    };
+
+    // 1. Cross-compile for x86_64-windows COFF in ReleaseSafe with ZestSSA.
+    const win_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,      "build-exe",
+            "-target",     "x86_64-windows",
+            "-OReleaseSafe",
+            "-fno-llvm",
+            "-fno-emit-implib",
+            "--zig-lib-dir", lib_dir,
+            "--global-cache-dir", global_cache,
+            "-femit-bin=zst_ptrs_win.exe",
+            "zst_ptrs.zig",
+        },
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (win_res.term != .exited or win_res.term.exited != 0) {
+        std.debug.print("[zst_ptrs x86_64-windows] build failed (term={any}):\n{s}\n", .{ win_res.term, win_res.stderr });
+        return error.CoffCrossBuildFailed;
+    }
+    for (expected_compiled_fqns) |fqn| {
+        const needle = try std.fmt.allocPrint(arena, "ZEST_SSA compiled: {s} ", .{fqn});
+        if (mem.indexOf(u8, win_res.stderr, needle) == null) {
+            std.debug.print("[zst_ptrs x86_64-windows] ZestSSA fell back or skipped '{s}'; stderr:\n{s}\n", .{ fqn, win_res.stderr });
+            return error.ZestSsaUnexpectedFallback;
+        }
+    }
+
+    // 2. Compile and run natively in ReleaseSafe with ZestSSA to validate runtime invariants.
+    const builtin = @import("builtin");
+    const native_exe = if (builtin.os.tag == .windows) "zst_ptrs_native.exe" else "zst_ptrs_native";
+    const native_bin = try Dir.path.join(arena, &.{ dir, native_exe });
+    const emit_native = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{native_exe});
+    var native_argv: std.ArrayList([]const u8) = .empty;
+    try native_argv.appendSlice(arena, &.{
+        compiler,        "build-exe",
+        "-OReleaseSafe", "-fno-llvm",
+    });
+    if (builtin.os.tag == .windows) {
+        try native_argv.append(arena, "-fno-emit-implib");
+    }
+    try native_argv.appendSlice(arena, &.{
+        "--zig-lib-dir",      lib_dir,
+        "--global-cache-dir", global_cache,
+        emit_native,          "zst_ptrs.zig",
+    });
+    const native_res = try std.process.run(arena, io, .{
+        .argv = native_argv.items,
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (native_res.term != .exited or native_res.term.exited != 0) {
+        std.debug.print("[zst_ptrs native] build failed (term={any}):\n{s}\n", .{ native_res.term, native_res.stderr });
+        return error.NativeBuildFailed;
+    }
+    const native_prefix: ?[]const u8 = switch (builtin.cpu.arch) {
+        .x86_64 => "ZEST_SSA compiled: ",
+        .aarch64 => "ZEST_SSA compiled (aarch64): ",
+        else => null,
+    };
+    if (native_prefix) |prefix| {
+        for (expected_compiled_fqns) |fqn| {
+            const needle = try std.fmt.allocPrint(arena, "{s}{s} ", .{ prefix, fqn });
+            if (mem.indexOf(u8, native_res.stderr, needle) == null) {
+                std.debug.print("[zst_ptrs native] ZestSSA fell back or skipped '{s}'; stderr:\n{s}\n", .{ fqn, native_res.stderr });
+                return error.ZestSsaUnexpectedFallback;
+            }
+        }
+    }
+    const run_res = try std.process.run(arena, io, .{
+        .argv = &.{native_bin},
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (run_res.term != .exited or run_res.term.exited != 0) {
+        std.debug.print("[zst_ptrs native] run failed (term={any}):\n{s}\n", .{ run_res.term, run_res.stderr });
+        return error.NativeRunFailed;
+    }
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
