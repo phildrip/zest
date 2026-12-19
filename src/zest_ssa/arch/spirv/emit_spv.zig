@@ -214,6 +214,8 @@ const BuiltIn = struct {
     const local_invocation_id: u32 = 27;
     const global_invocation_id: u32 = 28;
     const subgroup_size: u32 = 36;
+    const num_subgroups: u32 = 38;
+    const subgroup_id: u32 = 40;
     const subgroup_local_invocation_id: u32 = 41;
 };
 
@@ -282,6 +284,8 @@ const BuiltinVecKind = enum(u8) {
 const BuiltinScalarKind = enum(u8) {
     subgroup_lane_id,
     subgroup_size,
+    subgroup_id,
+    num_subgroups,
 };
 
 const PsbStructIds = struct {
@@ -360,7 +364,7 @@ const Emitter = struct {
     pc_var: u32 = 0,
     pc_ptr_u32: u32 = 0,
     builtin_vec_vars: [5]u32 = @splat(0),
-    builtin_scalar_vars: [2]u32 = @splat(0),
+    builtin_scalar_vars: [4]u32 = @splat(0),
 
     ptr_types: std.AutoHashMapUnmanaged(PtrTypeKey, u32) = .empty,
     consts: std.AutoHashMapUnmanaged(ConstKey, u32) = .empty,
@@ -796,6 +800,16 @@ const Emitter = struct {
                     .subgroup_size => {
                         self.need_gnu = true;
                         const v = try self.ensureBuiltinScalarVar(.subgroup_size, BuiltIn.subgroup_size);
+                        try self.emitOp(&self.body, .load, &.{ u32_ty, dst_id, v });
+                    },
+                    .subgroup_id => {
+                        self.need_gnu = true;
+                        const v = try self.ensureBuiltinScalarVar(.subgroup_id, BuiltIn.subgroup_id);
+                        try self.emitOp(&self.body, .load, &.{ u32_ty, dst_id, v });
+                    },
+                    .num_subgroups => {
+                        self.need_gnu = true;
+                        const v = try self.ensureBuiltinScalarVar(.num_subgroups, BuiltIn.num_subgroups);
                         try self.emitOp(&self.body, .load, &.{ u32_ty, dst_id, v });
                     },
                     else => {

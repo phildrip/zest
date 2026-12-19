@@ -7,4 +7,5 @@
 comptime {
     _ = @import("arch/spirv/emit_spv_test.zig");
     _ = @import("arch/spirv/gpu_llm_bench.zig");
+    _ = @import("arch/spirv/gpu_graph_test.zig");
 }

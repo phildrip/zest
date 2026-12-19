@@ -265,6 +265,8 @@ pub const GpuBuiltin = enum(u8) {
     num_workgroups_z,
     subgroup_lane_id,
     subgroup_size,
+    subgroup_id,
+    num_subgroups,
 };
 
 /// Execution and memory synchronization scope for `gpu_barrier`.
