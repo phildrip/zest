@@ -17,12 +17,12 @@ concurrency:
 
 env:
   ZIG_BOOTSTRAP_VERSION: "0.17.1"
-  ZEST_JOBS: "6"
+  ZEST_JOBS: "4"
 
 jobs:
   ci-macos-aarch64:
     name: Build, Test & Package (aarch64-macos)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
 
     steps:
@@ -123,6 +123,9 @@ jobs:
           mkdir -p "${SMOKE_DIR}"
           cd "${SMOKE_DIR}"
           "${UNPACK_DIR}/bin/zest" init --zest
+          "${UNPACK_DIR}/bin/zest" build -j"${ZEST_JOBS}"
+          test -d zest-out/bin
+          test ! -e zig-out
           "${UNPACK_DIR}/bin/zest" build test -j"${ZEST_JOBS}"
           "${UNPACK_DIR}/bin/zest" build run -j"${ZEST_JOBS}"
 

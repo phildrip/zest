@@ -17,7 +17,7 @@ concurrency:
 
 env:
   ZIG_BOOTSTRAP_VERSION: "0.17.1"
-  ZEST_JOBS: "6"
+  ZEST_JOBS: "4"
 
 jobs:
   ci-windows-x86_64:
@@ -35,6 +35,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $zipName = "zig-x86_64-windows-$env:ZIG_BOOTSTRAP_VERSION.zip"
           $zipPath = Join-Path $env:RUNNER_TEMP $zipName
           $zigDir = Join-Path $env:RUNNER_TEMP "zig-bootstrap"
@@ -48,7 +49,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          zig build "-j$env:ZEST_JOBS" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseFast" -Dstrip "-Duse-llvm=false" -Dno-langref
           .\zest-out\bin\zest.exe version
           .\zest-out\bin\zest.exe env
 
@@ -56,25 +58,29 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" src\zest_ssa\test.zig
 
       - name: Run std.zest.iocp live Windows IOCP unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" --zig-lib-dir lib lib\std\zest\iocp_test.zig
 
       - name: Run benchmarks/kernels.zig bit-exact verification (ReleaseFast, ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:ZEST_SSA = "1"
-          .\zest-out\bin\zest.exe run -OReleaseFast --dep kernels_core -Mroot=benchmarks\kernels.zig -Mkernels_core=benchmarks\kernels_core.zig
+          .\zest-out\bin\zest.exe run -OReleaseFast --dep kernels_core "-Mroot=benchmarks\kernels.zig" "-Mkernels_core=benchmarks\kernels_core.zig"
 
       - name: Test & run pure-Zig Windows release packager (.zip)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" scripts\package_release.zig
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -like "zest-*") {
             $releaseVersion = $env:GITHUB_REF_NAME.Substring(5)
@@ -82,7 +88,7 @@ jobs:
             $rawVer = (& .\zest-out\bin\zest.exe version).Trim()
             $releaseVersion = ($rawVer -split '\+')[0]
           }
-          .\zest-out\bin\zest.exe run -OReleaseFast scripts\package_release.zig -- `
+          .\zest-out\bin\zest.exe run -OReleaseFast scripts\package_release.zig "--" `
             --version $releaseVersion `
             --target x86_64-windows `
             --compiler .\zest-out\bin\zest.exe `
@@ -95,6 +101,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $sumsLine = (Get-Content dist\SHA256SUMS.txt -First 1).Trim()
           $parts = $sumsLine -split '\s+'
           $expectedHash = $parts[0].ToLowerInvariant()
@@ -119,6 +126,9 @@ jobs:
           Push-Location $smokeDir
           try {
             & "$unpackDir\bin\zest.exe" init --zest
+            & "$unpackDir\bin\zest.exe" build "-j$env:ZEST_JOBS"
+            if (-not (Test-Path "zest-out\bin")) { throw "Expected zest-out\bin to be created" }
+            if (Test-Path "zig-out") { throw "Unexpected zig-out directory created" }
             & "$unpackDir\bin\zest.exe" build test "-j$env:ZEST_JOBS"
             & "$unpackDir\bin\zest.exe" build run "-j$env:ZEST_JOBS"
           } finally {

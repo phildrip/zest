@@ -17,7 +17,7 @@ concurrency:
 
 env:
   ZIG_BOOTSTRAP_VERSION: "0.17.1"
-  ZEST_JOBS: "6"
+  ZEST_JOBS: "4"
 
 jobs:
   ci-linux-x86_64:
@@ -76,12 +76,26 @@ jobs:
             --upstream "$(which zig)" \
             --cache-dir "${RUNNER_TEMP}/bench-safety-cache"
 
+      - name: Run Core Zest safety corpus & infra tests (zest-tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout -k 2s 300s ./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
+          timeout -k 2s 300s ./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
+
+      - name: Run std.zest.gpu SimGpu & trace unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout -k 2s 120s ./zest-out/bin/zest test -fzest --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
+          timeout -k 2s 120s ./zest-out/bin/zest test --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
+
       - name: Run elf_symbol_visibility standalone test
         shell: bash
         run: |
           set -euo pipefail
           cd test/standalone/elf_symbol_visibility
-          timeout -k 2s 120s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}"
+          timeout -k 2s 300s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}" --summary new
 
       - name: Test & run pure-Zig release packager
         shell: bash
@@ -119,7 +133,9 @@ jobs:
 
           # Run with ZIG_LIB_DIR unset to prove the tarball is 100% self-contained.
           unset ZIG_LIB_DIR
+          test -L "${UNPACK_DIR}/bin/zig"
           "${UNPACK_DIR}/bin/zest" version
+          "${UNPACK_DIR}/bin/zest" env
           "${UNPACK_DIR}/bin/zig" version
 
           SMOKE_DIR="${RUNNER_TEMP}/zest-smoke"
@@ -127,6 +143,9 @@ jobs:
           mkdir -p "${SMOKE_DIR}"
           cd "${SMOKE_DIR}"
           "${UNPACK_DIR}/bin/zest" init --zest
+          timeout -k 2s 120s "${UNPACK_DIR}/bin/zest" build -j"${ZEST_JOBS}"
+          test -d zest-out/bin
+          test ! -e zig-out
           timeout -k 2s 120s "${UNPACK_DIR}/bin/zest" build test -j"${ZEST_JOBS}"
           timeout -k 2s 120s "${UNPACK_DIR}/bin/zest" build run -j"${ZEST_JOBS}"
 

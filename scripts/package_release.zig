@@ -41,9 +41,17 @@ const excluded_lib_extensions = [_][]const u8{
     ".pack",
 };
 
-/// Exact file basenames excluded from `lib/zig/` (mirrors `build.zig:182-188`).
+/// Exact file basenames excluded from `lib/zig/` (mirrors `build.zig:182-184`).
 const excluded_lib_basenames = [_][]const u8{
     "README.md",
+};
+
+/// File suffixes under `lib/zig/` written as 0-byte blank files (mirrors `build.zig:185-187`).
+///
+/// Zig's stdlib and `compiler_rt` contain `@import(".../test.zig")` references that ZIR/AstGen
+/// resolves during clean-room builds; omitting them causes `FileNotFound`, while writing 0-byte
+/// stubs avoids shipping megabytes of stdlib test sources.
+const blank_lib_extensions = [_][]const u8{
     "test.zig",
 };
 
@@ -244,6 +252,16 @@ pub fn shouldExcludeEntry(name: []const u8, kind: Io.File.Kind, apply_lib_ext_fi
     return false;
 }
 
+/// Returns `true` if a file under `lib/` should be staged as an empty 0-byte stub
+/// rather than copied in full (mirrors `build.zig`'s `.blank_extensions = &.{ "test.zig" }`).
+pub fn shouldBlankEntry(name: []const u8, kind: Io.File.Kind, apply_lib_ext_filter: bool) bool {
+    if (!apply_lib_ext_filter or kind != .file) return false;
+    for (blank_lib_extensions) |ext| {
+        if (std.mem.endsWith(u8, name, ext)) return true;
+    }
+    return false;
+}
+
 /// Formats a standard GNU `sha256sum`-compatible line (`<64-lowercase-hex>  <filename>\n`).
 ///
 /// The two spaces between the digest and filename are required by `sha256sum -c`.
@@ -308,7 +326,11 @@ fn copyTreeFiltered(
                 copied_files += try copyTreeFiltered(io, child_src, child_dst, apply_lib_ext_filter);
             },
             .file => {
-                try src_dir.copyFile(entry.name, dst_dir, entry.name, io, .{});
+                if (shouldBlankEntry(entry.name, entry.kind, apply_lib_ext_filter)) {
+                    try dst_dir.writeFile(io, .{ .sub_path = entry.name, .data = "" });
+                } else {
+                    try src_dir.copyFile(entry.name, dst_dir, entry.name, io, .{});
+                }
                 copied_files += 1;
             },
             .sym_link => {
@@ -699,7 +721,13 @@ test "shouldExcludeEntry mirrors build.zig exclusions" {
     try std.testing.expect(shouldExcludeEntry("objects.idx", .file, true));
     try std.testing.expect(shouldExcludeEntry("objects.pack", .file, true));
     try std.testing.expect(shouldExcludeEntry("README.md", .file, true));
-    try std.testing.expect(shouldExcludeEntry("test.zig", .file, true));
+    // `test.zig` / `*_test.zig` must NOT be excluded (causes clean-room FileNotFound in std/compiler_rt);
+    // instead they are blanked to 0-byte stubs, mirroring `build.zig`'s `.blank_extensions`.
+    try std.testing.expect(!shouldExcludeEntry("test.zig", .file, true));
+    try std.testing.expect(shouldBlankEntry("test.zig", .file, true));
+    try std.testing.expect(shouldBlankEntry("udivmodti4_test.zig", .file, true));
+    try std.testing.expect(!shouldBlankEntry("test.zig", .file, false));
+    try std.testing.expect(!shouldBlankEntry("zest.zig", .file, true));
 
     // Not excluded in docs/ (apply_lib_ext_filter == false) or normal lib sources
     try std.testing.expect(!shouldExcludeEntry("README.md", .file, false));
@@ -764,7 +792,7 @@ test "hashFileSha256 and stageReleaseDir end-to-end with 0o755 check" {
     defer stage.close(io);
 
     const stats = try stageReleaseDir(io, repo, repo, "fake-zig", stage, false);
-    try std.testing.expectEqual(@as(usize, 1), stats.lib_files);
+    try std.testing.expectEqual(@as(usize, 2), stats.lib_files);
     try std.testing.expectEqual(@as(usize, 1), stats.docs_files);
 
     // Verify bin/zest has exact POSIX mode 0o755 (not world-writable 0o777).
@@ -787,7 +815,9 @@ test "hashFileSha256 and stageReleaseDir end-to-end with 0o755 check" {
     try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/ignored.expect", .{}));
     try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/ignored.tar", .{}));
     try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/README.md", .{}));
-    try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/test.zig", .{}));
+    // test.zig must exist as a 0-byte blank stub so clean-room compiler_rt/std builds succeed.
+    const blank_stat = try stage.statFile(io, "lib/zig/std/test.zig", .{});
+    try std.testing.expectEqual(@as(u64, 0), blank_stat.size);
     try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/.zig-cache", .{}));
 
     // Verify streaming SHA-256 against "MIT" (LICENSE).
@@ -833,7 +863,7 @@ test "target archive format selection and Windows x86_64 staging layout" {
     defer stage.close(io);
 
     const stats = try stageReleaseDir(io, repo, repo, "zig.exe", stage, true);
-    try std.testing.expectEqual(@as(usize, 1), stats.lib_files);
+    try std.testing.expectEqual(@as(usize, 2), stats.lib_files);
     try std.testing.expectEqual(@as(usize, 1), stats.docs_files);
 
     try stage.access(io, "bin/zest.exe", .{});
@@ -842,7 +872,8 @@ test "target archive format selection and Windows x86_64 staging layout" {
     try stage.access(io, "docs/index.md", .{});
     try stage.access(io, "LICENSE", .{});
     try stage.access(io, "README.md", .{});
-    try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/zest/test.zig", .{}));
+    const win_blank_stat = try stage.statFile(io, "lib/zig/std/zest/test.zig", .{});
+    try std.testing.expectEqual(@as(u64, 0), win_blank_stat.size);
 }
 
 test "aarch64-macos .tar.xz target naming and POSIX staging layout" {
@@ -892,7 +923,7 @@ test "aarch64-macos .tar.xz target naming and POSIX staging layout" {
     defer stage.close(io);
 
     const stats = try stageReleaseDir(io, repo, repo, "fake-macho-zig", stage, false);
-    try std.testing.expectEqual(@as(usize, 1), stats.lib_files);
+    try std.testing.expectEqual(@as(usize, 2), stats.lib_files);
     try std.testing.expectEqual(@as(usize, 1), stats.docs_files);
 
     const zest_stat = try stage.statFile(io, "bin/zest", .{});
@@ -907,5 +938,6 @@ test "aarch64-macos .tar.xz target naming and POSIX staging layout" {
     try stage.access(io, "docs/index.md", .{});
     try stage.access(io, "LICENSE", .{});
     try stage.access(io, "README.md", .{});
-    try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/zest/test.zig", .{}));
+    const mac_blank_stat = try stage.statFile(io, "lib/zig/std/zest/test.zig", .{});
+    try std.testing.expectEqual(@as(u64, 0), mac_blank_stat.size);
 }
