@@ -344,6 +344,12 @@ pub const DeviceInfo = struct {
     max_push_constant_size: u32 = 128,
     supports_buffer_device_address: bool = false,
     supports_timeline_semaphore: bool = false,
+    /// `true` when the backend can import caller-owned page-aligned host RAM
+    /// directly without staging copies (`VK_EXT_external_memory_host` on Vulkan).
+    has_external_memory_host: bool = false,
+    /// Required power-of-two byte alignment for both host pointer and byte length
+    /// when calling `Device.importHostBuffer` (`0` when unsupported).
+    min_host_import_align: u64 = 0,
 
     /// Returns the UTF-8 device name slice without trailing NUL padding.
     pub fn name(self: *const DeviceInfo) []const u8 {
@@ -529,6 +535,61 @@ pub const Device = union(BackendKind) {
             .ptr = .{ .addr = raw.device_addr },
             .mapped = mapped,
             .len = count,
+            .byte_size = byte_size,
+            .backend_handle = raw.handle,
+            .backend = kind,
+        };
+    }
+
+    /// Imports caller-owned, page-aligned cached host RAM directly into GPU address
+    /// space without copying or write-combining overhead.
+    ///
+    /// Both `@intFromPtr(host_slice.ptr)` and `host_slice.len * @sizeOf(T)` must be
+    /// aligned to `deviceInfo().min_host_import_align` (4096 bytes on AMD RADV), and
+    /// `usage` must set both `host_visible = true` and `host_coherent = true`.
+    /// The caller retains ownership of `host_slice` and must keep it mapped and
+    /// alive until after `freeBuffer` completes; freeing the `GpuBuffer` only
+    /// releases the backend handle and never unmaps or frees the host slice.
+    ///
+    /// Performance caveat: on Linux AMD RADV with `bufferDeviceAddress`, every live
+    /// `VK_EXT_external_memory_host` (`USERPTR`) buffer is re-validated on every
+    /// `vkQueueSubmit` (~8.8 ms/GiB measured on Renoir: 124.7 ms for an empty barrier
+    /// submit with 14.22 GiB resident). Best for fast load/CPU-sharing or rare
+    /// submits rather than per-token multi-submit decode over multi-GiB weights.
+    pub fn importHostBuffer(
+        self: *Device,
+        comptime T: type,
+        host_slice: []T,
+        usage: BufferUsage,
+    ) !GpuBuffer(T) {
+        if (!usage.host_visible) return error.UnsupportedHostImportUsage;
+        if (!usage.host_coherent) return error.UnsupportedNonCoherentMapping;
+        const byte_size = std.math.mul(usize, host_slice.len, @sizeOf(T)) catch {
+            return error.OutOfMemory;
+        };
+        const kind: BackendKind = self.*;
+        if (byte_size == 0) {
+            return .{
+                .ptr = .null_ptr,
+                .mapped = host_slice,
+                .len = host_slice.len,
+                .byte_size = 0,
+                .backend_handle = 0,
+                .backend = kind,
+            };
+        }
+
+        const min_dev_align: usize = @max(@alignOf(T), 1);
+        const raw_bytes: []u8 = std.mem.sliceAsBytes(host_slice);
+        const raw: RawBuffer = switch (self.*) {
+            .sim => |*s| try s.importHostBufferBytes(raw_bytes, min_dev_align, usage),
+            .vulkan => |*v| try v.importHostBufferBytes(raw_bytes, min_dev_align, usage),
+        };
+
+        return .{
+            .ptr = .{ .addr = raw.device_addr },
+            .mapped = host_slice,
+            .len = host_slice.len,
             .byte_size = byte_size,
             .backend_handle = raw.handle,
             .backend = kind,

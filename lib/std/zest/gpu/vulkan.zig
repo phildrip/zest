@@ -49,6 +49,9 @@ pub const VulkanError = error{
     CommandBufferOwnerMismatch,
     UnsupportedAlignment,
     UnsupportedNonCoherentMapping,
+    UnsupportedHostImportUsage,
+    ExternalMemoryHostUnavailable,
+    InvalidExternalHandle,
     MissingTransferUsage,
     GpuOutOfBounds,
     OverlappingCopy,
@@ -66,7 +69,10 @@ const VkStructureType = i32;
 const VK_TRUE: VkBool32 = 1;
 const VK_FALSE: VkBool32 = 0;
 const VK_SUCCESS: VkResult = 0;
+const VK_INCOMPLETE: VkResult = 5;
+const VK_ERROR_OUT_OF_HOST_MEMORY: VkResult = -1;
 const VK_ERROR_OUT_OF_DEVICE_MEMORY: VkResult = -2;
+const VK_ERROR_INVALID_EXTERNAL_HANDLE: VkResult = -1000072003;
 const VK_WHOLE_SIZE: VkDeviceSize = std.math.maxInt(u64);
 
 const VkInstance = *opaque {};
@@ -102,7 +108,14 @@ const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: VkStructureType = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: VkStructureType = 46;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: VkStructureType = 51;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: VkStructureType = 1000059000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1000059001;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: VkStructureType = 1000060000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO: VkStructureType = 1000071002;
+const VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES: VkStructureType = 1000071003;
+const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: VkStructureType = 1000072000;
+const VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: VkStructureType = 1000178000;
+const VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT: VkStructureType = 1000178001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT: VkStructureType = 1000178002;
 const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: VkStructureType = 1000207002;
 const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: VkStructureType = 1000207003;
 const VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: VkStructureType = 1000207004;
@@ -115,6 +128,10 @@ const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x0000_0001;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x0000_0002;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x0000_0004;
 const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x0000_0008;
+const VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD: VkFlags = 0x0000_0080;
+const VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: VkFlags = 0x0000_0080;
+const VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT: VkFlags = 0x0000_0004;
+const VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME: [:0]const u8 = "VK_EXT_external_memory_host";
 
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
@@ -145,6 +162,7 @@ const VK_ACCESS_MEMORY_READ_BIT: VkFlags = 0x0000_8000;
 const VK_ACCESS_MEMORY_WRITE_BIT: VkFlags = 0x0001_0000;
 
 const VK_MAX_PHYSICAL_DEVICE_NAME_SIZE: usize = 256;
+const VK_MAX_EXTENSION_NAME_SIZE: usize = 256;
 const VK_UUID_SIZE: usize = 16;
 const VK_MAX_MEMORY_TYPES: usize = 32;
 const VK_MAX_MEMORY_HEAPS: usize = 16;
@@ -428,6 +446,62 @@ const VkPhysicalDeviceProperties = extern struct {
     sparseProperties: VkPhysicalDeviceSparseProperties,
 };
 
+const VkExtensionProperties = extern struct {
+    extensionName: [VK_MAX_EXTENSION_NAME_SIZE]u8,
+    specVersion: u32,
+};
+
+const VkPhysicalDeviceProperties2 = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+    pNext: ?*anyopaque = null,
+    properties: VkPhysicalDeviceProperties = undefined,
+};
+
+const VkPhysicalDeviceExternalMemoryHostPropertiesEXT = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+    pNext: ?*anyopaque = null,
+    minImportedHostPointerAlignment: VkDeviceSize = 0,
+};
+
+const VkExternalMemoryBufferCreateInfo = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+    pNext: ?*const anyopaque = null,
+    handleTypes: VkFlags = 0,
+};
+
+const VkPhysicalDeviceExternalBufferInfo = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+    pNext: ?*const anyopaque = null,
+    flags: VkFlags = 0,
+    usage: VkFlags = 0,
+    handleType: VkFlags = 0,
+};
+
+const VkExternalMemoryProperties = extern struct {
+    externalMemoryFeatures: VkFlags = 0,
+    exportFromImportedHandleTypes: VkFlags = 0,
+    compatibleHandleTypes: VkFlags = 0,
+};
+
+const VkExternalBufferProperties = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+    pNext: ?*anyopaque = null,
+    externalMemoryProperties: VkExternalMemoryProperties = .{},
+};
+
+const VkImportMemoryHostPointerInfoEXT = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+    pNext: ?*const anyopaque = null,
+    handleType: VkFlags = 0,
+    pHostPointer: ?*anyopaque = null,
+};
+
+const VkMemoryHostPointerPropertiesEXT = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+    pNext: ?*anyopaque = null,
+    memoryTypeBits: u32 = 0,
+};
+
 const VkMemoryType = extern struct {
     propertyFlags: VkFlags,
     heapIndex: u32,
@@ -639,6 +713,24 @@ comptime {
     assert(@sizeOf(VkPhysicalDeviceMemoryProperties) == 520);
     assert(@sizeOf(VkBufferCopy) == 24);
     assert(@sizeOf(VkMemoryRequirements) == 24);
+    assert(@sizeOf(VkExtensionProperties) == 260);
+    assert(@sizeOf(VkPhysicalDeviceProperties2) == 840);
+    assert(@offsetOf(VkPhysicalDeviceProperties2, "properties") == 16);
+    assert(@sizeOf(VkPhysicalDeviceExternalMemoryHostPropertiesEXT) == 24);
+    assert(@offsetOf(VkPhysicalDeviceExternalMemoryHostPropertiesEXT, "minImportedHostPointerAlignment") == 16);
+    assert(@sizeOf(VkExternalMemoryBufferCreateInfo) == 24);
+    assert(@offsetOf(VkExternalMemoryBufferCreateInfo, "handleTypes") == 16);
+    assert(@sizeOf(VkPhysicalDeviceExternalBufferInfo) == 32);
+    assert(@offsetOf(VkPhysicalDeviceExternalBufferInfo, "usage") == 20);
+    assert(@offsetOf(VkPhysicalDeviceExternalBufferInfo, "handleType") == 24);
+    assert(@sizeOf(VkExternalMemoryProperties) == 12);
+    assert(@sizeOf(VkExternalBufferProperties) == 32);
+    assert(@offsetOf(VkExternalBufferProperties, "externalMemoryProperties") == 16);
+    assert(@sizeOf(VkImportMemoryHostPointerInfoEXT) == 32);
+    assert(@offsetOf(VkImportMemoryHostPointerInfoEXT, "handleType") == 16);
+    assert(@offsetOf(VkImportMemoryHostPointerInfoEXT, "pHostPointer") == 24);
+    assert(@sizeOf(VkMemoryHostPointerPropertiesEXT) == 24);
+    assert(@offsetOf(VkMemoryHostPointerPropertiesEXT, "memoryTypeBits") == 16);
 }
 
 // --- Function pointer signatures ---
@@ -651,6 +743,9 @@ const PFN_vkCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const any
 const PFN_vkDestroyInstance = *const fn (VkInstance, ?*const anyopaque) callconv(.c) void;
 const PFN_vkEnumeratePhysicalDevices = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.c) VkResult;
 const PFN_vkGetPhysicalDeviceProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties) callconv(.c) void;
+const PFN_vkGetPhysicalDeviceProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(.c) void;
+const PFN_vkGetPhysicalDeviceExternalBufferProperties = *const fn (VkPhysicalDevice, *const VkPhysicalDeviceExternalBufferInfo, *VkExternalBufferProperties) callconv(.c) void;
+const PFN_vkEnumerateDeviceExtensionProperties = *const fn (VkPhysicalDevice, ?[*:0]const u8, *u32, ?[*]VkExtensionProperties) callconv(.c) VkResult;
 const PFN_vkGetPhysicalDeviceFeatures2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures2) callconv(.c) void;
 const PFN_vkGetPhysicalDeviceQueueFamilyProperties = *const fn (VkPhysicalDevice, *u32, ?[*]VkQueueFamilyProperties) callconv(.c) void;
 const PFN_vkGetPhysicalDeviceMemoryProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(.c) void;
@@ -668,6 +763,7 @@ const PFN_vkBindBufferMemory = *const fn (VkDevice, VkBuffer, VkDeviceMemory, Vk
 const PFN_vkMapMemory = *const fn (VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *?*anyopaque) callconv(.c) VkResult;
 const PFN_vkUnmapMemory = *const fn (VkDevice, VkDeviceMemory) callconv(.c) void;
 const PFN_vkGetBufferDeviceAddress = *const fn (VkDevice, *const VkBufferDeviceAddressInfo) callconv(.c) u64;
+const PFN_vkGetMemoryHostPointerPropertiesEXT = *const fn (VkDevice, VkFlags, *const anyopaque, *VkMemoryHostPointerPropertiesEXT) callconv(.c) VkResult;
 const PFN_vkCreateSemaphore = *const fn (VkDevice, *const VkSemaphoreCreateInfo, ?*const anyopaque, *VkSemaphore) callconv(.c) VkResult;
 const PFN_vkDestroySemaphore = *const fn (VkDevice, VkSemaphore, ?*const anyopaque) callconv(.c) void;
 const PFN_vkGetSemaphoreCounterValue = *const fn (VkDevice, VkSemaphore, *u64) callconv(.c) VkResult;
@@ -699,6 +795,9 @@ const BufferEntry = struct {
     mapped: ?[*]u8 = null,
     generation: u32 = 1,
     alive: bool = false,
+    /// `true` for buffers backed by caller-owned RAM via `VK_EXT_external_memory_host`.
+    /// Such entries keep `mapped == null` and never call `vkUnmapMemory` on release.
+    is_host_imported: bool = false,
     transfer_src: bool = false,
     transfer_dst: bool = false,
 };
@@ -854,6 +953,8 @@ pub const VulkanDevice = struct {
     fn_mapMemory: PFN_vkMapMemory,
     fn_unmapMemory: PFN_vkUnmapMemory,
     fn_getBufferDeviceAddress: PFN_vkGetBufferDeviceAddress,
+    fn_getPhysicalDeviceExternalBufferProperties: ?PFN_vkGetPhysicalDeviceExternalBufferProperties = null,
+    fn_getMemoryHostPointerPropertiesEXT: ?PFN_vkGetMemoryHostPointerPropertiesEXT = null,
     fn_createSemaphore: PFN_vkCreateSemaphore,
     fn_destroySemaphore: PFN_vkDestroySemaphore,
     fn_getSemaphoreCounterValue: PFN_vkGetSemaphoreCounterValue,
@@ -914,6 +1015,9 @@ pub const VulkanDevice = struct {
 
         const fn_enumPhys = try loadInstanceFn(PFN_vkEnumeratePhysicalDevices, gipa, instance, "vkEnumeratePhysicalDevices");
         const fn_getProps = try loadInstanceFn(PFN_vkGetPhysicalDeviceProperties, gipa, instance, "vkGetPhysicalDeviceProperties");
+        const fn_getProps2 = loadInstanceFn(PFN_vkGetPhysicalDeviceProperties2, gipa, instance, "vkGetPhysicalDeviceProperties2") catch null;
+        const fn_getExtBufProps = loadInstanceFn(PFN_vkGetPhysicalDeviceExternalBufferProperties, gipa, instance, "vkGetPhysicalDeviceExternalBufferProperties") catch null;
+        const fn_enumDevExts = loadInstanceFn(PFN_vkEnumerateDeviceExtensionProperties, gipa, instance, "vkEnumerateDeviceExtensionProperties") catch null;
         const fn_getFeats2 = try loadInstanceFn(PFN_vkGetPhysicalDeviceFeatures2, gipa, instance, "vkGetPhysicalDeviceFeatures2");
         const fn_getQueues = try loadInstanceFn(PFN_vkGetPhysicalDeviceQueueFamilyProperties, gipa, instance, "vkGetPhysicalDeviceQueueFamilyProperties");
         const fn_getMemProps = try loadInstanceFn(PFN_vkGetPhysicalDeviceMemoryProperties, gipa, instance, "vkGetPhysicalDeviceMemoryProperties");
@@ -930,11 +1034,13 @@ pub const VulkanDevice = struct {
             return error.VulkanCallFailed;
         }
 
-        const picked = try selectPhysicalDevice(
+        var picked = try selectPhysicalDevice(
             allocator,
             phys_list[0..phys_count],
             opts.prefer_hardware,
             fn_getProps,
+            fn_getProps2,
+            fn_enumDevExts,
             fn_getFeats2,
             fn_getQueues,
         );
@@ -958,10 +1064,13 @@ pub const VulkanDevice = struct {
                 .shaderInt64 = VK_TRUE,
             },
         };
+        const host_ext_names = [_][*:0]const u8{VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME.ptr};
         const dev_ci: VkDeviceCreateInfo = .{
             .pNext = &enable_feats2,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = @ptrCast(&queue_ci),
+            .enabledExtensionCount = if (picked.info.has_external_memory_host) host_ext_names.len else 0,
+            .ppEnabledExtensionNames = if (picked.info.has_external_memory_host) &host_ext_names else null,
         };
         var device: VkDevice = undefined;
         if (fn_createDevice(picked.phys, &dev_ci, null, &device) != VK_SUCCESS) {
@@ -971,6 +1080,14 @@ pub const VulkanDevice = struct {
         const fn_destroyDevice = try loadDeviceFn(PFN_vkDestroyDevice, fn_gdpa, device, "vkDestroyDevice");
         errdefer fn_destroyDevice(device, null);
         const fn_getDeviceQueue = try loadDeviceFn(PFN_vkGetDeviceQueue, fn_gdpa, device, "vkGetDeviceQueue");
+        const fn_getHostPtrProps: ?PFN_vkGetMemoryHostPointerPropertiesEXT = if (picked.info.has_external_memory_host)
+            loadDeviceFn(PFN_vkGetMemoryHostPointerPropertiesEXT, fn_gdpa, device, "vkGetMemoryHostPointerPropertiesEXT") catch null
+        else
+            null;
+        if (fn_getHostPtrProps == null) {
+            picked.info.has_external_memory_host = false;
+            picked.info.min_host_import_align = 0;
+        }
 
         var queue: VkQueue = undefined;
         fn_getDeviceQueue(device, picked.queue_family, 0, &queue);
@@ -1026,6 +1143,8 @@ pub const VulkanDevice = struct {
             .fn_mapMemory = try loadDeviceFn(PFN_vkMapMemory, fn_gdpa, device, "vkMapMemory"),
             .fn_unmapMemory = try loadDeviceFn(PFN_vkUnmapMemory, fn_gdpa, device, "vkUnmapMemory"),
             .fn_getBufferDeviceAddress = try loadDeviceFn(PFN_vkGetBufferDeviceAddress, fn_gdpa, device, "vkGetBufferDeviceAddress"),
+            .fn_getPhysicalDeviceExternalBufferProperties = fn_getExtBufProps,
+            .fn_getMemoryHostPointerPropertiesEXT = fn_getHostPtrProps,
             .fn_createSemaphore = fn_createSemaphore,
             .fn_destroySemaphore = fn_destroySemaphore,
             .fn_getSemaphoreCounterValue = try loadDeviceFn(PFN_vkGetSemaphoreCounterValue, fn_gdpa, device, "vkGetSemaphoreCounterValue"),
@@ -1066,10 +1185,13 @@ pub const VulkanDevice = struct {
 
         for (self.buffers.items) |*entry| {
             if (entry.alive) {
-                if (entry.mapped != null) self.fn_unmapMemory(self.device, entry.memory);
+                if (entry.mapped != null and !entry.is_host_imported) {
+                    self.fn_unmapMemory(self.device, entry.memory);
+                }
                 self.fn_destroyBuffer(self.device, entry.buffer, null);
                 self.fn_freeMemory(self.device, entry.memory, null);
                 entry.alive = false;
+                entry.is_host_imported = false;
             }
         }
         self.buffers.deinit(self.allocator);
@@ -1186,7 +1308,150 @@ pub const VulkanDevice = struct {
         };
     }
 
-    /// Unmaps, destroys, and recycles a buffer slot identified by its generational handle.
+    /// Imports caller-owned, page-aligned cached host RAM via `VK_EXT_external_memory_host`
+    /// (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`) and returns its 64-bit
+    /// GPU device address without staging copies or write-combining mapping penalties.
+    ///
+    /// Both the pointer address and byte length must be multiples of
+    /// `info.min_host_import_align`, and `usage` must set both `host_visible` and
+    /// `host_coherent`. Ownership of `host_slice` stays with the caller;
+    /// `BufferEntry.is_host_imported` prevents `freeBufferHandle` and `deinit` from
+    /// calling `vkUnmapMemory` on the imported handle.
+    ///
+    /// Performance caveat: on Linux AMD RADV with `bufferDeviceAddress`, every live
+    /// imported `USERPTR` buffer is re-validated on every `vkQueueSubmit` (~8.8 ms/GiB
+    /// measured on Renoir: 124.7 ms for an empty barrier submit with 14.22 GiB live).
+    pub fn importHostBufferBytes(
+        self: *VulkanDevice,
+        host_slice: []u8,
+        min_dev_align: usize,
+        usage: BufferUsage,
+    ) !RawBuffer {
+        assert(host_slice.len > 0);
+        if (!usage.host_visible) return error.UnsupportedHostImportUsage;
+        if (!usage.host_coherent) return error.UnsupportedNonCoherentMapping;
+        if (min_dev_align == 0 or !std.math.isPowerOfTwo(min_dev_align)) {
+            return error.UnsupportedAlignment;
+        }
+        const fn_getHostPtrProps = self.fn_getMemoryHostPointerPropertiesEXT orelse
+            return error.ExternalMemoryHostUnavailable;
+        const min_align = self.info.min_host_import_align;
+        if (!self.info.has_external_memory_host or min_align == 0 or !std.math.isPowerOfTwo(min_align)) {
+            return error.ExternalMemoryHostUnavailable;
+        }
+        const host_addr = @intFromPtr(host_slice.ptr);
+        const slice_len: u64 = @intCast(host_slice.len);
+        if (host_addr == 0 or host_addr % min_align != 0 or slice_len % min_align != 0) {
+            return error.UnsupportedAlignment;
+        }
+
+        var vk_usage: VkFlags = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        if (usage.storage) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (usage.transfer_src) vk_usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (usage.transfer_dst) vk_usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+        if (self.fn_getPhysicalDeviceExternalBufferProperties) |fn_getExtBufProps| {
+            const query: VkPhysicalDeviceExternalBufferInfo = .{
+                .usage = vk_usage,
+                .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            };
+            var ext_props: VkExternalBufferProperties = .{};
+            fn_getExtBufProps(self.physical_device, &query, &ext_props);
+            if ((ext_props.externalMemoryProperties.externalMemoryFeatures &
+                VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0)
+            {
+                return error.ExternalMemoryHostUnavailable;
+            }
+        }
+
+        var buffer: VkBuffer = 0;
+        var memory: VkDeviceMemory = 0;
+        errdefer {
+            // Destroy the buffer before freeing its backing handle to match deinit/freeBufferHandle order.
+            if (buffer != 0) self.fn_destroyBuffer(self.device, buffer, null);
+            if (memory != 0) self.fn_freeMemory(self.device, memory, null);
+        }
+
+        const ext_buf_ci: VkExternalMemoryBufferCreateInfo = .{
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        };
+        const buf_ci: VkBufferCreateInfo = .{
+            .pNext = &ext_buf_ci,
+            .size = slice_len,
+            .usage = vk_usage,
+        };
+        if (self.fn_createBuffer(self.device, &buf_ci, null, &buffer) != VK_SUCCESS) {
+            return error.VulkanCallFailed;
+        }
+
+        var reqs: VkMemoryRequirements = undefined;
+        self.fn_getBufferMemoryRequirements(self.device, buffer, &reqs);
+        // Never import past the end of `host_slice`; `slice_len` is already a multiple
+        // of `min_align`, so `reqs.size <= slice_len` guarantees `alloc_size <= slice_len`.
+        if (reqs.size > slice_len) return error.UnsupportedAlignment;
+        const alloc_size = std.mem.alignForward(u64, reqs.size, min_align);
+
+        var host_props: VkMemoryHostPointerPropertiesEXT = .{};
+        const props_res = fn_getHostPtrProps(
+            self.device,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            host_slice.ptr,
+            &host_props,
+        );
+        if (props_res != VK_SUCCESS) return mapVkAllocError(props_res);
+
+        const compatible_bits = reqs.memoryTypeBits & host_props.memoryTypeBits;
+        if (compatible_bits == 0) return error.VulkanNoMemoryType;
+        const mem_type_idx = try self.selectImportMemoryType(compatible_bits);
+
+        const import_info: VkImportMemoryHostPointerInfoEXT = .{
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            .pHostPointer = @ptrCast(host_slice.ptr),
+        };
+        const alloc_flags: VkMemoryAllocateFlagsInfo = .{
+            .pNext = &import_info,
+            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+        };
+        const alloc_info: VkMemoryAllocateInfo = .{
+            .pNext = &alloc_flags,
+            .allocationSize = alloc_size,
+            .memoryTypeIndex = mem_type_idx,
+        };
+        const alloc_res = self.fn_allocateMemory(self.device, &alloc_info, null, &memory);
+        if (alloc_res != VK_SUCCESS) return mapVkAllocError(alloc_res);
+
+        if (self.fn_bindBufferMemory(self.device, buffer, memory, 0) != VK_SUCCESS) {
+            return error.VulkanCallFailed;
+        }
+
+        const bda_info: VkBufferDeviceAddressInfo = .{ .buffer = buffer };
+        const device_addr = self.fn_getBufferDeviceAddress(self.device, &bda_info);
+        if (device_addr == 0) return error.VulkanCallFailed;
+        if (device_addr % min_dev_align != 0) return error.UnsupportedAlignment;
+
+        const slot_idx = try self.insertBufferEntry(.{
+            .buffer = buffer,
+            .memory = memory,
+            .device_addr = device_addr,
+            .byte_size = host_slice.len,
+            .mapped = null, // Caller owns host memory; never call vkUnmapMemory.
+            .alive = true,
+            .is_host_imported = true,
+            .transfer_src = usage.transfer_src,
+            .transfer_dst = usage.transfer_dst,
+        });
+        const entry = &self.buffers.items[slot_idx];
+        const handle = (@as(u64, entry.generation) << 32) | @as(u64, slot_idx);
+
+        return .{
+            .handle = handle,
+            .device_addr = device_addr,
+            .mapped = host_slice,
+        };
+    }
+
+    /// Unmaps (unless host-imported), destroys, and recycles a buffer slot identified
+    /// by its generational handle.
     ///
     /// Caller contract: every submitted timeline ticket referencing this buffer must
     /// have completed before calling `freeBufferHandle`. When a slot's generation
@@ -1199,7 +1464,9 @@ pub const VulkanDevice = struct {
         const entry = &self.buffers.items[idx];
         if (!entry.alive or entry.generation != gen) return;
 
-        if (entry.mapped != null) self.fn_unmapMemory(self.device, entry.memory);
+        if (entry.mapped != null and !entry.is_host_imported) {
+            self.fn_unmapMemory(self.device, entry.memory);
+        }
         self.fn_destroyBuffer(self.device, entry.buffer, null);
         self.fn_freeMemory(self.device, entry.memory, null);
         entry.buffer = 0;
@@ -1207,6 +1474,7 @@ pub const VulkanDevice = struct {
         entry.device_addr = 0;
         entry.byte_size = 0;
         entry.mapped = null;
+        entry.is_host_imported = false;
         entry.transfer_src = false;
         entry.transfer_dst = false;
         entry.alive = false;
@@ -1547,7 +1815,60 @@ pub const VulkanDevice = struct {
         }
         return error.VulkanNoMemoryType;
     }
+
+    /// Selects a strictly `HOST_VISIBLE | HOST_COHERENT` memory type for
+    /// `VK_EXT_external_memory_host`, preferring `HOST_CACHED` (+ `DEVICE_LOCAL`).
+    fn selectImportMemoryType(
+        self: *const VulkanDevice,
+        compatible_bits: u32,
+    ) VulkanError!u32 {
+        const count = @min(self.mem_props.memoryTypeCount, @as(u32, VK_MAX_MEMORY_TYPES));
+        var flags: [VK_MAX_MEMORY_TYPES]VkFlags = undefined;
+        for (0..count) |i| {
+            flags[i] = self.mem_props.memoryTypes[i].propertyFlags;
+        }
+        return selectImportMemoryTypeFlags(flags[0..count], compatible_bits);
+    }
 };
+
+/// Chooses the best compatible `HOST_VISIBLE | HOST_COHERENT` memory type index
+/// from flat `propertyFlags`, skipping AMD `DEVICE_UNCACHED_BIT_AMD` types on the
+/// first pass and never selecting non-`HOST_VISIBLE` or non-coherent types.
+pub fn selectImportMemoryTypeFlags(
+    type_flags: []const u32,
+    compatible_bits: u32,
+) VulkanError!u32 {
+    const candidates = [_]VkFlags{
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    const count = @min(type_flags.len, VK_MAX_MEMORY_TYPES);
+    for ([_]bool{ true, false }) |skip_amd_uncached| {
+        for (candidates) |req_flags| {
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                const mask = @as(u32, 1) << @intCast(i);
+                if ((compatible_bits & mask) == 0) continue;
+                const flags = type_flags[i];
+                if (skip_amd_uncached and (flags & VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD) != 0) continue;
+                if ((flags & req_flags) == req_flags) return i;
+            }
+        }
+    }
+    return error.VulkanNoMemoryType;
+}
+
+/// Maps Vulkan memory/external-handle allocation error codes into `VulkanError`.
+fn mapVkAllocError(res: VkResult) VulkanError {
+    return switch (res) {
+        VK_ERROR_OUT_OF_HOST_MEMORY => error.OutOfMemory,
+        VK_ERROR_OUT_OF_DEVICE_MEMORY => error.VulkanOutOfDeviceMemory,
+        VK_ERROR_INVALID_EXTERNAL_HANDLE => error.InvalidExternalHandle,
+        else => error.VulkanCallFailed,
+    };
+}
 
 const SelectedDevice = struct {
     phys: VkPhysicalDevice,
@@ -1561,6 +1882,8 @@ fn selectPhysicalDevice(
     devices: []const VkPhysicalDevice,
     prefer_hardware: bool,
     fn_getProps: PFN_vkGetPhysicalDeviceProperties,
+    fn_getProps2: ?PFN_vkGetPhysicalDeviceProperties2,
+    fn_enumDevExts: ?PFN_vkEnumerateDeviceExtensionProperties,
     fn_getFeats2: PFN_vkGetPhysicalDeviceFeatures2,
     fn_getQueues: PFN_vkGetPhysicalDeviceQueueFamilyProperties,
 ) !SelectedDevice {
@@ -1629,6 +1952,24 @@ fn selectPhysicalDevice(
         info.name_len = @intCast(copy_len);
 
         if (best == null or score > best.?.score) {
+            if (fn_getProps2 != null and fn_enumDevExts != null) {
+                const has_host_ext = try hasDeviceExtension(
+                    allocator,
+                    phys,
+                    fn_enumDevExts.?,
+                    VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+                );
+                if (has_host_ext) {
+                    var host_props: VkPhysicalDeviceExternalMemoryHostPropertiesEXT = .{};
+                    var props2: VkPhysicalDeviceProperties2 = .{ .pNext = &host_props };
+                    fn_getProps2.?(phys, &props2);
+                    const min_align = host_props.minImportedHostPointerAlignment;
+                    if (min_align > 0 and std.math.isPowerOfTwo(min_align)) {
+                        info.has_external_memory_host = true;
+                        info.min_host_import_align = min_align;
+                    }
+                }
+            }
             best = .{
                 .phys = phys,
                 .queue_family = q_idx,
@@ -1639,6 +1980,37 @@ fn selectPhysicalDevice(
     }
 
     return best orelse error.VulkanNoSuitableDevice;
+}
+
+/// Checks whether a physical device advertises `target_name`, retrying up to 4 times
+/// if the extension list grows between count query and enumeration (`VK_INCOMPLETE`).
+fn hasDeviceExtension(
+    allocator: std.mem.Allocator,
+    phys: VkPhysicalDevice,
+    fn_enumDevExts: PFN_vkEnumerateDeviceExtensionProperties,
+    target_name: []const u8,
+) !bool {
+    var attempt: u32 = 0;
+    while (attempt < 4) : (attempt += 1) {
+        var count: u32 = 0;
+        if (fn_enumDevExts(phys, null, &count, null) != VK_SUCCESS or count == 0) {
+            return false;
+        }
+        const exts = try allocator.alloc(VkExtensionProperties, count);
+        defer allocator.free(exts);
+        const res = fn_enumDevExts(phys, null, &count, exts.ptr);
+        if (res == VK_INCOMPLETE) continue;
+        if (res != VK_SUCCESS) return false;
+
+        const n = @min(@as(usize, count), exts.len);
+        for (exts[0..n]) |*ext| {
+            if (std.mem.eql(u8, std.mem.sliceTo(&ext.extensionName, 0), target_name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
 }
 
 const BarrierMasks = struct {

@@ -1318,3 +1318,294 @@ test "gpu.layout: Swizzle, rowMajor/colMajor, size/cosize, bounds/overflow, divi
     const zero_after_big: Layout(3) = .{ .shape = .{ 65536, 65536, 0 }, .stride = .{ 0, 0, 1 } };
     try testing.expectEqual(@as(u32, 0), zero_after_big.size());
 }
+
+test "gpu: SimGpu importHostBuffer alignment guards, execution, and caller ownership" {
+    const gpa = testing.allocator;
+    var dev = try Device.initSim(gpa, .{ .strategy = .fifo });
+    defer dev.deinit();
+
+    const info = dev.deviceInfo();
+    try testing.expect(info.has_external_memory_host);
+    try testing.expectEqual(@as(u64, 4096), info.min_host_import_align);
+
+    const align_bytes: usize = @intCast(info.min_host_import_align);
+    const backing = try gpa.alignedAlloc(u8, .fromByteUnits(4096), align_bytes * 3);
+    defer gpa.free(backing);
+    @memset(backing, 0);
+
+    // Misaligned pointer, misaligned length, and invalid host-import usage flags must fail cleanly.
+    try testing.expectError(error.UnsupportedAlignment, dev.importHostBuffer(u8, backing[4 .. 4 + align_bytes], .{}));
+    try testing.expectError(error.UnsupportedAlignment, dev.importHostBuffer(u8, backing[0 .. align_bytes - 1], .{}));
+    try testing.expectError(
+        error.UnsupportedNonCoherentMapping,
+        dev.importHostBuffer(u8, backing[0..align_bytes], .{ .host_visible = true, .host_coherent = false }),
+    );
+    try testing.expectError(
+        error.UnsupportedHostImportUsage,
+        dev.importHostBuffer(u8, backing[0..align_bytes], .{ .host_visible = false, .host_coherent = false }),
+    );
+
+    // Zero-length import and zero-sized element type are safe empty handles that do not touch backing RAM.
+    var empty = try dev.importHostBuffer(u8, backing[4..4], .{});
+    try testing.expectEqual(@as(u64, 0), empty.backend_handle);
+    try testing.expectEqual(@as(usize, 0), empty.byteSize());
+    dev.freeBuffer(u8, &empty);
+
+    const Zst = struct {};
+    var zst_items: [8]Zst = @splat(.{});
+    var zst_buf = try dev.importHostBuffer(Zst, &zst_items, .{});
+    try testing.expectEqual(@as(u64, 0), zst_buf.backend_handle);
+    try testing.expectEqual(@as(usize, 0), zst_buf.byteSize());
+    try testing.expectEqual(@as(usize, 8), zst_buf.len);
+    dev.freeBuffer(Zst, &zst_buf);
+
+    // Over-aligned type (> min_host_import_align) must return a device address aligned to @alignOf(T).
+    const Page8K = extern struct { data: [8192]u8 align(8192) };
+    const over_backing = try gpa.alignedAlloc(Page8K, .fromByteUnits(8192), 1);
+    defer gpa.free(over_backing);
+    var over_buf = try dev.importHostBuffer(Page8K, over_backing, .{});
+    try testing.expectEqual(@as(u64, 0), over_buf.devicePtr().addr % @alignOf(Page8K));
+    dev.freeBuffer(Page8K, &over_buf);
+
+    const n: u32 = @intCast(align_bytes / @sizeOf(f32));
+    const a_scalar: f32 = 2.5;
+    const x_host = std.mem.bytesAsSlice(f32, @as([]align(4096) u8, @alignCast(backing[0..align_bytes])));
+    const y_host = std.mem.bytesAsSlice(f32, @as([]align(4096) u8, @alignCast(backing[align_bytes .. align_bytes * 2])));
+    const keep_host = std.mem.bytesAsSlice(f32, @as([]align(4096) u8, @alignCast(backing[align_bytes * 2 .. align_bytes * 3])));
+    for (0..n) |i| {
+        x_host[i] = @as(f32, @floatFromInt(i % 127)) - 63.0;
+        y_host[i] = @as(f32, @floatFromInt(i % 53)) * 0.5;
+        keep_host[i] = 7.0;
+    }
+
+    var x_buf = try dev.importHostBuffer(f32, x_host, .{});
+    defer dev.freeBuffer(f32, &x_buf);
+    var y_buf = try dev.importHostBuffer(f32, y_host, .{});
+    const stale_y_ptr = y_buf.devicePtr();
+    // Intentionally leave `keep_buf` live until `dev.deinit()` to verify deinit does not free caller memory.
+    const keep_buf = try dev.importHostBuffer(f32, keep_host, .{});
+    try testing.expect(keep_buf.mappedSlice().ptr == keep_host.ptr);
+    try testing.expect(x_buf.mappedSlice().ptr == x_host.ptr);
+    try testing.expect(y_buf.mappedSlice().ptr == y_host.ptr);
+
+    var saxpy_pipe = try dev.createComputePipeline(.{
+        .sim = .{
+            .kernel = simSaxpyKernel,
+            .workgroup_dim = DispatchDims.linear(64),
+            .push_const_size = @sizeOf(SaxpyPush),
+        },
+    });
+    defer dev.destroyPipeline(&saxpy_pipe);
+
+    var cmd = try dev.beginCmd();
+    try cmd.dispatch(saxpy_pipe, DispatchDims.linear(@divCeil(n, 64)), SaxpyPush{
+        .x_ptr = x_buf.devicePtr(),
+        .y_ptr = y_buf.devicePtr(),
+        .a = a_scalar,
+        .n = n,
+    });
+    try dev.endCmd(&cmd);
+    const ticket = try dev.submit(&cmd);
+    try dev.awaitTimeline(ticket);
+
+    for (0..n) |i| {
+        const exp: f32 = a_scalar * x_host[i] + @as(f32, @floatFromInt(i % 53)) * 0.5;
+        try testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(y_host[i])));
+        try testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(y_buf.mappedSlice()[i])));
+    }
+
+    // Freeing the imported handle must leave caller memory valid and tombstone the device pointer.
+    dev.freeBuffer(f32, &y_buf);
+    try testing.expectEqual(@as(u64, 0), y_buf.backend_handle);
+    y_host[0] = 42.0;
+    try testing.expectEqual(@as(f32, 42.0), y_host[0]);
+
+    // Re-allocating after freeing an imported buffer must cleanly clear `is_host_imported`
+    // and let `SimGpu` own and free the new allocation without leaking.
+    var owned_after_import = try dev.allocBuffer(f32, 64, .{});
+    owned_after_import.mappedSlice()[0] = 9.0;
+    dev.freeBuffer(f32, &owned_after_import);
+
+    var read_pipe = try dev.createComputePipeline(.{
+        .sim = .{
+            .kernel = simOobReadKernel,
+            .workgroup_dim = DispatchDims.linear(1),
+            .push_const_size = @sizeOf(DevicePtr(f32)),
+        },
+    });
+    defer dev.destroyPipeline(&read_pipe);
+    var uaf_cmd = try dev.beginCmd();
+    try uaf_cmd.dispatch(read_pipe, DispatchDims.linear(1), stale_y_ptr);
+    try dev.endCmd(&uaf_cmd);
+    try testing.expectError(error.GpuUseAfterFree, dev.submit(&uaf_cmd));
+}
+
+test "gpu: live AMD RADV Vulkan 1.4 VK_EXT_external_memory_host SAXPY and caller ownership" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const gpa = testing.allocator;
+    const n: u32 = 65536;
+    const buf_bytes: usize = @as(usize, n) * @sizeOf(f32);
+    const a_scalar: f32 = 3.25;
+
+    // Declare host mapping before `vk_dev` so LIFO defers destroy Vulkan handles before `munmap`.
+    const map_bytes: usize = buf_bytes * 3 + 4096;
+    const host_map = try std.posix.mmap(
+        null,
+        map_bytes,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(host_map);
+
+    var vk_dev = try Device.initVulkan(gpa, .{});
+    defer vk_dev.deinit();
+
+    const info = vk_dev.deviceInfo();
+    std.debug.print(
+        "\n[LIVE VULKAN HOST IMPORT] has_ext={} min_align={d}\n",
+        .{ info.has_external_memory_host, info.min_host_import_align },
+    );
+    if (!info.has_external_memory_host) return error.SkipZigTest;
+    try testing.expect(info.min_host_import_align > 0);
+    try testing.expect(std.math.isPowerOfTwo(info.min_host_import_align));
+    const min_align: usize = @intCast(info.min_host_import_align);
+    try testing.expect(buf_bytes % min_align == 0);
+
+    // Alignment, coherence, and host-visibility guards on live Vulkan backend.
+    if (min_align > 1) {
+        try testing.expectError(
+            error.UnsupportedAlignment,
+            vk_dev.importHostBuffer(u8, host_map[1 .. 1 + min_align], .{}),
+        );
+        try testing.expectError(
+            error.UnsupportedAlignment,
+            vk_dev.importHostBuffer(u8, host_map[0 .. min_align - 1], .{}),
+        );
+    }
+    try testing.expectError(
+        error.UnsupportedNonCoherentMapping,
+        vk_dev.importHostBuffer(u8, host_map[0..min_align], .{ .host_visible = true, .host_coherent = false }),
+    );
+    try testing.expectError(
+        error.UnsupportedHostImportUsage,
+        vk_dev.importHostBuffer(u8, host_map[0..min_align], .{ .host_visible = false, .host_coherent = false }),
+    );
+
+    // Zero-length import and zero-sized element type are safe no-op handles on Vulkan.
+    var empty_vk = try vk_dev.importHostBuffer(u8, host_map[4..4], .{});
+    try testing.expectEqual(@as(u64, 0), empty_vk.backend_handle);
+    vk_dev.freeBuffer(u8, &empty_vk);
+    const Zst = struct {};
+    var zst_items: [4]Zst = @splat(.{});
+    var zst_vk = try vk_dev.importHostBuffer(Zst, &zst_items, .{});
+    try testing.expectEqual(@as(u64, 0), zst_vk.backend_handle);
+    try testing.expectEqual(@as(usize, 4), zst_vk.len);
+    vk_dev.freeBuffer(Zst, &zst_vk);
+
+    const x_host = std.mem.bytesAsSlice(f32, @as([]align(4096) u8, @alignCast(host_map[0..buf_bytes])));
+    const y_host = std.mem.bytesAsSlice(f32, @as([]align(4096) u8, @alignCast(host_map[buf_bytes .. buf_bytes * 2])));
+    const copy_host = std.mem.bytesAsSlice(f32, @as([]align(4096) u8, @alignCast(host_map[buf_bytes * 2 .. buf_bytes * 3])));
+    for (0..n) |i| {
+        const fi: f32 = @floatFromInt(@as(i32, @intCast(i % 1024)) - 512);
+        x_host[i] = fi * 0.25 + 1.0;
+        y_host[i] = @as(f32, @floatFromInt(i % 251)) * 0.5;
+        copy_host[i] = -777.0;
+    }
+
+    var x_buf = try vk_dev.importHostBuffer(f32, x_host, .{});
+    defer vk_dev.freeBuffer(f32, &x_buf);
+    var y_buf = try vk_dev.importHostBuffer(f32, y_host, .{});
+    // Intentionally leave `copy_buf` live until `vk_dev.deinit()` to verify deinit never unmaps/frees caller RAM.
+    const copy_buf = try vk_dev.importHostBuffer(f32, copy_host, .{});
+    try testing.expect(x_buf.mappedSlice().ptr == x_host.ptr);
+    try testing.expect(y_buf.mappedSlice().ptr == y_host.ptr);
+    try testing.expect(copy_buf.mappedSlice().ptr == copy_host.ptr);
+
+    const spirv_words = try buildSaxpySpirv(gpa);
+    defer gpa.free(spirv_words);
+    var vk_pipe = try vk_dev.createComputePipeline(.{
+        .spirv = .{
+            .words = spirv_words,
+            .entry_point = "main",
+            .push_const_size = @sizeOf(SaxpyPush),
+        },
+    });
+    defer vk_dev.destroyPipeline(&vk_pipe);
+
+    var cmd = try vk_dev.beginCmd();
+    try cmd.dispatch(vk_pipe, DispatchDims.linear(@divCeil(n, 64)), SaxpyPush{
+        .x_ptr = x_buf.devicePtr(),
+        .y_ptr = y_buf.devicePtr(),
+        .a = a_scalar,
+        .n = n,
+    });
+    try cmd.barrier(.compute_to_transfer);
+    try cmd.copyBytes(copy_buf.devicePtr().cast(u8), y_buf.devicePtr().cast(u8), buf_bytes);
+    try vk_dev.endCmd(&cmd);
+    const ticket = try vk_dev.submit(&cmd);
+    try vk_dev.awaitTimeline(ticket);
+
+    for (0..n) |i| {
+        const exp: f32 = a_scalar * x_host[i] + @as(f32, @floatFromInt(i % 251)) * 0.5;
+        const exp_bits: u32 = @bitCast(exp);
+        try testing.expectEqual(exp_bits, @as(u32, @bitCast(y_host[i])));
+        try testing.expectEqual(exp_bits, @as(u32, @bitCast(copy_host[i])));
+    }
+
+    // Freeing `y_buf` destroys only the VkBuffer/VkDeviceMemory handle, leaving `y_host` intact.
+    vk_dev.freeBuffer(f32, &y_buf);
+    try testing.expectEqual(@as(u64, 0), y_buf.backend_handle);
+    const sentinel_bits: u32 = @bitCast(@as(f32, 1234.5));
+    y_host[0] = 1234.5;
+    try testing.expectEqual(sentinel_bits, @as(u32, @bitCast(y_host[0])));
+    try testing.expectEqual(@as(u32, @bitCast(copy_host[0])), @as(u32, @bitCast(a_scalar * x_host[0])));
+
+    // Reusing a freed host-imported slot for a normal `allocBuffer` must clear `is_host_imported`
+    // and unmap/free normally without touching `y_host`.
+    var normal_buf = try vk_dev.allocBuffer(f32, 64, .{});
+    normal_buf.mappedSlice()[0] = 55.0;
+    try testing.expectEqual(@as(f32, 55.0), normal_buf.mappedSlice()[0]);
+    vk_dev.freeBuffer(f32, &normal_buf);
+    try testing.expectEqual(sentinel_bits, @as(u32, @bitCast(y_host[0])));
+
+    std.debug.print(
+        "[LIVE VULKAN HOST IMPORT] SAXPY N={d} + copy over mmap host RAM: 100% bit-exact!\n",
+        .{n},
+    );
+}
+
+test "gpu.vulkan: selectImportMemoryTypeFlags enforces HOST_VISIBLE|HOST_COHERENT and skips AMD uncached" {
+    const dev_local: u32 = 0x0001;
+    const host_vis: u32 = 0x0002;
+    const host_coh: u32 = 0x0004;
+    const host_cached: u32 = 0x0008;
+    const amd_uncached: u32 = 0x0080;
+
+    // Prefers cached coherent type over AMD uncached and over non-cached coherent.
+    const mixed = [_]u32{
+        dev_local, // 0: non-host-visible (must never be picked)
+        host_vis, // 1: non-coherent (must never be picked)
+        host_vis | host_coh | host_cached | amd_uncached, // 2: coherent cached but AMD uncached
+        host_vis | host_coh | host_cached, // 3: preferred
+    };
+    try testing.expectEqual(@as(u32, 3), try gpu.vulkan.selectImportMemoryTypeFlags(&mixed, 0b1111));
+
+    // Falls back to AMD uncached coherent type rather than picking non-host-visible or non-coherent!
+    const only_uncached_coherent = [_]u32{
+        dev_local, // 0: non-host-visible
+        host_vis, // 1: non-coherent
+        host_vis | host_coh | host_cached | amd_uncached, // 2: only coherent host-visible option
+    };
+    try testing.expectEqual(@as(u32, 2), try gpu.vulkan.selectImportMemoryTypeFlags(&only_uncached_coherent, 0b111));
+
+    // Rejects when only non-host-visible or non-coherent types are compatible.
+    const incompatible = [_]u32{
+        dev_local,
+        host_vis,
+        dev_local | host_vis,
+    };
+    try testing.expectError(error.VulkanNoMemoryType, gpu.vulkan.selectImportMemoryTypeFlags(&incompatible, 0b111));
+}

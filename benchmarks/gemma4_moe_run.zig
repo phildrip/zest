@@ -8,13 +8,23 @@
 //! with no descriptor sets, no staging copies, and no LLVM in any GPU kernel.
 //!
 //! Memory placement (tuned for RADV Renoir APU heaps):
-//!   - 30 per-layer weight slabs (~14.26 GiB total) live in `memoryTypes[3]`
-//!     (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, `host_cached = false`)
-//!     inside the 18.11 GiB `heapIndex = 1` budget.
+//!   - Default: 30 per-layer weight slabs (~14.26 GiB total) live in
+//!     `memoryTypes[3]` (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`,
+//!     `host_cached = false`) inside the 18.14 GiB `heapIndex = 1` budget
+//!     (measured: 18.13 s warm-cache load / 48.99 s cold-cache load,
+//!     13.61-13.68 tok/s decode, 0.053 ms noop submit).
+//!   - Optional `--host-import`: reads all 30 layers into page-aligned anonymous
+//!     cached host RAM (`mmap(MAP_PRIVATE | MAP_ANONYMOUS)`) and imports them via
+//!     `VK_EXT_external_memory_host` (`memoryTypes[5]`). Measured: 20.32 s
+//!     warm-cache load (20.16 s prior run — slower than warm `wc-alloc` because
+//!     sequential WC stores are not the bottleneck), and on Linux `amdgpu` RADV
+//!     puts all live BDA `USERPTR` BOs on the CS `bo_list`, adding ~8.8 ms/GiB
+//!     (~124.7 ms/submit even for a noop `barrier(.all)`), dropping decode to
+//!     4.88-4.93 tok/s. Kept opt-in so default runs preserve full decode speed.
 //!   - Embeddings (440 MiB), `final_norm` (11 KiB), per-layer KV caches
 //!     (120 MiB at `max_seq_len = 256`), activations, and logits live in
 //!     `memoryTypes[5]` (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`,
-//!     `host_cached = true`) inside the 9.06 GiB `heapIndex = 0` budget for
+//!     `host_cached = true`) inside the 9.07 GiB `heapIndex = 0` budget for
 //!     ~1 us CPU embedding lookup and ~0.1 ms argmax.
 
 const std = @import("std");
@@ -265,23 +275,45 @@ pub const EmbedLayout = struct {
 
 /// Dual host/device owner for the full 30-layer Gemma-4 MoE model, tied
 /// embedding/LM-head table, and final RMSNorm weights in zero-copy UMA buffers.
+///
+/// Layers imported via `VK_EXT_external_memory_host` store their caller-owned
+/// `mmap` region in `layer_host_maps`; `deinit` strictly releases each Vulkan
+/// handle before calling `munmap` on the backing pages.
 pub const FullModel = struct {
     layers: [MoEConfig.num_layers]l0.LayerWeights,
+    layer_host_maps: [MoEConfig.num_layers]?[]align(std.heap.page_size_min) u8 = @splat(null),
     loaded_layers: usize = 0,
+    imported_layers: usize = 0,
+    fallback_layers: usize = 0,
     embed_buf: GpuBuffer(u8),
     final_norm_buf: GpuBuffer(f32),
 
+    /// Loads all 30 weight layers, tied embeddings/LM head, and final RMSNorm weights.
+    ///
+    /// When `use_host_import` is `true` and the device satisfies
+    /// `VK_EXT_external_memory_host` alignment constraints for both sliding and
+    /// global layer sizes, layers are read into page-aligned cached `mmap` RAM and
+    /// imported directly into Vulkan. On any import failure, `use_host_import` is
+    /// disabled for remaining layers and the failing layer falls back to
+    /// `allocBufferAligned(..., .host_cached = false)` (unmapping *before* fallback
+    /// allocation on OOM errors to avoid doubling peak RAM in unified APU memory,
+    /// otherwise copying from `mmap` to skip a second disk read). `errdefer` and
+    /// `deinit` release every loaded Vulkan handle strictly before `munmap`.
     pub fn load(
         dev: *Device,
         io: std.Io,
         weights_path: []const u8,
         embed_path: []const u8,
         final_norm_path: []const u8,
+        use_host_import: bool,
         print_progress: bool,
     ) !FullModel {
         var model: FullModel = .{
             .layers = undefined,
+            .layer_host_maps = @splat(null),
             .loaded_layers = 0,
+            .imported_layers = 0,
+            .fallback_layers = 0,
             .embed_buf = .{},
             .final_norm_buf = .{},
         };
@@ -290,37 +322,95 @@ pub const FullModel = struct {
         const w_file = try std.Io.Dir.openFileAbsolute(io, weights_path, .{});
         defer w_file.close(io);
 
-        // 1. Stream all 30 layers directly into DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
-        //    (`memoryTypes[3]`, heapIndex=1, 18.11 GiB budget) — zero second copy.
         const chunk_size: usize = 64 * 1024 * 1024;
+        const fallback_usage: gpu.BufferUsage = .{
+            .storage = true,
+            .transfer_src = true,
+            .transfer_dst = true,
+            .host_visible = true,
+            .host_coherent = true,
+            .device_local = true,
+            .host_cached = false,
+        };
+        const dev_info = dev.deviceInfo();
+        const min_align = dev_info.min_host_import_align;
+        var try_host_import = use_host_import and
+            builtin.os.tag == .linux and
+            dev_info.has_external_memory_host and
+            min_align > 0 and
+            std.math.isPowerOfTwo(min_align) and
+            min_align <= std.heap.page_size_min and
+            LayerLayout.sliding.aligned_size % min_align == 0 and
+            LayerLayout.global.aligned_size % min_align == 0;
         var file_off: u64 = 0;
         for (0..MoEConfig.num_layers) |li| {
             const layout = LayerLayout.forLayer(li);
-            model.layers[li] = .{ .buf = try dev.allocBufferAligned(u8, layout.aligned_size, 4096, .{
-                .storage = true,
-                .transfer_src = true,
-                .transfer_dst = true,
-                .host_visible = true,
-                .host_coherent = true,
-                .device_local = true,
-                .host_cached = false,
-            }) };
-            model.loaded_layers += 1;
+            var mode_label: []const u8 = "wc-alloc";
 
-            const dst = model.layers[li].buf.mappedSlice();
-            var read_total: usize = 0;
-            while (read_total < layout.aligned_size) {
-                const want = @min(chunk_size, layout.aligned_size - read_total);
-                const got = try w_file.readPositionalAll(io, dst[read_total .. read_total + want], file_off + read_total);
-                if (got == 0) return error.UnexpectedEof;
-                read_total += got;
+            var host_map: ?[]align(std.heap.page_size_min) u8 = null;
+            errdefer if (host_map) |m| std.posix.munmap(m);
+
+            if (try_host_import) {
+                host_map = std.posix.mmap(
+                    null,
+                    layout.aligned_size,
+                    .{ .READ = true, .WRITE = true },
+                    .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                    -1,
+                    0,
+                ) catch null;
+            }
+
+            if (host_map) |mapping| {
+                try readLayerFromFile(io, w_file, mapping, file_off, layout.aligned_size, chunk_size);
+                if (dev.importHostBuffer(u8, mapping, .{})) |imported_buf| {
+                    model.layers[li] = .{ .buf = imported_buf };
+                    model.layer_host_maps[li] = mapping;
+                    host_map = null;
+                    model.loaded_layers += 1;
+                    model.imported_layers += 1;
+                    mode_label = "host-import";
+                } else |err| {
+                    if (print_progress) {
+                        std.debug.print("  [host-import fallback] layer {d}: {s}\n", .{ li, @errorName(err) });
+                    }
+                    // On OOM, release the cached mapping before allocating the fallback slab
+                    // so unified APU RAM never holds two copies of the layer at once.
+                    const is_oom = err == error.VulkanOutOfDeviceMemory or err == error.OutOfMemory;
+                    if (is_oom) {
+                        std.posix.munmap(mapping);
+                        host_map = null;
+                        const fb_buf = try dev.allocBufferAligned(u8, layout.aligned_size, 4096, fallback_usage);
+                        model.layers[li] = .{ .buf = fb_buf };
+                        model.loaded_layers += 1;
+                        try readLayerFromFile(io, w_file, model.layers[li].buf.mappedSlice(), file_off, layout.aligned_size, chunk_size);
+                    } else {
+                        const fb_buf = try dev.allocBufferAligned(u8, layout.aligned_size, 4096, fallback_usage);
+                        @memcpy(fb_buf.mappedSlice(), mapping);
+                        std.posix.munmap(mapping);
+                        host_map = null;
+                        model.layers[li] = .{ .buf = fb_buf };
+                        model.loaded_layers += 1;
+                    }
+                    model.fallback_layers += 1;
+                    mode_label = "wc-fallback";
+                    // Any failure across identically shaped page-aligned slabs is systematic;
+                    // stop retrying so remaining layers stream straight into fallback buffers.
+                    try_host_import = false;
+                }
+            } else {
+                model.layers[li] = .{ .buf = try dev.allocBufferAligned(u8, layout.aligned_size, 4096, fallback_usage) };
+                model.loaded_layers += 1;
+                model.fallback_layers += 1;
+                try readLayerFromFile(io, w_file, model.layers[li].buf.mappedSlice(), file_off, layout.aligned_size, chunk_size);
             }
             file_off += layout.aligned_size;
 
             if (print_progress and ((li + 1) % 5 == 0 or li == 0 or li == MoEConfig.num_layers - 1)) {
-                std.debug.print("  loaded layer {d:2}/30 ({s}, {d:.2} GiB total)\n", .{
+                std.debug.print("  loaded layer {d:2}/30 ({s}, {s}, {d:.2} GiB total)\n", .{
                     li + 1,
                     if (layout.is_global) "global " else "sliding",
+                    mode_label,
                     @as(f64, @floatFromInt(file_off)) / (1024.0 * 1024.0 * 1024.0),
                 });
             }
@@ -404,11 +494,39 @@ pub const FullModel = struct {
         self.final_norm_buf.deinit(dev);
         self.embed_buf.deinit(dev);
         for (0..self.loaded_layers) |i| {
+            // Destroy the Vulkan buffer and imported VkDeviceMemory handle BEFORE
+            // unmapping caller-owned host pages so the GPU never references unmapped RAM.
             self.layers[i].deinit(dev);
+            if (self.layer_host_maps[i]) |m| {
+                std.posix.munmap(m);
+                self.layer_host_maps[i] = null;
+            }
         }
         self.loaded_layers = 0;
+        self.imported_layers = 0;
+        self.fallback_layers = 0;
     }
 };
+
+/// Reads exactly `total_bytes` from `file` starting at `file_off` into `dst`
+/// in bounded `chunk_size` positional reads, failing with `error.UnexpectedEof`
+/// on short reads.
+fn readLayerFromFile(
+    io: std.Io,
+    file: std.Io.File,
+    dst: []u8,
+    file_off: u64,
+    total_bytes: usize,
+    chunk_size: usize,
+) !void {
+    var read_total: usize = 0;
+    while (read_total < total_bytes) {
+        const want = @min(chunk_size, total_bytes - read_total);
+        const got = try file.readPositionalAll(io, dst[read_total .. read_total + want], file_off + read_total);
+        if (got == 0) return error.UnexpectedEof;
+        read_total += got;
+    }
+}
 
 /// Single `HOST_CACHED` GTT arena holding ping-pong hidden states, scratch buffers,
 /// 30-layer KV caches, final RMSNorm output, and the `262,144`-float logit buffer.
@@ -1199,17 +1317,36 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
+    // `--host-import` is opt-in because on Linux amdgpu RADV every live BDA USERPTR
+    // buffer adds ~8.8 ms/GiB of CS validation overhead per vkQueueSubmit.
+    var use_host_import = false;
+    var args = init.minimal.args.iterate();
+    _ = args.next();
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--host-import")) {
+            use_host_import = true;
+        } else if (std.mem.eql(u8, arg, "--no-host-import")) {
+            use_host_import = false;
+        } else {
+            std.debug.print("unknown flag: {s} (supported: --host-import, --no-host-import)\n", .{arg});
+            return error.InvalidArgument;
+        }
+    }
+
     var dev = try Device.initVulkan(gpa, .{});
     defer dev.deinit();
     const info = dev.deviceInfo();
 
     std.debug.print("=========================================================================\n", .{});
     std.debug.print("  Gemma-4 26B-A4B MoE — Full 30-Layer Live GPU Inference (Zero-LLVM)\n", .{});
-    std.debug.print("  Device: {s} (Vulkan {d}.{d}.{d})\n", .{
+    std.debug.print("  Device: {s} (Vulkan {d}.{d}.{d}, host_import={} align={d}, mode={s})\n", .{
         info.name(),
         info.api_version >> 22,
         (info.api_version >> 12) & 0x3ff,
         info.api_version & 0xfff,
+        info.has_external_memory_host,
+        info.min_host_import_align,
+        if (use_host_import) "host-import" else "wc-alloc",
     });
     std.debug.print("=========================================================================\n", .{});
 
@@ -1222,13 +1359,18 @@ pub fn main(init: std.process.Init) !void {
 
     std.debug.print("[Loading full 30-layer weights + 440 MiB tied LM head + final norm...]\n", .{});
     const t_load0 = l0.nowNs();
-    var model = try FullModel.load(&dev, io, default_weights_path, default_embed_path, default_final_norm_path, true);
+    var model = try FullModel.load(&dev, io, default_weights_path, default_embed_path, default_final_norm_path, use_host_import, true);
     defer model.deinit(&dev);
     const load_s = @as(f64, @floatFromInt(l0.nowNs() - t_load0)) / 1_000_000_000.0;
     const total_model_gib: f64 =
         @as(f64, @floatFromInt(15_311_790_080 + EmbedLayout.total_bytes + MoEConfig.embed_dim * 4)) /
         (1024.0 * 1024.0 * 1024.0);
-    std.debug.print("[Loaded {d:.2} GiB zero-copy UMA in {d:.2} s (0 extra copies)]\n", .{ total_model_gib, load_s });
+    std.debug.print("[Loaded {d:.2} GiB zero-copy UMA in {d:.2} s (host-import={d}/30, fallback={d}/30)]\n", .{
+        total_model_gib,
+        load_s,
+        model.imported_layers,
+        model.fallback_layers,
+    });
 
     var act = try FullActivations.init(&dev, default_max_seq_len);
     defer act.deinit(&dev);

@@ -67,6 +67,7 @@ pub const SimError = error{
     CommandBufferOwnerMismatch,
     UnsupportedAlignment,
     UnsupportedNonCoherentMapping,
+    UnsupportedHostImportUsage,
     DispatchOverflow,
     OverlappingCopy,
     OutOfMemory,
@@ -76,6 +77,9 @@ pub const SimError = error{
 const max_push_bytes: usize = 128;
 const guard_gap_bytes: u64 = 4096;
 const initial_base_addr: u64 = 0x0001_0000_0000;
+/// Alignment enforced by `SimGpu.importHostBufferBytes` to match `VK_EXT_external_memory_host`
+/// on typical 4 KiB-page Linux GPUs such as AMD RADV.
+pub const min_host_import_align: u64 = 4096;
 const multi_reader_sentinel: u32 = std.math.maxInt(u32);
 const unset_phase_sentinel: u32 = std.math.maxInt(u32);
 
@@ -109,6 +113,9 @@ const BufferSlot = struct {
     alignment: std.mem.Alignment,
     generation: u32,
     alive: bool,
+    /// `true` when `data` is caller-owned RAM imported via `importHostBufferBytes`;
+    /// `freeBufferHandle` and `deinit` must never free `data` in that case.
+    is_host_imported: bool = false,
     transfer_src: bool,
     transfer_dst: bool,
     touched: bool = false,
@@ -574,9 +581,12 @@ pub const SimGpu = struct {
     pub fn deinit(self: *SimGpu) void {
         for (self.buffers.items) |*slot| {
             if (slot.alive and slot.data.len > 0) {
-                self.allocator.rawFree(slot.data, slot.alignment, @returnAddress());
+                if (!slot.is_host_imported) {
+                    self.allocator.rawFree(slot.data, slot.alignment, @returnAddress());
+                }
                 slot.data = &.{};
                 slot.alive = false;
+                slot.is_host_imported = false;
             }
         }
         self.buffers.deinit(self.allocator);
@@ -595,6 +605,8 @@ pub const SimGpu = struct {
             .max_push_constant_size = max_push_bytes,
             .supports_buffer_device_address = true,
             .supports_timeline_semaphore = true,
+            .has_external_memory_host = true,
+            .min_host_import_align = min_host_import_align,
         };
         const label = "Zest SimGpu Deterministic CPU Simulator";
         @memcpy(info.name_buf[0..label.len], label);
@@ -662,8 +674,70 @@ pub const SimGpu = struct {
         };
     }
 
+    /// Imports a caller-owned host byte slice into the simulator's synthetic GPU
+    /// address space with the same alignment rules, `host_visible`/`host_coherent`
+    /// requirement, and lifetime contract as `VulkanDevice.importHostBufferBytes`.
+    /// Does not zero or free `host_slice`.
+    pub fn importHostBufferBytes(
+        self: *SimGpu,
+        host_slice: []u8,
+        min_dev_align: usize,
+        usage: BufferUsage,
+    ) !RawBuffer {
+        assert(host_slice.len > 0);
+        if (!usage.host_visible) return error.UnsupportedHostImportUsage;
+        if (!usage.host_coherent) return error.UnsupportedNonCoherentMapping;
+        if (min_dev_align == 0 or !std.math.isPowerOfTwo(min_dev_align)) {
+            return error.UnsupportedAlignment;
+        }
+        const host_addr = @intFromPtr(host_slice.ptr);
+        if (host_addr == 0 or
+            host_addr % min_host_import_align != 0 or
+            host_slice.len % min_host_import_align != 0)
+        {
+            return error.UnsupportedAlignment;
+        }
+
+        // Preserve non-reused address ranges with guard gaps and overflow guards so
+        // bounds, `@alignOf(T)`, and UAF checks match live GPU semantics.
+        const addr_align = @max(@max(guard_gap_bytes, min_host_import_align), @as(u64, min_dev_align));
+        const align_mask = addr_align - 1;
+        if (self.next_addr > std.math.maxInt(u64) - align_mask) return error.OutOfMemory;
+        const base = (self.next_addr + align_mask) & ~align_mask;
+
+        const gap_mask = guard_gap_bytes - 1;
+        const slice_len_u64: u64 = @intCast(host_slice.len);
+        if (slice_len_u64 > std.math.maxInt(u64) - gap_mask) return error.OutOfMemory;
+        const span = (slice_len_u64 + gap_mask) & ~gap_mask;
+        const next_after_span = std.math.add(u64, base, span) catch return error.OutOfMemory;
+        const next_addr = std.math.add(u64, next_after_span, guard_gap_bytes) catch return error.OutOfMemory;
+
+        const idx: u32 = @intCast(self.buffers.items.len);
+        const gen: u32 = 1;
+        try self.buffers.append(self.allocator, .{
+            .base_addr = base,
+            .byte_len = host_slice.len,
+            .data = host_slice,
+            .alignment = .@"1",
+            .generation = gen,
+            .alive = true,
+            .is_host_imported = true,
+            .transfer_src = usage.transfer_src,
+            .transfer_dst = usage.transfer_dst,
+        });
+        self.next_addr = next_addr;
+
+        const handle = (@as(u64, gen) << 32) | idx;
+        return .{
+            .handle = handle,
+            .device_addr = base,
+            .mapped = host_slice,
+        };
+    }
+
     /// Frees a buffer allocation while retaining its address tombstone for UAF checks.
     ///
+    /// Leaves caller-owned host slices untouched when `is_host_imported` is set.
     /// Retires the slot generation to `0` if `maxInt(u32)` is reached to prevent ABA.
     pub fn freeBufferHandle(self: *SimGpu, handle: u64) void {
         const idx: usize = @intCast(handle & 0xffff_ffff);
@@ -673,9 +747,12 @@ pub const SimGpu = struct {
         const slot = &self.buffers.items[idx];
         if (!slot.alive or slot.generation != gen) return;
 
-        self.allocator.rawFree(slot.data, slot.alignment, @returnAddress());
+        if (!slot.is_host_imported) {
+            self.allocator.rawFree(slot.data, slot.alignment, @returnAddress());
+        }
         slot.data = &.{};
         slot.alive = false;
+        slot.is_host_imported = false;
         slot.transfer_src = false;
         slot.transfer_dst = false;
         slot.generation = if (slot.generation == std.math.maxInt(u32))
