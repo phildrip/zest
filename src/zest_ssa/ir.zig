@@ -590,7 +590,7 @@ pub const InstData = union {
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
-    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false },
+    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false, is_a64_sret: bool = false },
     gpu_builtin: GpuBuiltin,
     gpu_push_const: u32,
     gpu_barrier: GpuBarrierKind,
@@ -667,6 +667,9 @@ pub const Func = struct {
     /// analysis errors, enabling borrow/noalias/immutability optimizations in ZestSSA.
     /// Always `false` for plain Zig functions.
     zest_verified: bool = false,
+    /// True iff entry block parameter `0` is an AArch64 AAPCS64 indirect-result (`sret`)
+    /// pointer passed in `x8` (without consuming `x0..x7`).
+    a64_sret: bool = false,
     /// Bit `i` (entry block param `i < 64`, `ty == .ptr`) is set iff the parameter derives
     /// from a `*const T` or `[]const T` whose pointee `T` is deeply interior-immutable
     /// (non-volatile, non-`anyopaque`, and recursively free of `std.atomic.Value` and

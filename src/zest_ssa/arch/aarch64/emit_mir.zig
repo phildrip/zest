@@ -3325,3 +3325,60 @@ test "AArch64 emitMir NEON: full vec_loop -> emitMir (red, saxpy fma, SLP dot, v
         try testing.expect(saw_ldr_q);
     }
 }
+
+test "AArch64 emitMir: x8 indirect sret preserved across inner call and passed on outgoing sret call" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Entry `sret_p` in `x8`, `arg0` in `x0`; inner call clobbers `x8`, so emitMir must
+    // preserve `sret_p` into a callee-saved reg (x19..x28) before `bl` and store via it after `bl`.
+    {
+        var f = ir.Func.init("t_a64_sret_entry", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.a64_sret = true;
+        const bb0 = try f.addBlock(gpa);
+        const sret_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const arg0 = try f.addBlockParam(gpa, bb0, .i64);
+        const res = try f.addCall(gpa, bb0, .i64, .nav, 10, 0, &.{arg0});
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sret_p, .val = res, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        try testing.expect(e.alloc.used_callee_saved_gp != 0);
+        try testing.expectEqual(@as(u64, 0), e.alloc.used_callee_saved_gp & a64_target.gp.x18.mask());
+    }
+
+    // 2. Outgoing `call_direct` with `is_a64_sret = true` passes `sret_slot_ptr` in `x8` and `arg0` in `x0`.
+    {
+        var f = ir.Func.init("t_a64_sret_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 8 });
+        const arg0 = try f.addBlockParam(gpa, bb0, .i64);
+        const sret_slot_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const cid = try f.addCall(gpa, bb0, .void, .nav, 20, 0, &.{ sret_slot_ptr, arg0 });
+        f.instPtr(cid).data.call.is_a64_sret = true;
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        // Check `add x8, sp, #imm` (`rd == 8`, `rn == 31`, `0x9100_03e8` mask) precedes `bl`.
+        var saw_add_x8_sp = false;
+        for (e.mir.body) |inst| {
+            const w = instWord(inst);
+            if ((w & 0xff80_03ff) == 0x9100_03e8) saw_add_x8_sp = true;
+        }
+        try testing.expect(saw_add_x8_sp);
+    }
+}

@@ -14172,3 +14172,212 @@ test "gpu_cfg_norm: FailingAllocator OOM sweep on multi-exit loop + br_table sha
         try testing.expectError(error.Unsupported, gpu_cfg_norm.normalize(gpa, &f, .{}));
     }
 }
+
+test "AArch64 Phase 1: x8 indirect sret entry/call and x0:x1 double_integer return" {
+    const gpa = testing.allocator;
+
+    // 1. Function with `a64_sret = true`: entry param 0 is fixed to `x8`, param 1 starts at `x0`
+    // (NOT `x1`), and `x8` survives across an inner call without ever touching `x18`.
+    {
+        var f = Func.init("a64_sret_entry", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.a64_sret = true;
+        const bb0 = try f.addBlock(gpa);
+        const sret_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const arg0 = try f.addBlockParam(gpa, bb0, .i64);
+        const inner = try f.addCall(gpa, bb0, .i64, .nav, 77, 0, &.{arg0});
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sret_p, .val = inner, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+
+        // Verify `entry_args` maps param 0 -> x8 and param 1 -> x0.
+        const entry_blk = &isel_res.vfunc.blocks.items[0];
+        const entry_inst = isel_res.vfunc.insts.items[entry_blk.insts.items[0].index()];
+        try testing.expectEqual(@backingInt(a64_isel.A64Op.entry_args), entry_inst.arch_op);
+        const ops = isel_res.vfunc.operands.items[entry_inst.operands.start .. entry_inst.operands.start + entry_inst.operands.len];
+        try testing.expectEqual(@as(usize, 2), ops.len);
+        try testing.expectEqual(a64_target.gp.x8, ops[0].constraint.fixed);
+        try testing.expectEqual(a64_target.gp.x0, ops[1].constraint.fixed);
+
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        // `sret_p` must be saved in a callee-saved GP reg (or spilled) across the call, never in x18.
+        try testing.expect(alloc.used_callee_saved_gp != 0);
+        try testing.expectEqual(@as(u64, 0), alloc.used_callee_saved_gp & a64_target.gp.x18.mask());
+    }
+
+    // 2. Outgoing `call` with `is_a64_sret = true`: arg 0 (`sret_slot_ptr`) is fixed to `x8`
+    // and arg 1 starts at `x0` (NOT `x1`).
+    {
+        var f = Func.init("a64_sret_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 8 });
+        const arg0 = try f.addBlockParam(gpa, bb0, .i64);
+        const sret_slot_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const cid = try f.addCall(gpa, bb0, .void, .nav, 88, 0, &.{ sret_slot_ptr, arg0 });
+        f.instPtr(cid).data.call.is_a64_sret = true;
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+
+        var found_call = false;
+        for (isel_res.vfunc.insts.items) |vi| {
+            if (vi.arch_op == @backingInt(a64_isel.A64Op.call_direct)) {
+                found_call = true;
+                const ops = isel_res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                try testing.expectEqual(@as(usize, 2), ops.len);
+                try testing.expectEqual(a64_target.gp.x8, ops[0].constraint.fixed);
+                try testing.expectEqual(a64_target.gp.x0, ops[1].constraint.fixed);
+            }
+        }
+        try testing.expect(found_call);
+    }
+
+    // 3. `call` + `call_ret2` returning `double_integer` / `gp_pair` in `x0:x1`, returned in `x0:x1`.
+    {
+        var f = Func.init("a64_pair_ret", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const lo = try f.addCall(gpa, bb0, .i64, .nav, 99, 0, &.{ a, b });
+        const hi = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = lo } });
+        _ = try f.addRet(gpa, bb0, &.{ lo, hi });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var found_pair_call = false;
+        for (isel_res.vfunc.insts.items) |vi| {
+            if (vi.arch_op == @backingInt(a64_isel.A64Op.call_direct)) {
+                found_pair_call = true;
+                const ops = isel_res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                try testing.expectEqual(@as(usize, 4), ops.len);
+                try testing.expectEqual(a64_target.gp.x0, ops[0].constraint.fixed);
+                try testing.expectEqual(a64_target.gp.x1, ops[1].constraint.fixed);
+                try testing.expectEqual(mach.OperandKind.def, ops[2].kind);
+                try testing.expectEqual(a64_target.gp.x0, ops[2].constraint.fixed);
+                try testing.expectEqual(mach.OperandKind.def, ops[3].kind);
+                try testing.expectEqual(a64_target.gp.x1, ops[3].constraint.fixed);
+            }
+        }
+        try testing.expect(found_pair_call);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 4. Indirect call with `is_a64_sret = true`: `callee` is unconstrained (does not overlap
+    //    `x8` or `x0` after regalloc), `sret_slot_ptr` is fixed to `x8`, `arg0` is fixed to `x0`.
+    {
+        var f = Func.init("a64_sret_call_indirect", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 8 });
+        const callee = try f.addBlockParam(gpa, bb0, .ptr);
+        const arg0 = try f.addBlockParam(gpa, bb0, .i64);
+        const sret_slot_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const args = try f.addInstList(gpa, &.{ callee, sret_slot_ptr, arg0 });
+        const cid = try f.appendInst(gpa, bb0, .call_indirect, .void, .{
+            .call = .{ .sym_kind = .nav, .sym_id = 0, .args = args, .cc = 0, .is_a64_sret = true },
+        });
+        _ = cid;
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var found_indirect = false;
+        for (isel_res.vfunc.insts.items) |vi| {
+            if (vi.arch_op == @backingInt(a64_isel.A64Op.call_indirect)) {
+                found_indirect = true;
+                const ops = isel_res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                const pregs = alloc.operand_regs[vi.operands.start .. vi.operands.start + vi.operands.len];
+                try testing.expectEqual(@as(usize, 3), ops.len);
+                try testing.expectEqual(a64_target.gp.x8, ops[1].constraint.fixed);
+                try testing.expectEqual(a64_target.gp.x0, ops[2].constraint.fixed);
+                try testing.expect(pregs[0] != a64_target.gp.x8);
+                try testing.expect(pregs[0] != a64_target.gp.x0);
+                try testing.expect(pregs[0] != a64_target.gp.x18);
+            }
+        }
+        try testing.expect(found_indirect);
+    }
+
+    // 5. `func_cache` key divergence for `a64_sret`, `.call` `is_a64_sret`, and `.call_indirect` `is_a64_sret`.
+    {
+        const cfg_base = defaultTestCacheConfig();
+
+        // 5a. `func.a64_sret`
+        var f_entry = Func.init("a64_cache_entry", .{ .ptr_bits = 64, .endian = .little });
+        defer f_entry.deinit(gpa);
+        const ebb = try f_entry.addBlock(gpa);
+        _ = try f_entry.addBlockParam(gpa, ebb, .ptr);
+        _ = try f_entry.addRet(gpa, ebb, &.{});
+        var k_e0 = try func_cache.computeKey(gpa, &f_entry, cfg_base);
+        defer k_e0.deinit(gpa);
+        f_entry.a64_sret = true;
+        var k_e1 = try func_cache.computeKey(gpa, &f_entry, cfg_base);
+        defer k_e1.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_e0.digest, &k_e1.digest));
+
+        // 5b. `.call` `is_a64_sret`
+        var f_call = Func.init("a64_cache_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f_call.deinit(gpa);
+        const cbb = try f_call.addBlock(gpa);
+        const cp = try f_call.addBlockParam(gpa, cbb, .ptr);
+        const cid = try f_call.addCall(gpa, cbb, .void, .nav, 42, 0, &.{cp});
+        _ = try f_call.addRet(gpa, cbb, &.{});
+        var k_c0 = try func_cache.computeKey(gpa, &f_call, cfg_base);
+        defer k_c0.deinit(gpa);
+        f_call.instPtr(cid).data.call.is_a64_sret = true;
+        var k_c1 = try func_cache.computeKey(gpa, &f_call, cfg_base);
+        defer k_c1.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_c0.digest, &k_c1.digest));
+
+        // 5c. `.call_indirect` `is_a64_sret`
+        var f_ind = Func.init("a64_cache_call_ind", .{ .ptr_bits = 64, .endian = .little });
+        defer f_ind.deinit(gpa);
+        const ibb = try f_ind.addBlock(gpa);
+        const ic = try f_ind.addBlockParam(gpa, ibb, .ptr);
+        const ip = try f_ind.addBlockParam(gpa, ibb, .ptr);
+        const iargs = try f_ind.addInstList(gpa, &.{ ic, ip });
+        const icid = try f_ind.appendInst(gpa, ibb, .call_indirect, .void, .{
+            .call = .{ .sym_kind = .nav, .sym_id = 0, .args = iargs, .cc = 0 },
+        });
+        _ = try f_ind.addRet(gpa, ibb, &.{});
+        var k_i0 = try func_cache.computeKey(gpa, &f_ind, cfg_base);
+        defer k_i0.deinit(gpa);
+        f_ind.instPtr(icid).data.call.is_a64_sret = true;
+        var k_i1 = try func_cache.computeKey(gpa, &f_ind, cfg_base);
+        defer k_i1.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_i0.digest, &k_i1.digest));
+    }
+}

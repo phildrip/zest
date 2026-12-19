@@ -395,11 +395,15 @@ pub fn select(
         defer entry_ops.deinit(gpa);
         var gp_i: usize = 0;
         var fp_i: usize = 0;
-        for (entry_blk.params.items) |pid| {
+        for (entry_blk.params.items, 0..) |pid, pi| {
             const pty = func.instConst(pid).ty;
             const rc = scalarRegClass(pty) orelse return error.Unsupported;
             const bs = scalarByteSize(pty) orelse return error.Unsupported;
-            const preg: PhysReg = switch (rc) {
+            // On AAPCS64, the hidden `sret` pointer arrives in `x8` without consuming `x0..x7`.
+            const preg: PhysReg = if (pi == 0 and func.a64_sret) blk: {
+                if (rc != .gp) return error.Unsupported;
+                break :blk a64_target.gp.x8;
+            } else switch (rc) {
                 .gp => blk: {
                     if (gp_i >= a64_target.int_param_regs.len) return error.Unsupported;
                     const r = a64_target.int_param_regs[gp_i];
@@ -1136,13 +1140,18 @@ const Ctx = struct {
                     start_arg = 1;
                 }
 
+                const is_a64_sret = inst.data.call.is_a64_sret;
                 var gp_i: usize = 0;
                 var fp_i: usize = 0;
-                for (arg_ids[start_arg..]) |aid| {
+                for (arg_ids[start_arg..], 0..) |aid, ai| {
                     const aty = self.func.instConst(aid).ty;
                     const rc = scalarRegClass(aty) orelse return error.Unsupported;
                     const vr = try self.useVReg(aid);
-                    const preg: PhysReg = switch (rc) {
+                    // On AAPCS64, the hidden `sret` pointer is passed in `x8` without consuming `x0..x7`.
+                    const preg: PhysReg = if (ai == 0 and is_a64_sret) blk: {
+                        if (rc != .gp) return error.Unsupported;
+                        break :blk a64_target.gp.x8;
+                    } else switch (rc) {
                         .gp => blk: {
                             if (gp_i >= a64_target.int_param_regs.len) return error.Unsupported;
                             const r = a64_target.int_param_regs[gp_i];

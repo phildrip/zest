@@ -109,9 +109,13 @@ const RetAbi = enum {
     none,
     scalar,
     slice,
-    /// Non-scalar aggregate with `abiSize <= 8` passed in 1 GP reg (`rax`).
+    /// Non-scalar aggregate with `abiSize <= 8` passed in 1 GP reg (`rax` / `x0`).
     gp_agg,
-    /// Non-slice GP-class type with `abiSize > 8` returned via hidden `sret_ptr` in `param_gpr[0]`.
+    /// AArch64 AAPCS64 `.auto` `double_integer` (128-bit int or 9..16B non-HFA aggregate)
+    /// returned in two GP regs (`x0:x1`).
+    gp_pair,
+    /// Non-slice GP-class type with `abiSize > 8` (or `> 16` on AArch64) returned via
+    /// hidden `sret_ptr` (`param_gpr[0]` on x86_64, `x8` on AArch64).
     sret,
 };
 
@@ -523,13 +527,15 @@ const LowerCtx = struct {
         if (self.isSliceRep(ret_ty)) return .slice;
         if (self.mapScalarType(ret_ty) != null) return .scalar;
         const abi_size = ret_ty.abiSize(zcu);
-        if (self.is128Int(ret_ty)) return if (self.isAarch64()) null else .sret;
+        if (self.is128Int(ret_ty)) return if (self.isAarch64()) .gp_pair else .sret;
         if (!self.isSupportedMemType(ret_ty)) return null;
         if (self.isAarch64()) {
-            // AArch64 uses `x8` for indirect `sret` and `v0..v3` for HFAs; defer both to `Select.zig`.
-            if (abi_size > self.target.ptrBytes()) return null;
-            if (self.isAarch64HfaOrMemory(ret_ty)) return null;
-            return .gp_agg;
+            // AArch64 HFAs/HVAs return in `v0..v3`; defer those to `Select.zig`.
+            if (containsFloatOrVector(ret_ty, self.zcu, 0)) return null;
+            if (abi_size <= self.target.ptrBytes()) return .gp_agg;
+            if (abi_size <= self.target.ptrBytes() * 2) return .gp_pair;
+            // Non-HFA >16B aggregate returns indirectly via `x8` (`sret`).
+            return .sret;
         }
         if (abi_size <= self.target.ptrBytes()) return .gp_agg;
         return .sret;
@@ -1008,6 +1014,53 @@ const LowerCtx = struct {
         const slot_ptr = try self.allocTempSlot(@max(size, reg_bytes), @min(align_b, 16));
         _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
             .store = .{ .ptr = slot_ptr, .val = reg_val, .off = 0, .flags = memFlagsForAlign(@min(align_b, 16), false) },
+        });
+        return .{ .mem = .{ .ptr = slot_ptr, .ty = ty } };
+    }
+
+    /// Packs a 9..16-byte non-HFA `.mem` aggregate into two GP scalars `(lo, hi)` (`x0:x1`)
+    /// matching AAPCS64 `.auto` `CallAbiIterator.integers`.
+    fn packMemToGpPair(self: *LowerCtx, ptr_id: InstId, ty: Type) LowerError!struct { lo: InstId, hi: InstId } {
+        const size = ty.abiSize(self.zcu);
+        if (size <= 8 or size > 16) return self.fail("pack_pair_size");
+        const align_b = ty.abiAlignment(self.zcu).toByteUnits() orelse 1;
+        if (size == 16) {
+            const flags = memFlagsForAlign(align_b, false);
+            const lo = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+            });
+            const hi = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                .load = .{ .ptr = ptr_id, .off = 8, .flags = flags },
+            });
+            return .{ .lo = lo, .hi = hi };
+        }
+        // Sizes 9..15: copy into a zeroed 16B slot so trailing bytes in `hi` are defined zero.
+        const tmp = try self.allocTempSlot(16, 8);
+        const tmp_flags = memFlagsForAlign(8, false);
+        try self.emitFillConstBytes(tmp, 0, 16, tmp_flags);
+        try self.emitCopyBytes(tmp, ptr_id, size, tmp_flags, memFlagsForAlign(align_b, false));
+        const lo = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+            .load = .{ .ptr = tmp, .off = 0, .flags = tmp_flags },
+        });
+        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+            .load = .{ .ptr = tmp, .off = 8, .flags = tmp_flags },
+        });
+        return .{ .lo = lo, .hi = hi };
+    }
+
+    /// Unpacks two GP scalars `(lo, hi)` (`x0:x1`) into a fresh 16B-backed `.mem` slot for a
+    /// 9..16-byte non-HFA aggregate.
+    fn unpackGpPairToMem(self: *LowerCtx, lo: InstId, hi: InstId, ty: Type) LowerError!LoweredVal {
+        const size = ty.abiSize(self.zcu);
+        if (size <= 8 or size > 16) return self.fail("unpack_pair_size");
+        const align_b = @min(@max(ty.abiAlignment(self.zcu).toByteUnits() orelse 1, 8), 16);
+        const slot_ptr = try self.allocTempSlot(16, align_b);
+        const flags = memFlagsForAlign(align_b, false);
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = slot_ptr, .val = lo, .off = 0, .flags = flags },
+        });
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = slot_ptr, .val = hi, .off = 8, .flags = flags },
         });
         return .{ .mem = .{ .ptr = slot_ptr, .ty = ty } };
     }
@@ -3795,10 +3848,22 @@ const LowerCtx = struct {
             return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
         }
 
-        // 128-bit integer parameter: always on stack in x86_64 `.auto` (abiSize == 16 > 8).
-        // On AArch64, `Select.zig` passes i128 in even GP register pairs (`x0:x1`, etc.); fall back.
+        // 128-bit integer parameter:
+        // - On x86_64 `.auto`: always on stack (abiSize == 16 > 8).
+        // - On AArch64 `.auto`: `CallAbiIterator.integers` aligns `ngrn` to even when natural
+        //   alignment is 16B and passes `(lo, hi)` in an even GP register pair (or stack if none left).
         if (self.is128Int(arg_ty)) {
-            if (self.isAarch64()) return self.fail("a64_arg_i128");
+            if (self.isAarch64()) {
+                const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                if (nat_align == 16 and (self.arg_gp_left & 1) == 1) self.arg_gp_left -= 1;
+                if (self.arg_gp_left >= 2) {
+                    self.arg_gp_left -= 2;
+                    const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                    const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                    return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                }
+                if (self.arg_gp_left == 1) return self.fail("a64_arg_i128_split");
+            }
             const off = try self.allocIncomingStackArg(arg_ty);
             const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
             const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
@@ -3808,8 +3873,36 @@ const LowerCtx = struct {
         // Non-scalar `.mem` aggregate: <= 8B in GP reg if available, else stack!
         if (self.isSupportedMemType(arg_ty)) {
             const abi_size = arg_ty.abiSize(zcu);
-            if (self.isAarch64() and (abi_size > self.target.ptrBytes() or self.isAarch64HfaOrMemory(arg_ty))) {
-                return self.fail("a64_arg_agg");
+            if (self.isAarch64()) {
+                if (containsFloatOrVector(arg_ty, self.zcu, 0)) return self.fail("a64_arg_hfa");
+                if (abi_size > self.target.ptrBytes() * 2) {
+                    // `CallAbiIterator.indirect`: >16B non-HFA aggregate passed by pointer.
+                    if (self.arg_gp_left >= 1) {
+                        self.arg_gp_left -= 1;
+                        const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .ptr);
+                        return .{ .mem = .{ .ptr = p, .ty = arg_ty } };
+                    }
+                    const off = try self.allocIncomingStackArg(Type.usize);
+                    const addr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                    const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
+                        .load = .{ .ptr = addr_id, .off = 0, .flags = memFlagsForAlign(self.target.ptrBytes(), false) },
+                    });
+                    return .{ .mem = .{ .ptr = p, .ty = arg_ty } };
+                }
+                if (abi_size > self.target.ptrBytes()) {
+                    const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    if (nat_align == 16 and (self.arg_gp_left & 1) == 1) self.arg_gp_left -= 1;
+                    if (self.arg_gp_left >= 2) {
+                        self.arg_gp_left -= 2;
+                        const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                        const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                        return self.unpackGpPairToMem(lo, hi, arg_ty);
+                    }
+                    if (self.arg_gp_left == 1) return self.fail("a64_arg_pair_split");
+                    const off = try self.allocIncomingStackArg(arg_ty);
+                    const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                    return .{ .mem = .{ .ptr = ptr_id, .ty = arg_ty } };
+                }
             }
             if (abi_size <= self.target.ptrBytes() and self.arg_gp_left >= 1) {
                 self.arg_gp_left -= 1;
@@ -3873,6 +3966,28 @@ const LowerCtx = struct {
                 const packed_reg = try self.packMemToGpReg(ptr_id, ret_ty);
                 _ = try self.func.addRet(self.gpa, self.cur_bb, &.{packed_reg});
             },
+            .gp_pair => {
+                if (self.is128Int(ret_ty)) {
+                    const p = try self.lowerPair128Ref(op);
+                    const lo = try self.resolveSafeVal(is_safe, p.lo);
+                    const hi = try self.resolveSafeVal(is_safe, p.hi);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ lo, hi });
+                } else {
+                    const ptr_id = if (is_safe and op.toInterned() != null) blk: {
+                        const op_ip = op.toInterned().?;
+                        const tmp_ptr = try self.allocSlotForType(ret_ty);
+                        const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        try self.storeInternedConstInto(tmp_ptr, 0, op_ip, memFlagsForAlign(al, false), true);
+                        break :blk tmp_ptr;
+                    } else blk: {
+                        const v = try self.lowerRef(op);
+                        if (v != .mem) return self.fail("ret_gp_pair");
+                        break :blk v.mem.ptr;
+                    };
+                    const pair = try self.packMemToGpPair(ptr_id, ret_ty);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ pair.lo, pair.hi });
+                }
+            },
             .sret => {
                 assert(self.sret_ptr != .none);
                 const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
@@ -3880,13 +3995,21 @@ const LowerCtx = struct {
                 if (op.toInterned()) |op_ip| {
                     if (self.isSupportedMemType(ret_ty)) {
                         try self.storeInternedConstInto(self.sret_ptr, 0, op_ip, flags, is_safe);
-                        _ = try self.func.addRet(self.gpa, self.cur_bb, &.{self.sret_ptr});
+                        if (self.func.a64_sret) {
+                            _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
+                        } else {
+                            _ = try self.func.addRet(self.gpa, self.cur_bb, &.{self.sret_ptr});
+                        }
                         return;
                     }
                 }
                 const v = try self.lowerRef(op);
                 try self.emitStoreVal(self.sret_ptr, 0, ret_ty, v, flags, is_safe);
-                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{self.sret_ptr});
+                if (self.func.a64_sret) {
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
+                } else {
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{self.sret_ptr});
+                }
             },
         }
     }
@@ -3902,7 +4025,42 @@ const LowerCtx = struct {
             },
             .sret => {
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
-                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ptr_id});
+                if (self.func.a64_sret) {
+                    if (ptr_id != self.sret_ptr) {
+                        const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        const size = ret_ty.abiSize(zcu);
+                        const dst_flags = memFlagsForAlign(al, false);
+                        const src_flags = try self.memFlagsForPtr(ptr_ty);
+                        if (size > 64) {
+                            const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .memmove, .void, .{
+                                .mem_op = .{
+                                    .dst = self.sret_ptr,
+                                    .src_or_byte = ptr_id,
+                                    .len = len_c,
+                                    .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
+                                },
+                            });
+                        } else {
+                            try self.emitCopyBytes(self.sret_ptr, ptr_id, size, dst_flags, src_flags);
+                        }
+                    }
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
+                } else {
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ptr_id});
+                }
+            },
+            .gp_pair => {
+                const ptr_id = try self.lowerScalarRef(ptr_ref);
+                if (self.is128Int(ret_ty)) {
+                    const flags = try self.memFlagsForPtr(ptr_ty);
+                    const lv = try self.emitLoadVal(ptr_id, 0, ret_ty, flags);
+                    if (lv != .pair128) return self.fail("ret_load_pair128");
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ lv.pair128.lo, lv.pair128.hi });
+                } else {
+                    const pair = try self.packMemToGpPair(ptr_id, ret_ty);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ pair.lo, pair.hi });
+                }
             },
             .gp_agg => {
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
@@ -5083,11 +5241,13 @@ const LowerCtx = struct {
         var max_stack_align: u64 = 16;
 
         // Allocate sret slot and pass as first GP param if needed.
+        // On AArch64 AAPCS64, `sret` is passed in `x8` and does NOT consume `x0..x7`.
+        const is_a64_sret_call = self.isAarch64() and ret_abi == .sret;
         var sret_slot_ptr: InstId = .none;
         if (ret_abi == .sret) {
             sret_slot_ptr = try self.allocSlotForType(ret_ty);
             try reg_args.append(self.gpa, sret_slot_ptr);
-            gp_left -= 1;
+            if (!is_a64_sret_call) gp_left -= 1;
         }
 
         // First lower all arguments before storing into call_frame (so nested/complex evals stay clean).
@@ -5103,8 +5263,8 @@ const LowerCtx = struct {
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
             if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
             if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
-            if (self.isAarch64() and (self.is128Int(arg_ty) or (self.isSupportedMemType(arg_ty) and (arg_ty.abiSize(zcu) > self.target.ptrBytes() or self.isAarch64HfaOrMemory(arg_ty))))) {
-                return self.fail("call_a64_arg");
+            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and containsFloatOrVector(arg_ty, self.zcu, 0)) {
+                return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);
             try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref });
@@ -5216,6 +5376,53 @@ const LowerCtx = struct {
                     try reg_args.append(self.gpa, ea.val.scalar);
                     continue;
                 }
+            } else if (self.isAarch64() and self.is128Int(arg_ty)) {
+                const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                if (nat_align == 16 and (gp_left & 1) == 1) gp_left -= 1;
+                if (gp_left >= 2) {
+                    gp_left -= 2;
+                    if (ea.val != .pair128) return self.fail("call_a64_i128_val");
+                    try reg_args.append(self.gpa, ea.val.pair128.lo);
+                    try reg_args.append(self.gpa, ea.val.pair128.hi);
+                    continue;
+                }
+                if (gp_left == 1) return self.fail("call_a64_i128_split");
+            } else if (self.isAarch64() and self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) > self.target.ptrBytes() * 2) {
+                // `CallAbiIterator.indirect`: copy >16B non-HFA aggregate into a temp slot and pass its pointer.
+                const src_ptr = try self.ensureMemPtr(ea.val, arg_ty);
+                const tmp_ptr = try self.allocSlotForType(arg_ty);
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                const flags = memFlagsForAlign(al, false);
+                try self.emitCopyBytes(tmp_ptr, src_ptr, arg_ty.abiSize(zcu), flags, flags);
+                if (gp_left >= 1) {
+                    gp_left -= 1;
+                    try reg_args.append(self.gpa, tmp_ptr);
+                    continue;
+                }
+                // No GP regs left: store the pointer into the next 8-byte stack argument slot.
+                stack_off = std.mem.alignForward(u64, stack_off, 8);
+                max_stack_align = @max(max_stack_align, 8);
+                if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                    .param_index = @intCast(stack_off),
+                });
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = tmp_ptr, .off = 0, .flags = memFlagsForAlign(8, false) },
+                });
+                stack_off = std.math.add(u64, stack_off, 8) catch return self.fail("call_stack_end_ovf");
+                continue;
+            } else if (self.isAarch64() and self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) > self.target.ptrBytes()) {
+                const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                if (nat_align == 16 and (gp_left & 1) == 1) gp_left -= 1;
+                if (gp_left >= 2) {
+                    gp_left -= 2;
+                    if (ea.val != .mem) return self.fail("call_a64_pair_val");
+                    const pair = try self.packMemToGpPair(ea.val.mem.ptr, arg_ty);
+                    try reg_args.append(self.gpa, pair.lo);
+                    try reg_args.append(self.gpa, pair.hi);
+                    continue;
+                }
+                if (gp_left == 1) return self.fail("call_a64_pair_split");
             } else if (self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) <= self.target.ptrBytes()) {
                 if (gp_left >= 1) {
                     gp_left -= 1;
@@ -5255,7 +5462,8 @@ const LowerCtx = struct {
             .scalar => self.mapScalarType(ret_ty) orelse return self.fail("call_ret_scalar"),
             .slice => .ptr,
             .gp_agg => intTyForBytes(ret_ty.abiSize(zcu)) orelse return self.fail("call_ret_gp_agg"),
-            .sret => .ptr,
+            .gp_pair => .i64,
+            .sret => if (is_a64_sret_call) .void else .ptr,
         };
 
         const cc_u8: u8 = @intCast(@backingInt(fn_info.cc));
@@ -5263,11 +5471,12 @@ const LowerCtx = struct {
             const cid = try self.func.addCall(self.gpa, self.cur_bb, call_ret_sty, .nav, @backingInt(nav), cc_u8, reg_args.items);
             self.func.instPtr(cid).data.call.nocapture_mask = ssa_nc_mask;
             self.func.instPtr(cid).data.call.is_std_eql_bytes = is_std_eql_bytes;
+            self.func.instPtr(cid).data.call.is_a64_sret = is_a64_sret_call;
             break :blk cid;
         } else blk: {
             const range = try self.func.addInstList(self.gpa, reg_args.items);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .call_indirect, call_ret_sty, .{
-                .call = .{ .sym_kind = .nav, .sym_id = 0, .args = range, .cc = cc_u8 },
+                .call = .{ .sym_kind = .nav, .sym_id = 0, .args = range, .cc = cc_u8, .is_a64_sret = is_a64_sret_call },
             });
         };
 
@@ -5283,6 +5492,16 @@ const LowerCtx = struct {
             },
             .gp_agg => {
                 self.vals[bi] = try self.unpackGpRegToMem(call_id, ret_ty);
+            },
+            .gp_pair => {
+                const hi_id = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
+                    .un = .{ .a = call_id },
+                });
+                if (self.is128Int(ret_ty)) {
+                    self.vals[bi] = .{ .pair128 = .{ .lo = call_id, .hi = hi_id } };
+                } else {
+                    self.vals[bi] = try self.unpackGpPairToMem(call_id, hi_id, ret_ty);
+                }
             },
             .sret => {
                 if (self.is128Int(ret_ty)) {
@@ -5404,11 +5623,21 @@ pub fn lowerAirToSsa(
             const reg_sty = LowerCtx.intTyForBytes(ret_ty.abiSize(zcu)) orelse return ctx.fail("fn_ret_gp_agg");
             try out.addRetType(gpa, reg_sty);
         },
+        .gp_pair => {
+            try out.addRetType(gpa, .i64);
+            try out.addRetType(gpa, .i64);
+        },
         .sret => {
-            // Hidden sret pointer is passed in param_gpr[0] (`rax`) and returned in `rax`.
+            // Hidden sret pointer is passed in:
+            // - x86_64: `param_gpr[0]` (`rax`/`rdi`) and returned in `rax`.
+            // - AArch64: `x8` (does NOT consume `x0..x7`, returns void).
             ctx.sret_ptr = try out.addBlockParam(gpa, entry_bb, .ptr);
-            ctx.arg_gp_left -= 1;
-            try out.addRetType(gpa, .ptr);
+            if (is_aarch64) {
+                out.a64_sret = true;
+            } else {
+                ctx.arg_gp_left -= 1;
+                try out.addRetType(gpa, .ptr);
+            }
             if (out.zest_verified) {
                 const pidx = out.instConst(ctx.sret_ptr).data.param_index;
                 if (pidx < 64) {

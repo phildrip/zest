@@ -258,6 +258,7 @@ pub fn computeKey(
     hashU8(&h, @backingInt(func.target.endian));
     hashU8(&h, @intFromEnum(func.abi_cc));
     hashBool(&h, func.zest_verified);
+    hashBool(&h, func.a64_sret);
     hashU64(&h, func.param_const_ro_mask);
     hashU64(&h, func.param_mut_noalias_mask);
     for (func.param_deref) |pd| {
@@ -508,6 +509,7 @@ pub fn computeKey(
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
                 hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
+                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
             },
             .call_indirect => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
@@ -517,6 +519,7 @@ pub fn computeKey(
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
                 hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
+                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
             },
             .jmp => {
                 hashU32(&h, @backingInt(inst.data.jmp.target));
