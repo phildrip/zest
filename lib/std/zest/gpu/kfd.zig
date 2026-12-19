@@ -158,6 +158,9 @@ pub const MemFlags = struct {
     pub const control_gtt: u32 = writable | executable | no_substitute | gtt | coherent | uncached | public;
     pub const default_vram: u32 = writable | executable | no_substitute | vram;
     pub const default_userptr: u32 = writable | executable | no_substitute | userptr | coherent;
+    /// GPU L1/L2-cached (`MTYPE_NC`) `USERPTR` for read-only weights or buffers synchronized
+    /// via explicit AQL `.system` acquire/release fences (eliminates per-line coherent bypass).
+    pub const noncoherent_userptr: u32 = writable | no_substitute | userptr;
 };
 
 /// HSA `hsa_kernel_dispatch_packet_t` (64 bytes, 64-byte aligned in AQL ring).
@@ -759,6 +762,21 @@ pub const KfdDevice = struct {
     /// The caller retains ownership of `host_slice` and must call `freeBuffer`
     /// before freeing or unmapping those pages.
     pub fn registerUserPtr(self: *KfdDevice, host_slice: []u8) KfdError!KfdBuffer {
+        return self.registerUserPtrWithFlags(host_slice, MemFlags.default_userptr);
+    }
+
+    /// Registers an existing page-aligned slice of cached host RAM as GPU-cached
+    /// non-coherent `USERPTR` (`MTYPE_NC`, omitting `KFD_IOC_ALLOC_MEM_FLAGS_COHERENT`).
+    ///
+    /// Why: On AMD `gfx90c` APUs, `COHERENT` forces `MTYPE_UC` / cache-bypass snoop traffic
+    /// on GPU reads, throttling weight/activation streaming to ~30 GB/s. Non-coherent
+    /// `USERPTR` enables full GPU L1/L2 caching (`40+ GB/s`) for read-only model weights and
+    /// activation slabs whose host boundaries use explicit AQL `.system` acquire/release fences.
+    pub fn registerUserPtrNonCoherent(self: *KfdDevice, host_slice: []u8) KfdError!KfdBuffer {
+        return self.registerUserPtrWithFlags(host_slice, MemFlags.noncoherent_userptr);
+    }
+
+    fn registerUserPtrWithFlags(self: *KfdDevice, host_slice: []u8, flags: u32) KfdError!KfdBuffer {
         if (host_slice.len == 0) return error.InvalidSize;
         const addr = @intFromPtr(host_slice.ptr);
         if ((addr & (page_size - 1)) != 0 or (host_slice.len & (page_size - 1)) != 0) {
@@ -771,7 +789,7 @@ pub const KfdDevice = struct {
             .size = @intCast(host_slice.len),
             .mmap_offset = va_addr,
             .gpu_id = self.topology.gpu_id,
-            .flags = MemFlags.default_userptr,
+            .flags = flags,
         };
         if (ioctlRetry(self.kfd_fd, Ioctl.alloc_memory_of_gpu, @intFromPtr(&alloc_args)) != .SUCCESS) {
             return error.AllocMemoryFailed;

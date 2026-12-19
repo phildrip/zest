@@ -310,12 +310,24 @@ const Gemma4ResidualScalePush = extern struct {
     use_scalar: u32,
 };
 
+const Gemma4ArgmaxPush = extern struct {
+    in_vals: gk.ConstGlobalSlice(f32),
+    in_idx: gk.ConstGlobalSlice(u32),
+    out_vals: gk.GlobalSlice(f32),
+    out_idx: gk.GlobalSlice(u32),
+    n: u32,
+    num_wgs: u32,
+    stage: u32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(Gemma4GeGluPush) == 56);
     std.debug.assert(@sizeOf(Gemma4RmsNormPush) == 64);
     std.debug.assert(@sizeOf(Gemma4ResidualScalePush) == 72);
     std.debug.assert(@sizeOf(Gemma4Q4GemvPush) == 72);
     std.debug.assert(@sizeOf(Gemma4RouterPush) == 80);
+    std.debug.assert(@sizeOf(Gemma4ArgmaxPush) == 80);
     std.debug.assert(@sizeOf(Gemma4AttnDecodePush) == 88);
     std.debug.assert(@sizeOf(MoeGateUpPush) == 112);
     std.debug.assert(@sizeOf(MoeDownSumPush) == 112);
@@ -333,7 +345,7 @@ fn packRopeDims(n_q_heads: u32, n_kv_heads: u32, head_dim: u32, rotary_pairs: u3
 }
 
 const KfdKernels = struct {
-    mods: [9]kfd.HsacoModule,
+    mods: [10]kfd.HsacoModule,
     q4_gemv: kfd.HsacoKernel,
     moe_gate_up: kfd.HsacoKernel,
     moe_down_sum: kfd.HsacoKernel,
@@ -343,8 +355,9 @@ const KfdKernels = struct {
     geglu: kfd.HsacoKernel,
     router_top8: kfd.HsacoKernel,
     residual_scale: kfd.HsacoKernel,
+    argmax: kfd.HsacoKernel,
 
-    const names = [9][]const u8{
+    const names = [10][]const u8{
         "gemma4_q4_gemv",
         "gemma4_moe_gate_up_geglu",
         "gemma4_moe_down_sum",
@@ -354,10 +367,11 @@ const KfdKernels = struct {
         "gemma4_geglu",
         "gemma4_router_top8",
         "gemma4_residual_scale",
+        "gemma4_argmax",
     };
 
     fn loadAll(gpa: std.mem.Allocator, dev: *kfd.KfdDevice, dir: []const u8) !KfdKernels {
-        var mods: [9]kfd.HsacoModule = undefined;
+        var mods: [10]kfd.HsacoModule = undefined;
         var loaded: usize = 0;
         errdefer for (0..loaded) |i| mods[i].deinit(dev);
 
@@ -380,6 +394,7 @@ const KfdKernels = struct {
             .geglu = try mods[6].getKernel("main"),
             .router_top8 = try mods[7].getKernel("main"),
             .residual_scale = try mods[8].getKernel("main"),
+            .argmax = try mods[9].getKernel("main"),
         };
     }
 
@@ -428,7 +443,7 @@ const KfdActivations = struct {
         errdefer munmapHostPages(pages);
         @memset(pages, 0);
 
-        var gpu_buf = try dev.registerUserPtr(pages);
+        var gpu_buf = try dev.registerUserPtrNonCoherent(pages);
         errdefer dev.freeBuffer(&gpu_buf);
 
         var cursor: usize = 0;
@@ -606,6 +621,7 @@ fn runKfdLayer(
     pos: u32,
 ) !void {
     const wg: [3]u32 = .{ 64, 1, 1 };
+    const wg_norm: [3]u32 = .{ 256, 1, 1 };
     const emb: usize = MoEConfig.embed_dim;
     const s_mlp: usize = MoEConfig.standard_mlp_dim;
     const e_mlp: usize = MoEConfig.expert_mlp_dim;
@@ -624,7 +640,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = 1.0,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_in_norm), false, .system, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_in_norm), false, .system, .agent, null);
 
     // 2. Q / K / (V) projections (parallel after barrier on first).
     const pc_q: Gemma4Q4GemvPush = .{
@@ -710,7 +726,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = 1.0,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_pa_norm), true, .agent, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_pa_norm), true, .agent, .agent, null);
 
     const pc_res1: Gemma4ResidualScalePush = .{
         .a = KfdActivations.cgSlice(f32, a.x_in),
@@ -732,7 +748,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = 1.0,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_s_norm), true, .agent, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_s_norm), true, .agent, .agent, null);
 
     const pc_r_norm: Gemma4RmsNormPush = .{
         .x = KfdActivations.cgSlice(f32, a.local_x),
@@ -743,7 +759,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = r_scale_factor,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_r_norm), false, .agent, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_r_norm), false, .agent, .agent, null);
 
     const pc_m_norm: Gemma4RmsNormPush = .{
         .x = KfdActivations.cgSlice(f32, a.local_x),
@@ -754,7 +770,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = 1.0,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_m_norm), false, .agent, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_m_norm), false, .agent, .agent, null);
 
     // 7. Parallel Shared Gate/Up + Router logits.
     const pc_sgate: Gemma4Q4GemvPush = .{
@@ -843,7 +859,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = 1.0,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_sn1), true, .agent, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_sn1), true, .agent, .agent, null);
 
     const pc_mdown: MoeDownSumPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.experts_down_packed, (n_exp * emb * e_mlp) / 8),
@@ -869,7 +885,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = 1.0,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_mn2), true, .agent, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_mn2), true, .agent, .agent, null);
 
     const pc_comb: Gemma4ResidualScalePush = .{
         .a = KfdActivations.cgSlice(f32, a.shared_h1_norm),
@@ -890,7 +906,7 @@ fn runKfdLayer(
         .has_weight = 1,
         .extra_scale = 1.0,
     };
-    try dev.enqueueScoped(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_pffn), true, .agent, .agent, null);
+    try dev.enqueueScoped(k.rmsnorm, wg_norm, wg_norm, std.mem.asBytes(&pc_pffn), true, .agent, .agent, null);
 
     const pc_out: Gemma4ResidualScalePush = .{
         .a = KfdActivations.cgSlice(f32, a.local_x),
@@ -1276,7 +1292,7 @@ fn verifyAndBenchLayer(
     defer munmapHostPages(w_pages);
     try preadExact(fd, w_pages, LayerLayout.fileOffset(layer_idx));
     const t_read = nowNs();
-    var w_gpu = try dev.registerUserPtr(w_pages);
+    var w_gpu = try dev.registerUserPtrNonCoherent(w_pages);
     defer dev.freeBuffer(&w_gpu);
     const t_reg = nowNs();
 
@@ -1381,6 +1397,110 @@ test "gemma4: loadTokenEmbedding returns UnexpectedEof on truncated file" {
     try testing.expectError(error.UnexpectedEof, loadTokenEmbedding(embed_path.ptr, 0, &out));
 }
 
+/// Verifies `gemma4_argmax.zest` live on `/dev/kfd` against CPU `argmax` semantics across
+/// NaN, all-NaN, all-negative, `-Inf`/`+Inf`, cross-workgroup lowest-index tie-breaking,
+/// and full 262,144-element Gemma-4 vocabulary size.
+fn verifyGpuArgmax(dev: *kfd.KfdDevice, kernels: *const KfdKernels) !void {
+    const vocab: usize = MoEConfig.vocab_size; // 262,144
+    const num_wgs: u32 = 256;
+
+    const slab_bytes = std.mem.alignForward(usize, vocab * @sizeOf(f32) + 8192, 4096);
+    const pages = try mmapHostPages(slab_bytes);
+    defer munmapHostPages(pages);
+    @memset(pages, 0);
+    var gpu_buf = try dev.registerUserPtr(pages);
+    defer dev.freeBuffer(&gpu_buf);
+
+    const logits: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr)))[0..vocab];
+    const p_base = vocab * @sizeOf(f32);
+    const partial_vals: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + p_base)))[0..num_wgs];
+    const partial_idx: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr + p_base + 2048)))[0..num_wgs];
+    const best_val: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + p_base + 4096)))[0..1];
+    const best_tok: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr + p_base + 4160)))[0..1];
+
+    const runCase = struct {
+        fn run(
+            d: *kfd.KfdDevice,
+            kern: kfd.HsacoKernel,
+            vals: []const f32,
+            pv: []f32,
+            pi: []u32,
+            bv: []f32,
+            bt: []u32,
+            wgs: u32,
+        ) !struct { token: u32, val: f32 } {
+            const wg: [3]u32 = .{ 256, 1, 1 };
+            if (builtin.cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true });
+            const pc0: Gemma4ArgmaxPush = .{
+                .in_vals = KfdActivations.cgSlice(f32, vals),
+                .in_idx = KfdActivations.cgSlice(u32, pi),
+                .out_vals = KfdActivations.gSlice(f32, pv),
+                .out_idx = KfdActivations.gSlice(u32, pi),
+                .n = @intCast(vals.len),
+                .num_wgs = wgs,
+                .stage = 0,
+            };
+            const pc1: Gemma4ArgmaxPush = .{
+                .in_vals = KfdActivations.cgSlice(f32, pv[0..wgs]),
+                .in_idx = KfdActivations.cgSlice(u32, pi[0..wgs]),
+                .out_vals = KfdActivations.gSlice(f32, bv),
+                .out_idx = KfdActivations.gSlice(u32, bt),
+                .n = wgs,
+                .num_wgs = 1,
+                .stage = 1,
+            };
+            const sig = try d.allocSignal();
+            try d.enqueueScoped(kern, .{ wgs * 256, 1, 1 }, wg, std.mem.asBytes(&pc0), false, .system, .agent, null);
+            try d.enqueueScoped(kern, wg, wg, std.mem.asBytes(&pc1), true, .agent, .system, sig);
+            try d.submitAndWait(sig);
+            return .{ .token = bt[0], .val = bv[0] };
+        }
+    }.run;
+
+    // 1. Small mixed + NaN + tie-break (`n = 6`, `wgs = 1`).
+    @memcpy(logits[0..6], &[_]f32{ -10.5, -2.0, std.math.nan(f32), 3.25, 3.25, -0.1 });
+    const r1 = try runCase(dev, kernels.argmax, logits[0..6], partial_vals, partial_idx, best_val, best_tok, 1);
+    try testing.expectEqual(@as(u32, 3), r1.token);
+    try testing.expectEqual(@as(f32, 3.25), r1.val);
+
+    // 2. All-negative values (`n = 1024`, `wgs = 4`).
+    for (0..1024) |i| logits[i] = -1000.0 - @as(f32, @floatFromInt(i % 97));
+    logits[777] = -12.5;
+    logits[999] = -12.5; // higher-index tie in later WG must lose!
+    const r2 = try runCase(dev, kernels.argmax, logits[0..1024], partial_vals, partial_idx, best_val, best_tok, 4);
+    try testing.expectEqual(@as(u32, 777), r2.token);
+    try testing.expectEqual(@as(f32, -12.5), r2.val);
+
+    // 3. All-NaN (`n = 512`, `wgs = 2`) -> `(0, -Inf)`.
+    for (0..512) |i| logits[i] = std.math.nan(f32);
+    const r3 = try runCase(dev, kernels.argmax, logits[0..512], partial_vals, partial_idx, best_val, best_tok, 2);
+    try testing.expectEqual(@as(u32, 0), r3.token);
+    try testing.expectEqual(-std.math.inf(f32), r3.val);
+
+    // 4. Full 262,144 vocab with injected NaNs + cross-WG ties (`wgs = 256`).
+    for (0..vocab) |i| {
+        const x: i32 = @intCast((@as(u32, @intCast(i)) *% 2654435761) >> 20);
+        logits[i] = @as(f32, @floatFromInt(x - 2048)) * 0.01;
+    }
+    logits[0] = std.math.nan(f32);
+    logits[65535] = std.math.nan(f32);
+    logits[131072 + 42] = 99.75;
+    logits[196608 + 7] = 99.75; // later-WG tie (lower lane, higher global idx!) must lose to 131114!
+    var cpu_best_val: f32 = -std.math.inf(f32);
+    var cpu_best_idx: u32 = 0;
+    for (logits, 0..) |v, i| {
+        if (v > cpu_best_val) {
+            cpu_best_val = v;
+            cpu_best_idx = @intCast(i);
+        }
+    }
+    const r4 = try runCase(dev, kernels.argmax, logits, partial_vals, partial_idx, best_val, best_tok, num_wgs);
+    try testing.expectEqual(cpu_best_idx, r4.token);
+    try testing.expectEqual(@as(u32, 131072 + 42), r4.token);
+    try testing.expectEqual(cpu_best_val, r4.val);
+    std.debug.print("\n[KFD GPU Argmax Parity] 4/4 cases (NaN, all-neg, all-NaN, 262k cross-WG tie): bit-exact OK\n", .{});
+}
+
 test "gemma4: live gfx90c /dev/kfd Layer 0 (sliding) & Layer 5 (global) parity + timing" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const kfd_rc = linux.open("/dev/kfd", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
@@ -1413,6 +1533,7 @@ test "gemma4: live gfx90c /dev/kfd Layer 0 (sliding) & Layer 5 (global) parity +
         };
     }
 
+    try verifyGpuArgmax(&dev, &kernels);
     try verifyAndBenchLayer(gpa, &dev, &kernels, &act, &cpu_st, &embeds, &tokens, 0, &LayerLayout.sliding, "Layer 0 (Sliding Attention)");
     try verifyAndBenchLayer(gpa, &dev, &kernels, &act, &cpu_st, &embeds, &tokens, 5, &LayerLayout.global, "Layer 5 (Global Attention)");
 }

@@ -771,4 +771,10 @@ test "kfd: aqlKernelHeader encodes exact HSA 2.11 barrier and fence scope bits" 
     try testing.expectEqual(@as(u16, 0x1302), kfd.aqlKernelHeader(true, .agent, .system));
     try testing.expectEqual(@as(u16, 0x0002), kfd.aqlKernelHeader(false, .none, .none));
     try testing.expectEqual(@as(u16, 0x0102), kfd.aqlKernelHeader(true, .none, .none));
+
+    // Non-coherent USERPTR omits COHERENT/UNCACHED so gfx90c enables full GPU L1/L2 caching.
+    try testing.expect((kfd.MemFlags.noncoherent_userptr & kfd.MemFlags.userptr) != 0);
+    try testing.expect((kfd.MemFlags.noncoherent_userptr & kfd.MemFlags.coherent) == 0);
+    try testing.expect((kfd.MemFlags.noncoherent_userptr & kfd.MemFlags.uncached) == 0);
+    try testing.expect((kfd.MemFlags.default_userptr & kfd.MemFlags.coherent) != 0);
 }

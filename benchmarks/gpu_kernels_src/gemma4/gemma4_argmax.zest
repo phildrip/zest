@@ -1,0 +1,179 @@
+//! 100% Core Zest (`-fzest`-verified) two-stage parallel GPU greedy argmax over `f32`
+//! logits, matching CPU `argmaxLogits` bit-identically across NaN, `-Inf`, `+Inf`,
+//! all-negative inputs, and lowest-index tie-breaking.
+//!
+//! Why: Eliminates the `~3.5–5 ms` CPU `argmax_logits` scan over 262,144 cached UMA floats
+//! by running Stage 0 (256 WGs × 256 threads) + Stage 1 (1 WG × 256 threads) directly at
+//! the tail of the single per-token AQL batch (`release = .system` on Stage 1), so the host
+//! only reads a single 4-byte `u32` token ID after `submitAndWait`.
+//!
+//! How:
+//! - Stage 0 (`stage == 0`): each workgroup sweeps `in_vals[0..n)` in coalesced grid-strided
+//!   4-wide hoisted bursts (`grid_stride = num_wgs * wg_size`), tracking `(best_val, best_idx)`
+//!   initialized to `(-Inf, 0)` with strict `v > best_val` (so `NaN` is ignored and lower
+//!   indices win ties). A 256-thread LDS tree reduction with exact lexicographic comparator
+//!   `(ov > cv) or (ov == cv and oi < ci)` emits one partial `(val, idx)` per workgroup.
+//! - Stage 1 (`stage == 1`): 1 workgroup reduces `in_vals[0..n)` + `in_idx[0..n)` using the
+//!   same exact lexicographic comparator and writes the winning `(val, tok)` to slot `0`.
+//!
+//! Push root layout (80 bytes exact, zero implicit padding):
+//! - `in_vals`:  `ConstGlobalSlice(f32)` (16 B, offset 0)
+//! - `in_idx`:   `ConstGlobalSlice(u32)` (16 B, offset 16)
+//! - `out_vals`: `GlobalSlice(f32)`      (16 B, offset 32)
+//! - `out_idx`:  `GlobalSlice(u32)`      (16 B, offset 48)
+//! - `n`:        `u32`                   (4 B, offset 64)
+//! - `num_wgs`:  `u32`                   (4 B, offset 68)
+//! - `stage`:    `u32`                   (4 B, offset 72)
+//! - `_pad`:     `u32`                   (4 B, offset 76)
+
+const gk = @import("std").zest.gpu.kernel;
+const math = @import("std").math;
+
+const Gemma4ArgmaxPush = extern struct {
+    in_vals: gk.ConstGlobalSlice(f32),
+    in_idx: gk.ConstGlobalSlice(u32),
+    out_vals: gk.GlobalSlice(f32),
+    out_idx: gk.GlobalSlice(u32),
+    n: u32,
+    num_wgs: u32,
+    stage: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Gemma4ArgmaxPush) != 80) @compileError("Gemma4ArgmaxPush must be 80 bytes");
+}
+
+const pc = gk.PushRoot(Gemma4ArgmaxPush, "pc");
+const smem_val = gk.SharedBuf(f32, 256, "smem_val");
+const smem_idx = gk.SharedBuf(u32, 256, "smem_idx");
+
+inline fn isBetter(cand_v: f32, cand_i: u32, cur_v: f32, cur_i: u32) bool {
+    return (@intFromBool(cand_v > cur_v) |
+        (@intFromBool(cand_v == cur_v) & @intFromBool(cand_i < cur_i))) != 0;
+}
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const wg_id = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n = pc.field("n");
+    const num_wgs = pc.field("num_wgs");
+    const stage = pc.field("stage");
+    const in_vals = pc.field("in_vals");
+    const in_idx = pc.field("in_idx");
+    const out_vals = pc.field("out_vals");
+    const out_idx = pc.field("out_idx");
+
+    const grid_stride_64: u64 = @as(u64, num_wgs) *% @as(u64, wg_size);
+    const bad = (@intFromBool(n == 0) |
+        @intFromBool(num_wgs == 0) |
+        @intFromBool(wg_id >= num_wgs) |
+        @intFromBool(wg_size == 0) |
+        @intFromBool(wg_size > 256) |
+        @intFromBool((wg_size & (wg_size -% 1)) != 0) |
+        @intFromBool(stage > 1) |
+        @intFromBool(grid_stride_64 == 0) |
+        @intFromBool(grid_stride_64 > 0xffff_ffff) |
+        @intFromBool(n > in_vals.length()) |
+        (@intFromBool(stage != 0) & @intFromBool(n > in_idx.length())) |
+        @intFromBool(num_wgs > out_vals.length()) |
+        @intFromBool(num_wgs > out_idx.length())) != 0;
+    if (bad) return;
+
+    const neg_inf: f32 = -math.inf(f32);
+    var best_val: f32 = neg_inf;
+    var best_idx: u32 = 0;
+
+    if (stage == 0) {
+        const stride: u32 = num_wgs *% wg_size;
+        const start: u32 = wg_id *% wg_size +% tid;
+        var i: u32 = start;
+        // 4-wide hoisted burst loop for coalesced memory-level parallelism (262,144 / 65,536 = 4 exact).
+        const s3_64: u64 = @as(u64, stride) *% 3;
+        const s4_64: u64 = @as(u64, stride) *% 4;
+        const can_unroll4 = (@intFromBool(s4_64 <= 0xffff_ffff) & @intFromBool(@as(u64, n) > s3_64)) != 0;
+        if (can_unroll4) {
+            const s1 = stride;
+            const s2 = stride << 1;
+            const s3: u32 = @truncate(s3_64);
+            const s4: u32 = @truncate(s4_64);
+            const limit4: u32 = n -% s3;
+            while (i < limit4) {
+                const idx1 = i +% s1;
+                const idx2 = i +% s2;
+                const idx3 = i +% s3;
+                const v0 = in_vals.load(i);
+                const v1 = in_vals.load(idx1);
+                const v2 = in_vals.load(idx2);
+                const v3 = in_vals.load(idx3);
+                if (v0 > best_val) {
+                    best_val = v0;
+                    best_idx = i;
+                }
+                if (v1 > best_val) {
+                    best_val = v1;
+                    best_idx = idx1;
+                }
+                if (v2 > best_val) {
+                    best_val = v2;
+                    best_idx = idx2;
+                }
+                if (v3 > best_val) {
+                    best_val = v3;
+                    best_idx = idx3;
+                }
+                if (n -% i <= s4) {
+                    i = n;
+                    break;
+                }
+                i +%= s4;
+            }
+        }
+        while (i < n) {
+            const v = in_vals.load(i);
+            if (v > best_val) {
+                best_val = v;
+                best_idx = i;
+            }
+            if (n -% i <= stride) break;
+            i +%= stride;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const v = in_vals.load(i);
+            const idx = in_idx.load(i);
+            if (isBetter(v, idx, best_val, best_idx)) {
+                best_val = v;
+                best_idx = idx;
+            }
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
+    }
+
+    smem_val.store(tid, best_val);
+    smem_idx.store(tid, best_idx);
+    gk.Dispatch.barrierWorkgroup();
+
+    var red: u32 = wg_size >> 1;
+    while (red > 0) : (red >>= 1) {
+        if (tid < red) {
+            const ov = smem_val.load(tid +% red);
+            const oi = smem_idx.load(tid +% red);
+            const cv = smem_val.load(tid);
+            const ci = smem_idx.load(tid);
+            if (isBetter(ov, oi, cv, ci)) {
+                smem_val.store(tid, ov);
+                smem_idx.store(tid, oi);
+            }
+        }
+        gk.Dispatch.barrierWorkgroup();
+    }
+
+    if (tid == 0) {
+        out_vals.store(wg_id, smem_val.load(0));
+        out_idx.store(wg_id, smem_idx.load(0));
+    }
+}

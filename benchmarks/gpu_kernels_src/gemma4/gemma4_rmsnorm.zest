@@ -6,6 +6,12 @@
 //! writes its own disjoint strided indices across both passes. Uses only `std.zest.gpu.kernel`
 //! safe wrappers: zero `@ptrFromInt`, zero `[*]T`, zero `@extern`, zero `addrspace(...)`.
 //!
+//! How: Dispatches 256 threads (4 Wave64 waves/WG) so each thread owns only 11 elements for
+//! `n = 2816`. For `n <= 4096` (the common hidden-state path), Pass 1 loads `x` in 4-wide
+//! hoisted bursts and caches `x` in `smem_x` (16 KiB LDS) so Pass 2 never re-reads `x` from
+//! global memory and hides LDS reads behind 4-wide hoisted `w` loads. Larger `n > 4096`
+//! falls back cleanly to a streaming two-pass global sweep.
+//!
 //! Push root layout (64 bytes exact, zero implicit padding):
 //! - `x`:           `ConstGlobalSlice(f32)` (16 B, offset 0)
 //! - `w`:           `ConstGlobalSlice(f32)` (16 B, offset 16)
@@ -38,8 +44,10 @@ comptime {
 
 const pc = gk.PushRoot(Gemma4RmsNormPush, "pc");
 const smem = gk.SharedBuf(f32, 16, "smem");
+const lds_cache_cap: u32 = 4096;
+const smem_x = gk.SharedBuf(f32, lds_cache_cap, "smem_x");
 
-export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
     const row = gk.Dispatch.groupIdX();
     const tid = gk.Dispatch.localIdX();
     const wg_size = gk.Dispatch.workgroupSizeX();
@@ -64,13 +72,58 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
 
     // Wrapping arithmetic keeps `-OReleaseSafe`/`-ODebug` free of divergent `@trap()` edges.
     const row_base = row *% n;
+    const use_lds_cache = n <= lds_cache_cap;
+    const s1 = wg_size;
+    const s2 = wg_size << 1;
+    const s3 = s2 +% wg_size;
+    const s4 = wg_size << 2;
+
     var ss: f32 = 0.0;
-    var i: u32 = tid;
-    while (i < n) {
-        const v = x.load(row_base +% i);
-        ss += v * v;
-        if (n -% i <= wg_size) break;
-        i +%= wg_size;
+    if (use_lds_cache) {
+        var i: u32 = tid;
+        // 4-wide hoisted burst sweep (`wg_size <= 1024`, `n <= 4096` => overflow-free).
+        if (n > s3) {
+            const limit4 = n -% s3;
+            while (i < limit4) {
+                const v0 = x.load(row_base +% i);
+                const v1 = x.load(row_base +% (i +% s1));
+                const v2 = x.load(row_base +% (i +% s2));
+                const v3 = x.load(row_base +% (i +% s3));
+                smem_x.store(i, v0);
+                smem_x.store(i +% s1, v1);
+                smem_x.store(i +% s2, v2);
+                smem_x.store(i +% s3, v3);
+                ss += v0 * v0;
+                ss += v1 * v1;
+                ss += v2 * v2;
+                ss += v3 * v3;
+                i +%= s4;
+            }
+        }
+        // 2-wide tail (handles 2 of the 3 remaining batches for n = 2816, wg = 256 in parallel).
+        if (n > s1 and i < n -% s1) {
+            const v0 = x.load(row_base +% i);
+            const v1 = x.load(row_base +% (i +% s1));
+            smem_x.store(i, v0);
+            smem_x.store(i +% s1, v1);
+            ss += v0 * v0;
+            ss += v1 * v1;
+            i +%= s2;
+        }
+        while (i < n) {
+            const v = x.load(row_base +% i);
+            smem_x.store(i, v);
+            ss += v * v;
+            i +%= wg_size;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const v = x.load(row_base +% i);
+            ss += v * v;
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
     }
 
     const sg_sum = gk.Dispatch.subgroupAdd(ss);
@@ -88,11 +141,70 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
     const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
     const factor: f32 = inv_rms * extra_scale;
 
-    i = tid;
-    while (i < n) {
-        const v = x.load(row_base +% i) * factor;
-        out.store(row_base +% i, if (has_weight != 0) v * w.load(i) else v);
-        if (n -% i <= wg_size) break;
-        i +%= wg_size;
+    if (use_lds_cache) {
+        if (has_weight != 0) {
+            var i: u32 = tid;
+            if (n > s3) {
+                const limit4 = n -% s3;
+                while (i < limit4) {
+                    const w0 = w.load(i);
+                    const w1 = w.load(i +% s1);
+                    const w2 = w.load(i +% s2);
+                    const w3 = w.load(i +% s3);
+                    const x0 = smem_x.load(i) * factor;
+                    const x1 = smem_x.load(i +% s1) * factor;
+                    const x2 = smem_x.load(i +% s2) * factor;
+                    const x3 = smem_x.load(i +% s3) * factor;
+                    out.store(row_base +% i, x0 * w0);
+                    out.store(row_base +% (i +% s1), x1 * w1);
+                    out.store(row_base +% (i +% s2), x2 * w2);
+                    out.store(row_base +% (i +% s3), x3 * w3);
+                    i +%= s4;
+                }
+            }
+            if (n > s1 and i < n -% s1) {
+                const w0 = w.load(i);
+                const w1 = w.load(i +% s1);
+                const x0 = smem_x.load(i) * factor;
+                const x1 = smem_x.load(i +% s1) * factor;
+                out.store(row_base +% i, x0 * w0);
+                out.store(row_base +% (i +% s1), x1 * w1);
+                i +%= s2;
+            }
+            while (i < n) {
+                const wi = w.load(i);
+                const xi = smem_x.load(i) * factor;
+                out.store(row_base +% i, xi * wi);
+                i +%= wg_size;
+            }
+        } else {
+            var i: u32 = tid;
+            if (n > s3) {
+                const limit4 = n -% s3;
+                while (i < limit4) {
+                    const x0 = smem_x.load(i) * factor;
+                    const x1 = smem_x.load(i +% s1) * factor;
+                    const x2 = smem_x.load(i +% s2) * factor;
+                    const x3 = smem_x.load(i +% s3) * factor;
+                    out.store(row_base +% i, x0);
+                    out.store(row_base +% (i +% s1), x1);
+                    out.store(row_base +% (i +% s2), x2);
+                    out.store(row_base +% (i +% s3), x3);
+                    i +%= s4;
+                }
+            }
+            while (i < n) {
+                out.store(row_base +% i, smem_x.load(i) * factor);
+                i +%= wg_size;
+            }
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const v = x.load(row_base +% i) * factor;
+            out.store(row_base +% i, if (has_weight != 0) v * w.load(i) else v);
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
     }
 }

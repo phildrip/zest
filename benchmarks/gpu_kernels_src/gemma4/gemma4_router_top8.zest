@@ -5,9 +5,15 @@
 //! downstream MoE expert kernels consume `top_idx[0..top_k]` and `top_weights[0..top_k]`
 //! directly through device memory with zero CPU round-trip.
 //!
-//! How: Computes softmax probabilities into `smem_probs` using subgroup max/add reductions
-//! with disjoint `smem_red[0..16)` and `[16..32)` slots, then lane 0 performs the exact
-//! strict-`>` insertion sort across `0..num_experts` so ties match CPU (lower ID wins).
+//! How:
+//! - Fast zero-LDS Wave64 path (`wg_size == 64` and `num_experts <= 128`, covering Gemma-4
+//!   128-expert routing): each lane holds its 2 expert logits/probabilities directly in
+//!   VGPRs (`p0`, `p1`), runs zero-barrier DPP `subgroupMax` / `subgroupAdd` softmax, and
+//!   extracts exact Top-K in `top_k` (= 8) parallel Wave64 iterations using `subgroupMax`
+//!   + `subgroupMin` on exact `f32` expert indices (`0..127`) for bit-identical lowest-ID
+//!   tie-breaking, then writes `top_idx`/`top_weights` across lanes `0..top_k-1` in parallel.
+//! - General fallback (`num_experts > 128` or `wg_size != 64`): uses `smem_probs` + lane-0
+//!   strict-`>` insertion sort.
 //!
 //! Push root layout (80 bytes exact, zero implicit padding):
 //! - `logits`:           `ConstGlobalSlice(f32)` (16 B, offset 0)
@@ -72,6 +78,67 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
         @intFromBool(top_k > top_idx.length()) |
         @intFromBool(top_k > top_weights.length())) != 0;
     if (bad) return;
+
+    // Fast zero-LDS, zero-barrier Wave64 path: 2 experts per lane in VGPRs.
+    const use_fast = (@intFromBool(wg_size == 64) & @intFromBool(num_experts <= 128)) != 0;
+    if (use_fast) {
+        const idx1 = tid +% 64;
+        const has0 = tid < num_experts;
+        const has1 = idx1 < num_experts;
+        const l0: f32 = if (has0) logits.load(tid) else -3.402823466e+38;
+        const l1: f32 = if (has1) logits.load(idx1) else -3.402823466e+38;
+
+        const global_max = gk.Dispatch.subgroupMax(@max(l0, l1));
+        const e0: f32 = if (has0) @exp(l0 - global_max) else 0.0;
+        const e1: f32 = if (has1) @exp(l1 - global_max) else 0.0;
+        const total_sum = gk.Dispatch.subgroupAdd(e0 + e1);
+        const inv_sum: f32 = 1.0 / (total_sum + softmax_eps);
+
+        var p0: f32 = if (has0) e0 * inv_sum else -1.0;
+        var p1: f32 = if (has1) e1 * inv_sum else -1.0;
+        // Map NaN probabilities onto sentinel `-1.0` so strict-`>` selection matches CPU/fallback.
+        if (!(p0 > -1.0)) p0 = -1.0;
+        if (!(p1 > -1.0)) p1 = -1.0;
+
+        const tid_f: f32 = @floatFromInt(tid);
+        const idx1_f: f32 = @floatFromInt(idx1);
+        var my_idx: u32 = 0;
+        var my_val: f32 = -1.0;
+        var k: u32 = 0;
+        while (k < top_k) : (k +%= 1) {
+            const best_val = gk.Dispatch.subgroupMax(@max(p0, p1));
+            const has_best = best_val > -1.0;
+            // All expert IDs `0..127` are exact in `f32`; maximizing `256 - idx` breaks ties by lowest ID.
+            const cand_rev: f32 = if (has_best)
+                (if (p0 == best_val) 256.0 - tid_f else if (p1 == best_val) 256.0 - idx1_f else 0.0)
+            else
+                256.0;
+            const win_idx: u32 = 256 -% @as(u32, @intFromFloat(gk.Dispatch.subgroupMax(cand_rev)));
+            if (tid == k) {
+                my_idx = win_idx;
+                my_val = best_val;
+            }
+            if (has_best) {
+                if (tid == win_idx) p0 = -1.0;
+                if (idx1 == win_idx) p1 = -1.0;
+            }
+        }
+
+        const take_pos = (@intFromBool(tid < top_k) & @intFromBool(my_val > 0.0)) != 0;
+        const my_pos: f32 = if (take_pos) my_val else 0.0;
+        const sum_top = gk.Dispatch.subgroupAdd(my_pos);
+        const valid_sum = sum_top > 0.0;
+        const inv_top: f32 = if (valid_sum) 1.0 / (sum_top + softmax_eps) else 0.0;
+
+        if (tid < top_k) {
+            const norm_prob: f32 = if (valid_sum) my_pos * inv_top else 0.0;
+            top_idx.store(tid, my_idx);
+            top_weights.store(tid, if (norm_prob < prune_thresh)
+                0.0
+            else
+                norm_prob * per_expert_scale.load(my_idx));
+        }
+    } else {
 
     var local_max: f32 = -3.402823466e+38;
     var i: u32 = tid;
@@ -167,5 +234,6 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
             else
                 norm_prob * per_expert_scale.load(idx));
         }
+    }
     }
 }

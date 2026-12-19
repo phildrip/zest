@@ -287,7 +287,9 @@ pub const enc = struct {
         pub const and_b32: u6 = 0x13;
         pub const or_b32: u6 = 0x14;
         pub const xor_b32: u6 = 0x15;
+        pub const mac_f32: u6 = 0x16;
         pub const add_co_u32: u6 = 0x19;
+        pub const addc_co_u32: u6 = 0x1c;
         pub const add_u32: u6 = 0x34;
         pub const sub_u32: u6 = 0x35;
         pub const subrev_u32: u6 = 0x36;
@@ -313,6 +315,7 @@ pub const enc = struct {
         pub const subb_co_u32: u10 = 0x11d;
         pub const add_u32: u10 = 0x134;
         pub const sub_u32: u10 = 0x135;
+        pub const mad_f32: u10 = 0x1c1;
         pub const bfe_u32: u10 = 0x1c8;
         pub const bfe_i32: u10 = 0x1c9;
         pub const fma_f32: u10 = 0x1cb;
@@ -1522,6 +1525,17 @@ const Compiler = struct {
     // Allocated physical locations per SSA value.
     locs: []ValLoc,
 
+    // Pre-regalloc intra-block instruction fusion metadata (never mutates `func`):
+    // - `fused_into[i] != maxInt(u32)`: instruction `i` is absorbed by its unique consumer,
+    //   allocating zero registers and emitting zero standalone machine words.
+    // - `fusions[i]`: fused lowering recipe for consumer `i` (`v_bfe_u32`, `v_mac_f32`/`v_mad_f32`,
+    //   `global_load`/`store` `saddr`+`offset:imm13`, or LDS `ds_read`/`write` `offset:u16`).
+    fused_into: []u32,
+    fusions: []FusionInfo,
+    // 1-entry block-local cache of the address currently sitting in `sc_v2[0:1]` across
+    // strictly consecutive `.global_addr` vector loads/stores (e.g. `x[x_base + 0..7]`).
+    addr_cache: AddrCache = .{},
+
     // Per-block scheduled instruction order (hoisted independent VMEM loads, alias-safe).
     sched_insts: []InstId,
     sched_block_start: []u32,
@@ -1582,6 +1596,32 @@ const Compiler = struct {
     // forcing `mask64` (`i1`) writes to preserve bits of already-exited inactive lanes.
     preserve_inactive_mask64: bool = false,
 
+    const FusionKind = enum(u8) {
+        none = 0,
+        bfe_u32 = 1,
+        mad_f32 = 2,
+        global_addr = 3,
+        shared_addr = 4,
+    };
+
+    const FusionInfo = struct {
+        kind: FusionKind = .none,
+        op0: InstId = .none,
+        op1: InstId = .none,
+        op2: InstId = .none,
+        imm_a: u8 = 0,
+        imm_b: u8 = 0,
+        byte_off: i32 = 0,
+    };
+
+    const AddrCacheKind = enum(u8) { none, addr64, saddr_shift32 };
+    const AddrCache = struct {
+        kind: AddrCacheKind = .none,
+        s_base_reg: u8 = 0,
+        idx_reg: u8 = 0,
+        shift_k: u8 = 0,
+    };
+
     const LoopCtx = struct {
         loop_id: LoopId,
         header: BlockId,
@@ -1624,6 +1664,14 @@ const Compiler = struct {
         const locs = try gpa.alloc(ValLoc, num_insts);
         errdefer gpa.free(locs);
         @memset(locs, .{});
+
+        const fused_into = try gpa.alloc(u32, num_insts);
+        errdefer gpa.free(fused_into);
+        @memset(fused_into, std.math.maxInt(u32));
+
+        const fusions = try gpa.alloc(FusionInfo, num_insts);
+        errdefer gpa.free(fusions);
+        @memset(fusions, .{});
 
         var total_blk_insts: usize = 0;
         for (func.blocks.items) |*blk| total_blk_insts += blk.insts.items.len;
@@ -1684,6 +1732,8 @@ const Compiler = struct {
             .div_loop_block = div_loop_block,
             .val_is_vgpr = val_is_vgpr,
             .locs = locs,
+            .fused_into = fused_into,
+            .fusions = fusions,
             .sched_insts = sched_insts,
             .sched_block_start = sched_block_start,
             .sched_block_len = sched_block_len,
@@ -1703,6 +1753,8 @@ const Compiler = struct {
         self.gpa.free(self.div_loop_block);
         self.gpa.free(self.val_is_vgpr);
         self.gpa.free(self.locs);
+        self.gpa.free(self.fused_into);
+        self.gpa.free(self.fusions);
         self.gpa.free(self.sched_insts);
         self.gpa.free(self.sched_block_start);
         self.gpa.free(self.sched_block_len);
@@ -1728,6 +1780,7 @@ const Compiler = struct {
         try self.analyzeLoopsAndUniformity();
         try self.scheduleBlockLoads();
         try self.computeStructuredOrder();
+        try self.analyzeFusions();
         try self.allocateRegisters();
 
         // Optional zero-sync Wave64 trace prologue: issue `s_memrealtime` asynchronously
@@ -2711,6 +2764,428 @@ const Compiler = struct {
         }
     }
 
+    /// Returns conservative count of known leading zero bits (`0..32`) for a 32-bit SSA value.
+    fn knownLeadingZeros32(self: *const Compiler, iid: InstId, depth: u8) u8 {
+        if (iid == .none or depth == 0) return 0;
+        const inst = self.func.instConst(iid);
+        return switch (inst.op) {
+            .iconst => @intCast(@clz(@as(u32, @truncate(inst.data.imm64)))),
+            .shr_u => blk: {
+                if (inst.ty != .i32) break :blk 0;
+                const b = self.func.instConst(inst.data.bin.b);
+                if (b.op == .iconst and b.data.imm64 < 32) {
+                    const sh: u8 = @intCast(b.data.imm64);
+                    break :blk @min(@as(u8, 32), self.knownLeadingZeros32(inst.data.bin.a, depth - 1) + sh);
+                }
+                break :blk 0;
+            },
+            .bit_and => blk: {
+                if (inst.ty != .i32) break :blk 0;
+                break :blk @max(
+                    self.knownLeadingZeros32(inst.data.bin.a, depth - 1),
+                    self.knownLeadingZeros32(inst.data.bin.b, depth - 1),
+                );
+            },
+            .zext => switch (self.func.instConst(inst.data.un.a).ty) {
+                .i1 => 31,
+                .i8 => 24,
+                .i16 => 16,
+                else => 0,
+            },
+            .add => blk: {
+                if (inst.ty != .i32) break :blk 0;
+                const la = self.knownLeadingZeros32(inst.data.bin.a, depth - 1);
+                const lb = self.knownLeadingZeros32(inst.data.bin.b, depth - 1);
+                const m = @min(la, lb);
+                break :blk if (m > 0) m - 1 else 0;
+            },
+            .gpu_builtin => switch (inst.data.gpu_builtin) {
+                // GCN5 hardware guarantees `local_id_x < 1024`, `lane < 64`, `subgroup_id < 16`.
+                .subgroup_id => 28,
+                .subgroup_lane_id => 26,
+                .local_id_x => 22,
+                else => 0,
+            },
+            else => 0,
+        };
+    }
+
+    /// Returns conservative count of known trailing zero bits (`0..32`) for a 32-bit SSA value.
+    fn knownTrailingZeros32(self: *const Compiler, iid: InstId, depth: u8) u8 {
+        if (iid == .none or depth == 0) return 0;
+        const inst = self.func.instConst(iid);
+        return switch (inst.op) {
+            .iconst => @intCast(@ctz(@as(u32, @truncate(inst.data.imm64)))),
+            .shl => blk: {
+                if (inst.ty != .i32) break :blk 0;
+                const b = self.func.instConst(inst.data.bin.b);
+                if (b.op == .iconst and b.data.imm64 < 32) {
+                    const sh: u8 = @intCast(b.data.imm64);
+                    break :blk @min(@as(u8, 32), self.knownTrailingZeros32(inst.data.bin.a, depth - 1) + sh);
+                }
+                break :blk 0;
+            },
+            .bit_and => @max(
+                self.knownTrailingZeros32(inst.data.bin.a, depth - 1),
+                self.knownTrailingZeros32(inst.data.bin.b, depth - 1),
+            ),
+            .bit_or, .add, .sub => @min(
+                self.knownTrailingZeros32(inst.data.bin.a, depth - 1),
+                self.knownTrailingZeros32(inst.data.bin.b, depth - 1),
+            ),
+            .mul => @min(
+                @as(u8, 32),
+                self.knownTrailingZeros32(inst.data.bin.a, depth - 1) +
+                    self.knownTrailingZeros32(inst.data.bin.b, depth - 1),
+            ),
+            else => 0,
+        };
+    }
+
+    /// Visits the true hardware operands of `iid`, transparently skipping fused-away producers
+    /// and redirecting fused consumers (`bfe_u32`, `mad_f32`, `global_addr`, `shared_addr`)
+    /// to their underlying leaf operands so liveness and linear-scan regalloc stay exact.
+    fn forEachEffectiveOperand(
+        self: *const Compiler,
+        iid: InstId,
+        ctx: anytype,
+        comptime E: type,
+        comptime cb: fn (@TypeOf(ctx), InstId) E!void,
+    ) E!void {
+        const idx = iid.index();
+        if (self.fused_into[idx] != std.math.maxInt(u32)) return;
+        const inst = self.func.instConst(iid);
+        const f = self.fusions[idx];
+        switch (f.kind) {
+            .none => try self.func.forEachOperand(inst, ctx, E, cb),
+            .bfe_u32 => try cb(ctx, f.op0),
+            .mad_f32 => {
+                try cb(ctx, f.op0);
+                try cb(ctx, f.op1);
+                try cb(ctx, f.op2);
+            },
+            .global_addr => {
+                try cb(ctx, f.op0);
+                try cb(ctx, f.op1);
+                if (inst.op == .store) try cb(ctx, inst.data.store.val);
+            },
+            .shared_addr => {
+                try cb(ctx, f.op0);
+                if (inst.op == .store) try cb(ctx, inst.data.store.val);
+            },
+        }
+    }
+
+    /// Pre-regalloc intra-block instruction fusion pass (read-only over `self.func`).
+    ///
+    /// Why: Eliminates redundant VALU ops and 64-bit address VGPR pairs across every kernel:
+    /// 1. `(x >> off) & ((1 << w) - 1)` -> single-cycle `v_bfe_u32` (halves Q4 nibble unpack).
+    /// 2. `c +/- (a * b)` -> full-rate `v_mac_f32_e32` / `v_mad_f32` (halves dot-product VALU).
+    /// 3. Global `ptr_add(sgpr64, (zext(idx32 + c) << k))` -> `saddr` + `offset:imm13` when
+    ///    byte offset fits in `u32`, or fast 4-byte shift-split in `sc_v2[0:1]` with zero
+    ///    allocated VGPR pairs (and 1-entry address caching across `x[x_base + 0..7]`).
+    /// 4. Shared (LDS) `ptr_add(gpu_shared_ptr, (zext(idx32 + c) << k))` -> `ds_read/write`
+    ///    with `offset:u16` directly (2 instructions instead of 8).
+    fn analyzeFusions(self: *Compiler) Allocator.Error!void {
+        const n_i: usize = self.num_insts;
+        const none_u32 = std.math.maxInt(u32);
+        if (n_i == 0) return;
+
+        const use_cnt = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(use_cnt);
+        @memset(use_cnt, 0);
+        const def_bb = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(def_bb);
+        @memset(def_bb, none_u32);
+
+        for (self.emit_order.items) |bb| {
+            const bi = bb.index();
+            for (self.func.blockConst(bb).params.items) |pid| {
+                def_bb[pid.index()] = bi;
+            }
+            for (self.blockInsts(bb)) |iid| {
+                const inst = self.func.instConst(iid);
+                def_bb[iid.index()] = bi;
+                const UC = struct { cnt: []u32 };
+                var uc: UC = .{ .cnt = use_cnt };
+                try self.func.forEachOperand(inst, &uc, error{}, struct {
+                    fn cb(x: *UC, op_id: InstId) error{}!void {
+                        if (op_id != .none) x.cnt[op_id.index()] +|= 1;
+                    }
+                }.cb);
+                if (inst.op.isTerminator()) {
+                    const EC = struct { func: *const Func, cnt: []u32 };
+                    var ec: EC = .{ .func = self.func, .cnt = use_cnt };
+                    try self.func.forEachSuccEdge(inst, &ec, error{}, struct {
+                        fn cb(x: *EC, _: BlockId, args_r: ExtraRange) error{}!void {
+                            for (x.func.extraInsts(args_r)) |aid| {
+                                x.cnt[aid.index()] +|= 1;
+                            }
+                        }
+                    }.cb);
+                }
+            }
+        }
+
+        const singleUseInBlock = struct {
+            fn ok(c: *const Compiler, cnt: []const u32, dbb: []const u32, id: InstId, bi: u32) bool {
+                if (id == .none) return false;
+                const idx = id.index();
+                return dbb[idx] == bi and cnt[idx] == 1 and
+                    c.fused_into[idx] == std.math.maxInt(u32) and
+                    c.fusions[idx].kind == .none;
+            }
+        }.ok;
+
+        for (self.emit_order.items) |bb| {
+            const bi = bb.index();
+            for (self.blockInsts(bb)) |iid| {
+                const ii = iid.index();
+                const inst = self.func.instConst(iid);
+                if (inst.op.isTerminator()) break;
+
+                // 1. `v_bfe_u32`: `(x >> off_const) & ((1 << width) - 1)` on VGPR `i32`.
+                if (inst.op == .bit_and and inst.ty == .i32 and self.val_is_vgpr[ii]) {
+                    const a_id = inst.data.bin.a;
+                    const b_id = inst.data.bin.b;
+                    const a_inst = self.func.instConst(a_id);
+                    const b_inst = self.func.instConst(b_id);
+                    const pair: ?struct { sh_id: InstId, mask: u32 } = if (b_inst.op == .iconst)
+                        .{ .sh_id = a_id, .mask = @truncate(b_inst.data.imm64) }
+                    else if (a_inst.op == .iconst)
+                        .{ .sh_id = b_id, .mask = @truncate(a_inst.data.imm64) }
+                    else
+                        null;
+                    if (pair) |p| {
+                        // `mask` must be `(1 << width) - 1` for `1 <= width <= 31`.
+                        const plus1 = p.mask +% 1;
+                        if (p.mask != 0 and p.mask != 0xffff_ffff and (p.mask & plus1) == 0 and
+                            singleUseInBlock(self, use_cnt, def_bb, p.sh_id, bi))
+                        {
+                            const sh_inst = self.func.instConst(p.sh_id);
+                            if (sh_inst.op == .shr_u and sh_inst.ty == .i32) {
+                                const off_inst = self.func.instConst(sh_inst.data.bin.b);
+                                if (off_inst.op == .iconst and off_inst.data.imm64 <= 31) {
+                                    const width: u8 = @intCast(@ctz(plus1));
+                                    const bit_off: u8 = @intCast(off_inst.data.imm64);
+                                    self.fused_into[p.sh_id.index()] = ii;
+                                    self.fusions[ii] = .{
+                                        .kind = .bfe_u32,
+                                        .op0 = sh_inst.data.bin.a,
+                                        .imm_a = bit_off,
+                                        .imm_b = width,
+                                    };
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Full-rate `v_mac_f32_e32` / `v_mad_f32`: `fadd`/`fsub` with single-use `fmul`.
+                if ((inst.op == .fadd or inst.op == .fsub) and inst.ty == .f32 and self.val_is_vgpr[ii]) {
+                    const a_id = inst.data.bin.a;
+                    const b_id = inst.data.bin.b;
+                    const a_mul = singleUseInBlock(self, use_cnt, def_bb, a_id, bi) and
+                        self.func.instConst(a_id).op == .fmul and
+                        self.func.instConst(a_id).ty == .f32;
+                    const b_mul = singleUseInBlock(self, use_cnt, def_bb, b_id, bi) and
+                        self.func.instConst(b_id).op == .fmul and
+                        self.func.instConst(b_id).ty == .f32;
+                    if (inst.op == .fadd) {
+                        // Prefer fusing the non-accumulator `fmul` (if `b` is `fmul`, keep `a` as `c` so `dst == c` hits `v_mac_f32_e32`!).
+                        const chosen_mul: ?struct { mul_id: InstId, c_id: InstId } = if (b_mul)
+                            .{ .mul_id = b_id, .c_id = a_id }
+                        else if (a_mul)
+                            .{ .mul_id = a_id, .c_id = b_id }
+                        else
+                            null;
+                        if (chosen_mul) |cm| {
+                            const m_inst = self.func.instConst(cm.mul_id);
+                            self.fused_into[cm.mul_id.index()] = ii;
+                            self.fusions[ii] = .{
+                                .kind = .mad_f32,
+                                .op0 = m_inst.data.bin.a,
+                                .op1 = m_inst.data.bin.b,
+                                .op2 = cm.c_id,
+                                .imm_a = 0, // neg_mask = 0
+                            };
+                            continue;
+                        }
+                    } else {
+                        // `fsub(fmul(x, y), c)` -> `mad(x, y, -c)` (`neg_mask = 0b100`).
+                        // `fsub(c, fmul(x, y))` -> `mad(-x, y, c)` (`neg_mask = 0b001`).
+                        if (b_mul) {
+                            const m_inst = self.func.instConst(b_id);
+                            self.fused_into[b_id.index()] = ii;
+                            self.fusions[ii] = .{
+                                .kind = .mad_f32,
+                                .op0 = m_inst.data.bin.a,
+                                .op1 = m_inst.data.bin.b,
+                                .op2 = a_id,
+                                .imm_a = 0b001,
+                            };
+                            continue;
+                        } else if (a_mul) {
+                            const m_inst = self.func.instConst(a_id);
+                            self.fused_into[a_id.index()] = ii;
+                            self.fusions[ii] = .{
+                                .kind = .mad_f32,
+                                .op0 = m_inst.data.bin.a,
+                                .op1 = m_inst.data.bin.b,
+                                .op2 = b_id,
+                                .imm_a = 0b100,
+                            };
+                            continue;
+                        }
+                    }
+                }
+
+                // 3 & 4. Global (`saddr`/`sc_v2` + `offset:imm13`) and Shared (`ds_read/write offset:u16`) address fusion.
+                if (inst.op == .load or inst.op == .store) {
+                    const ptr_id = if (inst.op == .load) inst.data.load.ptr else inst.data.store.ptr;
+                    const mem_off: i32 = if (inst.op == .load) inst.data.load.off else inst.data.store.off;
+                    // Only fuse vector global loads/stores (uniform loads already stay scalar `sgpr64`).
+                    if (inst.op == .load and !self.ptr_is_shared[ptr_id.index()] and !self.val_is_vgpr[ii]) continue;
+                    if (!singleUseInBlock(self, use_cnt, def_bb, ptr_id, bi)) continue;
+                    const ptr_inst = self.func.instConst(ptr_id);
+                    if (ptr_inst.op != .ptr_add) continue;
+
+                    const base_id = ptr_inst.data.bin.a;
+                    const off64_id = ptr_inst.data.bin.b;
+                    const base_inst = self.func.instConst(base_id);
+                    const is_shared = self.ptr_is_shared[ptr_id.index()];
+
+                    if (is_shared) {
+                        if (base_inst.op != .gpu_shared_ptr) continue;
+                    } else {
+                        if (self.val_is_vgpr[base_id.index()]) continue;
+                        if (base_inst.ty != .ptr and base_inst.ty != .i64) continue;
+                    }
+
+                    // Match `off64_id` = `zext(idx32)` (k=0), `shl(zext(idx32), k)` (k in 1..3),
+                    // or `mul(zext(idx32), 2|4|8)` (k in 1..3), all single-use in `bb`.
+                    if (!singleUseInBlock(self, use_cnt, def_bb, off64_id, bi)) continue;
+                    const off64_inst = self.func.instConst(off64_id);
+                    var zext_id: InstId = .none;
+                    var shift_k: u8 = 0;
+                    var fuse_scale_id: InstId = .none;
+                    if (off64_inst.op == .zext and off64_inst.ty == .i64) {
+                        zext_id = off64_id;
+                        shift_k = 0;
+                    } else if (off64_inst.op == .shl and off64_inst.ty == .i64) {
+                        const sh_c = self.func.instConst(off64_inst.data.bin.b);
+                        if (sh_c.op != .iconst or sh_c.data.imm64 < 1 or sh_c.data.imm64 > 3) continue;
+                        if (!singleUseInBlock(self, use_cnt, def_bb, off64_inst.data.bin.a, bi)) continue;
+                        const z_inst = self.func.instConst(off64_inst.data.bin.a);
+                        if (z_inst.op != .zext or z_inst.ty != .i64) continue;
+                        fuse_scale_id = off64_id;
+                        zext_id = off64_inst.data.bin.a;
+                        shift_k = @intCast(sh_c.data.imm64);
+                    } else if (off64_inst.op == .mul and off64_inst.ty == .i64) {
+                        const mc = self.func.instConst(off64_inst.data.bin.b);
+                        const ma = self.func.instConst(off64_inst.data.bin.a);
+                        const mpair: ?struct { z: InstId, val: u64 } = if (mc.op == .iconst)
+                            .{ .z = off64_inst.data.bin.a, .val = mc.data.imm64 }
+                        else if (ma.op == .iconst)
+                            .{ .z = off64_inst.data.bin.b, .val = ma.data.imm64 }
+                        else
+                            null;
+                        const mp = mpair orelse continue;
+                        const k_opt: ?u8 = switch (mp.val) {
+                            2 => 1,
+                            4 => 2,
+                            8 => 3,
+                            else => null,
+                        };
+                        const k = k_opt orelse continue;
+                        if (!singleUseInBlock(self, use_cnt, def_bb, mp.z, bi)) continue;
+                        const z_inst = self.func.instConst(mp.z);
+                        if (z_inst.op != .zext or z_inst.ty != .i64) continue;
+                        fuse_scale_id = off64_id;
+                        zext_id = mp.z;
+                        shift_k = k;
+                    } else continue;
+
+                    var idx32_id = self.func.instConst(zext_id).data.un.a;
+                    if (self.func.instConst(idx32_id).ty != .i32) continue;
+                    if (!self.val_is_vgpr[idx32_id.index()]) continue;
+
+                    // Optionally peel zero-carry `add(base_idx, small_c)` into immediate byte offset!
+                    var total_off: i64 = mem_off;
+                    if (is_shared) {
+                        const slot_base: u32 = self.shared_slot_offsets[base_inst.data.slot_off.slot.index()] + base_inst.data.slot_off.off;
+                        total_off += @as(i64, slot_base);
+                    }
+                    var fuse_add_id: InstId = .none;
+                    if (singleUseInBlock(self, use_cnt, def_bb, idx32_id, bi)) {
+                        const idx_inst = self.func.instConst(idx32_id);
+                        if (idx_inst.op == .add and idx_inst.ty == .i32) {
+                            const la = idx_inst.data.bin.a;
+                            const lb = idx_inst.data.bin.b;
+                            const la_i = self.func.instConst(la);
+                            const lb_i = self.func.instConst(lb);
+                            const ap: ?struct { base: InstId, c: u32 } = if (lb_i.op == .iconst)
+                                .{ .base = la, .c = @truncate(lb_i.data.imm64) }
+                            else if (la_i.op == .iconst)
+                                .{ .base = lb, .c = @truncate(la_i.data.imm64) }
+                            else
+                                null;
+                            if (ap) |p| {
+                                if (self.val_is_vgpr[p.base.index()] and self.func.instConst(p.base).ty == .i32) {
+                                    const tz = self.knownTrailingZeros32(p.base, 4);
+                                    const no_carry = (p.c == 0) or (tz >= 1 and tz < 32 and p.c < (@as(u32, 1) << @intCast(tz))) or (tz >= 32);
+                                    if (no_carry) {
+                                        const extra_bytes: i64 = @as(i64, p.c) << @intCast(shift_k);
+                                        const cand_off = total_off + extra_bytes;
+                                        const in_range = if (is_shared)
+                                            (cand_off >= 0 and cand_off <= std.math.maxInt(u16))
+                                        else
+                                            (cand_off >= -4096 and cand_off <= 4095);
+                                        if (in_range) {
+                                            fuse_add_id = idx32_id;
+                                            idx32_id = p.base;
+                                            total_off = cand_off;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (is_shared) {
+                        if (total_off < 0 or total_off > std.math.maxInt(u16)) continue;
+                        self.fused_into[ptr_id.index()] = ii;
+                        if (fuse_scale_id != .none) self.fused_into[fuse_scale_id.index()] = ii;
+                        self.fused_into[zext_id.index()] = ii;
+                        if (fuse_add_id != .none) self.fused_into[fuse_add_id.index()] = ii;
+                        self.fusions[ii] = .{
+                            .kind = .shared_addr,
+                            .op0 = idx32_id,
+                            .imm_a = shift_k,
+                            .byte_off = @intCast(total_off),
+                        };
+                    } else {
+                        if (total_off < -4096 or total_off > 4095) continue;
+                        const fits_u32: u8 = if (shift_k == 0 or self.knownLeadingZeros32(idx32_id, 4) >= shift_k) 1 else 0;
+                        self.fused_into[ptr_id.index()] = ii;
+                        if (fuse_scale_id != .none) self.fused_into[fuse_scale_id.index()] = ii;
+                        self.fused_into[zext_id.index()] = ii;
+                        if (fuse_add_id != .none) self.fused_into[fuse_add_id.index()] = ii;
+                        self.fusions[ii] = .{
+                            .kind = .global_addr,
+                            .op0 = base_id,
+                            .op1 = idx32_id,
+                            .imm_a = shift_k,
+                            .imm_b = fits_u32,
+                            .byte_off = @intCast(total_off),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     /// Computes CFG-exact `live_in`/`live_out` bitsets over `cfg.rpo`, maps them onto
     /// `emit_order` intervals, and runs Poletto-Sarkar linear-scan register allocation.
     fn allocateRegisters(self: *Compiler) EmitError!void {
@@ -2749,10 +3224,11 @@ const Compiler = struct {
                 setBit(d_row, pid.index());
             }
             for (self.blockInsts(bb)) |iid| {
+                if (self.fused_into[iid.index()] != std.math.maxInt(u32)) continue;
                 const inst = self.func.instConst(iid);
                 const UCtx = struct { u: []u64, d: []u64 };
                 var ucx: UCtx = .{ .u = u_row, .d = d_row };
-                try self.func.forEachOperand(inst, &ucx, error{}, struct {
+                try self.forEachEffectiveOperand(iid, &ucx, error{}, struct {
                     fn cb(x: *UCtx, op_id: InstId) error{}!void {
                         if (op_id == .none) return;
                         if (!testBit(x.d, op_id.index())) setBit(x.u, op_id.index());
@@ -2838,6 +3314,7 @@ const Compiler = struct {
                 end_pos[pi] = @max(end_pos[pi], b_start + 1);
             }
             for (self.blockInsts(bb)) |iid| {
+                if (self.fused_into[iid.index()] != std.math.maxInt(u32)) continue;
                 const inst = self.func.instConst(iid);
                 const ip = self.inst_pos[iid.index()];
                 if (inst.ty != .void) {
@@ -2846,7 +3323,7 @@ const Compiler = struct {
                 }
                 const ExtCtx = struct { end_p: []u32, use_p: u32 };
                 var ecx: ExtCtx = .{ .end_p = end_pos, .use_p = ip + 1 };
-                try self.func.forEachOperand(inst, &ecx, error{}, struct {
+                try self.forEachEffectiveOperand(iid, &ecx, error{}, struct {
                     fn cb(x: *ExtCtx, op_id: InstId) error{}!void {
                         if (op_id == .none) return;
                         x.end_p[op_id.index()] = @max(x.end_p[op_id.index()], x.use_p);
@@ -2953,6 +3430,7 @@ const Compiler = struct {
                 try self.appendInterval(&sgpr_intervals, &vgpr_intervals, pi, start_pos[pi], end_pos[pi]);
             }
             for (self.blockInsts(bb)) |iid| {
+                if (self.fused_into[iid.index()] != std.math.maxInt(u32)) continue;
                 const inst = self.func.instConst(iid);
                 if (inst.ty == .void) continue;
                 const ii = iid.index();
@@ -3021,12 +3499,13 @@ const Compiler = struct {
                 def_block[pid.index()] = bi;
             }
             for (self.blockInsts(bb)) |iid| {
+                if (self.fused_into[iid.index()] != none_u32) continue;
                 const inst = self.func.instConst(iid);
                 def_block[iid.index()] = bi;
                 if (inst.op.isTerminator()) continue;
                 const UCtx = struct { cnt: []u32, usr: []u32, consumer: u32 };
                 var ucx: UCtx = .{ .cnt = use_count, .usr = single_user, .consumer = iid.index() };
-                try self.func.forEachOperand(inst, &ucx, error{}, struct {
+                try self.forEachEffectiveOperand(iid, &ucx, error{}, struct {
                     fn cb(x: *UCtx, op_id: InstId) error{}!void {
                         if (op_id == .none) return;
                         const idx = op_id.index();
@@ -3086,6 +3565,7 @@ const Compiler = struct {
                     const cand = single_user[hp];
                     const cand_bb_idx = def_block[cand];
                     if (cand != none_u32 and cand_bb_idx != none_u32 and
+                        self.fused_into[cand] == none_u32 and
                         self.cfg.block_loop[cand_bb_idx].index() == li and
                         self.val_is_vgpr[cand] and
                         self.func.instConst(InstId.fromIndex(cand)).ty == hp_ty and
@@ -4057,18 +4537,31 @@ const Compiler = struct {
         const prev_preserve = self.preserve_inactive_mask64;
         self.preserve_inactive_mask64 = self.div_loop_block[bb.index()];
         defer self.preserve_inactive_mask64 = prev_preserve;
+        self.addr_cache.kind = .none;
 
         for (self.blockInsts(bb)) |iid| {
             const inst = self.func.instConst(iid);
             if (inst.op.isTerminator()) break;
+            if (self.fused_into[iid.index()] != std.math.maxInt(u32)) continue;
+            if (self.fusions[iid.index()].kind != .global_addr) {
+                self.addr_cache.kind = .none;
+            }
             const dst = self.locs[iid.index()];
-            try self.emitInst(inst, dst);
+            try self.emitInst(iid, inst, dst);
         }
     }
 
-    fn emitInst(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+    fn emitInst(self: *Compiler, iid: InstId, inst: *const Inst, dst: ValLoc) EmitError!void {
         // Guard against overwriting an unconsumed load destination (WAW).
         if (dst.kind != .none) try self.waitLoc(dst);
+
+        const f = self.fusions[iid.index()];
+        if (f.kind == .bfe_u32) {
+            return self.emitBfeU32(f, dst);
+        }
+        if (f.kind == .mad_f32) {
+            return self.emitMadF32(f, dst);
+        }
 
         switch (inst.op) {
             .iconst, .fconst => try self.emitConst(inst, dst),
@@ -4139,16 +4632,16 @@ const Compiler = struct {
             .zext, .sext, .trunc, .bitcast, .ptr_to_int, .int_to_ptr, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u => try self.emitCast(inst, dst),
             .load => {
                 if (self.ptr_is_shared[inst.data.load.ptr.index()]) {
-                    try self.emitSharedLoad(inst, dst);
+                    try self.emitSharedLoad(iid, inst, dst);
                 } else {
-                    try self.emitGlobalLoad(inst, dst);
+                    try self.emitGlobalLoad(iid, inst, dst);
                 }
             },
             .store => {
                 if (self.ptr_is_shared[inst.data.store.ptr.index()]) {
-                    try self.emitSharedStore(inst);
+                    try self.emitSharedStore(iid, inst);
                 } else {
-                    try self.emitGlobalStore(inst);
+                    try self.emitGlobalStore(iid, inst);
                 }
             },
             .gpu_barrier => {
@@ -4708,6 +5201,67 @@ const Compiler = struct {
         }
     }
 
+    /// Emits a single-cycle `v_bfe_u32` for fused `(x >> offset) & ((1 << width) - 1)`.
+    fn emitBfeU32(self: *Compiler, f: FusionInfo, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const src = self.locs[f.op0.index()];
+        try self.waitLoc(src);
+        const w = enc.vop3a(
+            enc.Vop3.bfe_u32,
+            dst.reg,
+            try self.locToSrc9(src),
+            enc.inlineConst(f.imm_a).?,
+            enc.inlineConst(f.imm_b).?,
+        );
+        try self.code.appendSlice(self.gpa, &w);
+    }
+
+    /// Emits full-rate `v_mac_f32_e32` (when `dst == c`, 4 bytes) or `v_mad_f32` (8 bytes)
+    /// for fused `c +/- (a * b)`. Uses non-fused `mad`/`mac` rather than 1/4-rate `v_fma_f32`
+    /// on consumer `gfx90c` so rounding matches separate `fmul + fadd` AND runs at 1 op/cycle.
+    fn emitMadF32(self: *Compiler, f: FusionInfo, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a = self.locs[f.op0.index()];
+        const b = self.locs[f.op1.index()];
+        const c = self.locs[f.op2.index()];
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+        try self.waitLoc(c);
+
+        if (f.imm_a == 0 and c.kind == .vgpr32 and dst.reg == c.reg) {
+            if (b.kind == .vgpr32) {
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.mac_f32, dst.reg, try self.locToSrc9(a), b.reg));
+                return;
+            }
+            if (a.kind == .vgpr32) {
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.mac_f32, dst.reg, try self.locToSrc9(b), a.reg));
+                return;
+            }
+        }
+
+        // Enforce GCN5's single SGPR constant-bus limit (inline constants don't consume a bus).
+        var sgpr_used = false;
+        const sa: u9 = blk: {
+            if (a.kind == .sgpr32) sgpr_used = true;
+            break :blk try self.locToSrc9(a);
+        };
+        const sb: u9 = blk: {
+            if (b.kind == .sgpr32) {
+                if (sgpr_used) break :blk try self.toVgpr32(b, self.sc_v0);
+                sgpr_used = true;
+            }
+            break :blk try self.locToSrc9(b);
+        };
+        const sc: u9 = blk: {
+            if (c.kind == .sgpr32 and sgpr_used) {
+                break :blk try self.toVgpr32(c, self.sc_v0 + 1);
+            }
+            break :blk try self.locToSrc9(c);
+        };
+        const w = enc.vop3aNeg(enc.Vop3.mad_f32, dst.reg, sa, sb, sc, @intCast(f.imm_a));
+        try self.code.appendSlice(self.gpa, &w);
+    }
+
     fn emitAdd64(self: *Compiler, dst: ValLoc, a: ValLoc, b: ValLoc) EmitError!void {
         try self.waitLoc(a);
         try self.waitLoc(b);
@@ -4715,6 +5269,14 @@ const Compiler = struct {
             const d: u7 = @intCast(dst.reg);
             try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, d, a.reg, b.reg));
             try self.code.append(self.gpa, enc.sop2(enc.Sop2.addc_u32, d + 1, a.reg + 1, b.reg + 1));
+            return;
+        }
+        if ((a.kind == .sgpr64 and b.kind == .vgpr64) or (b.kind == .sgpr64 and a.kind == .vgpr64)) {
+            const s = if (a.kind == .sgpr64) a else b;
+            const v = if (a.kind == .vgpr64) a else b;
+            try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_co_u32, dst.reg, enc.sgpr(@intCast(s.reg)), v.reg));
+            try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, self.sc_v1, enc.sgpr(@intCast(s.reg + 1))));
+            try self.code.append(self.gpa, enc.vop2(enc.Vop2.addc_co_u32, dst.reg + 1, enc.vgpr(self.sc_v1), v.reg + 1));
             return;
         }
         const av = try self.toVgpr64(a, self.sc_v0);
@@ -5102,12 +5664,19 @@ const Compiler = struct {
         }
     }
 
-    /// Prepares a 64-bit VGPR address pair and 13-bit signed immediate offset for `FLAT_GLOBAL`.
-    fn prepareGlobalAddr(self: *Compiler, ptr_loc: ValLoc, off: i32) EmitError!struct { vaddr: u8, imm13: i13 } {
+    const GlobalAddr = struct { vaddr: u8, saddr: u7, imm13: i13 };
+
+    /// Prepares a `FLAT_GLOBAL` address tuple `(vaddr, saddr, imm13)` using `saddr` directly
+    /// for wave-uniform `sgpr64` pointers with in-range offsets, or 64-bit VGPR pairs otherwise.
+    fn prepareGlobalAddr(self: *Compiler, ptr_loc: ValLoc, off: i32) EmitError!GlobalAddr {
         try self.waitLoc(ptr_loc);
         if (off >= -4096 and off <= 4095) {
+            if (ptr_loc.kind == .sgpr64) {
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, self.sc_v2, enc.src_zero));
+                return .{ .vaddr = self.sc_v2, .saddr = @intCast(ptr_loc.reg), .imm13 = @intCast(off) };
+            }
             const vaddr = try self.toVgpr64(ptr_loc, self.sc_v2);
-            return .{ .vaddr = vaddr, .imm13 = @intCast(off) };
+            return .{ .vaddr = vaddr, .saddr = saddr_off, .imm13 = @intCast(off) };
         }
         const base = try self.toVgpr64(ptr_loc, self.sc_v2);
         const off_u32: u32 = @bitCast(off);
@@ -5118,17 +5687,64 @@ const Compiler = struct {
         const w1 = enc.vop3b(enc.Vop3.addc_co_u32, self.sc_v2 + 1, self.sc_s0, enc.vgpr(base + 1), enc.vgpr(self.sc_v0 + 1), enc.sgpr(self.sc_s0));
         try self.code.appendSlice(self.gpa, &w0);
         try self.code.appendSlice(self.gpa, &w1);
-        return .{ .vaddr = self.sc_v2, .imm13 = 0 };
+        return .{ .vaddr = self.sc_v2, .saddr = saddr_off, .imm13 = 0 };
     }
 
-    fn emitGlobalLoad(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+    /// Prepares a fused `.global_addr` (`s_base + (zext(idx32) << k) + imm13`) using either
+    /// 32-bit `saddr` mode (when byte offset provably fits `u32`) or fast 4-byte 64-bit
+    /// shift-split in `sc_v2[0:1]`, reusing `addr_cache` across consecutive offsets (`x[0..7]`).
+    fn prepareFusedGlobalAddr(self: *Compiler, f: FusionInfo) EmitError!GlobalAddr {
+        const s_base = self.locs[f.op0.index()];
+        const idx_loc = self.locs[f.op1.index()];
+        try self.waitLoc(s_base);
+        try self.waitLoc(idx_loc);
+        const k = f.imm_a;
+        const imm13: i13 = @intCast(f.byte_off);
+
+        if (f.imm_b != 0) {
+            if (k == 0) {
+                return .{ .vaddr = idx_loc.reg, .saddr = @intCast(s_base.reg), .imm13 = imm13 };
+            }
+            if (self.addr_cache.kind == .saddr_shift32 and
+                self.addr_cache.idx_reg == idx_loc.reg and
+                self.addr_cache.shift_k == k)
+            {
+                return .{ .vaddr = self.sc_v2, .saddr = @intCast(s_base.reg), .imm13 = imm13 };
+            }
+            try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshlrev_b32, self.sc_v2, enc.inlineConst(k).?, idx_loc.reg));
+            self.addr_cache = .{ .kind = .saddr_shift32, .s_base_reg = 0, .idx_reg = idx_loc.reg, .shift_k = k };
+            return .{ .vaddr = self.sc_v2, .saddr = @intCast(s_base.reg), .imm13 = imm13 };
+        }
+
+        if (self.addr_cache.kind == .addr64 and
+            self.addr_cache.s_base_reg == s_base.reg and
+            self.addr_cache.idx_reg == idx_loc.reg and
+            self.addr_cache.shift_k == k)
+        {
+            return .{ .vaddr = self.sc_v2, .saddr = saddr_off, .imm13 = imm13 };
+        }
+        assert(k >= 1 and k <= 3);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshlrev_b32, self.sc_v2, enc.inlineConst(k).?, idx_loc.reg));
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshrrev_b32, self.sc_v2 + 1, enc.inlineConst(32 - k).?, idx_loc.reg));
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_co_u32, self.sc_v2, enc.sgpr(@intCast(s_base.reg)), self.sc_v2));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, self.sc_v1, enc.sgpr(@intCast(s_base.reg + 1))));
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.addc_co_u32, self.sc_v2 + 1, enc.vgpr(self.sc_v1), self.sc_v2 + 1));
+        self.addr_cache = .{ .kind = .addr64, .s_base_reg = s_base.reg, .idx_reg = idx_loc.reg, .shift_k = k };
+        return .{ .vaddr = self.sc_v2, .saddr = saddr_off, .imm13 = imm13 };
+    }
+
+    fn emitGlobalLoad(self: *Compiler, iid: InstId, inst: *const Inst, dst: ValLoc) EmitError!void {
         if (dst.kind == .none) return;
         // Order potential same-lane store-to-load aliasing strictly.
         if (self.vmem_store_seq > self.vmem_min_completed_seq) {
             try self.waitVmemSeq(self.vmem_store_seq);
         }
+        const f = self.fusions[iid.index()];
         const ld = inst.data.load;
-        const addr = try self.prepareGlobalAddr(self.locs[ld.ptr.index()], ld.off);
+        const addr = if (f.kind == .global_addr)
+            try self.prepareFusedGlobalAddr(f)
+        else
+            try self.prepareGlobalAddr(self.locs[ld.ptr.index()], ld.off);
         const op: u8 = switch (inst.ty) {
             .i8 => enc.Global.load_ubyte,
             .i16 => enc.Global.load_ushort,
@@ -5141,7 +5757,7 @@ const Compiler = struct {
             // Wave-uniform global load: load via VMEM into `sc_v0` (full L1/L2 coherence
             // with any prior global stores), wait for it, then broadcast via `v_readfirstlane_b32`.
             try self.waitVgpr(self.sc_v0, width);
-            const w = enc.globalLoad(op, self.sc_v0, addr.vaddr, saddr_off, addr.imm13);
+            const w = enc.globalLoad(op, self.sc_v0, addr.vaddr, addr.saddr, addr.imm13);
             try self.code.appendSlice(self.gpa, &w);
             self.markVgprVm(self.sc_v0, width);
             try self.waitVgpr(self.sc_v0, width);
@@ -5149,19 +5765,32 @@ const Compiler = struct {
             if (width == 2) {
                 try self.code.append(self.gpa, enc.vop1ReadFirstLane(@intCast(dst.reg + 1), self.sc_v0 + 1));
             }
+            self.addr_cache.kind = .none;
             return;
         }
-        const w = enc.globalLoad(op, dst.reg, addr.vaddr, saddr_off, addr.imm13);
+        const w = enc.globalLoad(op, dst.reg, addr.vaddr, addr.saddr, addr.imm13);
         try self.code.appendSlice(self.gpa, &w);
         self.markVgprVm(dst.reg, width);
+        // Invalidate `addr_cache` if the load destination overwrote its cached index VGPR.
+        if (self.addr_cache.kind != .none) {
+            if ((dst.kind == .vgpr32 and dst.reg == self.addr_cache.idx_reg) or
+                (dst.kind == .vgpr64 and (dst.reg == self.addr_cache.idx_reg or dst.reg + 1 == self.addr_cache.idx_reg)))
+            {
+                self.addr_cache.kind = .none;
+            }
+        }
     }
 
-    fn emitGlobalStore(self: *Compiler, inst: *const Inst) EmitError!void {
+    fn emitGlobalStore(self: *Compiler, iid: InstId, inst: *const Inst) EmitError!void {
         const st = inst.data.store;
         const val_ty = self.func.instConst(st.val).ty;
         const val_loc = self.locs[st.val.index()];
         try self.waitLoc(val_loc);
-        const addr = try self.prepareGlobalAddr(self.locs[st.ptr.index()], st.off);
+        const f = self.fusions[iid.index()];
+        const addr = if (f.kind == .global_addr)
+            try self.prepareFusedGlobalAddr(f)
+        else
+            try self.prepareGlobalAddr(self.locs[st.ptr.index()], st.off);
         const data_v: u8 = switch (val_ty) {
             .i64, .ptr => try self.toVgpr64(val_loc, self.sc_v0),
             else => @intCast((try self.toVgpr32(val_loc, self.sc_v0)) - 256),
@@ -5173,13 +5802,15 @@ const Compiler = struct {
             .i64, .ptr => enc.Global.store_dwordx2,
             else => return failWhy(self.opts, error.Unsupported, "unsupported store type"),
         };
-        const w = enc.globalStore(op, addr.vaddr, data_v, saddr_off, addr.imm13);
+        const w = enc.globalStore(op, addr.vaddr, data_v, addr.saddr, addr.imm13);
         try self.code.appendSlice(self.gpa, &w);
         self.markStoreVm();
     }
 
+    const SharedAddr = struct { vaddr: u8, imm16: u16 };
+
     /// Prepares a 32-bit VGPR LDS byte address and unsigned 16-bit immediate offset for DS ops.
-    fn prepareSharedAddr(self: *Compiler, ptr_loc: ValLoc, off: i32) EmitError!struct { vaddr: u8, imm16: u16 } {
+    fn prepareSharedAddr(self: *Compiler, ptr_loc: ValLoc, off: i32) EmitError!SharedAddr {
         try self.waitLoc(ptr_loc);
         const lo_loc: ValLoc = switch (ptr_loc.kind) {
             .sgpr64 => .{ .kind = .sgpr32, .reg = ptr_loc.reg },
@@ -5196,12 +5827,28 @@ const Compiler = struct {
         return .{ .vaddr = self.sc_v2, .imm16 = 0 };
     }
 
-    fn emitSharedLoad(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+    fn prepareFusedSharedAddr(self: *Compiler, f: FusionInfo) EmitError!SharedAddr {
+        const idx_loc = self.locs[f.op0.index()];
+        try self.waitLoc(idx_loc);
+        const k = f.imm_a;
+        const imm16: u16 = @intCast(f.byte_off);
+        if (k == 0) {
+            return .{ .vaddr = idx_loc.reg, .imm16 = imm16 };
+        }
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshlrev_b32, self.sc_v2, enc.inlineConst(k).?, idx_loc.reg));
+        return .{ .vaddr = self.sc_v2, .imm16 = imm16 };
+    }
+
+    fn emitSharedLoad(self: *Compiler, iid: InstId, inst: *const Inst, dst: ValLoc) EmitError!void {
         if (dst.kind == .none) return;
         // Order same-lane LDS store-to-load accesses strictly via `lgkmcnt(0)`.
         if (self.store_lgkm_pending) try self.flushLgkm();
+        const f = self.fusions[iid.index()];
         const ld = inst.data.load;
-        const addr = try self.prepareSharedAddr(self.locs[ld.ptr.index()], ld.off);
+        const addr = if (f.kind == .shared_addr)
+            try self.prepareFusedSharedAddr(f)
+        else
+            try self.prepareSharedAddr(self.locs[ld.ptr.index()], ld.off);
         const op: u8 = switch (inst.ty) {
             .i8 => enc.Ds.read_u8,
             .i16 => enc.Ds.read_u16,
@@ -5215,12 +5862,16 @@ const Compiler = struct {
         self.markVgprLgkm(dst.reg, width);
     }
 
-    fn emitSharedStore(self: *Compiler, inst: *const Inst) EmitError!void {
+    fn emitSharedStore(self: *Compiler, iid: InstId, inst: *const Inst) EmitError!void {
         const st = inst.data.store;
         const val_ty = self.func.instConst(st.val).ty;
         const val_loc = self.locs[st.val.index()];
         try self.waitLoc(val_loc);
-        const addr = try self.prepareSharedAddr(self.locs[st.ptr.index()], st.off);
+        const f = self.fusions[iid.index()];
+        const addr = if (f.kind == .shared_addr)
+            try self.prepareFusedSharedAddr(f)
+        else
+            try self.prepareSharedAddr(self.locs[st.ptr.index()], st.off);
         const data_v: u8 = switch (val_ty) {
             .i64, .ptr => try self.toVgpr64(val_loc, self.sc_v0),
             else => @intCast((try self.toVgpr32(val_loc, self.sc_v0)) - 256),
