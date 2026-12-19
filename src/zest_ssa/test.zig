@@ -4761,6 +4761,7 @@ fn evalVecSsa(func: *const Func, mem: []u8, entry_args: []const u64) u64 {
                     }
                     vals[iid.index()] = .{ .vec = out };
                 },
+                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic => unreachable,
                 .load => {
                     const base = vals[inst.data.load.ptr.index()].scalar;
                     const addr = base +% @as(u64, @bitCast(@as(i64, inst.data.load.off)));
@@ -13503,4 +13504,113 @@ test "zest-hlo: vectorizeSlpLoop remaps fast_arm invariant exit args" {
     const r_opt = evalVecSsa(&opt, &mem_buf, &.{ 0, msg.len, 128, slp_vals.len });
     try testing.expectEqual(@as(u64, 40 + msg.len), r_orig);
     try testing.expectEqual(r_orig, r_opt);
+}
+
+test "GPU middle-end: LICM must not unswitch gpu_barrier loops; GVN preserves addr_space in bswap-load fold" {
+    const gpa = testing.allocator;
+    const gpu_t: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Finding 11: Loop with invariant `local_id_x < 32` branch AND `gpu_barrier(.workgroup)`
+    // must NOT be unswitched (barrier count must stay 1, no duplicated loop).
+    {
+        var f = Func.init("no_unswitch_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb_entry = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const tid = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+        const c4 = try f.addIconst(gpa, bb_entry, .i32, 4);
+        const c32 = try f.addIconst(gpa, bb_entry, .i32, 32);
+        const inv_cond = try f.appendInst(gpa, bb_entry, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{c0});
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i32);
+        _ = try f.addBrIf(gpa, bb_hdr, inv_cond, bb_then, &.{}, bb_latch, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_latch, &.{});
+        const next_i = try f.appendInst(gpa, bb_latch, .add, .i32, .{ .bin = .{ .a = i, .b = c1 } });
+        const more = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_latch, more, bb_hdr, &.{next_i}, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.loops_unswitched);
+        var barrier_count: usize = 0;
+        for (cfg.rpo) |bb| {
+            for (f.blockConst(bb).insts.items) |iid| {
+                if (f.instConst(iid).op == .gpu_barrier) barrier_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), barrier_count);
+    }
+
+    // Finding 12: `tryFoldBswapLoad` skips `.shared`, skips mixed address spaces, and preserves `.global`.
+    const makeBeLoad = struct {
+        fn build(alloc: std.mem.Allocator, f0: ir.AddrSpace, f1: ir.AddrSpace) !Func {
+            var f = Func.init("bswap_as", gpu_t);
+            errdefer f.deinit(alloc);
+            const bb = try f.addBlock(alloc);
+            const p = try f.addBlockParam(alloc, bb, .ptr);
+            const sh8 = try f.addIconst(alloc, bb, .i32, 8);
+            const sh16 = try f.addIconst(alloc, bb, .i32, 16);
+            const sh24 = try f.addIconst(alloc, bb, .i32, 24);
+            var fl0 = MemFlags.fromAlign(1);
+            fl0.addr_space = f0;
+            var fl1 = MemFlags.fromAlign(1);
+            fl1.addr_space = f1;
+            const b0 = try f.appendInst(alloc, bb, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = fl0 } });
+            const b1 = try f.appendInst(alloc, bb, .load, .i8, .{ .load = .{ .ptr = p, .off = 1, .flags = fl1 } });
+            const b2 = try f.appendInst(alloc, bb, .load, .i8, .{ .load = .{ .ptr = p, .off = 2, .flags = fl1 } });
+            const b3 = try f.appendInst(alloc, bb, .load, .i8, .{ .load = .{ .ptr = p, .off = 3, .flags = fl1 } });
+            const z0 = try f.appendInst(alloc, bb, .zext, .i32, .{ .un = .{ .a = b0 } });
+            const z1 = try f.appendInst(alloc, bb, .zext, .i32, .{ .un = .{ .a = b1 } });
+            const z2 = try f.appendInst(alloc, bb, .zext, .i32, .{ .un = .{ .a = b2 } });
+            const z3 = try f.appendInst(alloc, bb, .zext, .i32, .{ .un = .{ .a = b3 } });
+            const s0 = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = z0, .b = sh24 } });
+            const s1 = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = z1, .b = sh16 } });
+            const s2 = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = z2, .b = sh8 } });
+            const o01 = try f.appendInst(alloc, bb, .bit_or, .i32, .{ .bin = .{ .a = s0, .b = s1 } });
+            const o23 = try f.appendInst(alloc, bb, .bit_or, .i32, .{ .bin = .{ .a = s2, .b = z3 } });
+            const all = try f.appendInst(alloc, bb, .bit_or, .i32, .{ .bin = .{ .a = o01, .b = o23 } });
+            try f.addRetType(alloc, .i32);
+            _ = try f.addRet(alloc, bb, &.{all});
+            return f;
+        }
+    }.build;
+
+    for ([_]struct { a: ir.AddrSpace, b: ir.AddrSpace, expect_fold: bool }{
+        .{ .a = .shared, .b = .shared, .expect_fold = false },
+        .{ .a = .global, .b = .generic, .expect_fold = false },
+        .{ .a = .global, .b = .global, .expect_fold = true },
+    }) |tc| {
+        var f = try makeBeLoad(gpa, tc.a, tc.b);
+        defer f.deinit(gpa);
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var folded_as: ?ir.AddrSpace = null;
+        for (f.blockConst(ir.BlockId.fromIndex(0)).insts.items) |iid| {
+            const inst = f.instConst(iid);
+            if (inst.op == .load and inst.ty == .i32) {
+                folded_as = inst.data.load.flags.addr_space;
+            }
+        }
+        if (tc.expect_fold) {
+            try testing.expectEqual(@as(?ir.AddrSpace, .global), folded_as);
+        } else {
+            try testing.expectEqual(@as(?ir.AddrSpace, null), folded_as);
+        }
+    }
 }

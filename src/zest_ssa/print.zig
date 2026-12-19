@@ -95,6 +95,12 @@ pub fn writeFunc(
             try w.writeAll("\n");
         }
     }
+    if (func.gpu_shared_slots.items.len > 0) {
+        try w.writeAll("  gpu_shared_slots:\n");
+        for (func.gpu_shared_slots.items, 0..) |slot, si| {
+            try w.print("    sh{d}: [{d}]{s} align={d}\n", .{ si, slot.len, @tagName(slot.elem_ty), slot.alignment });
+        }
+    }
 
     for (func.blocks.items, 0..) |*blk, bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
@@ -248,6 +254,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try writeInstId(w, inst.data.load.ptr);
             try writeSignedOff(w, inst.data.load.off);
             try w.print("] align={d}", .{inst.data.load.flags.alignment()});
+            if (inst.data.load.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(inst.data.load.flags.addr_space)});
             if (inst.data.load.flags.is_volatile) try w.writeAll(" volatile");
             if (inst.data.load.flags.is_atomic) try w.writeAll(" atomic");
         },
@@ -258,6 +265,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll("], ");
             try writeInstId(w, inst.data.store.val);
             try w.print(" align={d}", .{inst.data.store.flags.alignment()});
+            if (inst.data.store.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(inst.data.store.flags.addr_space)});
             if (inst.data.store.flags.is_volatile) try w.writeAll(" volatile");
             if (inst.data.store.flags.is_atomic) try w.writeAll(" atomic");
         },
@@ -354,6 +362,25 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try writeInstId(w, inst.data.fma.b);
             try w.writeAll(", ");
             try writeInstId(w, inst.data.fma.c);
+        },
+        .gpu_builtin => try w.print(" {s}", .{@tagName(inst.data.gpu_builtin)}),
+        .gpu_push_const => try w.print(" +{d}", .{inst.data.gpu_push_const}),
+        .gpu_shared_ptr => {
+            try w.print(" sh{d}", .{inst.data.slot_off.slot.index()});
+            if (inst.data.slot_off.off != 0) try w.print("+{d}", .{inst.data.slot_off.off});
+        },
+        .gpu_barrier => try w.print(" {s}", .{@tagName(inst.data.gpu_barrier)}),
+        .gpu_subgroup => {
+            try w.print(" {s} ", .{@tagName(inst.data.gpu_subgroup.op)});
+            try writeInstId(w, inst.data.gpu_subgroup.a);
+        },
+        .gpu_atomic => {
+            const at = inst.data.gpu_atomic;
+            try w.print(" {s} [", .{@tagName(at.op)});
+            try writeInstId(w, at.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, at.val);
+            if (at.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(at.flags.addr_space)});
         },
         .call => {
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });

@@ -277,6 +277,12 @@ pub fn computeKey(
         hashBool(&h, slot.is_arg_area);
         hashBool(&h, slot.escaped);
     }
+    hashU32(&h, @intCast(func.gpu_shared_slots.items.len));
+    for (func.gpu_shared_slots.items) |slot| {
+        hashU8(&h, @backingInt(slot.elem_ty));
+        hashU32(&h, slot.len);
+        hashU16(&h, slot.alignment);
+    }
 
     // UAVs are already deduplicated into dense local indices 0..uavs.len.
     // Raw InternPool indices are not hashed because they shift across compilations;
@@ -326,19 +332,19 @@ pub fn computeKey(
             .load => {
                 hashU32(&h, @backingInt(inst.data.load.ptr));
                 hashI32(&h, inst.data.load.off);
-                hashU8(&h, @bitCast(inst.data.load.flags));
+                hashU16(&h, @bitCast(inst.data.load.flags));
             },
             .store => {
                 hashU32(&h, @backingInt(inst.data.store.ptr));
                 hashU32(&h, @backingInt(inst.data.store.val));
                 hashI32(&h, inst.data.store.off);
-                hashU8(&h, @bitCast(inst.data.store.flags));
+                hashU16(&h, @bitCast(inst.data.store.flags));
             },
             .memcpy, .memmove, .memset => {
                 hashU32(&h, @backingInt(inst.data.mem_op.dst));
                 hashU32(&h, @backingInt(inst.data.mem_op.src_or_byte));
                 hashU32(&h, @backingInt(inst.data.mem_op.len));
-                hashU8(&h, @bitCast(inst.data.mem_op.flags));
+                hashU16(&h, @bitCast(inst.data.mem_op.flags));
             },
             .add,
             .sub,
@@ -427,7 +433,7 @@ pub fn computeKey(
                 hashU8(&h, @backingInt(inst.data.vload_ext.src_elem));
                 hashU8(&h, @backingInt(inst.data.vload_ext.dst_elem));
                 hashBool(&h, inst.data.vload_ext.signed);
-                hashU8(&h, @bitCast(inst.data.vload_ext.flags));
+                hashU16(&h, @bitCast(inst.data.vload_ext.flags));
                 hashU32(&h, @backingInt(inst.data.vload_ext.ptr));
                 hashI32(&h, inst.data.vload_ext.off);
             },
@@ -471,6 +477,23 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.select.cond));
                 hashU32(&h, @backingInt(inst.data.select.t));
                 hashU32(&h, @backingInt(inst.data.select.f));
+            },
+            .gpu_builtin => hashU8(&h, @backingInt(inst.data.gpu_builtin)),
+            .gpu_push_const => hashU32(&h, inst.data.gpu_push_const),
+            .gpu_shared_ptr => {
+                hashU32(&h, @backingInt(inst.data.slot_off.slot));
+                hashU32(&h, inst.data.slot_off.off);
+            },
+            .gpu_barrier => hashU8(&h, @backingInt(inst.data.gpu_barrier)),
+            .gpu_subgroup => {
+                hashU8(&h, @backingInt(inst.data.gpu_subgroup.op));
+                hashU32(&h, @backingInt(inst.data.gpu_subgroup.a));
+            },
+            .gpu_atomic => {
+                hashU8(&h, @backingInt(inst.data.gpu_atomic.op));
+                hashU16(&h, @bitCast(inst.data.gpu_atomic.flags));
+                hashU32(&h, @backingInt(inst.data.gpu_atomic.ptr));
+                hashU32(&h, @backingInt(inst.data.gpu_atomic.val));
             },
             .call => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));

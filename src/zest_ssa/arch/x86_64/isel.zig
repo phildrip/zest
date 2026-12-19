@@ -454,6 +454,7 @@ pub fn select(
 ) IselError!IselResult {
     if (func.target.ptr_bits != 64 or func.target.endian != .little) return error.Unsupported;
     if (func.blocks.items.len == 0) return error.Unsupported;
+    if (func.gpu_shared_slots.items.len > 0) return error.Unsupported;
 
     // Validate live stack slots fit the rbp-relative 16B-aligned frame model.
     // Both POSIX and Windows support up to 256 KiB frames (Windows prologues emit stack probes).
@@ -710,7 +711,7 @@ pub fn select(
                                             for (blk.insts.items[pos + 1 .. blk.insts.items.len - 1]) |mid_id| {
                                                 const mid = func.instConst(mid_id);
                                                 switch (mid.op) {
-                                                    .store, .memcpy, .memmove, .memset, .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
+                                                    .store, .memcpy, .memmove, .memset, .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => {
                                                         safe = false;
                                                         break;
                                                     },
@@ -783,7 +784,7 @@ pub fn select(
                         for (insts[pos + 1 .. cur_pos]) |mid_id| {
                             const mid = func.instConst(mid_id);
                             switch (mid.op) {
-                                .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
+                                .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => {
                                     safe = false;
                                     break;
                                 },
@@ -860,7 +861,7 @@ pub fn select(
                     for (insts[pos + 1 .. cur_pos]) |mid_id| {
                         const mid = func.instConst(mid_id);
                         switch (mid.op) {
-                            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
+                            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => {
                                 safe = false;
                                 break;
                             },
@@ -945,6 +946,9 @@ pub fn select(
                     .div_s,
                     .rem_u,
                     .rem_s,
+                    .gpu_barrier,
+                    .gpu_subgroup,
+                    .gpu_atomic,
                     .jmp,
                     .br_if,
                     .br_table,
@@ -967,7 +971,12 @@ pub fn select(
             const iid = work.pop().?;
             const inst = func.instConst(iid);
             switch (inst.op) {
-                .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
+                .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+                .gpu_subgroup => try dh.mark(inst.data.gpu_subgroup.a),
+                .gpu_atomic => {
+                    try dh.mark(inst.data.gpu_atomic.ptr);
+                    try dh.mark(inst.data.gpu_atomic.val);
+                },
                 .load => try dh.markAddr(func, inst.data.load.ptr, inst.data.load.off),
                 .vload_ext => try dh.markAddr(func, inst.data.vload_ext.ptr, inst.data.vload_ext.off),
                 .store => {

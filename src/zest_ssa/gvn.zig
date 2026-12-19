@@ -113,6 +113,9 @@ fn isPureForGvn(op: Opcode) bool {
         .ptr_add,
         .ptr_to_int,
         .int_to_ptr,
+        .gpu_builtin,
+        .gpu_push_const,
+        .gpu_shared_ptr,
         => true,
         else => false,
     };
@@ -231,6 +234,22 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .op = inst.op,
             .ty = inst.ty,
             .a = inst.data.param_index,
+        },
+        .gpu_builtin => .{
+            .op = .gpu_builtin,
+            .ty = inst.ty,
+            .a = @backingInt(inst.data.gpu_builtin),
+        },
+        .gpu_push_const => .{
+            .op = .gpu_push_const,
+            .ty = inst.ty,
+            .a = inst.data.gpu_push_const,
+        },
+        .gpu_shared_ptr => .{
+            .op = .gpu_shared_ptr,
+            .ty = inst.ty,
+            .a = inst.data.slot_off.slot.index(),
+            .b = inst.data.slot_off.off,
         },
         .neg,
         .bit_not,
@@ -736,7 +755,7 @@ const GvnCtx = struct {
             // 3. Local intra-block store-to-load / load-to-load forwarding.
             const inst = self.func.instConst(iid);
             switch (inst.op) {
-                .call, .call_indirect, .memcpy, .memmove, .memset => {
+                .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic => {
                     recent_len = 0;
                 },
                 .vload_ext => {
@@ -1457,20 +1476,29 @@ const GvnCtx = struct {
         for (blk_insts[min_pos..idx.*]) |mid_id| {
             const mid = self.func.instConst(mid_id);
             switch (mid.op) {
-                .store, .call, .call_indirect, .memcpy, .memmove, .memset => return false,
+                .store, .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic => return false,
                 .load => if (mid.data.load.flags.is_volatile or mid.data.load.flags.is_atomic) return false,
                 .vload_ext => if (mid.data.vload_ext.flags.is_volatile or mid.data.vload_ext.flags.is_atomic) return false,
                 else => {},
             }
         }
 
-        // Emit unaligned 32-bit load at `lane_loads[0]`'s address and rewrite `iid` to `bswap32`.
+        // Emit unaligned 32-bit load at `lane_loads[0]`'s address and rewrite `iid` to `bswap32`,
+        // refusing to widen across `.shared` or mixed address spaces.
         const ld0 = self.func.instConst(lane_loads[0]).data.load;
+        if (ld0.flags.addr_space == .shared) return false;
+        for (1..4) |k| {
+            if (self.func.instConst(lane_loads[k]).data.load.flags.addr_space != ld0.flags.addr_space) {
+                return false;
+            }
+        }
+        var ld32_flags = ir.MemFlags.fromAlign(1);
+        ld32_flags.addr_space = ld0.flags.addr_space;
         const ld32 = try self.insertInstBefore(bb, idx, .load, .i32, .{
             .load = .{
                 .ptr = ld0.ptr,
                 .off = ld0.off,
-                .flags = ir.MemFlags.fromAlign(1),
+                .flags = ld32_flags,
             },
         });
         const cur = self.func.instPtr(iid);

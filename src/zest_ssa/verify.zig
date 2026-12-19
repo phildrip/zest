@@ -56,6 +56,15 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
             return error.InvalidSlotRef;
         }
     }
+    if (func.gpu_shared_slots.items.len >= std.math.maxInt(u32)) return error.InvalidSlotRef;
+    for (func.gpu_shared_slots.items) |slot| {
+        if (slot.len == 0 or slot.elem_ty == .void or slot.elem_ty.isVector()) {
+            return error.InvalidSlotRef;
+        }
+        if (slot.alignment == 0 or !std.math.isPowerOfTwo(slot.alignment)) {
+            return error.InvalidSlotRef;
+        }
+    }
 
     const num_blocks = func.blocks.items.len;
     const num_insts = func.insts.items.len;
@@ -521,6 +530,42 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
         .int_to_ptr => {
             if (!func.instConst(inst.data.un.a).ty.isInt()) return error.TypeMismatch;
             if (inst.ty != .ptr) return error.TypeMismatch;
+        },
+        .gpu_builtin => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+        },
+        .gpu_push_const => {
+            if (inst.ty == .void or inst.ty.isVector()) return error.TypeMismatch;
+        },
+        .gpu_shared_ptr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+            const slot = inst.data.slot_off.slot;
+            if (slot == .none or slot.index() >= func.gpu_shared_slots.items.len) return error.InvalidSlotRef;
+        },
+        .gpu_barrier => {
+            if (inst.ty != .void) return error.TypeMismatch;
+        },
+        .gpu_subgroup => {
+            const sg = inst.data.gpu_subgroup;
+            const src_ty = func.instConst(sg.a).ty;
+            if (src_ty != inst.ty) return error.TypeMismatch;
+            switch (sg.op) {
+                .fadd, .fmax, .fmin => if (!inst.ty.isFloat()) return error.TypeMismatch,
+                .iadd, .smax, .umax => if (!inst.ty.isInt() or inst.ty == .i1 or inst.ty == .i128) return error.TypeMismatch,
+                .broadcast_first => if (inst.ty == .void or inst.ty.isVector() or inst.ty == .ptr) return error.TypeMismatch,
+            }
+        },
+        .gpu_atomic => {
+            const at = inst.data.gpu_atomic;
+            if (func.instConst(at.ptr).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(at.val).ty != inst.ty) return error.TypeMismatch;
+            switch (inst.ty) {
+                .i32, .i64 => {},
+                else => return error.TypeMismatch,
+            }
+            if (at.flags.addr_space != .generic and at.flags.addr_space != .global and at.flags.addr_space != .shared) {
+                return error.TypeMismatch;
+            }
         },
         .call => {},
         .call_indirect => {

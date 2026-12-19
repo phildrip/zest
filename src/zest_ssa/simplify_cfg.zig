@@ -2775,7 +2775,7 @@ fn replaceId(map: []const InstId, id: InstId) InstId {
 pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
     const inst = func.instPtr(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
         .neg,
         .bit_not,
         .clz,
@@ -2876,6 +2876,13 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .vshufb => {
             inst.data.bin.a = replaceId(map, inst.data.bin.a);
             inst.data.bin.b = replaceId(map, inst.data.bin.b);
+        },
+        .gpu_subgroup => {
+            inst.data.gpu_subgroup.a = replaceId(map, inst.data.gpu_subgroup.a);
+        },
+        .gpu_atomic => {
+            inst.data.gpu_atomic.ptr = replaceId(map, inst.data.gpu_atomic.ptr);
+            inst.data.gpu_atomic.val = replaceId(map, inst.data.gpu_atomic.val);
         },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);

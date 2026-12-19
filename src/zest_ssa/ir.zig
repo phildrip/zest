@@ -234,12 +234,76 @@ pub const FCmpCond = enum(u8) {
     }
 };
 
-pub const MemFlags = packed struct(u8) {
+/// Address space tag for GPU and segmented memory instructions.
+///
+/// Stored directly inside `MemFlags` so `load`, `store`, and `gpu_atomic`
+/// preserve address-space provenance without growing `ir.Inst` past 32 bytes.
+pub const AddrSpace = enum(u3) {
+    generic = 0,
+    global = 1,
+    shared = 2,
+    push_constant = 3,
+    private = 4,
+};
+
+/// Built-in compute shader invocation and grid coordinates lowered to SPIR-V `BuiltIn`s.
+pub const GpuBuiltin = enum(u8) {
+    global_id_x,
+    global_id_y,
+    global_id_z,
+    group_id_x,
+    group_id_y,
+    group_id_z,
+    local_id_x,
+    local_id_y,
+    local_id_z,
+    workgroup_size_x,
+    workgroup_size_y,
+    workgroup_size_z,
+    num_workgroups_x,
+    num_workgroups_y,
+    num_workgroups_z,
+    subgroup_lane_id,
+    subgroup_size,
+};
+
+/// Execution and memory synchronization scope for `gpu_barrier`.
+pub const GpuBarrierKind = enum(u8) {
+    workgroup,
+    subgroup,
+};
+
+/// Subgroup-wide collective operation for `gpu_subgroup`.
+///
+/// Reductions operate across all active invocations in the subgroup (`GroupOperation.Reduce`).
+pub const GpuSubgroupOp = enum(u8) {
+    fadd,
+    iadd,
+    fmax,
+    fmin,
+    smax,
+    umax,
+    broadcast_first,
+};
+
+/// Read-modify-write atomic operation for `gpu_atomic`.
+///
+/// Integer `.min`/`.max` lower to unsigned `OpAtomicUMin`/`OpAtomicUMax`.
+pub const GpuAtomicOp = enum(u8) {
+    add,
+    min,
+    max,
+    xchg,
+};
+
+pub const MemFlags = packed struct(u16) {
     is_volatile: bool = false,
     is_atomic: bool = false,
     /// Alignment is `1 << align_log2` bytes (0..15 -> 1..32768 bytes).
     align_log2: u4 = 0,
-    _pad: u2 = 0,
+    /// Address space for memory accesses (`.generic` for CPU, `.global`/`.shared` for GPU).
+    addr_space: AddrSpace = .generic,
+    _pad: u7 = 0,
 
     pub fn alignment(self: MemFlags) u32 {
         return @as(u32, 1) << self.align_log2;
@@ -406,6 +470,14 @@ pub const Opcode = enum(u8) {
     ptr_to_int,
     int_to_ptr,
 
+    // GPU compute primitives (lowered to SPIR-V 1.6; rejected by CPU ISel)
+    gpu_builtin, // reads compute invocation/grid/subgroup coordinate (`i32`)
+    gpu_push_const, // loads typed scalar or `.ptr` at `byte_off` from push-constant root block
+    gpu_shared_ptr, // returns `.ptr` to workgroup-shared array slot `slot` + byte offset `off`
+    gpu_barrier, // workgroup or subgroup execution+memory barrier
+    gpu_subgroup, // subgroup reduction / broadcast_first collective
+    gpu_atomic, // global or workgroup-shared atomic RMW returning previous value
+
     // Calls
     call,
     call_indirect,
@@ -441,6 +513,9 @@ pub const Opcode = enum(u8) {
             .call,
             .call_indirect,
             .call_ret2,
+            .gpu_barrier,
+            .gpu_subgroup,
+            .gpu_atomic,
             .jmp,
             .br_if,
             .br_table,
@@ -462,6 +537,16 @@ pub const StackSlot = struct {
     alignment: u16,
     is_arg_area: bool = false,
     escaped: bool = false,
+};
+
+/// Workgroup-shared memory array declared at kernel scope for GPU targets.
+///
+/// Kept separate from `StackSlot` so CPU frame layout never reserves thread-stack
+/// space for workgroup SRAM and SPIR-V emits typed `Workgroup` array variables directly.
+pub const GpuSharedSlot = struct {
+    elem_ty: ScalarType,
+    len: u32,
+    alignment: u16 = 4,
 };
 
 pub const BrIfPayload = struct {
@@ -503,6 +588,11 @@ pub const InstData = union {
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
     call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false },
+    gpu_builtin: GpuBuiltin,
+    gpu_push_const: u32,
+    gpu_barrier: GpuBarrierKind,
+    gpu_subgroup: struct { op: GpuSubgroupOp, a: InstId },
+    gpu_atomic: struct { op: GpuAtomicOp, flags: MemFlags, ptr: InstId, val: InstId },
     jmp: struct { target: BlockId, args: ExtraRange },
     br_if: struct { cond: InstId, payload: u32 },
     br_table: struct { val: InstId, payload: u32 },
@@ -595,6 +685,7 @@ pub const Func = struct {
     param_slice_len: [16]u8 = @splat(0xff),
     ret_types: std.ArrayListUnmanaged(ScalarType) = .empty,
     slots: std.ArrayListUnmanaged(StackSlot) = .empty,
+    gpu_shared_slots: std.ArrayListUnmanaged(GpuSharedSlot) = .empty,
     uavs: std.ArrayListUnmanaged(UavEntry) = .empty,
     call_stack_bytes: u32 = 0,
     call_stack_align: u16 = 16,
@@ -614,6 +705,7 @@ pub const Func = struct {
     pub fn deinit(self: *Func, gpa: Allocator) void {
         self.ret_types.deinit(gpa);
         self.slots.deinit(gpa);
+        self.gpu_shared_slots.deinit(gpa);
         self.uavs.deinit(gpa);
         for (self.blocks.items) |*blk| blk.deinit(gpa);
         self.blocks.deinit(gpa);
@@ -647,6 +739,16 @@ pub const Func = struct {
         assert(std.math.isPowerOfTwo(slot.alignment));
         const id = SlotId.fromIndex(@intCast(self.slots.items.len));
         try self.slots.append(gpa, slot);
+        return id;
+    }
+
+    /// Declares a typed workgroup-shared memory array slot and returns its dense `SlotId`.
+    pub fn addGpuSharedSlot(self: *Func, gpa: Allocator, slot: GpuSharedSlot) Allocator.Error!SlotId {
+        assert(slot.len > 0);
+        assert(slot.elem_ty != .void);
+        assert(slot.alignment > 0 and std.math.isPowerOfTwo(slot.alignment));
+        const id = SlotId.fromIndex(@intCast(self.gpu_shared_slots.items.len));
+        try self.gpu_shared_slots.append(gpa, slot);
         return id;
     }
 
@@ -880,7 +982,27 @@ pub const Func = struct {
         comptime cb: fn (@TypeOf(ctx), InstId) E!void,
     ) E!void {
         switch (inst.op) {
-            .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
+            .block_param,
+            .iconst,
+            .fconst,
+            .vzero,
+            .undef,
+            .stack_addr,
+            .sym_addr,
+            .arg_addr,
+            .call_arg_addr,
+            .gpu_builtin,
+            .gpu_push_const,
+            .gpu_shared_ptr,
+            .gpu_barrier,
+            .trap,
+            .unreach,
+            => {},
+            .gpu_subgroup => try cb(ctx, inst.data.gpu_subgroup.a),
+            .gpu_atomic => {
+                try cb(ctx, inst.data.gpu_atomic.ptr);
+                try cb(ctx, inst.data.gpu_atomic.val);
+            },
             .neg,
             .bit_not,
             .clz,

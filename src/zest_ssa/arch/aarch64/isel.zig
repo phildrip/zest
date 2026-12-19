@@ -358,6 +358,7 @@ pub fn select(
     if (opts.any_error_tracing) return error.Unsupported;
     if (func.target.ptr_bits != 64 or func.target.endian != .little) return error.Unsupported;
     if (func.abi_cc != .auto and func.abi_cc != .aapcs64) return error.Unsupported;
+    if (func.gpu_shared_slots.items.len > 0) return error.Unsupported;
 
     var out: IselResult = .{
         .vfunc = VFunc.init(func.name, a64_target.aapcs64_target_desc),
@@ -1546,9 +1547,15 @@ const Ctx = struct {
                 vf.insts.items[vid.index()].payload = @backingInt(vs.elem);
             },
 
-            // x86-specific SIMD ops are not currently lowered on AArch64.
+            // x86-specific SIMD ops and GPU compute ops are not lowered on AArch64.
             .vmovemask,
             .vshufb,
+            .gpu_builtin,
+            .gpu_push_const,
+            .gpu_shared_ptr,
+            .gpu_barrier,
+            .gpu_subgroup,
+            .gpu_atomic,
             => return error.Unsupported,
         }
     }
@@ -1568,7 +1575,7 @@ fn maskForType(val: u64, ty: ScalarType) u64 {
 fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
     const inst = func.instConst(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach, .vzero => {},
+        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
         .load => counts[inst.data.load.ptr.index()] += 1,
         .store => {
             counts[inst.data.store.ptr.index()] += 1;
@@ -1660,6 +1667,11 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
         .vshufb => {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
+        },
+        .gpu_subgroup => counts[inst.data.gpu_subgroup.a.index()] += 1,
+        .gpu_atomic => {
+            counts[inst.data.gpu_atomic.ptr.index()] += 1;
+            counts[inst.data.gpu_atomic.val.index()] += 1;
         },
     }
 }
