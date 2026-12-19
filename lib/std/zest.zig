@@ -36,6 +36,9 @@ pub const Kqueue = kqueue.Kqueue;
 /// Zero-privilege Go-style CPU (`SIGPROF`) and heap/allocator profiler emitting `.pb.gz` profiles.
 pub const pprof = @import("zest/pprof.zig");
 
+/// Layer 0 ("No Graphics API") GPU runtime with live Vulkan 1.2+ and deterministic `SimGpu` backends.
+pub const gpu = @import("zest/gpu.zig");
+
 /// A generational handle referencing a slot inside `Pool(T, capacity)`.
 ///
 /// Parameterizing by both `T` and `capacity` isolates handle types across pools
