@@ -114,6 +114,7 @@ const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x0000_0002;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x0000_0001;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x0000_0002;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x0000_0004;
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x0000_0008;
 
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
@@ -1508,20 +1509,30 @@ pub const VulkanDevice = struct {
         usage: BufferUsage,
     ) VulkanError!u32 {
         // On integrated GPUs (e.g., AMD RADV Renoir) and ReBAR discrete GPUs,
-        // DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT avoids staging copies.
-        // Coherent mappings are required when `usage.host_coherent` is set so
-        // host reads/writes need no explicit flush/invalidate calls.
-        const candidates: [2]VkFlags = if (usage.host_visible)
-            if (usage.host_coherent) .{
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            } else .{
+        // DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT avoids staging copies, but is
+        // typically write-combining (uncached CPU reads). Callers that read heavily
+        // from both CPU and GPU can set `host_cached = true` to prefer HOST_CACHED
+        // unified RAM (GTT on APUs).
+        const candidates: [3]VkFlags = if (usage.host_visible)
+            if (usage.host_coherent)
+                if (usage.host_cached) .{
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                } else .{
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                }
+            else .{
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
             }
         else
             .{
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                0,
                 0,
             };
 

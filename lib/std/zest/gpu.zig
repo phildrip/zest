@@ -113,7 +113,11 @@ pub const BufferUsage = packed struct(u32) {
     host_visible: bool = true,
     host_coherent: bool = true,
     device_local: bool = false,
-    _reserved: u26 = 0,
+    /// Prefer `HOST_CACHED` unified memory (e.g. GTT on APUs) when `host_visible`
+    /// and `host_coherent` are set, avoiding slow write-combining CPU reads on
+    /// buffers read heavily by both CPU and GPU.
+    host_cached: bool = false,
+    _reserved: u25 = 0,
 };
 
 /// Affine owner for a GPU buffer allocation exposing its 64-bit device pointer
