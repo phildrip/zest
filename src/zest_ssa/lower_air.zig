@@ -3237,6 +3237,22 @@ const LowerCtx = struct {
                 const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .ptr);
                 const l = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), self.ptrIntTy());
                 self.recordZestPtrParamMeta(p, arg_ty);
+                // Record paired `(ptr_pidx -> len_pidx)` for non-optional 1-byte slices (`[]u8` / `[]const u8`)
+                // so speculative byte-scanning SIMD loops can prove `[ptr, ptr + len)` is dereferenceable.
+                if (arg_ty.zigTypeTag(zcu) == .pointer) {
+                    const pinfo = arg_ty.ptrInfo(zcu);
+                    const child_ty = arg_ty.childType(zcu);
+                    if (pinfo.flags.size == .slice and !pinfo.flags.is_volatile and !pinfo.flags.is_allowzero and
+                        pinfo.flags.address_space == .generic and pinfo.packed_offset.host_size == 0 and
+                        pinfo.flags.vector_index == .none and child_ty.hasRuntimeBits(zcu) and child_ty.abiSize(zcu) == 1)
+                    {
+                        const ptr_pidx = self.func.instConst(p).data.param_index;
+                        const len_pidx = self.func.instConst(l).data.param_index;
+                        if (ptr_pidx < self.func.param_slice_len.len and len_pidx < 0xff) {
+                            self.func.param_slice_len[ptr_pidx] = @intCast(len_pidx);
+                        }
+                    }
+                }
                 return .{ .slice = .{ .ptr = p, .len = l } };
             }
             // On AArch64, `Select.zig:CallAbiIterator.integers` splits a slice across `x7` + stack

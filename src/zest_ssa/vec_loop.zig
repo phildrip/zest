@@ -25,6 +25,12 @@
 //!      independent accumulators directly into `K / lanes` vector registers with
 //!      the exact same trip count and ZERO reassociation, making it 100% strict
 //!      IEEE-754 bit-exact for both `f32`/`f64` AND integer loops!
+//!   4. Speculative stride-1 fast-arm loops (e.g. UTF-8 ASCII fast-paths and
+//!      delimiter scanners) in both bottom-tested and top-tested forms. Enters
+//!      a `W`-byte (`16`/`32`) SIMD check loop only from the pure single-block
+//!      fast arm after one matching byte, leaving multi-byte slow paths with
+//!      zero SIMD overhead and falling back to the original scalar loop on
+//!      mismatch or tail.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -75,6 +81,7 @@ pub const Stats = struct {
     reductions_vectorized: u32 = 0,
     maps_vectorized: u32 = 0,
     slp_vectorized: u32 = 0,
+    fast_arms_vectorized: u32 = 0,
     alias_checks_elided: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
@@ -178,6 +185,8 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
     // vertex-disjoint, so matching up front avoids stale CFG queries).
     var candidates: std.ArrayListUnmanaged(MatchedLoop) = .empty;
     defer candidates.deinit(gpa);
+    var fast_candidates: std.ArrayListUnmanaged(FastArmLoop) = .empty;
+    defer fast_candidates.deinit(gpa);
 
     var has_store_map = false;
     for (cfg.loops, 0..) |_, li| {
@@ -186,6 +195,8 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
         if (try matchInnerLoop(func, cfg, lid, vec_cfg)) |m| {
             if (m.kind == .store_map) has_store_map = true;
             try candidates.append(gpa, m);
+        } else if (try matchFastArmLoop(gpa, func, cfg, lid, vec_cfg)) |fm| {
+            try fast_candidates.append(gpa, fm);
         }
     }
 
@@ -203,7 +214,7 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
     for (candidates.items, 0..) |*cand, ci| {
         switch (cand.kind) {
             .slp_accum => {
-                try vectorizeSlpLoop(gpa, func, cand, vec_cfg, candidates.items[ci + 1 ..]);
+                try vectorizeSlpLoop(gpa, func, cand, vec_cfg, candidates.items[ci + 1 ..], fast_candidates.items);
                 stats.loops_vectorized += 1;
                 stats.slp_vectorized += 1;
             },
@@ -218,6 +229,12 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
                 stats.maps_vectorized += 1;
             },
         }
+    }
+
+    for (fast_candidates.items) |*fm| {
+        try vectorizeFastArmLoop(gpa, func, fm, vec_cfg);
+        stats.loops_vectorized += 1;
+        stats.fast_arms_vectorized += 1;
     }
 
     return stats;
@@ -1990,6 +2007,7 @@ fn vectorizeSlpLoop(
     m: *const MatchedLoop,
     vec_cfg: VecConfig,
     remaining_cands: []MatchedLoop,
+    remaining_fast_cands: []FastArmLoop,
 ) Allocator.Error!void {
     const ptr_int_ty = func.target.ptrIntType();
     const vec_bytes: u32 = vec_cfg.vec_bytes;
@@ -2163,6 +2181,16 @@ fn vectorizeSlpLoop(
             }
             for (rc.slp_lanes[0..rc.slp_count]) |*sl| {
                 sl.rhs_expr = remapInstId(replace_map, sl.rhs_expr);
+            }
+        }
+        for (remaining_fast_cands) |*fm| {
+            fm.base_ptr = remapInstId(replace_map, fm.base_ptr);
+            fm.limit_id = remapInstId(replace_map, fm.limit_id);
+            for (fm.exit_args[0..fm.num_exit_args]) |*ea| {
+                switch (ea.*) {
+                    .invariant => |inv| ea.* = .{ .invariant = remapInstId(replace_map, inv) },
+                    else => {},
+                }
             }
         }
     }
@@ -2433,5 +2461,941 @@ fn vectorizeLoop(
             rem,
             entry_params[0..num_hdr_params],
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Speculative Stride-1 Fast-Arm Vectorization
+// ---------------------------------------------------------------------------
+
+const MAX_FAST_ARM_PARAMS = 8;
+const MAX_FAST_ARM_EXIT_ARGS = 8;
+
+/// Normalized unsigned byte predicate driving a stride-1 fast-arm branch.
+/// Each variant maps to a branchless horizontal reduction check over a `v128`/`v256` load.
+const FastBytePred = enum(u8) {
+    /// All bytes satisfy `b < C` (`vreduce.umax.i8(v) < C`).
+    ult,
+    /// All bytes satisfy `b <= C` (`vreduce.umax.i8(v) <= C`).
+    ule,
+    /// All bytes satisfy `b > C` (`vreduce.umin.i8(v) > C`).
+    ugt,
+    /// All bytes satisfy `b >= C` (`vreduce.umin.i8(v) >= C`).
+    uge,
+    /// All bytes satisfy `b != C` (`vreduce.umax.i8(vcmp.eq.i8(v, vsplat(C))) == 0`).
+    ne,
+};
+
+/// Describes how one `header` block parameter evolves across a single fast-arm iteration.
+const FastParamUpdate = struct {
+    param_id: InstId = .none,
+    back_arg: InstId = .none,
+    /// Wrapping increment masked to the parameter's integer width (0 when unchanged).
+    step: u64 = 0,
+    /// True iff `step != 0`; unchanged parameters stay live from `header` without a `vec_body` phi.
+    is_updated: bool = false,
+};
+
+/// Recipe for materializing a loop-exit edge argument at `vec_tail_check -> exit_bb`
+/// (and at `fast_arm -> exit_bb` for top-tested loops).
+const ExitArgKind = union(enum) {
+    invariant: InstId,
+    const_int: struct { ty: ScalarType, val: u64 },
+    /// Value after the last completed fast iteration (`vacc_next[idx]` or `old_back_args[idx]`).
+    param_after: u32,
+    /// Value before the last completed fast iteration (`vacc_next[idx] -% step`), used only
+    /// by bottom-tested exits that pass a header parameter directly instead of its incremented copy.
+    param_before: u32,
+};
+
+/// Flat descriptor for a matched speculative stride-1 fast-arm byte-scanning loop.
+const FastArmLoop = struct {
+    header: BlockId,
+    /// Block containing `b = load i8 [ptr_add(base, iv)]` and the fast-arm branch
+    /// (`header` for bottom-tested loops, `body` for top-tested loops).
+    branch_bb: BlockId,
+    fast_arm: BlockId,
+    is_top_tested: bool,
+    /// True when `vec_tail_check` may branch directly to `exit_bb` with remapped args.
+    /// Always true for bottom-tested loops; false for top-tested loops that have external
+    /// uses of loop-defined values reachable from `exit_bb` (they exit via `vec_step -> header`).
+    can_exit_directly: bool,
+    fast_back_on_then: bool,
+    base_ptr: InstId,
+    limit_id: InstId,
+    limit_const: ?u64,
+    iv_param_idx: u32,
+    pred: FastBytePred,
+    thresh: u8,
+    num_params: u8,
+    params: [MAX_FAST_ARM_PARAMS]FastParamUpdate = undefined,
+    num_exit_args: u8 = 0,
+    exit_args: [MAX_FAST_ARM_EXIT_ARGS]ExitArgKind = undefined,
+};
+
+/// Masks `val` to the low bit width of integer type `ty` so emitted `iconst` values
+/// always satisfy `verify.zig`'s immediate range invariant.
+fn maskIntToType(val: u64, ty: ScalarType, target: ir.TargetConfig) u64 {
+    const bits = ty.bitSize(target);
+    if (bits >= 64) return val;
+    return val & ((@as(u64, 1) << @intCast(bits)) - 1);
+}
+
+/// Extracts a normalized unsigned `(pred, thresh)` pair testing `byte_val` against an `i8`
+/// constant on either side of `cond_inst`, inverting the condition when `fast_on_then` is false.
+fn normalizeFastBytePred(
+    func: *const Func,
+    cond_inst: *const ir.Inst,
+    byte_val: InstId,
+    fast_on_then: bool,
+) ?struct { pred: FastBytePred, thresh: u8 } {
+    if (cond_inst.op != .icmp) return null;
+    const a = cond_inst.data.icmp.a;
+    const b = cond_inst.data.icmp.b;
+    var eff_cond: ICmpCond = cond_inst.data.icmp.cond;
+    const thresh_id: InstId = if (a == byte_val)
+        b
+    else if (b == byte_val) blk: {
+        eff_cond = eff_cond.swap();
+        break :blk a;
+    } else return null;
+
+    if (func.instConst(thresh_id).ty != .i8) return null;
+    const thresh_u64 = getConstInt(func, thresh_id) orelse return null;
+    if (thresh_u64 > 0xff) return null;
+
+    if (!fast_on_then) {
+        eff_cond = eff_cond.invert();
+    }
+    const pred: FastBytePred = switch (eff_cond) {
+        .ult => .ult,
+        .ule => .ule,
+        .ugt => .ugt,
+        .uge => .uge,
+        .ne => .ne,
+        else => return null,
+    };
+    return .{ .pred = pred, .thresh = @intCast(thresh_u64) };
+}
+
+/// Parses an unsigned `lhs < rhs` loop-continuation compare in either operand order or polarity.
+fn matchUnsignedLtCond(cond_inst: *const ir.Inst, continue_on_then: bool) ?struct { lhs: InstId, rhs: InstId } {
+    if (cond_inst.op != .icmp) return null;
+    const a = cond_inst.data.icmp.a;
+    const b = cond_inst.data.icmp.b;
+    if (continue_on_then) {
+        return switch (cond_inst.data.icmp.cond) {
+            .ult => .{ .lhs = a, .rhs = b },
+            .ugt => .{ .lhs = b, .rhs = a },
+            else => null,
+        };
+    }
+    return switch (cond_inst.data.icmp.cond) {
+        .uge => .{ .lhs = a, .rhs = b },
+        .ule => .{ .lhs = b, .rhs = a },
+        else => null,
+    };
+}
+
+/// Checks whether every instruction in `blk` (aside from its final terminator and an optional
+/// single `allowed_load`) is pure (`isPure`), preventing speculative SIMD execution from
+/// skipping observable side effects, extra potentially faulting loads, or traps.
+fn blockHasOnlyPureInsts(func: *const Func, blk: *const ir.Block, term_id: InstId, allowed_load: InstId) bool {
+    for (blk.insts.items) |iid| {
+        if (iid == term_id or iid == allowed_load) continue;
+        if (!func.instConst(iid).op.isPure()) return false;
+    }
+    return true;
+}
+
+/// Validates that `base + iv` is a non-volatile, non-atomic, zero-offset `i8` load in `branch_bb`
+/// whose base pointer dominates `header` from outside loop `lid`.
+fn matchFastByteLoad(
+    func: *const Func,
+    cfg: *const Cfg,
+    lid: LoopId,
+    header: BlockId,
+    branch_bb: BlockId,
+    iv_id: InstId,
+    load_id: InstId,
+) ?InstId {
+    const ld = func.instConst(load_id);
+    if (ld.op != .load or ld.ty != .i8 or ld.block != branch_bb) return null;
+    if (ld.data.load.off != 0) return null;
+    if (ld.data.load.flags.is_volatile or ld.data.load.flags.is_atomic) return null;
+
+    const ptr_inst = func.instConst(ld.data.load.ptr);
+    if (ptr_inst.op != .ptr_add) return null;
+    if (ptr_inst.block != branch_bb and ptr_inst.block != header) return null;
+    if (ptr_inst.data.bin.b != iv_id) return null;
+
+    const base = ptr_inst.data.bin.a;
+    const base_blk = func.instConst(base).block;
+    if (cfg.block_loop[base_blk.index()] == lid) return null;
+    if (!cfg.dominates(base_blk, header)) return null;
+    return base;
+}
+
+/// Checks whether `val_id` is a valid constant-increment update `p_id +% step` (or unchanged `p_id`),
+/// allowing GVN-hoisted updates in `branch_bb` or `header` as well as `fast_arm`.
+fn matchFastParamStep(
+    func: *const Func,
+    p_id: InstId,
+    back_arg: InstId,
+    header: BlockId,
+    branch_bb: BlockId,
+    fast_arm: BlockId,
+) ?u64 {
+    if (back_arg == p_id) return 0;
+    const upd = func.instConst(back_arg);
+    const p_ty = func.instConst(p_id).ty;
+    if (upd.op != .add or upd.ty != p_ty) return null;
+    if (!p_ty.isInt() or p_ty == .i1 or p_ty == .i128) return null;
+    if (upd.block != fast_arm and upd.block != branch_bb and upd.block != header) return null;
+
+    const c_id: InstId = if (upd.data.bin.a == p_id)
+        upd.data.bin.b
+    else if (upd.data.bin.b == p_id)
+        upd.data.bin.a
+    else
+        return null;
+    const step_raw = getConstInt(func, c_id) orelse return null;
+    return maskIntToType(step_raw, p_ty, func.target);
+}
+
+/// Returns true iff `[base_ptr, base_ptr + limit_id)` is proven dereferenceable from a
+/// non-optional 1-byte slice entry parameter (`Func.param_slice_len`).
+/// Accepts either exact equality `limit_id == slice_len` or an unsigned `@min(slice_len, bound)`
+/// `select(icmp, ...)` clamp, preventing speculative `W`-byte reads past a raw pointer's end.
+fn isProvenWithinSliceLen(func: *const Func, base_ptr: InstId, limit_id: InstId) bool {
+    const base_inst = func.instConst(base_ptr);
+    if (base_inst.op != .block_param or base_inst.ty != .ptr or base_inst.block.index() != 0) return false;
+    const pidx = base_inst.data.param_index;
+    if (pidx >= func.param_slice_len.len) return false;
+    const len_pidx = func.param_slice_len[pidx];
+    if (len_pidx == 0xff) return false;
+    const entry_params = func.blockConst(BlockId.fromIndex(0)).params.items;
+    if (len_pidx >= entry_params.len) return false;
+    const slice_len_id = entry_params[len_pidx];
+    const ptr_int_ty = func.target.ptrIntType();
+    if (func.instConst(slice_len_id).ty != ptr_int_ty) return false;
+    if (limit_id == slice_len_id) return true;
+
+    const sel = func.instConst(limit_id);
+    if (sel.op != .select or sel.ty != ptr_int_ty) return false;
+    const ci = func.instConst(sel.data.select.cond);
+    if (ci.op != .icmp) return false;
+    const ca = ci.data.icmp.a;
+    const cb = ci.data.icmp.b;
+    if (func.instConst(ca).ty != ptr_int_ty or func.instConst(cb).ty != ptr_int_ty) return false;
+    if (ca != slice_len_id and cb != slice_len_id) return false;
+    const t = sel.data.select.t;
+    const f = sel.data.select.f;
+    return switch (ci.data.icmp.cond) {
+        .ult, .ule => t == ca and f == cb,
+        .ugt, .uge => t == cb and f == ca,
+        else => false,
+    };
+}
+
+/// Classifies one exit edge argument into an `ExitArgKind` so `vec_tail_check` (and top-tested
+/// `fast_arm`) can reconstruct exact post-SIMD exit values without touching stale loop state.
+fn classifyExitArg(
+    func: *const Func,
+    cfg: *const Cfg,
+    lid: LoopId,
+    header: BlockId,
+    is_top_tested: bool,
+    params: []const FastParamUpdate,
+    ea: InstId,
+) ?ExitArgKind {
+    if (ea == .none) return null;
+    // In a top-tested loop, `header` computes a hoisted `p.back_arg` BEFORE checking `iv < limit`,
+    // so an updated param's `back_arg` equals `p_after +% step` rather than `p_after`.
+    // Reject it here so the caller falls back to `vec_step -> header`.
+    for (params, 0..) |p, pi| {
+        if (ea == p.back_arg and (!is_top_tested or !p.is_updated)) return .{ .param_after = @intCast(pi) };
+    }
+    for (params, 0..) |p, pi| {
+        if (ea == p.param_id) {
+            return if (is_top_tested)
+                .{ .param_after = @intCast(pi) }
+            else
+                .{ .param_before = @intCast(pi) };
+        }
+    }
+    const inst = func.instConst(ea);
+    const blk = inst.block;
+    if (cfg.block_loop[blk.index()] != lid and cfg.dominates(blk, header)) {
+        return .{ .invariant = ea };
+    }
+    if (inst.op == .iconst) {
+        return .{ .const_int = .{ .ty = inst.ty, .val = inst.data.imm64 } };
+    }
+    return null;
+}
+
+/// Verifies external-use safety for adding a `vec_tail_check -> exit_bb` edge:
+///   - `fast_arm_leaked`: true if any non-terminator instruction in `fast_arm` is used outside
+///     `fast_arm` (edge args in `fast_arm`'s own terminator live in `fast_arm`, so they are fine).
+///   - `exit_path_leaked`: true if any value defined inside loop `lid` is directly referenced
+///     outside `lid` in a block reachable from `exit_bb` without re-entering `header`.
+fn checkFastArmUses(
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const Cfg,
+    lid: LoopId,
+    header: BlockId,
+    fast_arm: BlockId,
+    exit_bb: BlockId,
+) Allocator.Error!struct { fast_arm_leaked: bool, exit_path_leaked: bool } {
+    const n_blocks = func.blocks.items.len;
+    const reach_exit = try gpa.alloc(bool, n_blocks);
+    defer gpa.free(reach_exit);
+    @memset(reach_exit, false);
+
+    // DFS from `exit_bb` stopping at `header` so only blocks that can be entered via the new
+    // `vec_tail_check -> exit_bb` edge (without starting a fresh loop iteration) are flagged.
+    var stack: std.ArrayListUnmanaged(BlockId) = .empty;
+    defer stack.deinit(gpa);
+    if (exit_bb != header and cfg.block_loop[exit_bb.index()] != lid) {
+        reach_exit[exit_bb.index()] = true;
+        try stack.append(gpa, exit_bb);
+    }
+    const PushCtx = struct {
+        gpa: Allocator,
+        cfg: *const Cfg,
+        lid: LoopId,
+        header: BlockId,
+        reach_exit: []bool,
+        stack: *std.ArrayListUnmanaged(BlockId),
+
+        fn push(self: *@This(), target: BlockId, _: ir.ExtraRange) Allocator.Error!void {
+            if (target != self.header and self.cfg.block_loop[target.index()] != self.lid and !self.reach_exit[target.index()]) {
+                self.reach_exit[target.index()] = true;
+                try self.stack.append(self.gpa, target);
+            }
+        }
+    };
+    var push_ctx: PushCtx = .{
+        .gpa = gpa,
+        .cfg = cfg,
+        .lid = lid,
+        .header = header,
+        .reach_exit = reach_exit,
+        .stack = &stack,
+    };
+    while (stack.items.len > 0) {
+        const cur = stack.pop().?;
+        const tid = func.blockConst(cur).terminator() orelse continue;
+        try func.forEachSuccEdge(func.instConst(tid), &push_ctx, Allocator.Error, PushCtx.push);
+    }
+
+    const Checker = struct {
+        func: *const Func,
+        cfg: *const Cfg,
+        lid: LoopId,
+        fast_arm: BlockId,
+        reach_exit: []const bool,
+        cur_blk: BlockId = .none,
+        fast_arm_leaked: bool = false,
+        exit_path_leaked: bool = false,
+
+        fn check(self: *@This(), used: InstId) error{}!void {
+            if (used == .none) return;
+            const ublk = self.func.instConst(used).block;
+            if (ublk == self.fast_arm and self.cur_blk != self.fast_arm) {
+                self.fast_arm_leaked = true;
+            }
+            if (self.reach_exit[self.cur_blk.index()] and self.cfg.block_loop[ublk.index()] == self.lid) {
+                self.exit_path_leaked = true;
+            }
+        }
+    };
+    var chk: Checker = .{
+        .func = func,
+        .cfg = cfg,
+        .lid = lid,
+        .fast_arm = fast_arm,
+        .reach_exit = reach_exit,
+    };
+    for (func.blocks.items, 0..) |*blk, bi| {
+        chk.cur_blk = BlockId.fromIndex(@intCast(bi));
+        for (blk.insts.items) |iid| {
+            func.forEachOperand(func.instConst(iid), &chk, error{}, Checker.check) catch unreachable;
+            if (chk.fast_arm_leaked) {
+                return .{ .fast_arm_leaked = true, .exit_path_leaked = chk.exit_path_leaked };
+            }
+        }
+    }
+    return .{ .fast_arm_leaked = chk.fast_arm_leaked, .exit_path_leaked = chk.exit_path_leaked };
+}
+
+/// Validates and records the fast-arm branch candidate `(branch_bb -> fast_arm)`.
+/// Returns a populated `FastArmLoop` when all purity, stride-1, predicate, and exit-safety
+/// invariants hold; otherwise returns `null`.
+fn tryMatchFastArmCandidate(
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const Cfg,
+    lid: LoopId,
+    header: BlockId,
+    branch_bb: BlockId,
+    fast_arm: BlockId,
+    fast_on_then: bool,
+    is_top_tested: bool,
+    top_iv_id: InstId,
+    top_limit_id: InstId,
+    top_exit_bb: BlockId,
+    top_exit_args: []const InstId,
+    vec_cfg: VecConfig,
+) Allocator.Error!?FastArmLoop {
+    if (fast_arm == header or fast_arm == branch_bb) return null;
+    if (cfg.block_loop[fast_arm.index()] != lid) return null;
+
+    const fast_blk = func.blockConst(fast_arm);
+    if (fast_blk.params.items.len != 0) return null;
+    const fast_preds = cfg.preds(fast_arm);
+    if (fast_preds.len != 1 or fast_preds[0] != branch_bb) return null;
+
+    const hdr_blk = func.blockConst(header);
+    const num_params = hdr_blk.params.items.len;
+    if (num_params == 0 or num_params > MAX_FAST_ARM_PARAMS) return null;
+
+    const branch_blk = func.blockConst(branch_bb);
+    const branch_term_id = branch_blk.terminator() orelse return null;
+    const branch_term = func.instConst(branch_term_id);
+    if (branch_term.op != .br_if) return null;
+    const cond_inst = func.instConst(branch_term.data.br_if.cond);
+    if (cond_inst.op != .icmp or cond_inst.block != branch_bb) return null;
+
+    // Identify the candidate byte load from the fast-arm compare operands.
+    const a_inst = func.instConst(cond_inst.data.icmp.a);
+    const b_inst = func.instConst(cond_inst.data.icmp.b);
+    const byte_load_id: InstId = if (a_inst.op == .load and a_inst.ty == .i8 and a_inst.block == branch_bb)
+        cond_inst.data.icmp.a
+    else if (b_inst.op == .load and b_inst.ty == .i8 and b_inst.block == branch_bb)
+        cond_inst.data.icmp.b
+    else
+        return null;
+
+    const norm = normalizeFastBytePred(func, cond_inst, byte_load_id, fast_on_then) orelse return null;
+    if (norm.pred == .ne and !vec_cfg.has_vselect) return null;
+
+    // Fast arm must be pure (no memory ops, calls, div/rem, or traps).
+    const fast_term_id = fast_blk.terminator() orelse return null;
+    if (!blockHasOnlyPureInsts(func, fast_blk, fast_term_id, .none)) return null;
+    // Branch block must be pure aside from the single byte load and its final `br_if`.
+    if (!blockHasOnlyPureInsts(func, branch_blk, branch_term_id, byte_load_id)) return null;
+
+    const fast_term = func.instConst(fast_term_id);
+    var back_args: []const InstId = &.{};
+    var exit_bb: BlockId = .none;
+    var exit_args: []const InstId = &.{};
+    var fast_back_on_then = true;
+    var iv_id: InstId = top_iv_id;
+    var limit_id: InstId = top_limit_id;
+
+    if (!is_top_tested) {
+        if (fast_term.op != .br_if) return null;
+        const fbr = func.getBrIf(fast_term.data.br_if.payload);
+        if (fbr.then_bb == header and cfg.block_loop[fbr.else_bb.index()] != lid) {
+            fast_back_on_then = true;
+            back_args = func.extraInsts(fbr.then_args);
+            exit_bb = fbr.else_bb;
+            exit_args = func.extraInsts(fbr.else_args);
+        } else if (fbr.else_bb == header and cfg.block_loop[fbr.then_bb.index()] != lid) {
+            fast_back_on_then = false;
+            back_args = func.extraInsts(fbr.else_args);
+            exit_bb = fbr.then_bb;
+            exit_args = func.extraInsts(fbr.then_args);
+        } else {
+            return null;
+        }
+        const fcond_inst = func.instConst(fast_term.data.br_if.cond);
+        if (fcond_inst.block != fast_arm and fcond_inst.block != header) return null;
+        const lt = matchUnsignedLtCond(fcond_inst, fast_back_on_then) orelse return null;
+        if (back_args.len != num_params) return null;
+
+        // `lt.lhs` must be `back_args[iv_pidx]` for some `ptr_int_ty` header param.
+        var found_iv: InstId = .none;
+        for (hdr_blk.params.items, 0..) |pid, pi| {
+            if (back_args[pi] == lt.lhs and func.instConst(pid).ty == func.target.ptrIntType()) {
+                found_iv = pid;
+                break;
+            }
+        }
+        if (found_iv == .none) return null;
+        iv_id = found_iv;
+        limit_id = lt.rhs;
+    } else {
+        if (fast_term.op != .jmp or fast_term.data.jmp.target != header) return null;
+        back_args = func.extraInsts(fast_term.data.jmp.args);
+        if (back_args.len != num_params) return null;
+        exit_bb = top_exit_bb;
+        exit_args = top_exit_args;
+    }
+
+    const ptr_int_ty = func.target.ptrIntType();
+    if (func.instConst(iv_id).ty != ptr_int_ty or func.instConst(limit_id).ty != ptr_int_ty) return null;
+
+    var iv_param_idx: ?u32 = null;
+    for (hdr_blk.params.items, 0..) |pid, pi| {
+        if (pid == iv_id) {
+            iv_param_idx = @intCast(pi);
+            break;
+        }
+    }
+    const iv_pidx = iv_param_idx orelse return null;
+
+    // Validate `limit` is loop-invariant (outside `lid` dominating `header`, or a local `iconst`).
+    var limit_const: ?u64 = null;
+    const limit_inst = func.instConst(limit_id);
+    if (cfg.block_loop[limit_inst.block.index()] == lid) {
+        if (limit_inst.op != .iconst) return null;
+        limit_const = limit_inst.data.imm64;
+    } else if (!cfg.dominates(limit_inst.block, header)) {
+        return null;
+    }
+
+    const base_ptr = matchFastByteLoad(func, cfg, lid, header, branch_bb, iv_id, byte_load_id) orelse return null;
+    if (!isProvenWithinSliceLen(func, base_ptr, limit_id)) return null;
+
+    // Validate every header param update in `fast_arm` (cursor must advance by exactly +1).
+    var params: [MAX_FAST_ARM_PARAMS]FastParamUpdate = undefined;
+    for (hdr_blk.params.items, 0..) |pid, pi| {
+        const step = matchFastParamStep(func, pid, back_args[pi], header, branch_bb, fast_arm) orelse return null;
+        params[pi] = .{
+            .param_id = pid,
+            .back_arg = back_args[pi],
+            .step = step,
+            .is_updated = step != 0,
+        };
+    }
+    if (!params[iv_pidx].is_updated or params[iv_pidx].step != 1) return null;
+
+    const uses = try checkFastArmUses(gpa, func, cfg, lid, header, fast_arm, exit_bb);
+    if (uses.fast_arm_leaked) return null;
+
+    // For bottom-tested loops `vec_tail_check -> exit_bb` is mandatory (cannot enter `header`
+    // at `vi_next == limit`), so exit uses must be completely clean and remappable.
+    // For top-tested loops, if exit uses leak or args cannot be remapped, fall back to
+    // jumping `vec_step -> header`, which preserves `header` as the sole exit dominator.
+    var can_exit_directly = !uses.exit_path_leaked and exit_args.len <= MAX_FAST_ARM_EXIT_ARGS;
+    var classified_exit: [MAX_FAST_ARM_EXIT_ARGS]ExitArgKind = undefined;
+    if (can_exit_directly) {
+        for (exit_args, 0..) |ea, ei| {
+            if (classifyExitArg(func, cfg, lid, header, is_top_tested, params[0..num_params], ea)) |ek| {
+                classified_exit[ei] = ek;
+            } else {
+                can_exit_directly = false;
+                break;
+            }
+        }
+    }
+    if (!is_top_tested and !can_exit_directly) return null;
+
+    return .{
+        .header = header,
+        .branch_bb = branch_bb,
+        .fast_arm = fast_arm,
+        .is_top_tested = is_top_tested,
+        .can_exit_directly = can_exit_directly,
+        .fast_back_on_then = fast_back_on_then,
+        .base_ptr = base_ptr,
+        .limit_id = limit_id,
+        .limit_const = limit_const,
+        .iv_param_idx = iv_pidx,
+        .pred = norm.pred,
+        .thresh = norm.thresh,
+        .num_params = @intCast(num_params),
+        .params = params,
+        .num_exit_args = if (can_exit_directly) @intCast(exit_args.len) else 0,
+        .exit_args = classified_exit,
+    };
+}
+
+/// Attempts to match an innermost loop as a speculative stride-1 fast-arm byte scanner
+/// in either bottom-tested form (`header` loads `b` and branches to `fast_arm`) or
+/// top-tested form (`header` checks `iv < limit` -> `body`, `body` loads `b` -> `fast_arm`).
+fn matchFastArmLoop(
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const Cfg,
+    lid: LoopId,
+    vec_cfg: VecConfig,
+) Allocator.Error!?FastArmLoop {
+    if (cfg.is_irreducible) return null;
+    if (!vec_cfg.has_int_minmax) return null;
+
+    const lp = cfg.loops[lid.index()];
+    const header = lp.header;
+    if (header.index() == 0) return null;
+
+    // Require at least one outside entry edge into `header`.
+    var has_outside_pred = false;
+    for (cfg.preds(header)) |p| {
+        if (cfg.block_loop[p.index()] != lid) {
+            has_outside_pred = true;
+            break;
+        }
+    }
+    if (!has_outside_pred) return null;
+
+    const hdr_blk = func.blockConst(header);
+    const hdr_term_id = hdr_blk.terminator() orelse return null;
+    const hdr_term = func.instConst(hdr_term_id);
+    if (hdr_term.op != .br_if) return null;
+    const hbr = func.getBrIf(hdr_term.data.br_if.payload);
+    if (hbr.then_bb == hbr.else_bb) return null;
+
+    // Form A: Bottom-tested (`header` loads `b` and branches directly to `fast_arm`).
+    inline for (.{ true, false }) |on_then| {
+        const cand_fast = if (on_then) hbr.then_bb else hbr.else_bb;
+        if (try tryMatchFastArmCandidate(
+            gpa,
+            func,
+            cfg,
+            lid,
+            header,
+            header,
+            cand_fast,
+            on_then,
+            false,
+            .none,
+            .none,
+            .none,
+            &.{},
+            vec_cfg,
+        )) |fm| {
+            return fm;
+        }
+    }
+
+    // Form B: Top-tested (`header` checks `iv < limit` -> `body`, `exit_bb`; `body` loads `b` -> `fast_arm`).
+    const hcond_inst = func.instConst(hdr_term.data.br_if.cond);
+    if (hcond_inst.op != .icmp or hcond_inst.block != header) return null;
+    if (!blockHasOnlyPureInsts(func, hdr_blk, hdr_term_id, .none)) return null;
+
+    inline for (.{ true, false }) |body_on_then| {
+        const body = if (body_on_then) hbr.then_bb else hbr.else_bb;
+        const exit_bb = if (body_on_then) hbr.else_bb else hbr.then_bb;
+        const body_args_len = if (body_on_then) hbr.then_args.len else hbr.else_args.len;
+        if (body != header and
+            body_args_len == 0 and
+            cfg.block_loop[body.index()] == lid and
+            cfg.block_loop[exit_bb.index()] != lid and
+            func.blockConst(body).params.items.len == 0)
+        {
+            const bpreds = cfg.preds(body);
+            if (bpreds.len == 1 and bpreds[0] == header) {
+                if (matchUnsignedLtCond(hcond_inst, body_on_then)) |lt| {
+                    const body_blk = func.blockConst(body);
+                    if (body_blk.terminator()) |btid| {
+                        const bterm = func.instConst(btid);
+                        if (bterm.op == .br_if) {
+                            const bbr = func.getBrIf(bterm.data.br_if.payload);
+                            if (bbr.then_bb != bbr.else_bb) {
+                                const exit_args = func.extraInsts(if (body_on_then) hbr.else_args else hbr.then_args);
+                                inline for (.{ true, false }) |fast_on_then| {
+                                    const cand_fast = if (fast_on_then) bbr.then_bb else bbr.else_bb;
+                                    if (try tryMatchFastArmCandidate(
+                                        gpa,
+                                        func,
+                                        cfg,
+                                        lid,
+                                        header,
+                                        body,
+                                        cand_fast,
+                                        fast_on_then,
+                                        true,
+                                        lt.lhs,
+                                        lt.rhs,
+                                        exit_bb,
+                                        exit_args,
+                                        vec_cfg,
+                                    )) |fm| {
+                                        return fm;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return null;
+}
+
+/// Materializes exit-edge arguments into `out_args` using the pre-classified `ExitArgKind` table.
+fn materializeExitArgs(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    exit_args: []const ExitArgKind,
+    params: []const FastParamUpdate,
+    hdr_params: []const InstId,
+    after_vals: []const InstId,
+    out_args: []InstId,
+    sub_for_before: bool,
+) Allocator.Error!void {
+    for (exit_args, 0..) |ek, ei| {
+        out_args[ei] = switch (ek) {
+            .invariant => |inv| inv,
+            .const_int => |ci| try func.addIconst(gpa, bb, ci.ty, ci.val),
+            .param_after => |pidx| after_vals[pidx],
+            .param_before => |pidx| blk: {
+                const after = after_vals[pidx];
+                const step = params[pidx].step;
+                if (!sub_for_before or step == 0) break :blk after;
+                const ty = func.instConst(hdr_params[pidx]).ty;
+                const c_step = try func.addIconst(gpa, bb, ty, step);
+                break :blk try func.appendInst(gpa, bb, .sub, ty, .{ .bin = .{ .a = after, .b = c_step } });
+            },
+        };
+    }
+}
+
+/// Rewrites `m.fast_arm` to launch a speculative `W`-byte (`16`/`32`) SIMD check loop after
+/// one matching scalar byte, leaving all slow-path backedges completely free of SIMD overhead.
+fn vectorizeFastArmLoop(
+    gpa: Allocator,
+    func: *Func,
+    m: *const FastArmLoop,
+    vec_cfg: VecConfig,
+) Allocator.Error!void {
+    const ptr_int_ty = func.target.ptrIntType();
+    const vec_bytes: u32 = vec_cfg.vec_bytes;
+    const vec_ty: ScalarType = if (vec_bytes == 32) .v256 else .v128;
+    const num_params: usize = m.num_params;
+
+    // Snapshot live header params, param types, and fast-arm terminator data before any
+    // allocations can invalidate slices into `func.blocks`/`func.insts`/`func.extra`.
+    var hdr_params: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    var hdr_param_tys: [MAX_FAST_ARM_PARAMS]ScalarType = undefined;
+    var old_back_args: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    var old_exit_args: [MAX_FAST_ARM_EXIT_ARGS]InstId = undefined;
+    var old_exit_args_len: usize = 0;
+    var live_exit_bb: BlockId = .none;
+    var old_loop_cond: InstId = .none;
+
+    for (func.blockConst(m.header).params.items, 0..) |pid, pi| {
+        hdr_params[pi] = pid;
+        hdr_param_tys[pi] = func.instConst(pid).ty;
+    }
+
+    const fast_term_id = func.blockConst(m.fast_arm).terminator().?;
+    assert(func.blockConst(m.fast_arm).insts.items[func.blockConst(m.fast_arm).insts.items.len - 1] == fast_term_id);
+    const old_fast_term = func.instConst(fast_term_id).*;
+    if (!m.is_top_tested) {
+        const fbr = func.getBrIf(old_fast_term.data.br_if.payload);
+        old_loop_cond = old_fast_term.data.br_if.cond;
+        const back_slice = func.extraInsts(if (m.fast_back_on_then) fbr.then_args else fbr.else_args);
+        const exit_slice = func.extraInsts(if (m.fast_back_on_then) fbr.else_args else fbr.then_args);
+        live_exit_bb = if (m.fast_back_on_then) fbr.else_bb else fbr.then_bb;
+        @memcpy(old_back_args[0..num_params], back_slice);
+        old_exit_args_len = exit_slice.len;
+        @memcpy(old_exit_args[0..exit_slice.len], exit_slice);
+    } else {
+        const back_slice = func.extraInsts(old_fast_term.data.jmp.args);
+        @memcpy(old_back_args[0..num_params], back_slice);
+        // Re-read the header's exit target in case an earlier vectorized loop redirected it.
+        const hdr_term = func.instConst(func.blockConst(m.header).terminator().?);
+        const hbr = func.getBrIf(hdr_term.data.br_if.payload);
+        live_exit_bb = if (hbr.then_bb == m.branch_bb) hbr.else_bb else hbr.then_bb;
+    }
+
+    // Collect only updated header params as `vec_body` block params; unchanged params stay live
+    // from `m.header` (which strictly dominates all emitted blocks).
+    var upd_param_idx: [MAX_FAST_ARM_PARAMS]u32 = undefined;
+    var param_to_upd: [MAX_FAST_ARM_PARAMS]u8 = @splat(0xff);
+    var num_updated: usize = 0;
+    for (0..num_params) |pi| {
+        if (m.params[pi].is_updated) {
+            param_to_upd[pi] = @intCast(num_updated);
+            upd_param_idx[num_updated] = @intCast(pi);
+            num_updated += 1;
+        }
+    }
+    const iv_upd_slot = param_to_upd[m.iv_param_idx];
+    assert(iv_upd_slot != 0xff);
+
+    const vec_guard = try func.addBlock(gpa);
+    const vec_body = try func.addBlock(gpa);
+    const vec_step = try func.addBlock(gpa);
+    const vec_tail_check: BlockId = if (m.can_exit_directly) try func.addBlock(gpa) else .none;
+
+    var vec_params: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    for (0..num_updated) |ui| {
+        vec_params[ui] = try func.addBlockParam(gpa, vec_body, hdr_param_tys[upd_param_idx[ui]]);
+    }
+
+    // 1. Rewrite `fast_arm`'s terminator to enter `vec_guard` when `iv1 < limit_val`.
+    //    Pop the old terminator BEFORE emitting `limit_val` or `has_more` so the new
+    //    terminator stays last in `fast_arm.insts`.
+    _ = func.blockPtr(m.fast_arm).insts.pop();
+    const limit_val: InstId = if (m.limit_const) |imm|
+        try func.addIconst(gpa, m.fast_arm, ptr_int_ty, imm)
+    else
+        m.limit_id;
+    const iv1 = old_back_args[m.iv_param_idx];
+
+    if (!m.is_top_tested) {
+        if (m.fast_back_on_then) {
+            _ = try func.addBrIf(gpa, m.fast_arm, old_loop_cond, vec_guard, &.{}, live_exit_bb, old_exit_args[0..old_exit_args_len]);
+        } else {
+            _ = try func.addBrIf(gpa, m.fast_arm, old_loop_cond, live_exit_bb, old_exit_args[0..old_exit_args_len], vec_guard, &.{});
+        }
+    } else {
+        const has_more = try func.appendInst(gpa, m.fast_arm, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = iv1, .b = limit_val },
+        });
+        if (m.can_exit_directly) {
+            var fast_exit_args: [MAX_FAST_ARM_EXIT_ARGS]InstId = undefined;
+            try materializeExitArgs(
+                gpa,
+                func,
+                m.fast_arm,
+                m.exit_args[0..m.num_exit_args],
+                m.params[0..num_params],
+                hdr_params[0..num_params],
+                old_back_args[0..num_params],
+                fast_exit_args[0..m.num_exit_args],
+                false,
+            );
+            _ = try func.addBrIf(gpa, m.fast_arm, has_more, vec_guard, &.{}, live_exit_bb, fast_exit_args[0..m.num_exit_args]);
+        } else {
+            _ = try func.addBrIf(gpa, m.fast_arm, has_more, vec_guard, &.{}, m.header, old_back_args[0..num_params]);
+        }
+    }
+
+    // 2. `vec_guard`: verify `limit_val - iv1 >= W` and hoist predicate constants/splats.
+    const rem = try func.appendInst(gpa, vec_guard, .sub, ptr_int_ty, .{
+        .bin = .{ .a = limit_val, .b = iv1 },
+    });
+    const c_w = try func.addIconst(gpa, vec_guard, ptr_int_ty, vec_bytes);
+    const enough = try func.appendInst(gpa, vec_guard, .icmp, .i1, .{
+        .icmp = .{ .cond = .uge, .a = rem, .b = c_w },
+    });
+    const c_thresh = try func.addIconst(gpa, vec_guard, .i8, m.thresh);
+    const c0_i8: InstId = if (m.pred == .ne) try func.addIconst(gpa, vec_guard, .i8, 0) else .none;
+    const sp_thresh: InstId = if (m.pred == .ne)
+        try func.appendInst(gpa, vec_guard, .vsplat, vec_ty, .{
+            .vsplat = .{ .elem = .i8, .a = c_thresh },
+        })
+    else
+        .none;
+
+    var step_deltas: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    for (0..num_updated) |ui| {
+        const pidx = upd_param_idx[ui];
+        const ty = hdr_param_tys[pidx];
+        const delta = maskIntToType(vec_bytes *% m.params[pidx].step, ty, func.target);
+        step_deltas[ui] = if (ty == ptr_int_ty and delta == vec_bytes)
+            c_w
+        else
+            try func.addIconst(gpa, vec_guard, ty, delta);
+    }
+
+    var init_vec_args: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    for (0..num_updated) |ui| {
+        init_vec_args[ui] = old_back_args[upd_param_idx[ui]];
+    }
+    _ = try func.addBrIf(gpa, vec_guard, enough, vec_body, init_vec_args[0..num_updated], m.header, old_back_args[0..num_params]);
+
+    // 3. `vec_body`: unaligned `W`-byte load (proven in-bounds by `vi + W <= limit_val`) and
+    //    horizontal byte-predicate check; on mismatch, fall back to scalar `header(vi, vacc...)`.
+    const vi = vec_params[iv_upd_slot];
+    const vptr = try func.appendInst(gpa, vec_body, .ptr_add, .ptr, .{
+        .bin = .{ .a = m.base_ptr, .b = vi },
+    });
+    const v = try func.appendInst(gpa, vec_body, .load, vec_ty, .{
+        .load = .{ .ptr = vptr, .off = 0, .flags = MemFlags.fromAlign(1) },
+    });
+    const all_ok: InstId = switch (m.pred) {
+        .ult, .ule => blk: {
+            const max_b = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
+                .vred = .{ .op = .umax, .elem = .i8, .a = v },
+            });
+            const cmp_cond: ICmpCond = if (m.pred == .ult) .ult else .ule;
+            break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
+                .icmp = .{ .cond = cmp_cond, .a = max_b, .b = c_thresh },
+            });
+        },
+        .ugt, .uge => blk: {
+            const min_b = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
+                .vred = .{ .op = .umin, .elem = .i8, .a = v },
+            });
+            const cmp_cond: ICmpCond = if (m.pred == .ugt) .ugt else .uge;
+            break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
+                .icmp = .{ .cond = cmp_cond, .a = min_b, .b = c_thresh },
+            });
+        },
+        .ne => blk: {
+            const eq = try func.appendInst(gpa, vec_body, .vcmp, vec_ty, .{
+                .vcmp = .{ .elem = .i8, .is_float = false, .cond = @backingInt(ICmpCond.eq), .a = v, .b = sp_thresh },
+            });
+            const any = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
+                .vred = .{ .op = .umax, .elem = .i8, .a = eq },
+            });
+            break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
+                .icmp = .{ .cond = .eq, .a = any, .b = c0_i8 },
+            });
+        },
+    };
+    var scalar_resume_args: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    for (0..num_params) |pi| {
+        const ui = param_to_upd[pi];
+        scalar_resume_args[pi] = if (ui != 0xff) vec_params[ui] else hdr_params[pi];
+    }
+    _ = try func.addBrIf(gpa, vec_body, all_ok, vec_step, &.{}, m.header, scalar_resume_args[0..num_params]);
+
+    // 4. `vec_step`: advance cursor and updated accumulators by `W *% step` in their exact widths.
+    var vacc_next: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    var after_vals: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+    for (0..num_params) |pi| {
+        const ui = param_to_upd[pi];
+        if (ui != 0xff) {
+            const next_val = try func.appendInst(gpa, vec_step, .add, hdr_param_tys[pi], .{
+                .bin = .{ .a = vec_params[ui], .b = step_deltas[ui] },
+            });
+            vacc_next[ui] = next_val;
+            after_vals[pi] = next_val;
+        } else {
+            after_vals[pi] = hdr_params[pi];
+        }
+    }
+    const vi_next = vacc_next[iv_upd_slot];
+    const rem_next = try func.appendInst(gpa, vec_step, .sub, ptr_int_ty, .{
+        .bin = .{ .a = limit_val, .b = vi_next },
+    });
+    const more_vec = try func.appendInst(gpa, vec_step, .icmp, .i1, .{
+        .icmp = .{ .cond = .uge, .a = rem_next, .b = c_w },
+    });
+
+    if (m.can_exit_directly) {
+        _ = try func.addBrIf(gpa, vec_step, more_vec, vec_body, vacc_next[0..num_updated], vec_tail_check, &.{});
+
+        // 5. `vec_tail_check`: resume scalar `header` if `vi_next < limit_val`, else exit directly.
+        const more_scalar = try func.appendInst(gpa, vec_tail_check, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = vi_next, .b = limit_val },
+        });
+        var remapped_exit_args: [MAX_FAST_ARM_EXIT_ARGS]InstId = undefined;
+        try materializeExitArgs(
+            gpa,
+            func,
+            vec_tail_check,
+            m.exit_args[0..m.num_exit_args],
+            m.params[0..num_params],
+            hdr_params[0..num_params],
+            after_vals[0..num_params],
+            remapped_exit_args[0..m.num_exit_args],
+            !m.is_top_tested,
+        );
+        _ = try func.addBrIf(gpa, vec_tail_check, more_scalar, m.header, after_vals[0..num_params], live_exit_bb, remapped_exit_args[0..m.num_exit_args]);
+    } else {
+        _ = try func.addBrIf(gpa, vec_step, more_vec, vec_body, vacc_next[0..num_updated], m.header, after_vals[0..num_params]);
     }
 }

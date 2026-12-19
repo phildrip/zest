@@ -110,6 +110,14 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                 if (di >= blk.params.items.len) return error.InvalidZestMetadata;
                 if (func.instConst(blk.params.items[di]).ty != .ptr) return error.InvalidZestMetadata;
             }
+            for (func.param_slice_len, 0..) |len_idx, di| {
+                if (len_idx == 0xff) continue;
+                if (di >= blk.params.items.len or len_idx >= blk.params.items.len or len_idx == di) {
+                    return error.InvalidZestMetadata;
+                }
+                if (func.instConst(blk.params.items[di]).ty != .ptr) return error.InvalidZestMetadata;
+                if (func.instConst(blk.params.items[len_idx]).ty != func.target.ptrIntType()) return error.InvalidZestMetadata;
+            }
         }
 
         if (blk.insts.items.len == 0) return error.MissingTerminator;

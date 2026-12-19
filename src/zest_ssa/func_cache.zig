@@ -263,6 +263,7 @@ pub fn computeKey(
     for (func.param_deref) |pd| {
         hashU32(&h, @bitCast(pd));
     }
+    h.update(&func.param_slice_len);
 
     hashU32(&h, @intCast(func.ret_types.items.len));
     for (func.ret_types.items) |rt| {

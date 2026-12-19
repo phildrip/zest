@@ -588,6 +588,11 @@ pub const Func = struct {
     /// pointer entry parameters (`0..15`) of a `zest_verified` function (all zero for plain Zig,
     /// slices, and optional pointers).
     param_deref: [16]ParamDerefInfo = @splat(.{}),
+    /// For register-passed non-optional 1-byte slice entry parameters (`[]u8` / `[]const u8`)
+    /// at entry block param index `ptr_pidx < 16`, stores the entry param index of its paired
+    /// `.len` parameter (`0xff` = none). Valid for both plain Zig and Core Zest functions;
+    /// proves `[ptr, ptr + len)` is dereferenceable so speculative SIMD fast-arms never read OOB.
+    param_slice_len: [16]u8 = @splat(0xff),
     ret_types: std.ArrayListUnmanaged(ScalarType) = .empty,
     slots: std.ArrayListUnmanaged(StackSlot) = .empty,
     uavs: std.ArrayListUnmanaged(UavEntry) = .empty,

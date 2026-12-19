@@ -9664,6 +9664,14 @@ test "func_cache: key invalidates on IR body, optimize_mode, CPU features, slot 
         defer k_vec.deinit(gpa);
         try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_vec.digest));
     }
+
+    // 11. param_slice_len metadata change
+    var f_sl = try buildCacheTestFunc(gpa, 10, 20, 42, 16, 0, 0);
+    defer f_sl.deinit(gpa);
+    f_sl.param_slice_len[0] = 1;
+    var k_sl = try func_cache.computeKey(gpa, &f_sl, base_cfg);
+    defer k_sl.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_sl.digest));
 }
 
 test "func_cache: disk round-trip and corrupt/truncated file recovery" {
@@ -12888,4 +12896,611 @@ test "AArch64 NEON: isel edge-case guards and tied-operand constraints" {
             }
         }
     }
+}
+
+test "zest-hlo: vec_loop speculative stride-1 fast-arm vectorization (UTF-8 ASCII fast-path, bit-exact eval + AArch64 NEON)" {
+    const gpa = testing.allocator;
+
+    const buildUtf8Like = struct {
+        fn build(alloc: std.mem.Allocator, volatile_load: bool) !Func {
+            var f = Func.init("utf8_fast_arm_test", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+
+            const bb0 = try f.addBlock(alloc);
+            const bb1 = try f.addBlock(alloc);
+            const bb2 = try f.addBlock(alloc);
+            const bb3 = try f.addBlock(alloc);
+            const bb4 = try f.addBlock(alloc);
+            const bb5 = try f.addBlock(alloc);
+            const bb6 = try f.addBlock(alloc);
+            const bb7 = try f.addBlock(alloc);
+            const bb_err = try f.addBlock(alloc);
+
+            const base = try f.addBlockParam(alloc, bb0, .ptr);
+            const len = try f.addBlockParam(alloc, bb0, .i64);
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+            const c128 = try f.addIconst(alloc, bb0, .i8, 128);
+            const c194 = try f.addIconst(alloc, bb0, .i8, 0xC2);
+            const c192 = try f.addIconst(alloc, bb0, .i8, 0xC0);
+            const has_any = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = len, .b = c0 } });
+            _ = try f.addBrIf(alloc, bb0, has_any, bb2, &.{ c0, c0 }, bb1, &.{c0});
+
+            const res = try f.addBlockParam(alloc, bb1, .i64);
+            _ = try f.addRet(alloc, bb1, &.{res});
+
+            const i = try f.addBlockParam(alloc, bb2, .i64);
+            const cp = try f.addBlockParam(alloc, bb2, .i64);
+            const p = try f.appendInst(alloc, bb2, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = i } });
+            var mf = ir.MemFlags.fromAlign(1);
+            mf.is_volatile = volatile_load;
+            const b0 = try f.appendInst(alloc, bb2, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = mf } });
+            const is_ascii = try f.appendInst(alloc, bb2, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = b0, .b = c128 } });
+            _ = try f.addBrIf(alloc, bb2, is_ascii, bb3, &.{}, bb4, &.{});
+
+            const i_next1 = try f.appendInst(alloc, bb3, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+            const cp_next1 = try f.appendInst(alloc, bb3, .add, .i64, .{ .bin = .{ .a = cp, .b = c1 } });
+            const more1 = try f.appendInst(alloc, bb3, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_next1, .b = len } });
+            _ = try f.addBrIf(alloc, bb3, more1, bb2, &.{ i_next1, cp_next1 }, bb1, &.{cp_next1});
+
+            const bad_lead = try f.appendInst(alloc, bb4, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = b0, .b = c194 } });
+            _ = try f.addBrIf(alloc, bb4, bad_lead, bb_err, &.{}, bb5, &.{});
+
+            const i_p1 = try f.appendInst(alloc, bb5, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+            const oob = try f.appendInst(alloc, bb5, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = i_p1, .b = len } });
+            _ = try f.addBrIf(alloc, bb5, oob, bb_err, &.{}, bb6, &.{});
+
+            const p1 = try f.appendInst(alloc, bb6, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = i_p1 } });
+            const b1 = try f.appendInst(alloc, bb6, .load, .i8, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const masked = try f.appendInst(alloc, bb6, .bit_and, .i8, .{ .bin = .{ .a = b1, .b = c192 } });
+            const bad_cont = try f.appendInst(alloc, bb6, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = masked, .b = c128 } });
+            _ = try f.addBrIf(alloc, bb6, bad_cont, bb_err, &.{}, bb7, &.{});
+
+            const i_next2 = try f.appendInst(alloc, bb7, .add, .i64, .{ .bin = .{ .a = i, .b = c2 } });
+            const cp_next2 = try f.appendInst(alloc, bb7, .add, .i64, .{ .bin = .{ .a = cp, .b = c1 } });
+            const more2 = try f.appendInst(alloc, bb7, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_next2, .b = len } });
+            _ = try f.addBrIf(alloc, bb7, more2, bb2, &.{ i_next2, cp_next2 }, bb1, &.{cp_next2});
+
+            _ = try f.addRet(alloc, bb_err, &.{c0});
+
+            f.param_slice_len[0] = 1; // models `data: []const u8`
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    }.build;
+
+    // 1. Positive: vectorizes for v128 (NEON) and v256 (AVX2), bit-exact across edge cases.
+    const vec_widths = [_]u8{ 16, 32 };
+    for (vec_widths) |vw| {
+        var orig = try buildUtf8Like(gpa, false);
+        defer orig.deinit(gpa);
+        var opt = try buildUtf8Like(gpa, false);
+        defer opt.deinit(gpa);
+
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &opt, &cfg, .{
+            .vec_bytes = vw,
+            .unroll_factor = 4,
+            .has_int_minmax = true,
+            .has_vselect = true,
+        });
+        try testing.expect(st.loops_vectorized >= 1);
+        try testing.expectEqual(@as(u32, 1), st.fast_arms_vectorized);
+        try verify_mod.verify(gpa, &opt);
+
+        const samples = [_][]const u8{
+            "",
+            "A",
+            "0123456789abcde",
+            "0123456789abcdef",
+            "0123456789abcdefX",
+            "The quick brown fox jumps over the lazy dog. Caf\xc3\xa9 na\xc3\xafve r\xc3\xa9sum\xc3\xa9!",
+            "\xc3\xa9\xc3\xaf\xc3\xa9\xc3\xaf",
+            "The quick brown fox jumps over the lazy dog.\x80bad",
+            "\xff",
+        };
+        var mem_buf: [256]u8 = @splat(0);
+        for (samples) |s| {
+            @memset(&mem_buf, 0xaa);
+            @memcpy(mem_buf[0..s.len], s);
+            const r_orig = evalVecSsa(&orig, &mem_buf, &.{ 0, s.len });
+            const r_opt = evalVecSsa(&opt, &mem_buf, &.{ 0, s.len });
+            try testing.expectEqual(r_orig, r_opt);
+        }
+
+        if (vw == 16) {
+            var cfg_post = try Cfg.compute(gpa, &opt);
+            defer cfg_post.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &opt, &cfg_post, .{});
+            defer isel_res.deinit(gpa);
+            _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // 2. Negative: volatile byte load MUST NOT vectorize.
+    {
+        var vol = try buildUtf8Like(gpa, true);
+        defer vol.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &vol);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &vol, &cfg, .{
+            .vec_bytes = 16,
+            .unroll_factor = 4,
+            .has_int_minmax = true,
+            .has_vselect = true,
+        });
+        try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
+    }
+}
+
+test "zest-hlo: vec_loop speculative stride-1 fast-arm predicates, top-tested form, and safety guards" {
+    const gpa = testing.allocator;
+
+    const ScannerOpts = struct {
+        top_tested: bool = false,
+        cond: ir.ICmpCond = .ult,
+        thresh: u8 = 0x80,
+        commuted: bool = false,
+        invert_branch: bool = false,
+        store_in_fast_arm: bool = false,
+        non_const_step: bool = false,
+        non_const_thresh: bool = false,
+        pass_param_before_on_exit: bool = false,
+        direct_exit_use_in_top_tested: bool = false,
+        hoisted_back_arg_exit: bool = false,
+        local_const_limit: ?u64 = null,
+        min_capped_limit: ?u64 = null,
+        raw_ptr_unbounded: bool = false,
+        narrow_acc_step: ?u8 = null,
+        extra_load_before_byte: bool = false,
+        early_ret_slow: bool = false,
+    };
+
+    const buildScanner = struct {
+        fn build(alloc: std.mem.Allocator, opts: ScannerOpts) !Func {
+            var f = Func.init("fast_arm_scanner_test", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+
+            const bb0 = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_body = if (opts.top_tested) try f.addBlock(alloc) else bb_hdr;
+            const bb_fast = try f.addBlock(alloc);
+            const bb_slow = try f.addBlock(alloc);
+
+            const base = try f.addBlockParam(alloc, bb0, .ptr);
+            const len = try f.addBlockParam(alloc, bb0, .i64);
+            if (!opts.raw_ptr_unbounded) {
+                f.param_slice_len[0] = 1; // models `data: []const u8`
+            }
+            const dyn_step = if (opts.non_const_step) try f.addBlockParam(alloc, bb0, .i64) else ir.InstId.none;
+            const dyn_thresh = if (opts.non_const_thresh) try f.addBlockParam(alloc, bb0, .i8) else ir.InstId.none;
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+            const acc_ty: ir.ScalarType = if (opts.narrow_acc_step != null) .i8 else .i64;
+            const acc_init = try f.addIconst(alloc, bb0, acc_ty, 0);
+            const c_step = if (opts.narrow_acc_step) |ns|
+                try f.addIconst(alloc, bb0, .i8, ns)
+            else if (opts.non_const_step)
+                dyn_step
+            else
+                c1;
+            const c_thresh = if (opts.non_const_thresh)
+                dyn_thresh
+            else
+                try f.addIconst(alloc, bb0, .i8, opts.thresh);
+
+            const capped_limit: ir.InstId = if (opts.min_capped_limit) |cap| blk: {
+                const c_cap = try f.addIconst(alloc, bb0, .i64, cap);
+                const lt = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = len, .b = c_cap } });
+                break :blk try f.appendInst(alloc, bb0, .select, .i64, .{ .select = .{ .cond = lt, .t = len, .f = c_cap } });
+            } else len;
+
+            if (opts.top_tested) {
+                _ = try f.addJmp(alloc, bb0, bb_hdr, &.{ c0, acc_init });
+            } else {
+                const eff_len = if (opts.local_const_limit) |lm| try f.addIconst(alloc, bb0, .i64, lm) else capped_limit;
+                const has_any = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = eff_len, .b = c0 } });
+                _ = try f.addBrIf(alloc, bb0, has_any, bb_hdr, &.{ c0, acc_init }, bb_exit, &.{acc_init});
+            }
+
+            const i = try f.addBlockParam(alloc, bb_hdr, .i64);
+            const acc = try f.addBlockParam(alloc, bb_hdr, acc_ty);
+            if (opts.direct_exit_use_in_top_tested) {
+                const rv = if (acc_ty == .i8)
+                    try f.appendInst(alloc, bb_exit, .zext, .i64, .{ .un = .{ .a = acc } })
+                else
+                    acc;
+                _ = try f.addRet(alloc, bb_exit, &.{rv});
+            } else {
+                const res = try f.addBlockParam(alloc, bb_exit, acc_ty);
+                const rv = if (acc_ty == .i8)
+                    try f.appendInst(alloc, bb_exit, .zext, .i64, .{ .un = .{ .a = res } })
+                else
+                    res;
+                _ = try f.addRet(alloc, bb_exit, &.{rv});
+            }
+
+            const hoisted_acc_next = if (opts.hoisted_back_arg_exit)
+                try f.appendInst(alloc, bb_hdr, .add, acc_ty, .{ .bin = .{ .a = acc, .b = c_step } })
+            else
+                ir.InstId.none;
+
+            const hdr_limit = if (opts.local_const_limit) |lm|
+                try f.addIconst(alloc, bb_hdr, .i64, lm)
+            else
+                capped_limit;
+            if (opts.top_tested) {
+                const more = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = hdr_limit } });
+                if (opts.direct_exit_use_in_top_tested) {
+                    _ = try f.addBrIf(alloc, bb_hdr, more, bb_body, &.{}, bb_exit, &.{});
+                } else {
+                    const exit_arg = if (opts.hoisted_back_arg_exit) hoisted_acc_next else acc;
+                    _ = try f.addBrIf(alloc, bb_hdr, more, bb_body, &.{}, bb_exit, &.{exit_arg});
+                }
+            }
+
+            if (opts.extra_load_before_byte) {
+                _ = try f.appendInst(alloc, bb_body, .load, .i8, .{ .load = .{ .ptr = base, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            }
+            const p = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = i } });
+            const b = try f.appendInst(alloc, bb_body, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const cmp_a = if (opts.commuted) c_thresh else b;
+            const cmp_b = if (opts.commuted) b else c_thresh;
+            const raw_cond = try f.appendInst(alloc, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = opts.cond, .a = cmp_a, .b = cmp_b } });
+            if (opts.invert_branch) {
+                _ = try f.addBrIf(alloc, bb_body, raw_cond, bb_slow, &.{}, bb_fast, &.{});
+            } else {
+                _ = try f.addBrIf(alloc, bb_body, raw_cond, bb_fast, &.{}, bb_slow, &.{});
+            }
+
+            if (opts.store_in_fast_arm) {
+                _ = try f.appendInst(alloc, bb_fast, .store, .void, .{
+                    .store = .{ .ptr = base, .val = b, .off = 0, .flags = ir.MemFlags.fromAlign(1) },
+                });
+            }
+            const i_next1 = try f.appendInst(alloc, bb_fast, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+            const acc_next1 = if (opts.hoisted_back_arg_exit)
+                hoisted_acc_next
+            else
+                try f.appendInst(alloc, bb_fast, .add, acc_ty, .{ .bin = .{ .a = acc, .b = c_step } });
+            if (opts.top_tested) {
+                _ = try f.addJmp(alloc, bb_fast, bb_hdr, &.{ i_next1, acc_next1 });
+            } else {
+                const fast_limit = if (opts.local_const_limit) |lm|
+                    try f.addIconst(alloc, bb_fast, .i64, lm)
+                else
+                    capped_limit;
+                const more1 = try f.appendInst(alloc, bb_fast, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_next1, .b = fast_limit } });
+                const exit_val = if (opts.pass_param_before_on_exit) acc else acc_next1;
+                _ = try f.addBrIf(alloc, bb_fast, more1, bb_hdr, &.{ i_next1, acc_next1 }, bb_exit, &.{exit_val});
+            }
+
+            // Slow arm: either early-return current `acc` (for `limit == maxInt(u64)` testing)
+            // or skip 2 bytes and add 3 (1 for narrow `i8`) so slow vs fast paths differ.
+            if (opts.early_ret_slow) {
+                _ = try f.addRet(alloc, bb_slow, &.{acc});
+            } else {
+                const i_next2 = try f.appendInst(alloc, bb_slow, .add, .i64, .{ .bin = .{ .a = i, .b = c2 } });
+                const slow_step = if (acc_ty == .i8)
+                    try f.addIconst(alloc, bb_slow, .i8, 1)
+                else
+                    try f.addIconst(alloc, bb_slow, .i64, 3);
+                const acc_next2 = try f.appendInst(alloc, bb_slow, .add, acc_ty, .{ .bin = .{ .a = acc, .b = slow_step } });
+                if (opts.top_tested) {
+                    _ = try f.addJmp(alloc, bb_slow, bb_hdr, &.{ i_next2, acc_next2 });
+                } else {
+                    const slow_limit = if (opts.local_const_limit) |lm|
+                        try f.addIconst(alloc, bb_slow, .i64, lm)
+                    else
+                        capped_limit;
+                    const more2 = try f.appendInst(alloc, bb_slow, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_next2, .b = slow_limit } });
+                    const exit_val = if (opts.pass_param_before_on_exit) acc else acc_next2;
+                    _ = try f.addBrIf(alloc, bb_slow, more2, bb_hdr, &.{ i_next2, acc_next2 }, bb_exit, &.{exit_val});
+                }
+            }
+
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    }.build;
+
+    const verifyPositive = struct {
+        fn check(alloc: std.mem.Allocator, opts: ScannerOpts, samples: []const []const u8, vec_widths: []const u8) !void {
+            for (vec_widths) |vw| {
+                var orig = try buildScanner(alloc, opts);
+                defer orig.deinit(alloc);
+                var opt = try buildScanner(alloc, opts);
+                defer opt.deinit(alloc);
+
+                var cfg = try Cfg.compute(alloc, &opt);
+                defer cfg.deinit(alloc);
+                const st = try vec_loop.run(alloc, &opt, &cfg, .{
+                    .vec_bytes = vw,
+                    .unroll_factor = 4,
+                    .has_int_minmax = true,
+                    .has_vselect = true,
+                });
+                try testing.expect(st.loops_vectorized >= 1);
+                try testing.expectEqual(@as(u32, 1), st.fast_arms_vectorized);
+                try verify_mod.verify(alloc, &opt);
+
+                var mem_buf: [256]u8 = @splat(0);
+                for (samples) |s| {
+                    @memset(&mem_buf, 0xaa);
+                    @memcpy(mem_buf[0..s.len], s);
+                    const lim = opts.local_const_limit orelse s.len;
+                    const r_orig = evalVecSsa(&orig, &mem_buf, &.{ 0, lim });
+                    const r_opt = evalVecSsa(&opt, &mem_buf, &.{ 0, lim });
+                    try testing.expectEqual(r_orig, r_opt);
+                }
+
+                if (vw == 16) {
+                    var cfg_post = try Cfg.compute(alloc, &opt);
+                    defer cfg_post.deinit(alloc);
+                    var isel_res = try a64_isel.select(alloc, &opt, &cfg_post, .{});
+                    defer isel_res.deinit(alloc);
+                    _ = try mach.splitCriticalEdges(alloc, &isel_res.vfunc);
+                    var reg = try regalloc.allocate(alloc, &isel_res.vfunc);
+                    defer reg.deinit(alloc);
+                }
+            }
+        }
+    }.check;
+
+    const widths = [_]u8{ 16, 32 };
+    const nl_samples = [_][]const u8{
+        "a",
+        "0123456789abcde",
+        "0123456789abcdef",
+        "0123456789abcdefX",
+        "line1_with_more_than_thirty_two_chars_no_nl\nnext\n",
+        "\n\n0123456789abcdef0123456789abcdef0123456789abcdef",
+    };
+    const ge_samples = [_][]const u8{
+        "Z",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "0123456789012345678901234567890123456789!end",
+        "!!ABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890123456789",
+    };
+
+    // 1. `b != '\n'` (direct `ne` and inverted `==` -> `ne`).
+    try verifyPositive(gpa, .{ .cond = .ne, .thresh = '\n' }, &nl_samples, &widths);
+    try verifyPositive(gpa, .{ .cond = .eq, .thresh = '\n', .invert_branch = true }, &nl_samples, &widths);
+
+    // 2. `b >= '0'` (direct `uge` and commuted `'0' <= b` -> `b >= '0'`).
+    try verifyPositive(gpa, .{ .cond = .uge, .thresh = '0' }, &ge_samples, &widths);
+    try verifyPositive(gpa, .{ .cond = .ule, .thresh = '0', .commuted = true }, &ge_samples, &widths);
+
+    // 3. Top-tested loop forms: both direct exit (`exit_args`) and header-param use in `exit_bb`.
+    try verifyPositive(gpa, .{ .top_tested = true, .cond = .ult, .thresh = 0x80 }, &nl_samples, &widths);
+    try verifyPositive(gpa, .{ .top_tested = true, .cond = .ne, .thresh = '\n', .direct_exit_use_in_top_tested = true }, &nl_samples, &widths);
+
+    // 4. Bottom-tested exit passing `header` param directly (pre-increment `param_before`).
+    try verifyPositive(gpa, .{ .cond = .ult, .thresh = 0x80, .pass_param_before_on_exit = true }, &nl_samples, &widths);
+
+    // 5. `@min(slice.len, 40)` clamped bound IS proven dereferenceable and vectorizes cleanly.
+    try verifyPositive(gpa, .{ .cond = .ne, .thresh = '\n', .min_capped_limit = 40 }, &[_][]const u8{
+        "0123456789012345678901234567890123456789",
+        "01234567890123456789012345678901\n3456789",
+        "short",
+    }, &widths);
+
+    // 5b. Finding 1 regression: top-tested loop with `header`-hoisted `acc_next = add acc, 1`
+    //     passed in `exit_args` must fall back to `vec_step -> header` (exact at len=1 and len=17).
+    try verifyPositive(gpa, .{ .top_tested = true, .cond = .ult, .thresh = 0x80, .hoisted_back_arg_exit = true }, &[_][]const u8{
+        "A",
+        "0123456789abcdefX",
+        "0123456789abcdef0123456789abcdefX",
+    }, &widths);
+
+    // 6. Narrow `i8` accumulator wrapping increment `W *% step` (e.g. `32 *% 10 = 64 mod 256`).
+    try verifyPositive(gpa, .{ .cond = .ult, .thresh = 0x80, .narrow_acc_step = 10 }, &[_][]const u8{
+        "0123456789012345678901234567890123456789",
+        "01234567890123456789\xc0\xc101234567890123456789",
+    }, &widths);
+
+    // 6b. Boundary thresholds `C = 0` and `C = 255` across all 5 predicates.
+    const boundary_bytes = [_]u8{
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    };
+    const all_ones: [40]u8 = @splat(0xff);
+    const all_zeros: [40]u8 = @splat(0x00);
+    const b_samples = [_][]const u8{ &boundary_bytes, &all_ones, &all_zeros };
+    inline for (.{ ir.ICmpCond.ult, ir.ICmpCond.ule, ir.ICmpCond.ugt, ir.ICmpCond.uge, ir.ICmpCond.ne }) |pcond| {
+        try verifyPositive(gpa, .{ .cond = pcond, .thresh = 0 }, &b_samples, &widths);
+        try verifyPositive(gpa, .{ .cond = pcond, .thresh = 255 }, &b_samples, &widths);
+    }
+
+    // 6c. Wraparound check: `limit == maxInt(u64)` with early-returning mismatch inside `mem_buf`
+    //     exercises `fast_arm -> vec_guard -> vec_body -> vec_step` without underflow or overflow.
+    for (widths) |vw| {
+        const wopts: ScannerOpts = .{ .cond = .ne, .thresh = 0xff, .early_ret_slow = true };
+        var orig = try buildScanner(gpa, wopts);
+        defer orig.deinit(gpa);
+        var opt = try buildScanner(gpa, wopts);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &opt, &cfg, .{
+            .vec_bytes = vw,
+            .unroll_factor = 4,
+            .has_int_minmax = true,
+            .has_vselect = true,
+        });
+        try testing.expectEqual(@as(u32, 1), st.fast_arms_vectorized);
+        try verify_mod.verify(gpa, &opt);
+
+        var mem_buf: [256]u8 = @splat('A');
+        mem_buf[40] = 0xff;
+        const r_orig = evalVecSsa(&orig, &mem_buf, &.{ 0, std.math.maxInt(u64) });
+        const r_opt = evalVecSsa(&opt, &mem_buf, &.{ 0, std.math.maxInt(u64) });
+        try testing.expectEqual(@as(u64, 40), r_orig);
+        try testing.expectEqual(r_orig, r_opt);
+    }
+
+    // 7. Negative: `ne` requires `has_vselect`.
+    {
+        var f = try buildScanner(gpa, .{ .cond = .ne, .thresh = '\n' });
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, .{
+            .vec_bytes = 16,
+            .unroll_factor = 4,
+            .has_int_minmax = true,
+            .has_vselect = false,
+        });
+        try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
+        try testing.expectEqual(@as(u32, 0), st.fast_arms_vectorized);
+    }
+
+    // 8. Negative safety guards: store in fast arm, non-const step, non-const threshold,
+    //    extra load before byte, raw unbounded pointer (`param_slice_len[0] == 0xff`),
+    //    and unprovable local constant limit (`40` vs unconstrained `slice.len`).
+    const neg_cases = [_]ScannerOpts{
+        .{ .store_in_fast_arm = true },
+        .{ .non_const_step = true },
+        .{ .non_const_thresh = true },
+        .{ .extra_load_before_byte = true },
+        .{ .raw_ptr_unbounded = true },
+        .{ .cond = .ne, .thresh = '\n', .local_const_limit = 40 },
+    };
+    for (neg_cases) |neg| {
+        var f = try buildScanner(gpa, neg);
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, .{
+            .vec_bytes = 16,
+            .unroll_factor = 4,
+            .has_int_minmax = true,
+            .has_vselect = true,
+        });
+        try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
+        try testing.expectEqual(@as(u32, 0), st.fast_arms_vectorized);
+    }
+}
+
+test "zest-hlo: vectorizeSlpLoop remaps fast_arm invariant exit args" {
+    const gpa = testing.allocator;
+
+    const buildCombo = struct {
+        fn build(alloc: std.mem.Allocator) !Func {
+            var f = Func.init("slp_feeds_fast_arm", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+
+            const bb0 = try f.addBlock(alloc);
+            const bb_slp_hdr = try f.addBlock(alloc);
+            const bb_slp_body = try f.addBlock(alloc);
+            const bb_fast_entry = try f.addBlock(alloc);
+            const bb_fast_hdr = try f.addBlock(alloc);
+            const bb_fast_arm = try f.addBlock(alloc);
+            const bb_fast_slow = try f.addBlock(alloc);
+            const bb_ret = try f.addBlock(alloc);
+
+            const byte_base = try f.addBlockParam(alloc, bb0, .ptr);
+            const byte_len = try f.addBlockParam(alloc, bb0, .i64);
+            const slp_base = try f.addBlockParam(alloc, bb0, .ptr);
+            const slp_len = try f.addBlockParam(alloc, bb0, .i64);
+            f.param_slice_len[0] = 1;
+
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+            const c8 = try f.addIconst(alloc, bb0, .i64, 8);
+            const c128 = try f.addIconst(alloc, bb0, .i8, 128);
+            _ = try f.addJmp(alloc, bb0, bb_slp_hdr, &.{ c0, c0, c0 });
+
+            // Loop 1: 2-lane `i64` SLP accumulator (`exit_unique_pred = true` into `bb_fast_entry`).
+            const k = try f.addBlockParam(alloc, bb_slp_hdr, .i64);
+            const s0 = try f.addBlockParam(alloc, bb_slp_hdr, .i64);
+            const s1 = try f.addBlockParam(alloc, bb_slp_hdr, .i64);
+            const slp_more = try f.appendInst(alloc, bb_slp_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = k, .b = slp_len } });
+            _ = try f.addBrIf(alloc, bb_slp_hdr, slp_more, bb_slp_body, &.{}, bb_fast_entry, &.{});
+
+            const k_sh = try f.appendInst(alloc, bb_slp_body, .shl, .i64, .{ .bin = .{ .a = k, .b = try f.addIconst(alloc, bb_slp_body, .i64, 3) } });
+            const p0 = try f.appendInst(alloc, bb_slp_body, .ptr_add, .ptr, .{ .bin = .{ .a = slp_base, .b = k_sh } });
+            const p1 = try f.appendInst(alloc, bb_slp_body, .ptr_add, .ptr, .{ .bin = .{ .a = p0, .b = c8 } });
+            const v0 = try f.appendInst(alloc, bb_slp_body, .load, .i64, .{ .load = .{ .ptr = p0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+            const v1 = try f.appendInst(alloc, bb_slp_body, .load, .i64, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+            const s0_n = try f.appendInst(alloc, bb_slp_body, .add, .i64, .{ .bin = .{ .a = s0, .b = v0 } });
+            const s1_n = try f.appendInst(alloc, bb_slp_body, .add, .i64, .{ .bin = .{ .a = s1, .b = v1 } });
+            const k_n = try f.appendInst(alloc, bb_slp_body, .add, .i64, .{ .bin = .{ .a = k, .b = c2 } });
+            _ = try f.addJmp(alloc, bb_slp_body, bb_slp_hdr, &.{ k_n, s0_n, s1_n });
+
+            // Entry into Loop 2 uses `s0` directly (direct external use of SLP header param).
+            const has_bytes = try f.appendInst(alloc, bb_fast_entry, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = byte_len, .b = c0 } });
+            _ = try f.addBrIf(alloc, bb_fast_entry, has_bytes, bb_fast_hdr, &.{ c0, c0 }, bb_ret, &.{ s0, c0 });
+
+            // Loop 2: bottom-tested fast-arm scanner passing `s0` as an `.invariant` exit arg!
+            const i = try f.addBlockParam(alloc, bb_fast_hdr, .i64);
+            const acc = try f.addBlockParam(alloc, bb_fast_hdr, .i64);
+            const bp = try f.appendInst(alloc, bb_fast_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = byte_base, .b = i } });
+            const b = try f.appendInst(alloc, bb_fast_hdr, .load, .i8, .{ .load = .{ .ptr = bp, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const is_ascii = try f.appendInst(alloc, bb_fast_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = b, .b = c128 } });
+            _ = try f.addBrIf(alloc, bb_fast_hdr, is_ascii, bb_fast_arm, &.{}, bb_fast_slow, &.{});
+
+            const i_n1 = try f.appendInst(alloc, bb_fast_arm, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+            const acc1 = try f.appendInst(alloc, bb_fast_arm, .add, .i64, .{ .bin = .{ .a = acc, .b = c1 } });
+            const more1 = try f.appendInst(alloc, bb_fast_arm, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_n1, .b = byte_len } });
+            _ = try f.addBrIf(alloc, bb_fast_arm, more1, bb_fast_hdr, &.{ i_n1, acc1 }, bb_ret, &.{ s0, acc1 });
+
+            const i_n2 = try f.appendInst(alloc, bb_fast_slow, .add, .i64, .{ .bin = .{ .a = i, .b = c2 } });
+            const acc2 = try f.appendInst(alloc, bb_fast_slow, .add, .i64, .{ .bin = .{ .a = acc, .b = c1 } });
+            const more2 = try f.appendInst(alloc, bb_fast_slow, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_n2, .b = byte_len } });
+            _ = try f.addBrIf(alloc, bb_fast_slow, more2, bb_fast_hdr, &.{ i_n2, acc2 }, bb_ret, &.{ s0, acc2 });
+
+            const ret_s0 = try f.addBlockParam(alloc, bb_ret, .i64);
+            const ret_acc = try f.addBlockParam(alloc, bb_ret, .i64);
+            const total = try f.appendInst(alloc, bb_ret, .add, .i64, .{ .bin = .{ .a = ret_s0, .b = ret_acc } });
+            _ = try f.addRet(alloc, bb_ret, &.{total});
+
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    }.build;
+
+    var orig = try buildCombo(gpa);
+    defer orig.deinit(gpa);
+    var opt = try buildCombo(gpa);
+    defer opt.deinit(gpa);
+
+    var cfg = try Cfg.compute(gpa, &opt);
+    defer cfg.deinit(gpa);
+    const st = try vec_loop.run(gpa, &opt, &cfg, .{
+        .vec_bytes = 16,
+        .unroll_factor = 4,
+        .has_int_minmax = true,
+        .has_load_ext = true,
+        .has_vselect = true,
+    });
+    try testing.expectEqual(@as(u32, 1), st.slp_vectorized);
+    try testing.expectEqual(@as(u32, 1), st.fast_arms_vectorized);
+    try verify_mod.verify(gpa, &opt);
+
+    var mem_buf: [256]u8 = @splat(0);
+    const msg = "0123456789abcdef0123456789abcdefX";
+    @memcpy(mem_buf[0..msg.len], msg);
+    // Store 4 `i64` values `[10, 20, 30, 40]` at offset 128 (`s0 = 10 + 30 = 40`).
+    const slp_vals = [_]u64{ 10, 20, 30, 40 };
+    for (slp_vals, 0..) |val, idx| {
+        std.mem.writeInt(u64, mem_buf[128 + idx * 8 ..][0..8], val, .little);
+    }
+    const r_orig = evalVecSsa(&orig, &mem_buf, &.{ 0, msg.len, 128, slp_vals.len });
+    const r_opt = evalVecSsa(&opt, &mem_buf, &.{ 0, msg.len, 128, slp_vals.len });
+    try testing.expectEqual(@as(u64, 40 + msg.len), r_orig);
+    try testing.expectEqual(r_orig, r_opt);
 }

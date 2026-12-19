@@ -84,6 +84,40 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
     }
 }
 
+/// Selects target-independent auto-vectorizer capabilities matching each backend's
+/// hardware ISA guarantees across `x86_64` and `aarch64`.
+fn vecConfigForTarget(target: std.Target) vec_loop.VecConfig {
+    return switch (target.cpu.arch) {
+        .x86_64 => blk: {
+            const has_avx2 = target.cpu.has(.x86, .avx2);
+            const has_sse4_1 = target.cpu.has(.x86, .sse4_1);
+            break :blk .{
+                .vec_bytes = if (has_avx2) 32 else 16,
+                .unroll_factor = if (has_avx2) 4 else 2,
+                .has_int_mul_i16 = true,
+                .has_int_mul_i32 = has_avx2 or has_sse4_1,
+                .has_float_vec = true,
+                .has_int_minmax = has_avx2 or has_sse4_1,
+                .has_load_ext = has_avx2 or has_sse4_1,
+                .has_fma = target.cpu.has(.x86, .fma),
+                .has_vselect = true,
+            };
+        },
+        .aarch64 => if (target.cpu.has(.aarch64, .fp_armv8) and target.cpu.has(.aarch64, .neon)) .{
+            .vec_bytes = 16,
+            .unroll_factor = 4,
+            .has_int_mul_i16 = true,
+            .has_int_mul_i32 = true,
+            .has_float_vec = true,
+            .has_int_minmax = true,
+            .has_load_ext = true,
+            .has_fma = true,
+            .has_vselect = true,
+        } else .{},
+        else => .{},
+    };
+}
+
 pub fn tryGenerateX86_64(
     lf: *link.File,
     pt: Zcu.PerThread,
@@ -154,13 +188,7 @@ pub fn tryGenerateX86_64(
         };
     }
 
-    const vec_cfg: vec_loop.VecConfig = .{
-        .vec_bytes = if (has_avx2) 32 else 16,
-        .unroll_factor = if (has_avx2) 4 else 2,
-        .has_int_mul_i16 = true,
-        .has_int_mul_i32 = has_avx2 or has_sse4_1,
-        .has_float_vec = true,
-    };
+    const vec_cfg = vecConfigForTarget(target_res.*);
     const isel_opts: x86_64.isel.IselOptions = .{
         .any_error_tracing = comp.config.any_error_tracing,
         .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
@@ -641,18 +669,7 @@ pub fn tryGenerateAarch64(
         if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
     }
 
-    // AArch64 NEON auto-vectorization (`v128`, 30 allocatable FP/NEON registers).
-    const vec_cfg: vec_loop.VecConfig = .{
-        .vec_bytes = 16,
-        .unroll_factor = 4,
-        .has_int_mul_i16 = true,
-        .has_int_mul_i32 = true,
-        .has_float_vec = true,
-        .has_int_minmax = true,
-        .has_load_ext = true,
-        .has_fma = true,
-        .has_vselect = true,
-    };
+    const vec_cfg = vecConfigForTarget(target_res.*);
     const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
     if (vec_stats.changedAny()) {
         post_licm_changed = true;
