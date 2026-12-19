@@ -1099,9 +1099,10 @@ test "spirv: Round 1 regression suite (nested loops, caps, bounds, bool/shared/v
         }
     }
 
-    // Finding 1: Shared merge block (if-else-if targeting the same merge) rejected cleanly.
+    // Finding 1 (updated for Spike 6 nesting): sequential if-else-if sharing a zero-param
+    // merge block is now legalized via a forwarding trampoline into valid nested SPIR-V 1.6.
     {
-        var f = Func.init("shared_merge_reject", gpu_target);
+        var f = Func.init("shared_merge_nested", gpu_target);
         defer f.deinit(gpa);
         const bb0 = try f.addBlock(gpa);
         const bb_t1 = try f.addBlock(gpa);
@@ -1119,10 +1120,79 @@ test "spirv: Round 1 regression suite (nested loops, caps, bounds, bool/shared/v
         _ = try f.addJmp(gpa, bb_t2, bb_merge, &.{});
         _ = try f.addRet(gpa, bb_merge, &.{});
         try verify_mod.verify(gpa, &f);
+        const spv = try emit_spv.emit(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        });
+        defer gpa.free(spv);
+        try testing.expectEqual(@as(u32, 0x07230203), spv[0]);
+        try testing.expectEqual(@as(u32, 0x00010600), spv[1]);
+        const audit = try spirvAuditInvariants(gpa, spv);
+        try testing.expect(!audit.duplicate_phi_pred);
+    }
+
+    // Spike 6 R1 Finding 2: non-nestable short-circuit `if (a and b)` where inner branch
+    // escapes `dom(bb1)` to `bb_x` must be rejected cleanly with zero orphan trampolines.
+    {
+        var f = Func.init("shared_merge_escape_reject", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_x = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const p0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, p0, bb1, &.{}, bb_x, &.{});
+        const p1 = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb1, p1, bb_merge, &.{}, bb_x, &.{});
+        _ = try f.addJmp(gpa, bb_x, bb_merge, &.{});
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        try verify_mod.verify(gpa, &f);
+        var why: ?[]const u8 = null;
         try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{
             .workgroup_size = .{ 64, 1, 1 },
             .push_const_size = 0,
+            .why_out = &why,
         }));
+        try testing.expectEqualStrings("sel_not_dom", why.?);
+    }
+
+    // Spike 6 R1 Finding 1: `ptr_add(gpu_shared_ptr, 4)` passed into a block parameter
+    // must be rejected via `phi_shared_ptr` rather than emitting an unallocated SPIR-V ID.
+    {
+        var f = Func.init("phi_derived_shared_reject", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+        _ = try f.addBlockParam(gpa, bb_m, .ptr);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_t, &.{}, bb_e, &.{});
+
+        const base_t = try f.appendInst(gpa, bb_t, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const off4 = try f.addIconst(gpa, bb_t, .i64, 4);
+        const der_t = try f.appendInst(gpa, bb_t, .ptr_add, .ptr, .{ .bin = .{ .a = base_t, .b = off4 } });
+        _ = try f.addJmp(gpa, bb_t, bb_m, &.{der_t});
+
+        const base_e = try f.appendInst(gpa, bb_e, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const off8 = try f.addIconst(gpa, bb_e, .i64, 8);
+        const der_e = try f.appendInst(gpa, bb_e, .ptr_add, .ptr, .{ .bin = .{ .a = base_e, .b = off8 } });
+        _ = try f.addJmp(gpa, bb_e, bb_m, &.{der_e});
+        _ = try f.addRet(gpa, bb_m, &.{});
+        try verify_mod.verify(gpa, &f);
+        var why: ?[]const u8 = null;
+        try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+            .why_out = &why,
+        }));
+        try testing.expectEqualStrings("phi_shared_ptr", why.?);
     }
 
     // Finding 3: `br_if` with `then_bb == else_bb`: same args deduplicated; differing args rejected.
@@ -1155,7 +1225,13 @@ test "spirv: Round 1 regression suite (nested loops, caps, bounds, bool/shared/v
         _ = try f.addBlockParam(gpa, bb1, .i32);
         _ = try f.addRet(gpa, bb1, &.{});
         try verify_mod.verify(gpa, &f);
-        try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 0 }));
+        // Spike 6: same-target `br_if` with differing non-pointer args now lowers via `OpSelect` + `OpBranch`.
+        const spv = try emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 0 });
+        defer gpa.free(spv);
+        try testing.expectEqual(@as(u32, 0x07230203), spv[0]);
+        try testing.expectEqual(@as(u32, 0x00010600), spv[1]);
+        const audit = try spirvAuditInvariants(gpa, spv);
+        try testing.expect(!audit.duplicate_phi_pred);
     }
 
     // Finding 4: `subgroup_lane_id` and `subgroup_size` alone must emit `GroupNonUniform` (61).

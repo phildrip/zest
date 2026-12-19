@@ -975,11 +975,13 @@ pub fn tryGenerateSpirv(
     const push_const_size: u32 = @intCast(push_const_aligned);
 
     // Uniformity was already verified directly above on the post-optimization CFG.
+    var emit_why: ?[]const u8 = null;
     const spv_words = spirv.emit_spv.emit(gpa, &ssa_func, .{
         .workgroup_size = .{ wg.x, wg.y, wg.z },
         .push_const_size = push_const_size,
         .entry_name = entry_name,
         .check_uniformity = false,
+        .why_out = if (trace_matched or print_stats) &emit_why else null,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unsupported,
@@ -988,7 +990,7 @@ pub fn tryGenerateSpirv(
         error.DivergentSubgroupOp,
         => {
             if (trace_matched or print_stats) {
-                logLine(zcu, "ZEST_SSA fallback (emit_spv: {s}): {s}\n", .{ @errorName(err), fqn });
+                logLine(zcu, "ZEST_SSA fallback (emit_spv: {s} ({s})): {s}\n", .{ @errorName(err), emit_why orelse "other", fqn });
             }
             return null;
         },

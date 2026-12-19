@@ -18,6 +18,9 @@ const assert = std.debug.assert;
 /// Pure-Zig `comptime` CuTe/Mojo-style `Layout`, `Swizzle`, and `Tile` algebra.
 pub const layout = @import("gpu/layout.zig");
 
+/// Thin GPU barrier, subgroup collective, and subgroup built-in intrinsics lowered by ZestSSA.
+pub const intrinsics = @import("gpu/intrinsics.zig");
+
 /// Deterministic CPU simulator backend implementing Layer 0 semantics and hazard checks.
 pub const sim_gpu = @import("gpu/sim_gpu.zig");
 

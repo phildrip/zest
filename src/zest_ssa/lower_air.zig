@@ -79,6 +79,13 @@ const LoweredVal = union(enum) {
     /// Materialized directly as `gpu_push_const(byte_off)` on `.load` so no dummy pointer SSA
     /// value enters ZestSSA (preserving `.grid_uniform` provenance and clean GVN/LICM).
     push_const_ptr: u32,
+    /// Pointer into a SPIR-V `Workgroup` (`addrspace(.shared)`) array slot.
+    /// Preserves `gpu_shared_ptr` provenance across `ptr_cast`/`ptr_elem_ptr`/`ptr_add` so
+    /// loads and stores always tag `flags.addr_space = .shared` and emit `OpAccessChain`.
+    shared_ptr: struct {
+        slot: ir.SlotId,
+        ptr: InstId,
+    },
 };
 
 const BlockTarget = struct {
@@ -123,6 +130,9 @@ const LowerCtx = struct {
     /// Single `addrspace(.push_constant)` extern nav permitted per SPIR-V kernel; any second
     /// distinct nav is rejected so two push-constant blocks can never alias to byte offset 0.
     push_const_nav: ?InternPool.Nav.Index = null,
+    /// Maps each `addrspace(.shared)` global array nav to its deduplicated `GpuSharedSlot` index
+    /// so repeated references (direct, constant-indexed, dynamic-indexed) alias one SPIR-V `Variable`.
+    shared_nav_slots: std.AutoHashMapUnmanaged(InternPool.Nav.Index, ir.SlotId) = .empty,
     /// True iff the current function uses `.aarch64_aapcs_darwin` C calling convention.
     is_darwin_aapcs64: bool = false,
     why_out: ?*?[]const u8,
@@ -156,6 +166,7 @@ const LowerCtx = struct {
         self.blocks.deinit(self.gpa);
         self.loops.deinit(self.gpa);
         self.loop_switches.deinit(self.gpa);
+        self.shared_nav_slots.deinit(self.gpa);
     }
 
     fn fail(self: *const LowerCtx, reason: []const u8) LowerError {
@@ -209,6 +220,33 @@ const LowerCtx = struct {
             info.packed_offset.host_size == 0 and
             info.flags.vector_index == .none and
             info.flags.address_space == .push_constant;
+    }
+
+    /// Returns true iff `ty` is a non-slice, non-packed pointer in the `shared` (Workgroup) address space.
+    fn isSharedPtr(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .pointer) return false;
+        const info = ty.ptrInfo(zcu);
+        return info.flags.size != .slice and
+            info.packed_offset.host_size == 0 and
+            info.flags.vector_index == .none and
+            info.flags.address_space == .shared;
+    }
+
+    /// Returns the underlying scalar element byte size for a `shared` pointer target
+    /// (unwrapping single-level arrays), or `null` if unsupported in `Workgroup` memory.
+    fn sharedScalarByteSize(self: *const LowerCtx, ptr_ty: Type) ?u64 {
+        const zcu = self.zcu;
+        if (!self.isSharedPtr(ptr_ty)) return null;
+        var elem_ty = ptr_ty.childType(zcu);
+        if (elem_ty.zigTypeTag(zcu) == .array) {
+            elem_ty = elem_ty.childType(zcu);
+        }
+        const sty = self.mapScalarType(elem_ty) orelse return null;
+        return switch (sty) {
+            .i8, .i16, .i32, .i64, .f32, .f64 => sty.byteSize(self.target),
+            else => null,
+        };
     }
 
     /// Returns true iff `ty` is a GPU global-memory pointer (`.global` or `.physical_storage_buffer`)
@@ -553,6 +591,20 @@ const LowerCtx = struct {
         else
             (@as(u64, 1) << @intCast(eff_bits)) - 1;
         return raw & mask;
+    }
+
+    /// Builds `MemFlags` for a `spirv64-vulkan` `addrspace(.shared)` pointer.
+    fn memFlagsForSharedPtr(self: *const LowerCtx, ptr_ty: Type) LowerError!MemFlags {
+        const zcu = self.zcu;
+        if (!self.isSharedPtr(ptr_ty)) return self.fail("mem_flags_shared_ptr");
+        const align_bytes: u64 = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+        if (align_bytes == 0 or align_bytes > 32768 or !std.math.isPowerOfTwo(align_bytes)) {
+            return self.fail("mem_flags_align");
+        }
+        var flags = MemFlags.fromAlign(@intCast(align_bytes));
+        flags.is_volatile = ptr_ty.isVolatilePtr(zcu);
+        flags.addr_space = .shared;
+        return flags;
     }
 
     fn memFlagsForPtr(self: *const LowerCtx, ptr_ty: Type) LowerError!MemFlags {
@@ -917,6 +969,7 @@ const LowerCtx = struct {
             },
             .vec_mask => return self.fail("store_vec_mask"),
             .push_const_ptr => return self.fail("store_push_const_ptr"),
+            .shared_ptr => return self.fail("store_shared_ptr"),
             .none => return self.fail("store_none"),
         }
     }
@@ -1227,6 +1280,10 @@ const LowerCtx = struct {
         if (self.is_spirv_kernel and self.isPushConstPtr(ty)) {
             return self.lowerPushConstPtr(val_ip, 0);
         }
+        // Workgroup-shared pointers stay tagged with their deduplicated `GpuSharedSlot` provenance.
+        if (self.is_spirv_kernel and self.isSharedPtr(ty)) {
+            return self.lowerSharedPtr(val_ip, 0);
+        }
 
         if (self.mapScalarType(ty)) |sty| {
             if (sty == .void) return .void;
@@ -1390,6 +1447,69 @@ const LowerCtx = struct {
                 return self.lowerPushConstPtr(arr_elem.base, std.math.add(u64, total_off, elem_off) catch return self.fail("push_const_off_ovf"));
             },
             else => return self.fail("push_const_ptr_base"),
+        }
+    }
+
+    /// Resolves a compile-time `addrspace(.shared)` pointer derivation (`.nav`, `.arr_elem`)
+    /// into a deduplicated `GpuSharedSlot` + `gpu_shared_ptr(slot, byte_off)` instruction.
+    ///
+    /// Deduplicating by `Nav.Index` ensures every reference to the same workgroup array
+    /// targets a single SPIR-V `Workgroup` `OpVariable`, regardless of indexing form.
+    fn lowerSharedPtr(self: *LowerCtx, ptr_ip: InternPool.Index, extra_offset: u64) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const key = ip.indexToKey(ptr_ip);
+        if (key != .ptr) return self.fail("shared_ptr_key");
+        const p = key.ptr;
+        if (!self.isSharedPtr(.fromInterned(p.ty))) return self.fail("shared_ptr_ty");
+        const total_off = std.math.add(u64, p.byte_offset, extra_offset) catch return self.fail("shared_off_ovf");
+        switch (p.base_addr) {
+            .nav => |nav| {
+                const nav_obj = ip.getNav(nav);
+                if (nav_obj.getExtern(ip) == null) return self.fail("shared_non_extern");
+                const resolved = nav_obj.resolved orelse return self.fail("shared_unresolved");
+                if (resolved.@"addrspace" != .shared) return self.fail("shared_bad_as");
+                const nav_ty: Type = .fromInterned(resolved.type);
+                if (nav_ty.zigTypeTag(zcu) != .array) return self.fail("shared_non_array");
+                const arr_len = nav_ty.arrayLen(zcu);
+                if (arr_len == 0 or arr_len > std.math.maxInt(u32)) return self.fail("shared_arr_len");
+                const elem_ty = nav_ty.childType(zcu);
+                const elem_sty = self.mapScalarType(elem_ty) orelse return self.fail("shared_elem_ty");
+                switch (elem_sty) {
+                    .i8, .i16, .i32, .i64, .f32, .f64 => {},
+                    else => return self.fail("shared_elem_ty"),
+                }
+                const elem_bytes = elem_sty.byteSize(self.target);
+                if (elem_bytes == 0 or total_off > std.math.maxInt(u32) or (total_off % elem_bytes) != 0) {
+                    return self.fail("shared_off_align");
+                }
+                const align_bytes: u64 = nav_ty.abiAlignment(zcu).toByteUnits() orelse elem_bytes;
+                if (align_bytes == 0 or align_bytes > 32768 or !std.math.isPowerOfTwo(align_bytes)) {
+                    return self.fail("shared_align");
+                }
+                const slot: ir.SlotId = if (self.shared_nav_slots.get(nav)) |existing|
+                    existing
+                else blk: {
+                    const id = try self.func.addGpuSharedSlot(self.gpa, .{
+                        .elem_ty = elem_sty,
+                        .len = @intCast(arr_len),
+                        .alignment = @intCast(align_bytes),
+                    });
+                    try self.shared_nav_slots.put(self.gpa, nav, id);
+                    break :blk id;
+                };
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_shared_ptr, .ptr, .{
+                    .slot_off = .{ .slot = slot, .off = @intCast(total_off) },
+                });
+                return .{ .shared_ptr = .{ .slot = slot, .ptr = ptr_id } };
+            },
+            .arr_elem => |arr_elem| {
+                const base_ty = Value.fromInterned(arr_elem.base).typeOf(zcu).childType(zcu);
+                const elem_size = base_ty.childType(zcu).abiSize(zcu);
+                const elem_off = std.math.mul(u64, arr_elem.index, elem_size) catch return self.fail("shared_arr_ovf");
+                return self.lowerSharedPtr(arr_elem.base, std.math.add(u64, total_off, elem_off) catch return self.fail("shared_off_ovf"));
+            },
+            else => return self.fail("shared_ptr_base"),
         }
     }
 
@@ -1720,6 +1840,23 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .scalar = id };
                         continue;
                     }
+                    if (self.isSharedPtr(ptr_ty)) {
+                        if (!self.is_spirv_kernel) return self.fail("shared_non_kernel");
+                        const sty = self.mapScalarType(val_ty) orelse return self.fail("shared_load_ty");
+                        if (sty == .void or sty.isVector() or sty == .i128) return self.fail("shared_load_ty");
+                        const sp = switch (try self.lowerRef(ty_op.operand)) {
+                            .shared_ptr => |s| s,
+                            else => return self.fail("shared_load_origin"),
+                        };
+                        const slot = self.func.gpu_shared_slots.items[sp.slot.index()];
+                        if (sty == .i1 and slot.elem_ty != .i8) return self.fail("shared_load_ty");
+                        if (sty != .i1 and sty.byteSize(self.target) != slot.elem_ty.byteSize(self.target)) {
+                            return self.fail("shared_load_ty");
+                        }
+                        const flags = try self.memFlagsForSharedPtr(ptr_ty);
+                        self.vals[bi] = try self.emitLoadVal(sp.ptr, 0, val_ty, flags);
+                        continue;
+                    }
                     if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("load_ptr_ty");
                     const flags = try self.memFlagsForPtr(ptr_ty);
                     const ptr_id = try self.lowerScalarRef(ty_op.operand);
@@ -1755,6 +1892,25 @@ const LowerCtx = struct {
                     }
                     if (self.isSupportedPackedPtr(ptr_ty)) {
                         try self.lowerPackedStore(bin.lhs, ptr_ty, bin.rhs, val_ty, tag == .store_safe);
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    if (self.isSharedPtr(ptr_ty)) {
+                        if (!self.is_spirv_kernel) return self.fail("shared_non_kernel");
+                        const sty = self.mapScalarType(val_ty) orelse return self.fail("shared_store_ty");
+                        if (sty == .void or sty.isVector() or sty == .i128) return self.fail("shared_store_ty");
+                        const sp = switch (try self.lowerRef(bin.lhs)) {
+                            .shared_ptr => |s| s,
+                            else => return self.fail("shared_store_origin"),
+                        };
+                        const slot = self.func.gpu_shared_slots.items[sp.slot.index()];
+                        if (sty == .i1 and slot.elem_ty != .i8) return self.fail("shared_store_ty");
+                        if (sty != .i1 and sty.byteSize(self.target) != slot.elem_ty.byteSize(self.target)) {
+                            return self.fail("shared_store_ty");
+                        }
+                        const flags = try self.memFlagsForSharedPtr(ptr_ty);
+                        const rhs = try self.lowerRef(bin.rhs);
+                        try self.emitStoreVal(sp.ptr, 0, val_ty, rhs, flags, tag == .store_safe);
                         self.vals[bi] = .void;
                         continue;
                     }
@@ -2621,6 +2777,14 @@ const LowerCtx = struct {
                             .push_const_ptr => |off| .{ .push_const_ptr = off },
                             else => return self.fail("push_const_cast_origin"),
                         };
+                    } else if (self.is_spirv_kernel and self.isSharedPtr(src_ty) and self.isSharedPtr(dst_ty)) {
+                        const src_bytes = self.sharedScalarByteSize(src_ty) orelse return self.fail("shared_cast_ty");
+                        const dst_bytes = self.sharedScalarByteSize(dst_ty) orelse return self.fail("shared_cast_ty");
+                        if (src_bytes != dst_bytes) return self.fail("shared_cast_ty");
+                        self.vals[bi] = switch (try self.lowerRef(ty_op.operand)) {
+                            .shared_ptr => |sp| .{ .shared_ptr = sp },
+                            else => return self.fail("shared_cast_origin"),
+                        };
                     } else if (self.isSliceRep(src_ty) and self.isSliceRep(dst_ty)) {
                         self.vals[bi] = try self.lowerRef(ty_op.operand);
                     } else if ((self.isScalarPtrLike(src_ty) or self.isSupportedPackedPtr(src_ty)) and
@@ -2876,6 +3040,46 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .push_const_ptr = @intCast(total) };
                         continue;
                     }
+                    if (self.is_spirv_kernel and self.isSharedPtr(ty_pl.ty) and self.isSharedPtr(base_ty)) {
+                        const sp = switch (try self.lowerRef(extra.lhs)) {
+                            .shared_ptr => |s| s,
+                            else => return self.fail("shared_ptr_add_origin"),
+                        };
+                        const slot_bytes = self.func.gpu_shared_slots.items[sp.slot.index()].elem_ty.byteSize(self.target);
+                        const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
+                        if (elem_size == 0) {
+                            self.vals[bi] = .{ .shared_ptr = sp };
+                            continue;
+                        }
+                        if (slot_bytes == 0 or (elem_size % slot_bytes) != 0) {
+                            return self.fail("shared_elem_stride");
+                        }
+                        if (extra.rhs.toInterned()) |rhs_ip| {
+                            const rhs_val = Value.fromInterned(rhs_ip);
+                            if (!rhs_val.isUndef(zcu)) {
+                                const n_elems = rhs_val.getUnsignedInt(zcu) orelse return self.fail("ptr_add_rhs");
+                                const byte_off = std.math.mul(u64, n_elems, elem_size) catch return self.fail("ptr_add_ovf");
+                                if ((byte_off % slot_bytes) != 0) return self.fail("shared_off_align");
+                                const res = if (tag == .ptr_add)
+                                    try self.emitPtrAddConst(sp.ptr, byte_off)
+                                else
+                                    try self.emitPtrSubConst(sp.ptr, byte_off);
+                                self.vals[bi] = .{ .shared_ptr = .{ .slot = sp.slot, .ptr = res } };
+                                continue;
+                            }
+                        }
+                        const idx_id = try self.lowerScalarRef(extra.rhs);
+                        const scaled = try self.emitScaledIndex(idx_id, elem_size);
+                        const offset_id = if (tag == .ptr_add)
+                            scaled
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .neg, self.ptrIntTy(), .{ .un = .{ .a = scaled } });
+                        const res = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                            .bin = .{ .a = sp.ptr, .b = offset_id },
+                        });
+                        self.vals[bi] = .{ .shared_ptr = .{ .slot = sp.slot, .ptr = res } };
+                        continue;
+                    }
                     if (!self.isSupportedScalarPtr(ty_pl.ty)) return self.fail("ptr_add_ty");
                     if (!self.isSupportedScalarPtr(base_ty)) return self.fail("ptr_add_lhs");
                     const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
@@ -2910,9 +3114,31 @@ const LowerCtx = struct {
                 },
                 .ptr_elem_ptr, .slice_elem_ptr => {
                     const ty_pl = datas[bi].ty_pl;
-                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return self.fail("elem_ptr_ty");
                     const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
                     const base_ty = self.air.typeOf(extra.lhs, ip);
+                    if (tag == .ptr_elem_ptr and self.is_spirv_kernel and self.isSharedPtr(ty_pl.ty) and self.isSharedPtr(base_ty)) {
+                        const sp = switch (try self.lowerRef(extra.lhs)) {
+                            .shared_ptr => |s| s,
+                            else => return self.fail("shared_elem_ptr_origin"),
+                        };
+                        const slot_bytes = self.func.gpu_shared_slots.items[sp.slot.index()].elem_ty.byteSize(self.target);
+                        const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
+                        if (elem_size == 0) {
+                            self.vals[bi] = .{ .shared_ptr = sp };
+                            continue;
+                        }
+                        if (slot_bytes == 0 or (elem_size % slot_bytes) != 0) {
+                            return self.fail("shared_elem_stride");
+                        }
+                        const idx_id = try self.lowerScalarRef(extra.rhs);
+                        const scaled = try self.emitScaledIndex(idx_id, elem_size);
+                        const res = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                            .bin = .{ .a = sp.ptr, .b = scaled },
+                        });
+                        self.vals[bi] = .{ .shared_ptr = .{ .slot = sp.slot, .ptr = res } };
+                        continue;
+                    }
+                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return self.fail("elem_ptr_ty");
                     if (tag == .ptr_elem_ptr and !self.isSupportedScalarPtr(base_ty)) return self.fail("ptr_elem_base");
                     if (tag == .slice_elem_ptr and !self.isSliceType(base_ty)) return self.fail("slice_elem_base");
                     const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
@@ -2936,6 +3162,37 @@ const LowerCtx = struct {
                 .ptr_elem_val, .slice_elem_val => {
                     const bin = datas[bi].bin_op;
                     const base_ty = self.air.typeOf(bin.lhs, ip);
+                    if (tag == .ptr_elem_val and self.is_spirv_kernel and self.isSharedPtr(base_ty)) {
+                        const elem_ty = base_ty.childType(zcu);
+                        if (!elem_ty.hasRuntimeBits(zcu)) {
+                            self.vals[bi] = .void;
+                            continue;
+                        }
+                        const sty = self.mapScalarType(elem_ty) orelse return self.fail("shared_load_ty");
+                        if (sty == .void or sty.isVector() or sty == .i128) return self.fail("shared_load_ty");
+                        const sp = switch (try self.lowerRef(bin.lhs)) {
+                            .shared_ptr => |s| s,
+                            else => return self.fail("shared_eval_origin"),
+                        };
+                        const slot = self.func.gpu_shared_slots.items[sp.slot.index()];
+                        if (sty == .i1 and slot.elem_ty != .i8) return self.fail("shared_load_ty");
+                        if (sty != .i1 and sty.byteSize(self.target) != slot.elem_ty.byteSize(self.target)) {
+                            return self.fail("shared_load_ty");
+                        }
+                        const base_flags = try self.memFlagsForSharedPtr(base_ty);
+                        const elem_size = elem_ty.abiSize(zcu);
+                        const stride_align: u64 = if (elem_size > 0) @as(u64, 1) << @intCast(@ctz(elem_size)) else 1;
+                        var flags = MemFlags.fromAlign(@intCast(@min(base_flags.alignment(), stride_align)));
+                        flags.is_volatile = base_flags.is_volatile;
+                        flags.addr_space = .shared;
+                        const idx_id = try self.lowerScalarRef(bin.rhs);
+                        const scaled = try self.emitScaledIndex(idx_id, elem_size);
+                        const elem_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                            .bin = .{ .a = sp.ptr, .b = scaled },
+                        });
+                        self.vals[bi] = try self.emitLoadVal(elem_ptr, 0, elem_ty, flags);
+                        continue;
+                    }
                     if (tag == .ptr_elem_val and !self.isSupportedScalarPtr(base_ty)) return self.fail("ptr_eval_base");
                     if (tag == .slice_elem_val and !self.isSliceType(base_ty)) return self.fail("slice_eval_base");
                     const elem_ty = base_ty.childType(zcu);
@@ -4634,6 +4891,95 @@ const LowerCtx = struct {
         return true;
     }
 
+    /// Intercepts calls to the `__zest_gpu_*` extern wrappers declared in `std.zest.gpu.intrinsics`
+    /// when lowering a `spirv64-vulkan` kernel, emitting `.gpu_barrier`, `.gpu_subgroup`, or
+    /// `.gpu_builtin` directly with zero external call in the resulting SPIR-V module.
+    fn tryLowerGpuIntrinsic(
+        self: *LowerCtx,
+        inst: Air.Inst.Index,
+        direct_nav: ?InternPool.Nav.Index,
+        fn_info: InternPool.Key.FuncType,
+        args: []const Air.Inst.Ref,
+    ) LowerError!bool {
+        if (!self.is_spirv_kernel) return false;
+        const nav = direct_nav orelse return false;
+        const ip = self.ip;
+        const zcu = self.zcu;
+        const nav_obj = ip.getNav(nav);
+        const ext = nav_obj.getExtern(ip) orelse return false;
+        const name = nav_obj.name.toSlice(ip);
+        const bi = @backingInt(inst);
+
+        const Kind = union(enum) {
+            barrier: ir.GpuBarrierKind,
+            subgroup: ir.GpuSubgroupOp,
+            builtin: ir.GpuBuiltin,
+        };
+        const kind: Kind = if (std.mem.eql(u8, name, "__zest_gpu_barrier_wg"))
+            .{ .barrier = .workgroup }
+        else if (std.mem.eql(u8, name, "__zest_gpu_barrier_sg"))
+            .{ .barrier = .subgroup }
+        else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_fadd"))
+            .{ .subgroup = .fadd }
+        else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_fmax"))
+            .{ .subgroup = .fmax }
+        else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_lane_id"))
+            .{ .builtin = .subgroup_lane_id }
+        else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_id"))
+            .{ .builtin = .subgroup_id }
+        else if (std.mem.eql(u8, name, "__zest_gpu_num_subgroups"))
+            .{ .builtin = .num_subgroups }
+        else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_size"))
+            .{ .builtin = .subgroup_size }
+        else
+            return false;
+
+        if (ext.lib_name != .none or fn_info.cc != .spirv_device or fn_info.is_var_args or fn_info.comptime_bits != 0) {
+            return self.fail("gpu_intrinsic_sig");
+        }
+        const ret_ty: Type = .fromInterned(fn_info.return_type);
+
+        switch (kind) {
+            .barrier => |bkind| {
+                if (args.len != 0 or fn_info.param_types.len != 0 or ret_ty.toIntern() != .void_type) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_barrier, .void, .{
+                    .gpu_barrier = bkind,
+                });
+                self.vals[bi] = .void;
+                return true;
+            },
+            .subgroup => |sg_op| {
+                if (args.len != 1 or fn_info.param_types.len != 1) return self.fail("gpu_intrinsic_sig");
+                const param_ty: Type = .fromInterned(fn_info.param_types.get(ip)[0]);
+                if (param_ty.toIntern() != .f32_type or ret_ty.toIntern() != .f32_type) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                if (self.air.typeOf(args[0], ip).toIntern() != .f32_type) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                const a = try self.lowerScalarRef(args[0]);
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_subgroup, .f32, .{
+                    .gpu_subgroup = .{ .op = sg_op, .a = a },
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+            .builtin => |bk| {
+                if (args.len != 0 or fn_info.param_types.len != 0) return self.fail("gpu_intrinsic_sig");
+                if (ret_ty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                const info = ret_ty.intInfo(zcu);
+                if (info.signedness != .unsigned or info.bits != 32) return self.fail("gpu_intrinsic_sig");
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_builtin, .i32, .{
+                    .gpu_builtin = bk,
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+        }
+    }
+
     fn lowerCall(self: *LowerCtx, inst: Air.Inst.Index) LowerError!void {
         const zcu = self.zcu;
         const ip = self.ip;
@@ -4644,6 +4990,18 @@ const LowerCtx = struct {
             break :blk callee_ty.childType(zcu);
         } else callee_ty;
         const fn_info = zcu.typeToFunc(fn_ty) orelse return self.fail("call_fn_info");
+
+        const direct_nav: ?InternPool.Nav.Index = if (unwrapped.callee.toInterned()) |c_ip| switch (ip.indexToKey(c_ip)) {
+            .func => |f| f.owner_nav,
+            .@"extern" => |e| e.owner_nav,
+            .ptr => |p| if (p.byte_offset == 0 and p.base_addr == .nav) p.base_addr.nav else null,
+            else => null,
+        } else null;
+
+        if (try self.tryLowerGpuIntrinsic(inst, direct_nav, fn_info, unwrapped.args)) {
+            return;
+        }
+
         const is_sysv_call = (fn_info.cc == .x86_64_sysv) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
         const is_win64_call = (fn_info.cc == .x86_64_win) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
         const is_aapcs64_call = (fn_info.cc == .aarch64_aapcs or fn_info.cc == .aarch64_aapcs_darwin) and !self.any_error_tracing and self.isAarch64();
@@ -4658,13 +5016,6 @@ const LowerCtx = struct {
 
         var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
         defer reg_args.deinit(self.gpa);
-
-        const direct_nav: ?InternPool.Nav.Index = if (unwrapped.callee.toInterned()) |c_ip| switch (ip.indexToKey(c_ip)) {
-            .func => |f| f.owner_nav,
-            .@"extern" => |e| e.owner_nav,
-            .ptr => |p| if (p.byte_offset == 0 and p.base_addr == .nav) p.base_addr.nav else null,
-            else => null,
-        } else null;
 
         if (direct_nav == null) {
             const callee_ptr = try self.lowerScalarRef(unwrapped.callee);

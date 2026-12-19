@@ -60,6 +60,8 @@ pub const EmitOptions = struct {
     entry_name: []const u8 = "main",
     /// Enables static 3-point uniformity checking before emitting SPIR-V.
     check_uniformity: bool = true,
+    /// Optional diagnostic output receiving a static reason string on `error.Unsupported`.
+    why_out: ?*?[]const u8 = null,
 };
 
 // SPIR-V 1.6 binary constants (cross-checked against `src/codegen/spirv/spec.zig`).
@@ -693,7 +695,7 @@ const Emitter = struct {
         const store_ty: ScalarType = switch (slot.elem_ty) {
             .i8, .i16, .i32, .i64, .f32, .f64 => slot.elem_ty,
             .ptr => .i64,
-            else => return error.Unsupported,
+            else => return self.fail("emit_inst_op"),
         };
         const elem_spv_ty = try self.getScalarType(store_ty);
         const arr_len = try self.getConstU32(slot.len);
@@ -718,6 +720,9 @@ const Emitter = struct {
         return info;
     }
 
+    /// Computes `Workgroup` array element pointer from a byte offset.
+    /// Callers (`lower_air.zig` and direct IR builders) must keep `byte_off_id` aligned
+    /// to `info.elem_bytes`; `imm_off` alignment is verified directly here.
     fn emitSharedElemPtr(self: *Emitter, slot_idx: u32, byte_off_id: u32, imm_off: i32) EmitError!struct { ptr_id: u32, info: SharedSlotVars } {
         const info = try self.ensureSharedVar(slot_idx);
         if (imm_off != 0 and @rem(@as(i64, imm_off), @as(i64, info.elem_bytes)) != 0) {
@@ -892,7 +897,7 @@ const Emitter = struct {
                         const target_ty = try self.getScalarType(inst.ty);
                         try self.emitOp(&self.body, .u_convert, &.{ target_ty, dst_id, raw });
                     },
-                    else => return error.Unsupported,
+                    else => return self.fail("emit_inst_op"),
                 }
             },
             .gpu_shared_ptr => {
@@ -940,7 +945,7 @@ const Emitter = struct {
                 const origin = self.ptr_origins[ld.ptr.index()];
                 const is_shared = ld.flags.addr_space == .shared or origin == .shared;
                 if (is_shared) {
-                    if (origin != .shared) return error.Unsupported;
+                    if (origin != .shared) return self.fail("ld_shared_origin");
                     const sh = origin.shared;
                     const ep = try self.emitSharedElemPtr(sh.slot_idx, sh.byte_off_id, ld.off);
                     if (inst.ty == .i1) {
@@ -970,7 +975,7 @@ const Emitter = struct {
                         const dst_ty = try self.getScalarType(inst.ty);
                         try self.emitOp(&self.body, .bitcast, &.{ dst_ty, dst_id, tmp });
                     } else {
-                        return error.Unsupported;
+                        return self.fail("ld_shared_ty");
                     }
                 } else {
                     const ep = try self.emitPsbElemPtr(ld.ptr, ld.off, inst.ty);
@@ -993,13 +998,13 @@ const Emitter = struct {
             .store => {
                 const st = inst.data.store;
                 if (st.flags.is_atomic) return error.Unsupported;
-                if (self.ptr_origins[st.val.index()] == .shared) return error.Unsupported;
+                if (self.ptr_origins[st.val.index()] == .shared) return self.fail("st_val_shared");
                 const val_ty = self.func.instConst(st.val).ty;
                 const val_id = self.val_ids[st.val.index()];
                 const origin = self.ptr_origins[st.ptr.index()];
                 const is_shared = st.flags.addr_space == .shared or origin == .shared;
                 if (is_shared) {
-                    if (origin != .shared) return error.Unsupported;
+                    if (origin != .shared) return self.fail("st_shared_origin");
                     const sh = origin.shared;
                     const ep = try self.emitSharedElemPtr(sh.slot_idx, sh.byte_off_id, st.off);
                     var store_val = val_id;
@@ -1007,7 +1012,7 @@ const Emitter = struct {
                         if (ep.info.elem_bytes != 1) return error.Unsupported;
                         store_val = try self.emitBoolToInt(.i8, val_id, false);
                     } else if (val_ty != ep.info.elem_ty and !(val_ty == .ptr and ep.info.elem_ty == .i64)) {
-                        if (val_ty.byteSize(self.func.target) != ep.info.elem_bytes) return error.Unsupported;
+                        if (val_ty.byteSize(self.func.target) != ep.info.elem_bytes) return self.fail("st_shared_sz");
                         store_val = self.allocId();
                         try self.emitOp(&self.body, .bitcast, &.{ ep.info.elem_spv_ty, store_val, val_id });
                     }
@@ -1100,7 +1105,7 @@ const Emitter = struct {
                         .bit_or => .logical_or,
                         .bit_xor, .add, .sub => .logical_not_equal,
                         .mul => .logical_and,
-                        else => return error.Unsupported,
+                        else => return self.fail("emit_inst_op"),
                     };
                     try self.emitOp(&self.body, op, &.{ ty_id, dst_id, a_id, b_id });
                 } else {
@@ -1218,7 +1223,7 @@ const Emitter = struct {
             .select => {
                 const sel = inst.data.select;
                 if (inst.ty == .ptr and (self.ptr_origins[sel.t.index()] == .shared or self.ptr_origins[sel.f.index()] == .shared)) {
-                    return error.Unsupported;
+                    return self.fail("sel_shared_ptr");
                 }
                 const ty_id = try self.getScalarType(inst.ty);
                 try self.emitOp(&self.body, .select, &.{
@@ -1378,7 +1383,7 @@ const Emitter = struct {
             .trap, .unreach => {
                 try self.emitOp(&self.body, .@"unreachable", &.{});
             },
-            else => return error.Unsupported,
+            else => return self.fail("emit_inst_op"),
         }
     }
 
@@ -1394,6 +1399,13 @@ const Emitter = struct {
             }
         }
         return self.block_labels[to_bb.index()];
+    }
+
+    fn fail(self: *const Emitter, reason: []const u8) EmitError {
+        if (self.opts.why_out) |out| {
+            if (out.* == null) out.* = reason;
+        }
+        return error.Unsupported;
     }
 
     fn selectMergeLabel(self: *Emitter, cur_bb: BlockId, then_bb: BlockId, else_bb: BlockId) EmitError!?u32 {
@@ -1415,14 +1427,14 @@ const Emitter = struct {
         if (merge_bb_opt == null) {
             const ip = self.ipdom[cur_bb.index()];
             const v_exit = self.func.blocks.items.len;
-            if (ip == v_exit or ip == std.math.maxInt(u32)) return error.Unsupported;
+            if (ip == v_exit or ip == std.math.maxInt(u32)) return self.fail("sel_ipdom_exit");
             merge_bb_opt = BlockId.fromIndex(ip);
         }
         const merge_bb = merge_bb_opt.?;
         // SPIR-V requires every selection merge block to be strictly dominated by its header
         // and claimed by at most one structured `OpSelectionMerge` / `OpLoopMerge`.
-        if (!self.cfg.strictlyDominates(cur_bb, merge_bb)) return error.Unsupported;
-        if (self.claimed_merge_blocks[merge_bb.index()]) return error.Unsupported;
+        if (!self.cfg.strictlyDominates(cur_bb, merge_bb)) return self.fail("sel_not_dom");
+        if (self.claimed_merge_blocks[merge_bb.index()]) return self.fail("sel_merge_claimed");
         self.claimed_merge_blocks[merge_bb.index()] = true;
         return self.block_labels[merge_bb.index()];
     }
@@ -1520,21 +1532,9 @@ fn computeEmitOrder(
     return order;
 }
 
-/// Clones `func` when it has multiple `.ret` blocks, redirecting every `.ret` to a single
-/// synthetic exit block so early-return branches acquire a valid `OpSelectionMerge` target.
-///
-/// Why: SPIR-V requires every non-loop `OpBranchConditional` to be preceded by
-/// `OpSelectionMerge`; without a unified exit block, `if (idx >= n) return; ...; return;`
-/// post-dominates at virtual `v_exit` and triggers driver crashes (e.g. RADV ACO).
-/// Returns `null` when `func` already has `<= 1` `.ret` blocks (zero allocation).
-fn cloneWithSingleExit(gpa: Allocator, func: *const Func) Allocator.Error!?Func {
-    var ret_count: usize = 0;
-    for (func.blocks.items) |*blk| {
-        const tid = blk.terminator() orelse continue;
-        if (func.instConst(tid).op == .ret) ret_count += 1;
-    }
-    if (ret_count <= 1) return null;
-
+/// Returns a deep copy of `func` so SPIR-V CFG legalization can rewrite terminators
+/// or insert synthetic exit/trampoline blocks without mutating the caller's IR.
+fn cloneFunc(gpa: Allocator, func: *const Func) Allocator.Error!Func {
     var cloned = Func.init(func.name, func.target);
     errdefer cloned.deinit(gpa);
     cloned.abi_cc = func.abi_cc;
@@ -1553,7 +1553,7 @@ fn cloneWithSingleExit(gpa: Allocator, func: *const Func) Allocator.Error!?Func 
     try cloned.insts.appendSlice(gpa, func.insts.items);
     try cloned.extra.appendSlice(gpa, func.extra.items);
 
-    try cloned.blocks.ensureTotalCapacity(gpa, func.blocks.items.len + 1);
+    try cloned.blocks.ensureTotalCapacity(gpa, func.blocks.items.len + 2);
     for (func.blocks.items) |*blk| {
         var b: ir.Block = .{};
         errdefer b.deinit(gpa);
@@ -1561,6 +1561,346 @@ fn cloneWithSingleExit(gpa: Allocator, func: *const Func) Allocator.Error!?Func 
         try b.insts.appendSlice(gpa, blk.insts.items);
         cloned.blocks.appendAssumeCapacity(b);
     }
+    return cloned;
+}
+
+/// Returns true iff `func` contains a same-target `br_if` whose two arms pass distinct
+/// non-pointer arguments (lowerable to `OpSelect` + `OpBranch`).
+fn hasSameTargetMuxBrIf(func: *const Func) bool {
+    for (func.blocks.items) |*blk| {
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_if) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        if (br.then_bb != br.else_bb) continue;
+        const ta = func.extraInsts(br.then_args);
+        const ea = func.extraInsts(br.else_args);
+        if (ta.len != ea.len) return false;
+        for (ta, ea) |a, b| {
+            if (a != b) {
+                if (func.instConst(a).ty == .ptr and func.gpu_shared_slots.items.len > 0) return false;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Rewrites `br_if cond, T(a...), T(b...)` into per-argument `select` + `jmp T(r...)`
+/// so SPIR-V emits valid `OpSelect` + `OpBranch` instead of colliding identical edge labels.
+fn lowerSameTargetBrIf(gpa: Allocator, func: *Func) EmitError!void {
+    var ta_copy: std.ArrayListUnmanaged(InstId) = .empty;
+    defer ta_copy.deinit(gpa);
+    var ea_copy: std.ArrayListUnmanaged(InstId) = .empty;
+    defer ea_copy.deinit(gpa);
+    var merged: std.ArrayListUnmanaged(InstId) = .empty;
+    defer merged.deinit(gpa);
+
+    for (0..func.blocks.items.len) |bi| {
+        const tid = func.blocks.items[bi].terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_if) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        if (br.then_bb != br.else_bb) continue;
+        const cond = term.data.br_if.cond;
+        const target = br.then_bb;
+
+        ta_copy.clearRetainingCapacity();
+        ea_copy.clearRetainingCapacity();
+        merged.clearRetainingCapacity();
+        try ta_copy.appendSlice(gpa, func.extraInsts(br.then_args));
+        try ea_copy.appendSlice(gpa, func.extraInsts(br.else_args));
+        if (ta_copy.items.len != ea_copy.items.len) return error.Unsupported;
+
+        var has_diff = false;
+        for (ta_copy.items, ea_copy.items) |a, b| {
+            if (a != b) {
+                if (func.instConst(a).ty == .ptr and func.gpu_shared_slots.items.len > 0) {
+                    return error.Unsupported;
+                }
+                if (func.instConst(a).ty != func.instConst(b).ty) return error.Unsupported;
+                has_diff = true;
+            }
+        }
+        if (!has_diff) continue;
+
+        const bb = BlockId.fromIndex(@intCast(bi));
+        _ = func.blocks.items[bi].insts.pop();
+        for (ta_copy.items, ea_copy.items) |a, b| {
+            if (a == b) {
+                try merged.append(gpa, a);
+            } else {
+                const ty = func.instConst(a).ty;
+                const sel = try func.appendInst(gpa, bb, .select, ty, .{
+                    .select = .{ .cond = cond, .t = a, .f = b },
+                });
+                try merged.append(gpa, sel);
+            }
+        }
+        _ = try func.addJmp(gpa, bb, target, merged.items);
+    }
+}
+
+/// Returns true iff `target` belongs to `loop_id` or one of its nested child loops.
+fn blockInLoop(cfg: *const Cfg, target: BlockId, loop_id: LoopId) bool {
+    var cur = cfg.block_loop[target.index()];
+    while (cur != .none) {
+        if (cur == loop_id) return true;
+        cur = cfg.loops[cur.index()].parent;
+    }
+    return false;
+}
+
+/// Inserts a dedicated forwarding exit trampoline whenever a natural loop exits into a
+/// block that also has reachable predecessors outside the loop (e.g. an enclosing
+/// `if (n >= 4) { loop }` merging straight into a tail loop header or post-loop join).
+///
+/// Why: SPIR-V 1.6 forbids an `OpLoopMerge` target from colliding with an enclosing
+/// `OpSelectionMerge` target; redirecting the loop's exit edges through a single-pred
+/// trampoline keeps every structured merge block unique and strictly dominated.
+fn splitSharedLoopExits(
+    gpa: Allocator,
+    func_in: *const Func,
+    cloned_opt: *?Func,
+    cfg: *const Cfg,
+) EmitError!bool {
+    var changed = false;
+    var param_tys: std.ArrayListUnmanaged(ScalarType) = .empty;
+    defer param_tys.deinit(gpa);
+    var tramp_params: std.ArrayListUnmanaged(InstId) = .empty;
+    defer tramp_params.deinit(gpa);
+
+    for (cfg.loops, 0..) |loop, li| {
+        const lid = LoopId.fromIndex(@intCast(li));
+        const lblocks = cfg.loopBlocks(lid);
+        var merge_bb: ?BlockId = null;
+        var bad_exit = false;
+        const cur_func: *const Func = if (cloned_opt.*) |*nf| nf else func_in;
+        for (lblocks) |lb| {
+            const term = cur_func.instConst(cur_func.blockConst(lb).terminator().?);
+            const Ctx = struct { cfg: *const Cfg, lid: LoopId, merge: *?BlockId, bad: *bool };
+            var ctx: Ctx = .{ .cfg = cfg, .lid = lid, .merge = &merge_bb, .bad = &bad_exit };
+            try cur_func.forEachSuccEdge(term, &ctx, error{}, struct {
+                fn cb(c: *Ctx, target: BlockId, _: ir.ExtraRange) error{}!void {
+                    if (blockInLoop(c.cfg, target, c.lid)) return;
+                    if (c.merge.*) |existing| {
+                        if (existing != target) c.bad.* = true;
+                    } else {
+                        c.merge.* = target;
+                    }
+                }
+            }.cb);
+            if (bad_exit) break;
+        }
+        if (bad_exit) continue;
+        const m_bb = merge_bb orelse continue;
+        // A loop exiting into a sibling tail-loop header sees `block_loop[m_bb] == sibling_lid`,
+        // so compare against the sibling loop's parent rather than `block_loop[m_bb]` directly.
+        const m_lid = cfg.block_loop[m_bb.index()];
+        const m_parent = if (m_lid != .none and cfg.loops[m_lid.index()].header == m_bb)
+            cfg.loops[m_lid.index()].parent
+        else
+            m_lid;
+        if (m_parent != loop.parent) continue;
+
+        var has_ext_pred = false;
+        for (cfg.preds(m_bb)) |p| {
+            if (cfg.isReachable(p) and !blockInLoop(cfg, p, lid)) {
+                has_ext_pred = true;
+                break;
+            }
+        }
+        if (!has_ext_pred) continue;
+
+        if (cloned_opt.* == null) {
+            cloned_opt.* = try cloneFunc(gpa, func_in);
+        }
+        const nf = &cloned_opt.*.?;
+
+        param_tys.clearRetainingCapacity();
+        tramp_params.clearRetainingCapacity();
+        for (nf.blockConst(m_bb).params.items) |pid| {
+            try param_tys.append(gpa, nf.instConst(pid).ty);
+        }
+        const tramp = try nf.addBlock(gpa);
+        for (param_tys.items) |pty| {
+            try tramp_params.append(gpa, try nf.addBlockParam(gpa, tramp, pty));
+        }
+        _ = try nf.addJmp(gpa, tramp, m_bb, tramp_params.items);
+
+        for (lblocks) |lb| {
+            const tid = nf.blocks.items[lb.index()].terminator().?;
+            const term = nf.instPtr(tid);
+            switch (term.op) {
+                .jmp => {
+                    if (term.data.jmp.target == m_bb) term.data.jmp.target = tramp;
+                },
+                .br_if => {
+                    const p = term.data.br_if.payload;
+                    if (nf.extra.items[p] == @backingInt(m_bb)) nf.extra.items[p] = @backingInt(tramp);
+                    if (nf.extra.items[p + 3] == @backingInt(m_bb)) nf.extra.items[p + 3] = @backingInt(tramp);
+                },
+                else => {},
+            }
+        }
+        changed = true;
+    }
+    return changed;
+}
+
+/// Nests sequential zero-parameter selection merges (such as `if (c1) return; if (c2) return;`)
+/// by introducing a dedicated forwarding trampoline block for the inner branch.
+///
+/// Why: After `cloneWithSingleExit` unifies every `.ret` into one exit block, consecutive
+/// early-return guards share that exit block as their immediate post-dominator; Vulkan/SPIR-V
+/// requires each `OpSelectionMerge` target to be claimed by at most one header block.
+fn splitSharedZeroParamMerges(
+    gpa: Allocator,
+    func_in: *const Func,
+    cloned_opt: *?Func,
+    cfg: *const Cfg,
+    ipdom: []const u32,
+) EmitError!bool {
+    const cur_func: *const Func = if (cloned_opt.*) |*nf| nf else func_in;
+    const n = cur_func.blocks.items.len;
+    const owner = try gpa.alloc(u32, n);
+    defer gpa.free(owner);
+    @memset(owner, std.math.maxInt(u32));
+
+    var changed = false;
+    for (cfg.rpo) |bb| {
+        const bi = bb.index();
+        const lid = cfg.block_loop[bi];
+        if (lid != .none and cfg.loops[lid.index()].header == bb) continue;
+        const term = cur_func.instConst(cur_func.blockConst(bb).terminator().?);
+        if (term.op != .br_if) continue;
+        const br = cur_func.getBrIf(term.data.br_if.payload);
+        if (br.then_bb == br.else_bb) continue;
+        if (lid != .none) {
+            const header = cfg.loops[lid.index()].header;
+            var exit_bb: ?BlockId = null;
+            for (cfg.loopBlocks(lid)) |lb| {
+                const lt = cur_func.instConst(cur_func.blockConst(lb).terminator().?);
+                if (lt.op == .jmp and !blockInLoop(cfg, lt.data.jmp.target, lid)) {
+                    exit_bb = lt.data.jmp.target;
+                } else if (lt.op == .br_if) {
+                    const lbr = cur_func.getBrIf(lt.data.br_if.payload);
+                    if (!blockInLoop(cfg, lbr.then_bb, lid)) exit_bb = lbr.then_bb;
+                    if (!blockInLoop(cfg, lbr.else_bb, lid)) exit_bb = lbr.else_bb;
+                }
+            }
+            if (exit_bb) |m| {
+                if (br.then_bb == m or br.else_bb == m or br.then_bb == header or br.else_bb == header) continue;
+            }
+        }
+        const ip = ipdom[bi];
+        if (ip >= n) continue;
+        const m_bb = BlockId.fromIndex(ip);
+        if (owner[ip] == std.math.maxInt(u32)) {
+            owner[ip] = bi;
+            continue;
+        }
+        if (cur_func.blockConst(m_bb).params.items.len != 0) continue;
+        const prev_owner = BlockId.fromIndex(owner[ip]);
+        if (!cfg.strictlyDominates(prev_owner, bb)) continue;
+        if (cfg.block_loop[m_bb.index()] != lid) continue;
+
+        // Only split when every path leaving `dom(bb)` converges at `m_bb` and at least
+        // one edge inside `dom(bb)` actually targets `m_bb`. Otherwise redirecting `dom(bb)`
+        // edges would leave `ipdom[bb] == m_bb` and allocate unreachable orphan trampolines.
+        const in_dom = try gpa.alloc(bool, n);
+        defer gpa.free(in_dom);
+        @memset(in_dom, false);
+        for (cfg.rpo) |cand| {
+            if (cand == bb or cfg.strictlyDominates(bb, cand)) {
+                in_dom[cand.index()] = true;
+            }
+        }
+        var has_edge_to_merge = false;
+        var escapes_dom = false;
+        for (cfg.rpo) |cand| {
+            if (!in_dom[cand.index()]) continue;
+            const ctid = cur_func.blockConst(cand).terminator().?;
+            const cterm = cur_func.instConst(ctid);
+            switch (cterm.op) {
+                .jmp => {
+                    const tgt = cterm.data.jmp.target;
+                    if (tgt == m_bb) {
+                        has_edge_to_merge = true;
+                    } else if (!in_dom[tgt.index()]) {
+                        escapes_dom = true;
+                        break;
+                    }
+                },
+                .br_if => {
+                    const cbr = cur_func.getBrIf(cterm.data.br_if.payload);
+                    if (cbr.then_bb == m_bb) {
+                        has_edge_to_merge = true;
+                    } else if (!in_dom[cbr.then_bb.index()]) {
+                        escapes_dom = true;
+                        break;
+                    }
+                    if (cbr.else_bb == m_bb) {
+                        has_edge_to_merge = true;
+                    } else if (!in_dom[cbr.else_bb.index()]) {
+                        escapes_dom = true;
+                        break;
+                    }
+                },
+                else => {
+                    escapes_dom = true;
+                    break;
+                },
+            }
+        }
+        if (!has_edge_to_merge or escapes_dom) continue;
+
+        if (cloned_opt.* == null) {
+            cloned_opt.* = try cloneFunc(gpa, func_in);
+        }
+        const nf = &cloned_opt.*.?;
+        const tramp = try nf.addBlock(gpa);
+        _ = try nf.addJmp(gpa, tramp, m_bb, &.{});
+
+        for (cfg.rpo) |cand| {
+            if (!in_dom[cand.index()]) continue;
+            const ctid = nf.blocks.items[cand.index()].terminator().?;
+            const cterm = nf.instPtr(ctid);
+            switch (cterm.op) {
+                .jmp => {
+                    if (cterm.data.jmp.target == m_bb) cterm.data.jmp.target = tramp;
+                },
+                .br_if => {
+                    const p = cterm.data.br_if.payload;
+                    if (nf.extra.items[p] == @backingInt(m_bb)) nf.extra.items[p] = @backingInt(tramp);
+                    if (nf.extra.items[p + 3] == @backingInt(m_bb)) nf.extra.items[p + 3] = @backingInt(tramp);
+                },
+                else => {},
+            }
+        }
+        changed = true;
+        break;
+    }
+    return changed;
+}
+
+/// Clones `func` when it has multiple `.ret` blocks, redirecting every `.ret` to a single
+/// synthetic exit block so early-return branches acquire a valid `OpSelectionMerge` target.
+///
+/// Why: SPIR-V requires every non-loop `OpBranchConditional` to be preceded by
+/// `OpSelectionMerge`; without a unified exit block, `if (idx >= n) return; ...; return;`
+/// post-dominates at virtual `v_exit` and triggers driver crashes (e.g. RADV ACO).
+/// Returns `null` when `func` already has `<= 1` `.ret` blocks (zero allocation).
+fn cloneWithSingleExit(gpa: Allocator, func: *const Func) Allocator.Error!?Func {
+    var ret_count: usize = 0;
+    for (func.blocks.items) |*blk| {
+        const tid = blk.terminator() orelse continue;
+        if (func.instConst(tid).op == .ret) ret_count += 1;
+    }
+    if (ret_count <= 1) return null;
+
+    var cloned = try cloneFunc(gpa, func);
+    errdefer cloned.deinit(gpa);
 
     const exit_bb = try cloned.addBlock(gpa);
     _ = try cloned.addRet(gpa, exit_bb, &.{});
@@ -1590,11 +1930,43 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
 
     var normalized_opt = try cloneWithSingleExit(gpa, func_in);
     defer if (normalized_opt) |*nf| nf.deinit(gpa);
-    const func: *const Func = if (normalized_opt) |*nf| nf else func_in;
+    if (hasSameTargetMuxBrIf(if (normalized_opt) |*nf| nf else func_in)) {
+        if (normalized_opt == null) {
+            normalized_opt = try cloneFunc(gpa, func_in);
+        }
+        try lowerSameTargetBrIf(gpa, &normalized_opt.?);
+    }
+    var func: *const Func = if (normalized_opt) |*nf| nf else func_in;
 
     var cfg = try Cfg.compute(gpa, func);
-    defer cfg.deinit(gpa);
+    var cfg_live = true;
+    defer if (cfg_live) cfg.deinit(gpa);
     if (cfg.is_irreducible) return error.Unsupported;
+
+    if (try splitSharedLoopExits(gpa, func_in, &normalized_opt, &cfg)) {
+        func = &normalized_opt.?;
+        cfg.deinit(gpa);
+        cfg_live = false;
+        cfg = try Cfg.compute(gpa, func);
+        cfg_live = true;
+        if (cfg.is_irreducible) return error.Unsupported;
+    }
+
+    var ipdom_owned: ?[]u32 = try cfg_mod.computePostDom(gpa, func, &cfg);
+    errdefer if (ipdom_owned) |sl| gpa.free(sl);
+    var split_rounds: usize = 0;
+    while (split_rounds < 16) : (split_rounds += 1) {
+        if (!try splitSharedZeroParamMerges(gpa, func_in, &normalized_opt, &cfg, ipdom_owned.?)) break;
+        gpa.free(ipdom_owned.?);
+        ipdom_owned = null;
+        func = &normalized_opt.?;
+        cfg.deinit(gpa);
+        cfg_live = false;
+        cfg = try Cfg.compute(gpa, func);
+        cfg_live = true;
+        if (cfg.is_irreducible) return error.Unsupported;
+        ipdom_owned = try cfg_mod.computePostDom(gpa, func, &cfg);
+    }
 
     var em: Emitter = .{
         .gpa = gpa,
@@ -1603,8 +1975,9 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
         .opts = opts,
     };
     defer em.deinit();
-    // Compute post-dominators once and hand ownership to `em` so `em.deinit()` frees it on all paths.
-    em.ipdom = try cfg_mod.computePostDom(gpa, func, &cfg);
+    // Hand post-dominator ownership to `em` so `em.deinit()` frees it on all paths.
+    em.ipdom = ipdom_owned.?;
+    ipdom_owned = null;
     if (opts.check_uniformity) {
         try gpu_uniformity.verifyWithPostDom(gpa, func, &cfg, em.ipdom);
     }
@@ -1629,7 +2002,7 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
     em.loop_info = try gpa.alloc(LoopEmitInfo, cfg.loops.len);
     for (cfg.loops, 0..) |loop, li| {
         const latches = cfg.loopLatches(LoopId.fromIndex(@intCast(li)));
-        if (latches.len != 1) return error.Unsupported;
+        if (latches.len != 1) return em.fail("loop_multi_latch");
         const latch = latches[0];
 
         const lblocks = cfg.loopBlocks(LoopId.fromIndex(@intCast(li)));
@@ -1664,11 +2037,11 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
                     }
                 }
             }.cb);
-            if (bad_exit) return error.Unsupported;
+            if (bad_exit) return em.fail("loop_multi_exit");
         }
-        const m_bb = merge_bb orelse return error.Unsupported;
-        if (!cfg.dominates(loop.header, m_bb)) return error.Unsupported;
-        if (em.claimed_merge_blocks[m_bb.index()]) return error.Unsupported;
+        const m_bb = merge_bb orelse return em.fail("loop_no_exit");
+        if (!cfg.dominates(loop.header, m_bb)) return em.fail("loop_exit_not_dom");
+        if (em.claimed_merge_blocks[m_bb.index()]) return em.fail("loop_merge_claimed");
         em.claimed_merge_blocks[m_bb.index()] = true;
 
         const hdr_term = func.instConst(func.blockConst(loop.header).terminator().?);
@@ -1728,9 +2101,9 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
             if (br.then_bb == br.else_bb) {
                 const ta = func.extraInsts(br.then_args);
                 const ea = func.extraInsts(br.else_args);
-                if (ta.len != ea.len) return error.Unsupported;
+                if (ta.len != ea.len) return em.fail("phi_same_tgt_len");
                 for (ta, ea) |a, b| {
-                    if (a != b) return error.Unsupported;
+                    if (a != b) return em.fail("phi_same_tgt_diff");
                 }
             }
         }
@@ -1770,7 +2143,7 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
                 }
                 for (params, args) |pid, aid| {
                     if (c.em.func.instConst(aid).op == .gpu_shared_ptr) {
-                        c.err = error.Unsupported;
+                        c.err = c.em.fail("phi_gpu_shared_ptr");
                         return;
                     }
                     c.em.phi_edges[pid.index()].append(c.em.gpa, .{
@@ -1786,14 +2159,29 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
         if (pctx.err) |e| return e;
     }
 
-    // Reject `.shared` pointers propagated through `ptr_add` into block arguments.
+    // Seed `.gpu_shared_ptr` origins before propagating to a fixed point through `ptr_add`
+    // so derived shared pointers passed into block arguments are always rejected cleanly.
     for (cfg.rpo) |bb| {
         const blk = func.blockConst(bb);
         for (blk.insts.items) |iid| {
             const inst = func.instConst(iid);
-            if (inst.op == .ptr_add) {
-                if (em.ptr_origins[inst.data.bin.a.index()] == .shared) {
-                    em.ptr_origins[iid.index()] = .{ .shared = .{ .slot_idx = 0, .byte_off_id = 0 } };
+            if (inst.op == .gpu_shared_ptr) {
+                em.ptr_origins[iid.index()] = .{ .shared = .{ .slot_idx = 0, .byte_off_id = 0 } };
+            }
+        }
+    }
+    var prop_changed = true;
+    while (prop_changed) {
+        prop_changed = false;
+        for (cfg.rpo) |bb| {
+            const blk = func.blockConst(bb);
+            for (blk.insts.items) |iid| {
+                const inst = func.instConst(iid);
+                if (inst.op == .ptr_add and em.ptr_origins[iid.index()] != .shared) {
+                    if (em.ptr_origins[inst.data.bin.a.index()] == .shared) {
+                        em.ptr_origins[iid.index()] = .{ .shared = .{ .slot_idx = 0, .byte_off_id = 0 } };
+                        prop_changed = true;
+                    }
                 }
             }
         }
@@ -1801,15 +2189,16 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
     for (cfg.rpo) |bb| {
         for (func.blockConst(bb).params.items) |pid| {
             for (em.phi_edges[pid.index()].items) |edge| {
-                if (em.ptr_origins[edge.val_inst.index()] == .shared) return error.Unsupported;
+                if (em.ptr_origins[edge.val_inst.index()] == .shared) return em.fail("phi_shared_ptr");
             }
         }
     }
-    // Reset temporary `ptr_origins` for non-`gpu_shared_ptr` ops before real emission.
+    // Reset temporary `.shared` markers before real emission so `.gpu_shared_ptr` / `.ptr_add`
+    // recompute exact `(slot_idx, byte_off_id)` tuples in emission order.
     for (cfg.rpo) |bb| {
         for (func.blockConst(bb).insts.items) |iid| {
             const inst = func.instConst(iid);
-            if (inst.op == .ptr_add) em.ptr_origins[iid.index()] = .none;
+            if (inst.op == .ptr_add or inst.op == .gpu_shared_ptr) em.ptr_origins[iid.index()] = .none;
         }
     }
 

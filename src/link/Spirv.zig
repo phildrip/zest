@@ -236,18 +236,32 @@ pub fn flush(
                     const other_res = other_nav.resolved orelse {
                         return diags.fail("ZEST_SSA_SPIRV=1 cannot mix standalone kernel with unresolved nav", .{});
                     };
-                    if (m.raw_spv != null or other_nav.getExtern(ip) == null or other_res.@"addrspace" != .push_constant) {
+                    if (m.raw_spv != null or other_nav.getExtern(ip) == null) {
                         return diags.fail(
                             "ZEST_SSA_SPIRV=1 cannot mix standalone kernel with extra definition '{f}'",
                             .{other_nav.fqn.fmt(ip)},
                         );
                     }
-                    push_const_navs += 1;
-                    if (push_const_navs > 1) {
-                        return diags.fail(
-                            "ZEST_SSA_SPIRV=1 does not support multiple push_constant externs ('{f}')",
-                            .{other_nav.fqn.fmt(ip)},
-                        );
+                    // Allow at most one `.push_constant` extern and any number of `.shared`
+                    // (Workgroup) array externs; `__zest_gpu_*` extern functions are skipped in
+                    // `updateNav` and never enter `linker.mirs`.
+                    switch (other_res.@"addrspace") {
+                        .push_constant => {
+                            push_const_navs += 1;
+                            if (push_const_navs > 1) {
+                                return diags.fail(
+                                    "ZEST_SSA_SPIRV=1 does not support multiple push_constant externs ('{f}')",
+                                    .{other_nav.fqn.fmt(ip)},
+                                );
+                            }
+                        },
+                        .shared => {},
+                        else => {
+                            return diags.fail(
+                                "ZEST_SSA_SPIRV=1 cannot mix standalone kernel with extra definition '{f}'",
+                                .{other_nav.fqn.fmt(ip)},
+                            );
+                        },
                     }
                 }
                 sub_node.completeOne();
