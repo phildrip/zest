@@ -44,11 +44,11 @@ jobs:
           echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
           "${ZIG_DIR}/zig" version
 
-      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 900s zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          timeout -k 2s 900s zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
@@ -81,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           timeout -k 2s 300s ./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
-          timeout -k 2s 600s ./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
+          timeout -k 2s 900s ./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
 
       - name: Run std.zest.gpu SimGpu & trace unit tests
         shell: bash
@@ -101,7 +101,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 60s ./zest-out/bin/zest test scripts/package_release.zig
+          timeout -k 2s 120s ./zest-out/bin/zest test scripts/package_release.zig
           # Derive a '+'-free semver version (e.g. `zest-0.1.0` -> `0.1.0`, or
           # `0.1.0-dev.185+zig.0.17.1...` -> `0.1.0-dev.185`) so GitHub Releases
           # never rewrites '+' to '.' and `sha256sum -c SHA256SUMS.txt` always passes.

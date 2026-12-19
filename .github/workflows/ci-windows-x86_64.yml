@@ -45,12 +45,12 @@ jobs:
           "$zigDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$zigDir\zig.exe" version
 
-      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          zig build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseFast" -Dstrip "-Duse-llvm=false" -Dno-langref
+          zig build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseSafe" -Dstrip "-Duse-llvm=false" -Dno-langref
           .\zest-out\bin\zest.exe version
           .\zest-out\bin\zest.exe env
 

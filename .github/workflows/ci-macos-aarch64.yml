@@ -52,11 +52,11 @@ jobs:
           echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
           "${ZIG_DIR}/zig" version
 
-      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
