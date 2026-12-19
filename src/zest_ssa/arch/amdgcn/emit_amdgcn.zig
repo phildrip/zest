@@ -41,6 +41,7 @@ const Allocator = std.mem.Allocator;
 const ir = @import("../../ir.zig");
 const cfg_mod = @import("../../cfg.zig");
 const gpu_uniformity = @import("../../gpu_uniformity.zig");
+const gpu_cfg_norm = @import("../../gpu_cfg_norm.zig");
 
 const Func = ir.Func;
 const Inst = ir.Inst;
@@ -678,360 +679,6 @@ fn layoutSharedSlots(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitE
     };
 }
 
-/// Deep-copies `func` so structured CFG normalizations never mutate caller-owned IR.
-fn cloneFunc(gpa: Allocator, func: *const Func) Allocator.Error!Func {
-    var cloned = Func.init(func.name, func.target);
-    errdefer cloned.deinit(gpa);
-    try cloned.ret_types.appendSlice(gpa, func.ret_types.items);
-    try cloned.slots.appendSlice(gpa, func.slots.items);
-    try cloned.gpu_shared_slots.appendSlice(gpa, func.gpu_shared_slots.items);
-    try cloned.uavs.appendSlice(gpa, func.uavs.items);
-    try cloned.insts.appendSlice(gpa, func.insts.items);
-    try cloned.extra.appendSlice(gpa, func.extra.items);
-
-    try cloned.blocks.ensureTotalCapacity(gpa, func.blocks.items.len + 2);
-    for (func.blocks.items) |*blk| {
-        var b: ir.Block = .{};
-        errdefer b.deinit(gpa);
-        try b.params.appendSlice(gpa, blk.params.items);
-        try b.insts.appendSlice(gpa, blk.insts.items);
-        cloned.blocks.appendAssumeCapacity(b);
-    }
-    return cloned;
-}
-
-/// Clones `func` when it contains multiple `.ret` blocks, routing every `.ret` to a single
-/// synthetic exit block so early-return guards converge at a concrete post-dominator.
-///
-/// Why: Real Zig AIR emits multiple early `return`s for guard checks; unifying them lets
-/// `splitSharedZeroParamMerges` nest sequential guards without hitting shared-block failures.
-fn cloneWithSingleExit(gpa: Allocator, func: *const Func) Allocator.Error!?Func {
-    var ret_count: usize = 0;
-    for (func.blocks.items) |*blk| {
-        const tid = blk.terminator() orelse continue;
-        if (func.instConst(tid).op == .ret) ret_count += 1;
-    }
-    if (ret_count <= 1) return null;
-
-    var cloned = try cloneFunc(gpa, func);
-    errdefer cloned.deinit(gpa);
-
-    const exit_bb = try cloned.addBlock(gpa);
-    _ = try cloned.addRet(gpa, exit_bb, &.{});
-    for (cloned.blocks.items[0..func.blocks.items.len]) |*blk| {
-        const tid = blk.terminator() orelse continue;
-        const inst = cloned.instPtr(tid);
-        if (inst.op == .ret) {
-            inst.op = .jmp;
-            inst.data = .{ .jmp = .{ .target = exit_bb, .args = .empty } };
-        }
-    }
-    return cloned;
-}
-
-/// Returns true iff `func` contains any `br_if` whose true and false arms jump to the same block.
-fn hasSameTargetBrIf(func: *const Func) bool {
-    for (func.blocks.items) |*blk| {
-        const tid = blk.terminator() orelse continue;
-        const term = func.instConst(tid);
-        if (term.op != .br_if) continue;
-        const br = func.getBrIf(term.data.br_if.payload);
-        if (br.then_bb == br.else_bb) return true;
-    }
-    return false;
-}
-
-/// Rewrites `br_if cond, T(a...), T(b...)` into per-argument `select` + unconditional `jmp T(r...)`.
-///
-/// Why: Eliminates degenerate branch divergence (`v_cndmask_b32` instead of exec-mask save/flip)
-/// and ensures structured emission never collides identical `then`/`else` successor targets.
-fn lowerSameTargetBrIf(gpa: Allocator, func: *Func) EmitError!void {
-    var ta_copy: std.ArrayListUnmanaged(InstId) = .empty;
-    defer ta_copy.deinit(gpa);
-    var ea_copy: std.ArrayListUnmanaged(InstId) = .empty;
-    defer ea_copy.deinit(gpa);
-    var merged: std.ArrayListUnmanaged(InstId) = .empty;
-    defer merged.deinit(gpa);
-
-    for (0..func.blocks.items.len) |bi| {
-        const tid = func.blocks.items[bi].terminator() orelse continue;
-        const term = func.instConst(tid);
-        if (term.op != .br_if) continue;
-        const br = func.getBrIf(term.data.br_if.payload);
-        if (br.then_bb != br.else_bb) continue;
-        const cond = term.data.br_if.cond;
-        const target = br.then_bb;
-
-        ta_copy.clearRetainingCapacity();
-        ea_copy.clearRetainingCapacity();
-        merged.clearRetainingCapacity();
-        try ta_copy.appendSlice(gpa, func.extraInsts(br.then_args));
-        try ea_copy.appendSlice(gpa, func.extraInsts(br.else_args));
-        if (ta_copy.items.len != ea_copy.items.len) return error.Unsupported;
-
-        for (ta_copy.items, ea_copy.items) |a, b| {
-            if (a != b and func.instConst(a).ty != func.instConst(b).ty) {
-                return error.Unsupported;
-            }
-        }
-
-        const bb = BlockId.fromIndex(@intCast(bi));
-        _ = func.blocks.items[bi].insts.pop();
-        for (ta_copy.items, ea_copy.items) |a, b| {
-            if (a == b) {
-                try merged.append(gpa, a);
-            } else {
-                const ty = func.instConst(a).ty;
-                const sel = try func.appendInst(gpa, bb, .select, ty, .{
-                    .select = .{ .cond = cond, .t = a, .f = b },
-                });
-                try merged.append(gpa, sel);
-            }
-        }
-        _ = try func.addJmp(gpa, bb, target, merged.items);
-    }
-}
-
-/// Returns true iff `target` belongs to `loop_id` or one of its nested child loops.
-fn blockInLoopCfg(cfg: *const Cfg, target: BlockId, loop_id: LoopId) bool {
-    if (target.index() >= cfg.block_loop.len) return false;
-    var cur = cfg.block_loop[target.index()];
-    while (cur != .none) {
-        if (cur == loop_id) return true;
-        cur = cfg.loops[cur.index()].parent;
-    }
-    return false;
-}
-
-/// Inserts a dedicated forwarding trampoline whenever a natural loop exits directly into a
-/// block that also has reachable predecessors outside the loop (e.g. `if (c) { while (...) }`).
-///
-/// Why: Keeps each loop's `exit_bb` exclusively owned by that loop so `exit_bb` block params
-/// never collide with enclosing `if`/`else` merge block params or sibling loop headers.
-fn splitSharedLoopExits(
-    gpa: Allocator,
-    func_in: *const Func,
-    cloned_opt: *?Func,
-    cfg: *const Cfg,
-) EmitError!bool {
-    var changed = false;
-    var param_tys: std.ArrayListUnmanaged(ScalarType) = .empty;
-    defer param_tys.deinit(gpa);
-    var tramp_params: std.ArrayListUnmanaged(InstId) = .empty;
-    defer tramp_params.deinit(gpa);
-
-    for (cfg.loops, 0..) |loop, li| {
-        const lid = LoopId.fromIndex(@intCast(li));
-        const lblocks = cfg.loopBlocks(lid);
-        var merge_bb: ?BlockId = null;
-        var bad_exit = false;
-        const cur_func: *const Func = if (cloned_opt.*) |*nf| nf else func_in;
-        for (lblocks) |lb| {
-            const term = cur_func.instConst(cur_func.blockConst(lb).terminator().?);
-            const Ctx = struct { cfg: *const Cfg, lid: LoopId, merge: *?BlockId, bad: *bool };
-            var ctx: Ctx = .{ .cfg = cfg, .lid = lid, .merge = &merge_bb, .bad = &bad_exit };
-            try cur_func.forEachSuccEdge(term, &ctx, error{}, struct {
-                fn cb(c: *Ctx, target: BlockId, _: ir.ExtraRange) error{}!void {
-                    if (blockInLoopCfg(c.cfg, target, c.lid)) return;
-                    if (c.merge.*) |existing| {
-                        if (existing != target) c.bad.* = true;
-                    } else {
-                        c.merge.* = target;
-                    }
-                }
-            }.cb);
-            if (bad_exit) break;
-        }
-        if (bad_exit) continue;
-        const m_bb = merge_bb orelse continue;
-        const m_lid = cfg.block_loop[m_bb.index()];
-        const m_parent = if (m_lid != .none and cfg.loops[m_lid.index()].header == m_bb)
-            cfg.loops[m_lid.index()].parent
-        else
-            m_lid;
-        if (m_parent != loop.parent) continue;
-
-        var has_ext_pred = false;
-        for (cfg.preds(m_bb)) |p| {
-            if (cfg.isReachable(p) and !blockInLoopCfg(cfg, p, lid)) {
-                has_ext_pred = true;
-                break;
-            }
-        }
-        if (!has_ext_pred) continue;
-
-        if (cloned_opt.* == null) {
-            cloned_opt.* = try cloneFunc(gpa, func_in);
-        }
-        const nf = &cloned_opt.*.?;
-
-        param_tys.clearRetainingCapacity();
-        tramp_params.clearRetainingCapacity();
-        for (nf.blockConst(m_bb).params.items) |pid| {
-            try param_tys.append(gpa, nf.instConst(pid).ty);
-        }
-        const tramp = try nf.addBlock(gpa);
-        for (param_tys.items) |pty| {
-            try tramp_params.append(gpa, try nf.addBlockParam(gpa, tramp, pty));
-        }
-        _ = try nf.addJmp(gpa, tramp, m_bb, tramp_params.items);
-
-        for (lblocks) |lb| {
-            const tid = nf.blocks.items[lb.index()].terminator().?;
-            const term = nf.instPtr(tid);
-            switch (term.op) {
-                .jmp => {
-                    if (term.data.jmp.target == m_bb) term.data.jmp.target = tramp;
-                },
-                .br_if => {
-                    const p = term.data.br_if.payload;
-                    if (nf.extra.items[p] == @backingInt(m_bb)) nf.extra.items[p] = @backingInt(tramp);
-                    if (nf.extra.items[p + 3] == @backingInt(m_bb)) nf.extra.items[p + 3] = @backingInt(tramp);
-                },
-                else => {},
-            }
-        }
-        // Stop after one split so the caller recomputes `cfg` before visiting nested loops
-        // whose rewritten edges now target `tramp` (index >= old `cfg.block_loop.len`).
-        changed = true;
-        break;
-    }
-    return changed;
-}
-
-/// Nests sequential zero-parameter selection merges (such as `if (c1) return; if (c2) return;`)
-/// by introducing a dedicated forwarding trampoline block for the inner branch.
-///
-/// Why: After `cloneWithSingleExit` unifies every `.ret` into one exit block, consecutive
-/// early-return guards share that exit block as their immediate post-dominator; splitting the
-/// inner branch's merge ensures every hammock has a unique post-dominator for structured emission.
-fn splitSharedZeroParamMerges(
-    gpa: Allocator,
-    func_in: *const Func,
-    cloned_opt: *?Func,
-    cfg: *const Cfg,
-    ipdom: []const u32,
-) EmitError!bool {
-    const cur_func: *const Func = if (cloned_opt.*) |*nf| nf else func_in;
-    const n = cur_func.blocks.items.len;
-    const owner = try gpa.alloc(u32, n);
-    defer gpa.free(owner);
-    @memset(owner, std.math.maxInt(u32));
-
-    var changed = false;
-    for (cfg.rpo) |bb| {
-        const bi = bb.index();
-        const lid = cfg.block_loop[bi];
-        if (lid != .none and cfg.loops[lid.index()].header == bb) continue;
-        const term = cur_func.instConst(cur_func.blockConst(bb).terminator().?);
-        if (term.op != .br_if) continue;
-        const br = cur_func.getBrIf(term.data.br_if.payload);
-        if (br.then_bb == br.else_bb) continue;
-        if (lid != .none) {
-            const header = cfg.loops[lid.index()].header;
-            var exit_bb: ?BlockId = null;
-            for (cfg.loopBlocks(lid)) |lb| {
-                const lt = cur_func.instConst(cur_func.blockConst(lb).terminator().?);
-                if (lt.op == .jmp and !blockInLoopCfg(cfg, lt.data.jmp.target, lid)) {
-                    exit_bb = lt.data.jmp.target;
-                } else if (lt.op == .br_if) {
-                    const lbr = cur_func.getBrIf(lt.data.br_if.payload);
-                    if (!blockInLoopCfg(cfg, lbr.then_bb, lid)) exit_bb = lbr.then_bb;
-                    if (!blockInLoopCfg(cfg, lbr.else_bb, lid)) exit_bb = lbr.else_bb;
-                }
-            }
-            if (exit_bb) |m| {
-                if (br.then_bb == m or br.else_bb == m or br.then_bb == header or br.else_bb == header) continue;
-            }
-        }
-        const ip = ipdom[bi];
-        if (ip >= n) continue;
-        const m_bb = BlockId.fromIndex(ip);
-        if (owner[ip] == std.math.maxInt(u32)) {
-            owner[ip] = bi;
-            continue;
-        }
-        if (cur_func.blockConst(m_bb).params.items.len != 0) continue;
-        const prev_owner = BlockId.fromIndex(owner[ip]);
-        if (!cfg.strictlyDominates(prev_owner, bb)) continue;
-        if (cfg.block_loop[m_bb.index()] != lid) continue;
-
-        const in_dom = try gpa.alloc(bool, n);
-        defer gpa.free(in_dom);
-        @memset(in_dom, false);
-        for (cfg.rpo) |cand| {
-            if (cand == bb or cfg.strictlyDominates(bb, cand)) {
-                in_dom[cand.index()] = true;
-            }
-        }
-        var has_edge_to_merge = false;
-        var escapes_dom = false;
-        for (cfg.rpo) |cand| {
-            if (!in_dom[cand.index()]) continue;
-            const ctid = cur_func.blockConst(cand).terminator().?;
-            const cterm = cur_func.instConst(ctid);
-            switch (cterm.op) {
-                .jmp => {
-                    const tgt = cterm.data.jmp.target;
-                    if (tgt == m_bb) {
-                        has_edge_to_merge = true;
-                    } else if (!in_dom[tgt.index()]) {
-                        escapes_dom = true;
-                        break;
-                    }
-                },
-                .br_if => {
-                    const cbr = cur_func.getBrIf(cterm.data.br_if.payload);
-                    if (cbr.then_bb == m_bb) {
-                        has_edge_to_merge = true;
-                    } else if (!in_dom[cbr.then_bb.index()]) {
-                        escapes_dom = true;
-                        break;
-                    }
-                    if (cbr.else_bb == m_bb) {
-                        has_edge_to_merge = true;
-                    } else if (!in_dom[cbr.else_bb.index()]) {
-                        escapes_dom = true;
-                        break;
-                    }
-                },
-                else => {
-                    escapes_dom = true;
-                    break;
-                },
-            }
-        }
-        if (!has_edge_to_merge or escapes_dom) continue;
-
-        if (cloned_opt.* == null) {
-            cloned_opt.* = try cloneFunc(gpa, func_in);
-        }
-        const nf = &cloned_opt.*.?;
-        const tramp = try nf.addBlock(gpa);
-        _ = try nf.addJmp(gpa, tramp, m_bb, &.{});
-
-        for (cfg.rpo) |cand| {
-            if (!in_dom[cand.index()]) continue;
-            const ctid = nf.blocks.items[cand.index()].terminator().?;
-            const cterm = nf.instPtr(ctid);
-            switch (cterm.op) {
-                .jmp => {
-                    if (cterm.data.jmp.target == m_bb) cterm.data.jmp.target = tramp;
-                },
-                .br_if => {
-                    const p = cterm.data.br_if.payload;
-                    if (nf.extra.items[p] == @backingInt(m_bb)) nf.extra.items[p] = @backingInt(tramp);
-                    if (nf.extra.items[p + 3] == @backingInt(m_bb)) nf.extra.items[p + 3] = @backingInt(tramp);
-                },
-                else => {},
-            }
-        }
-        changed = true;
-        break;
-    }
-    return changed;
-}
-
 /// Computes static `.shared` vs `.global` pointer provenance for every SSA value in `func`.
 ///
 /// Why: AMDGCN separates 64-bit flat global memory (`global_load`/`global_store`) from the
@@ -1183,73 +830,37 @@ pub fn emitHsacoWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOption
         return failWhy(opts, error.Unsupported, "kernel entry block must not have parameters");
     }
 
-    // Apply structured CFG normalizations matching `emit_spv.zig` before analysis so real
-    // Zig AIR kernels with multiple early returns, same-target muxes, and shared loop exits
-    // lower cleanly without mutating `func_in`.
-    var normalized_opt = try cloneWithSingleExit(gpa, func_in);
-    defer if (normalized_opt) |*nf| nf.deinit(gpa);
-    if (hasSameTargetBrIf(if (normalized_opt) |*nf| nf else func_in)) {
-        if (normalized_opt == null) {
-            normalized_opt = try cloneFunc(gpa, func_in);
-        }
-        try lowerSameTargetBrIf(gpa, &normalized_opt.?);
-    }
-    var func: *const Func = if (normalized_opt) |*nf| nf else func_in;
-
-    var cfg = try Cfg.compute(gpa, func);
-    var cfg_live = true;
-    defer if (cfg_live) cfg.deinit(gpa);
-    if (cfg.is_irreducible) return failWhy(opts, error.Unsupported, "irreducible CFG");
-
-    // Split one shared loop exit per round and recompute `cfg` immediately so nested loops
-    // never index stale `cfg.block_loop` entries for newly appended trampoline blocks.
-    const max_loop_splits: usize = cfg.loops.len + 1;
-    var loop_split_rounds: usize = 0;
-    while (loop_split_rounds < max_loop_splits) : (loop_split_rounds += 1) {
-        if (!try splitSharedLoopExits(gpa, func_in, &normalized_opt, &cfg)) break;
-        func = &normalized_opt.?;
-        cfg.deinit(gpa);
-        cfg_live = false;
-        cfg = try Cfg.compute(gpa, func);
-        cfg_live = true;
-        if (cfg.is_irreducible) return failWhy(opts, error.Unsupported, "irreducible CFG");
-    }
-
-    var ipdom: ?[]u32 = try cfg_mod.computePostDom(gpa, func, &cfg);
-    defer if (ipdom) |sl| gpa.free(sl);
-
-    // Bound selection-merge splitting proportionally to original block count so kernels with
-    // arbitrarily many sequential early-return guards normalize cleanly.
-    const max_merge_splits: usize = func_in.blocks.items.len + 16;
-    var split_rounds: usize = 0;
-    while (split_rounds < max_merge_splits) : (split_rounds += 1) {
-        if (!try splitSharedZeroParamMerges(gpa, func_in, &normalized_opt, &cfg, ipdom.?)) break;
-        gpa.free(ipdom.?);
-        ipdom = null;
-        func = &normalized_opt.?;
-        cfg.deinit(gpa);
-        cfg_live = false;
-        cfg = try Cfg.compute(gpa, func);
-        cfg_live = true;
-        if (cfg.is_irreducible) return failWhy(opts, error.Unsupported, "irreducible CFG");
-        ipdom = try cfg_mod.computePostDom(gpa, func, &cfg);
-    }
+    // Apply shared structured GPU CFG legalization (`gpu_cfg_norm`) before analysis so
+    // checked-mode kernels with `trap` exits, multi-exit loops, same-target muxes, and
+    // shared loop/selection merges lower cleanly without mutating `func_in`.
+    var norm = gpu_cfg_norm.normalize(gpa, func_in, .{
+        .allow_shared_ptr_select = true,
+        .split_param_merges = false,
+        .allow_ptr_undef = true,
+    }) catch |err| switch (err) {
+        error.Unsupported => return failWhy(opts, error.Unsupported, "irreducible or unsupported CFG"),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer norm.deinit(gpa);
+    const func = norm.activeFunc(func_in);
+    const cfg = &norm.cfg;
+    const ipdom = norm.ipdom;
 
     var shared_layout = try layoutSharedSlots(gpa, func, opts);
     defer shared_layout.deinit(gpa);
 
-    const ptr_is_shared = try analyzePtrProvenance(gpa, func, &cfg, &shared_layout, opts);
+    const ptr_is_shared = try analyzePtrProvenance(gpa, func, cfg, &shared_layout, opts);
     defer gpa.free(ptr_is_shared);
 
-    var uni = try gpu_uniformity.analyzeWithPostDom(gpa, func, &cfg, ipdom.?);
+    var uni = try gpu_uniformity.analyzeWithPostDom(gpa, func, cfg, ipdom);
     defer uni.deinit(gpa);
     if (opts.check_uniformity) {
-        try uni.check(func, &cfg);
+        try uni.check(func, cfg);
     }
 
-    try validateSupportedIr(func, &cfg, ptr_is_shared, opts);
+    try validateSupportedIr(func, cfg, ptr_is_shared, opts);
 
-    var compiler = try Compiler.init(gpa, func, &cfg, ipdom.?, &uni, &shared_layout, ptr_is_shared, opts);
+    var compiler = try Compiler.init(gpa, func, cfg, ipdom, &uni, &shared_layout, ptr_is_shared, opts);
     defer compiler.deinit();
 
     return compiler.compile();
@@ -1780,8 +1391,7 @@ const Compiler = struct {
         try self.analyzeLoopsAndUniformity();
         try self.scheduleBlockLoads();
         try self.computeStructuredOrder();
-        try self.analyzeFusions();
-        try self.allocateRegisters();
+        try self.allocateRegistersWithDemotion();
 
         // Optional zero-sync Wave64 trace prologue: issue `s_memrealtime` asynchronously
         // (hidden behind the kernel's initial memory loads) and snapshot `HW_REG_HW_ID`.
@@ -2232,7 +1842,12 @@ const Compiler = struct {
                 if (force_vgpr) self.val_is_vgpr[iid.index()] = true;
             }
         }
-        // Any non-uniform-load instruction or block param reading a VGPR becomes VGPR (unless `i1`).
+        try self.propagateVgprClasses();
+    }
+
+    /// Fixed-point propagation of `val_is_vgpr`: any non-uniform-load instruction or block
+    /// parameter reading a VGPR operand must itself reside in a VGPR (except `.i1` masks).
+    fn propagateVgprClasses(self: *Compiler) Allocator.Error!void {
         var changed = true;
         var guard: usize = 0;
         while (changed and guard < @as(usize, self.num_insts) + 4) : (guard += 1) {
@@ -3186,16 +2801,57 @@ const Compiler = struct {
         }
     }
 
+    /// Runs fusion analysis and register allocation, iteratively demoting long-lived non-`i1`
+    /// SGPR values into the ample 256-VGPR register file whenever checked-mode (`ReleaseSafe` /
+    /// `Debug`) or high-pressure kernels exceed `gfx90c`'s 102-SGPR hardware budget.
+    ///
+    /// Why: When SGPRs fit within `maxAllowedSgprHi()` (every `ReleaseFast` kernel), this runs
+    /// exactly one pass with zero demotions and zero codegen changes. When SGPRs overflow,
+    /// demoting long-lived scalar constants/bounds/pointers into free VGPRs avoids memory spill
+    /// traffic and keeps `private_segment_size == 0` for direct `/dev/kfd` dispatch.
+    fn allocateRegistersWithDemotion(self: *Compiler) EmitError!void {
+        const max_sgpr_hi = self.maxAllowedSgprHi();
+        const max_demote_rounds: usize = 64;
+        var round: usize = 0;
+        while (round <= max_demote_rounds) : (round += 1) {
+            if (round > 0) {
+                @memset(self.locs, .{});
+                @memset(self.fused_into, std.math.maxInt(u32));
+                @memset(self.fusions, .{});
+            }
+            try self.analyzeFusions();
+            if (try self.tryAllocateRegisters(max_sgpr_hi)) return;
+        }
+        return failWhy(self.opts, error.OutOfRegisters, "SGPR demotion budget exhausted");
+    }
+
+    /// Computes the exact upper bound on `sgpr_hi` returned by `linearScan` so
+    /// `finalizeRegisterBudget` always fits scratch pairs, `saved_exec` slots, optional
+    /// `workgroup_size_x`, and optional `trace_waves` inside `sgpr_limit`.
+    fn maxAllowedSgprHi(self: *const Compiler) u16 {
+        var s_end_max: i32 = sgpr_limit;
+        if (self.opts.trace_waves) {
+            const t_base_max: i32 = (@as(i32, sgpr_limit) - 3) & ~@as(i32, 1);
+            s_end_max = t_base_max;
+        }
+        if (self.uses_wg_size_x) s_end_max -= 1;
+        s_end_max -= @as(i32, self.max_exec_slots) * 2;
+        s_end_max -= 4; // sc_s0[0:1], sc_s1[0:1]
+        if (s_end_max <= 0) return 0;
+        return @intCast(@as(u32, @intCast(s_end_max)) & ~@as(u32, 1));
+    }
+
     /// Computes CFG-exact `live_in`/`live_out` bitsets over `cfg.rpo`, maps them onto
     /// `emit_order` intervals, and runs Poletto-Sarkar linear-scan register allocation.
-    fn allocateRegisters(self: *Compiler) EmitError!void {
+    /// Returns `false` after demoting a batch of overflowing non-`i1` SGPR values to VGPRs.
+    fn tryAllocateRegisters(self: *Compiler, max_sgpr_hi: u16) EmitError!bool {
         const n_i: usize = self.num_insts;
         const n_b: usize = self.num_blocks;
         const words: usize = (n_i + 63) / 64;
         const sgpr_start: u16 = if (self.uses_wg_id_y) sgpr_alloc_start_2d else sgpr_alloc_start_1d;
         if (words == 0) {
             try self.finalizeRegisterBudget(sgpr_start, vgpr_alloc_start);
-            return;
+            return true;
         }
 
         const use_bits = try self.gpa.alloc(u64, n_b * words);
@@ -3441,7 +3097,33 @@ const Compiler = struct {
             }
         }
 
-        const sgpr_hi = try self.linearScan(sgpr_intervals.items, sgpr_start, sgpr_limit);
+        const sgpr_hi = self.tryLinearScan(sgpr_intervals.items, sgpr_start, max_sgpr_hi) orelse {
+            var cands: std.ArrayListUnmanaged(Interval) = .empty;
+            defer cands.deinit(self.gpa);
+            for (sgpr_intervals.items) |iv| {
+                if ((iv.kind == .sgpr32 or iv.kind == .sgpr64) and !self.val_is_vgpr[iv.iid]) {
+                    try cands.append(self.gpa, iv);
+                }
+            }
+            if (cands.items.len == 0) {
+                return failWhy(self.opts, error.OutOfRegisters, "SGPR register pool exhausted");
+            }
+            std.mem.sort(Interval, cands.items, {}, struct {
+                fn lt(_: void, a: Interval, b: Interval) bool {
+                    const span_a = a.end - a.start;
+                    const span_b = b.end - b.start;
+                    if (span_a != span_b) return span_a > span_b;
+                    if (a.width != b.width) return a.width > b.width;
+                    return a.iid < b.iid;
+                }
+            }.lt);
+            const batch: usize = @min(cands.items.len, 4);
+            for (cands.items[0..batch]) |cand| {
+                self.val_is_vgpr[cand.iid] = true;
+            }
+            try self.propagateVgprClasses();
+            return false;
+        };
         const vgpr_hi = try self.linearScan(vgpr_intervals.items, vgpr_alloc_start, vgpr_limit);
         // Copy physical locations onto coalesced values (chasing to root for nested loops).
         for (0..n_i) |idx| {
@@ -3454,6 +3136,7 @@ const Compiler = struct {
             }
         }
         try self.finalizeRegisterBudget(sgpr_hi, vgpr_hi);
+        return true;
     }
 
     /// Returns true if `op` emits a single 32-bit VGPR ALU instruction where `dst == src`
@@ -3790,7 +3473,8 @@ const Compiler = struct {
     }
 
     /// Poletto-Sarkar linear scan assigning lowest free register (even-aligned for pairs).
-    fn linearScan(self: *Compiler, intervals: []Interval, start_reg: u16, limit: u16) EmitError!u16 {
+    /// Returns `null` without erroring when any interval cannot fit below `limit`.
+    fn tryLinearScan(self: *Compiler, intervals: []Interval, start_reg: u16, limit: u16) ?u16 {
         std.mem.sort(Interval, intervals, {}, struct {
             fn lt(_: void, a: Interval, b: Interval) bool {
                 if (a.start != b.start) return a.start < b.start;
@@ -3815,15 +3499,18 @@ const Compiler = struct {
                     break;
                 }
             }
-            const reg = chosen orelse {
-                return failWhy(self.opts, error.OutOfRegisters, "register pool exhausted");
-            };
+            const reg = chosen orelse return null;
             active_end[reg] = iv.end;
             if (iv.width == 2) active_end[reg + 1] = iv.end;
             if (reg + iv.width > high_water) high_water = reg + iv.width;
             self.locs[iv.iid] = .{ .kind = iv.kind, .reg = @intCast(reg) };
         }
         return high_water;
+    }
+
+    fn linearScan(self: *Compiler, intervals: []Interval, start_reg: u16, limit: u16) EmitError!u16 {
+        return self.tryLinearScan(intervals, start_reg, limit) orelse
+            failWhy(self.opts, error.OutOfRegisters, "register pool exhausted");
     }
 
     /// Places scratch pairs, nested `saved_exec` SGPR pairs, and optional `wg_size_x` SGPR

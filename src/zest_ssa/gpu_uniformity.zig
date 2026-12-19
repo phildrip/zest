@@ -1,13 +1,13 @@
-//! Static 3-point uniformity lattice analysis for ZestSSA GPU compute kernels.
+//! Static 4-point uniformity lattice analysis for ZestSSA GPU compute kernels.
 //!
-//! Why: Rejects divergent `gpu_barrier(.workgroup)`, `gpu_barrier(.subgroup)`, and
-//! `gpu_subgroup` operations at compile time before emitting SPIR-V, while permitting
-//! barriers inside uniform/group-uniform control flow, uniform loops, and post-dominator
-//! merge blocks immediately following divergent branches.
+//! Why: Rejects workgroup barriers in non-group-uniform control flow and subgroup barriers /
+//! collectives in lane-divergent control flow at compile time before emitting SPIR-V or AMDGCN,
+//! while permitting subgroup collectives inside subgroup-uniform control flow (e.g. checked-mode
+//! guards on `subgroupMax`/`subgroupAdd` results) and barriers at post-dominator merge points.
 //!
 //! How:
 //! - Maintains flat arrays `val_uni` (per `InstId`) and `ctrl_uni` (per `BlockId`) over the
-//!   3-point lattice `grid_uniform (0) < group_uniform (1) < divergent (2)`.
+//!   4-point lattice `grid_uniform (0) < group_uniform (1) < subgroup_uniform (2) < divergent (3)`.
 //! - Precomputes `reaches_inf` via reverse reachability from blocks with no post-dominator
 //!   (`ipdom == maxInt(u32)`): any conditional branch that can enter a non-exiting cycle
 //!   lacks a finite convergence guarantee, so control dependence propagates through `v_exit`.
@@ -28,14 +28,16 @@ const BlockId = ir.BlockId;
 const ExtraRange = ir.ExtraRange;
 const Cfg = cfg_mod.Cfg;
 
-/// 3-point control/value uniformity lattice ordered from most uniform to divergent.
+/// 4-point control/value uniformity lattice ordered from most uniform to divergent.
 pub const Uniformity = enum(u2) {
     /// Identical across every invocation in the entire dispatch grid.
     grid_uniform = 0,
     /// Identical within each workgroup, may vary across workgroups.
     group_uniform = 1,
-    /// May vary between invocations within the same workgroup.
-    divergent = 2,
+    /// Identical across all active lanes within each subgroup, may vary across subgroups.
+    subgroup_uniform = 2,
+    /// May vary between lanes within the same subgroup.
+    divergent = 3,
 
     /// Least upper bound (join) on the uniformity lattice.
     pub inline fn join(a: Uniformity, b: Uniformity) Uniformity {
@@ -63,18 +65,20 @@ pub const UniformityResult = struct {
         self.* = undefined;
     }
 
-    /// Rejects barriers and subgroup collectives placed in divergent control flow.
+    /// Rejects workgroup barriers outside group-uniform control flow and subgroup barriers /
+    /// collectives inside lane-divergent control flow.
     pub fn check(self: *const UniformityResult, func: *const Func, cfg: *const Cfg) UniformityError!void {
         for (cfg.rpo) |bb| {
-            if (self.ctrl_uni[bb.index()] != .divergent) continue;
+            const cu = self.ctrl_uni[bb.index()];
+            if (@backingInt(cu) <= @backingInt(Uniformity.group_uniform)) continue;
             for (func.blockConst(bb).insts.items) |iid| {
                 const inst = func.instConst(iid);
                 switch (inst.op) {
                     .gpu_barrier => switch (inst.data.gpu_barrier) {
                         .workgroup => return error.DivergentWorkgroupBarrier,
-                        .subgroup => return error.DivergentSubgroupOp,
+                        .subgroup => if (cu == .divergent) return error.DivergentSubgroupOp,
                     },
-                    .gpu_subgroup => return error.DivergentSubgroupOp,
+                    .gpu_subgroup => if (cu == .divergent) return error.DivergentSubgroupOp,
                     else => {},
                 }
             }
@@ -84,9 +88,9 @@ pub const UniformityResult = struct {
 
 /// Returns the intrinsic lattice floor for an instruction ignoring its operands.
 ///
-/// `.gpu_subgroup` is classified as `.divergent` because this 3-point lattice has no
-/// `subgroup_uniform` point and partial trailing subgroups produce distinct results
-/// across subgroups within the same workgroup even for uniform operands.
+/// `.gpu_subgroup` reductions and `broadcast_first` produce an identical value for every
+/// active lane within a subgroup (`.subgroup_uniform`), while still varying across subgroups
+/// within a workgroup (so branching on them cannot guard a workgroup barrier).
 fn intrinsicUniformity(inst: *const Inst) Uniformity {
     return switch (inst.op) {
         .iconst,
@@ -113,6 +117,7 @@ fn intrinsicUniformity(inst: *const Inst) Uniformity {
             .group_id_y,
             .group_id_z,
             => .group_uniform,
+            .subgroup_id => .subgroup_uniform,
             .global_id_x,
             .global_id_y,
             .global_id_z,
@@ -120,10 +125,10 @@ fn intrinsicUniformity(inst: *const Inst) Uniformity {
             .local_id_y,
             .local_id_z,
             .subgroup_lane_id,
-            .subgroup_id,
             => .divergent,
         },
-        .gpu_subgroup, .gpu_atomic, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
+        .gpu_subgroup => .subgroup_uniform,
+        .gpu_atomic, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
         .load => switch (inst.data.load.flags.addr_space) {
             .push_constant => .grid_uniform,
             .global, .shared, .generic, .private => .divergent,
@@ -309,7 +314,8 @@ pub fn analyzeWithPostDom(
     var worklist: std.ArrayListUnmanaged(BlockId) = .empty;
     defer worklist.deinit(gpa);
 
-    const max_iters: u64 = @max((@as(u64, num_insts) + @as(u64, num_blocks)) * 2 + 8, 16);
+    // Each value and block can ascend at most 3 steps on the 4-point lattice (0 -> 1 -> 2 -> 3).
+    const max_iters: u64 = @max((@as(u64, num_insts) + @as(u64, num_blocks)) * 3 + 8, 16);
     var iter: u64 = 0;
     var changed = true;
     while (changed) : (iter += 1) {
@@ -324,14 +330,20 @@ pub fn analyzeWithPostDom(
                 const inst = func.instConst(iid);
                 if (inst.op.isTerminator()) continue;
                 var next_u = val_uni[iid.index()];
-                const OpCtx = struct { val_uni: []const Uniformity, acc: *Uniformity };
-                var octx: OpCtx = .{ .val_uni = val_uni, .acc = &next_u };
-                try func.forEachOperand(inst, &octx, error{}, struct {
-                    fn cb(c: *OpCtx, op_id: InstId) error{}!void {
-                        if (op_id == .none) return;
-                        c.acc.* = c.acc.*.join(c.val_uni[op_id.index()]);
-                    }
-                }.cb);
+                if (inst.op == .gpu_subgroup) {
+                    // Subgroup collectives reconverge per-lane operands into one subgroup-uniform
+                    // result across all active lanes, inheriting only enclosing control divergence.
+                    next_u = next_u.join(ctrl_uni[bi]);
+                } else {
+                    const OpCtx = struct { val_uni: []const Uniformity, acc: *Uniformity };
+                    var octx: OpCtx = .{ .val_uni = val_uni, .acc = &next_u };
+                    try func.forEachOperand(inst, &octx, error{}, struct {
+                        fn cb(c: *OpCtx, op_id: InstId) error{}!void {
+                            if (op_id == .none) return;
+                            c.acc.* = c.acc.*.join(c.val_uni[op_id.index()]);
+                        }
+                    }.cb);
+                }
                 if (next_u != val_uni[iid.index()]) {
                     val_uni[iid.index()] = next_u;
                     changed = true;

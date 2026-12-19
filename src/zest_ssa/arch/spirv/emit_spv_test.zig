@@ -1496,3 +1496,161 @@ test "spirv: Round 1 regression suite (nested loops, caps, bounds, bool/shared/v
         }
     }
 }
+
+test "emit_spv: zest-h00.2 live structured CFG normalization (multi-exit loop + trap/param merges)" {
+    const gpa = testing.allocator;
+
+    // 1. Divergent 2-exit loop with block params + escaped loop-body SSA value.
+    const spv_loop = blk: {
+        var f = Func.init("spv_multi_exit_2way", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit_a = try f.addBlock(gpa);
+        const bb_exit_b = try f.addBlock(gpa);
+        const bb_done = try f.addBlock(gpa);
+
+        const out_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i32, 2);
+        const c3 = try f.addIconst(gpa, bb0, .i32, 3);
+        const c5 = try f.addIconst(gpa, bb0, .i32, 5);
+        const c7 = try f.addIconst(gpa, bb0, .i32, 7);
+        const c10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const c100 = try f.addIconst(gpa, bb0, .i32, 100);
+        const c2_64 = try f.addIconst(gpa, bb0, .i64, 2);
+        const tid_mod8 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c7 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const p_i = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const keep_going = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_i, .b = c5 } });
+        const a_arg = try f.appendInst(gpa, bb_hdr, .add, .i32, .{ .bin = .{ .a = tid, .b = c10 } });
+        _ = try f.addBrIf(gpa, bb_hdr, keep_going, bb_body, &.{}, bb_exit_a, &.{a_arg});
+
+        const t3 = try f.appendInst(gpa, bb_body, .mul, .i32, .{ .bin = .{ .a = tid, .b = c3 } });
+        const esc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = t3, .b = p_i } });
+        const hit_b = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p_i, .b = tid_mod8 } });
+        const b_arg = try f.appendInst(gpa, bb_body, .mul, .i32, .{ .bin = .{ .a = p_i, .b = c100 } });
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = p_i, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_body, hit_b, bb_exit_b, &.{b_arg}, bb_hdr, &.{next_i});
+
+        const pa = try f.addBlockParam(gpa, bb_exit_a, .i32);
+        const ra = try f.appendInst(gpa, bb_exit_a, .add, .i32, .{ .bin = .{ .a = pa, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_exit_a, bb_done, &.{ra});
+
+        const pb = try f.addBlockParam(gpa, bb_exit_b, .i32);
+        const pb_esc = try f.appendInst(gpa, bb_exit_b, .add, .i32, .{ .bin = .{ .a = pb, .b = esc } });
+        const rb = try f.appendInst(gpa, bb_exit_b, .add, .i32, .{ .bin = .{ .a = pb_esc, .b = c2 } });
+        _ = try f.addJmp(gpa, bb_exit_b, bb_done, &.{rb});
+
+        const p_res = try f.addBlockParam(gpa, bb_done, .i32);
+        const z_tid = try f.appendInst(gpa, bb_done, .zext, .i64, .{ .un = .{ .a = tid } });
+        const off = try f.appendInst(gpa, bb_done, .shl, .i64, .{ .bin = .{ .a = z_tid, .b = c2_64 } });
+        const ptr = try f.appendInst(gpa, bb_done, .ptr_add, .ptr, .{ .bin = .{ .a = out_p, .b = off } });
+        _ = try f.appendInst(gpa, bb_done, .store, .void, .{ .store = .{ .ptr = ptr, .val = p_res, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb_done, &.{});
+        try verify_mod.verify(gpa, &f);
+        break :blk try emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 });
+    };
+    defer gpa.free(spv_loop);
+
+    // 2. Checked-mode `trap` + early `ret` + chained parameterized merge (`sel_ipdom_exit` + `sel_not_dom`).
+    const TrapPush = extern struct { out_ptr: DevicePtr(u32), flag: u32, pad: u32 = 0 };
+    const spv_trap = blk: {
+        var f = Func.init("spv_trap_and_param_merge", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t1 = try f.addBlock(gpa);
+        const bb_g2 = try f.addBlock(gpa);
+        const bb_r2 = try f.addBlock(gpa);
+        const bb_c1 = try f.addBlock(gpa);
+        const bb_c2 = try f.addBlock(gpa);
+        const bb_c3 = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+
+        const out_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const flag = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const c48 = try f.addIconst(gpa, bb0, .i32, 48);
+        const v10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const v20 = try f.addIconst(gpa, bb0, .i32, 20);
+        const v30 = try f.addIconst(gpa, bb0, .i32, 30);
+        const v40 = try f.addIconst(gpa, bb0, .i32, 40);
+        const c2_64 = try f.addIconst(gpa, bb0, .i64, 2);
+
+        const bad = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = flag, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, bad, bb_t1, &.{}, bb_g2, &.{});
+        _ = try f.appendInst(gpa, bb_t1, .trap, .void, .{ .none = {} });
+
+        _ = try f.addBrIf(gpa, bb_g2, bad, bb_r2, &.{}, bb_c1, &.{});
+        _ = try f.addRet(gpa, bb_r2, &.{});
+
+        const lt16 = try f.appendInst(gpa, bb_c1, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c16 } });
+        _ = try f.addBrIf(gpa, bb_c1, lt16, bb_m, &.{v10}, bb_c2, &.{});
+
+        const lt32 = try f.appendInst(gpa, bb_c2, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb_c2, lt32, bb_m, &.{v20}, bb_c3, &.{});
+
+        const lt48 = try f.appendInst(gpa, bb_c3, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c48 } });
+        _ = try f.addBrIf(gpa, bb_c3, lt48, bb_m, &.{v30}, bb_m, &.{v40});
+
+        const p_val = try f.addBlockParam(gpa, bb_m, .i32);
+        const sum = try f.appendInst(gpa, bb_m, .add, .i32, .{ .bin = .{ .a = p_val, .b = tid } });
+        const z_tid = try f.appendInst(gpa, bb_m, .zext, .i64, .{ .un = .{ .a = tid } });
+        const off = try f.appendInst(gpa, bb_m, .shl, .i64, .{ .bin = .{ .a = z_tid, .b = c2_64 } });
+        const ptr = try f.appendInst(gpa, bb_m, .ptr_add, .ptr, .{ .bin = .{ .a = out_p, .b = off } });
+        _ = try f.appendInst(gpa, bb_m, .store, .void, .{ .store = .{ .ptr = ptr, .val = sum, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb_m, &.{});
+        try verify_mod.verify(gpa, &f);
+        break :blk try emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = @sizeOf(TrapPush) });
+    };
+    defer gpa.free(spv_trap);
+
+    if (builtin.os.tag == .linux) {
+        var dev = try Device.initVulkan(gpa, .{});
+        defer dev.deinit();
+        var out_buf = try dev.allocBuffer(u32, 64, .{});
+        defer dev.freeBuffer(u32, &out_buf);
+
+        {
+            var pipe = try dev.createComputePipeline(.{
+                .spirv = .{ .words = spv_loop, .entry_point = "main", .push_const_size = 8 },
+            });
+            defer dev.destroyPipeline(&pipe);
+            @memset(out_buf.mappedSlice(), 0);
+            var cmd = try dev.beginCmd();
+            try cmd.dispatch(pipe, DispatchDims.linear(1), out_buf.devicePtr());
+            try dev.endCmd(&cmd);
+            try dev.awaitTimeline(try dev.submit(&cmd));
+            for (0..64) |i| {
+                const t: u32 = @intCast(i);
+                const m = t & 7;
+                const exp: u32 = if (m < 5) (m * 100 + (t * 3 + m) + 2) else (t + 10 + 1);
+                try testing.expectEqual(exp, out_buf.mappedSlice()[i]);
+            }
+        }
+        {
+            var pipe = try dev.createComputePipeline(.{
+                .spirv = .{ .words = spv_trap, .entry_point = "main", .push_const_size = @sizeOf(TrapPush) },
+            });
+            defer dev.destroyPipeline(&pipe);
+            @memset(out_buf.mappedSlice(), 0);
+            var cmd = try dev.beginCmd();
+            try cmd.dispatch(pipe, DispatchDims.linear(1), TrapPush{ .out_ptr = out_buf.devicePtr(), .flag = 0 });
+            try dev.endCmd(&cmd);
+            try dev.awaitTimeline(try dev.submit(&cmd));
+            for (0..64) |i| {
+                const t: u32 = @intCast(i);
+                const base: u32 = if (t < 16) 10 else if (t < 32) 20 else if (t < 48) 30 else 40;
+                try testing.expectEqual(base + t, out_buf.mappedSlice()[i]);
+            }
+        }
+        std.debug.print("[SPIRV LIVE] zest-h00.2 (multi-exit div loop + trap/param merges): OK\n", .{});
+    }
+}

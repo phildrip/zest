@@ -26,6 +26,7 @@ const a64_target = @import("arch/aarch64/target.zig");
 const a64_frame_layout = @import("arch/aarch64/frame_layout.zig");
 const a64_isel = @import("arch/aarch64/isel.zig");
 const gpu_uniformity = @import("gpu_uniformity.zig");
+const gpu_cfg_norm = @import("gpu_cfg_norm.zig");
 
 test {
     testing.refAllDecls(stack_budget);
@@ -33,6 +34,7 @@ test {
     testing.refAllDecls(eval_mod);
     testing.refAllDecls(export_lean);
     testing.refAllDecls(gpu_uniformity);
+    testing.refAllDecls(gpu_cfg_norm);
 }
 
 const Func = ir.Func;
@@ -13981,5 +13983,192 @@ test "GPU uniformity: 3-point lattice allows uniform/merge/group_uniform and rej
         var cfg = try Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
         try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 15. 4-point lattice: branching on gpu_subgroup result (reconverged from divergent input)
+    // is subgroup_uniform — allows nested gpu_subgroup & gpu_barrier(.subgroup), still rejects workgroup barrier.
+    {
+        var f = Func.init("sg_uniform_allows_sg_op", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_trap = try f.addBlock(gpa);
+        const bb_cont = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const tid_f = try f.appendInst(gpa, bb0, .int_to_float_u, .f32, .{ .un = .{ .a = tid } });
+        const zero_f = try f.addFconst(gpa, bb0, .f32, 0);
+        const sg_max = try f.appendInst(gpa, bb0, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fmax, .a = tid_f } });
+        const ok = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .oge, .a = sg_max, .b = zero_f } });
+        _ = try f.addBrIf(gpa, bb0, ok, bb_cont, &.{}, bb_trap, &.{});
+        _ = try f.appendInst(gpa, bb_trap, .trap, .void, .{ .none = {} });
+        _ = try f.appendInst(gpa, bb_cont, .gpu_barrier, .void, .{ .gpu_barrier = .subgroup });
+        _ = try f.appendInst(gpa, bb_cont, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fadd, .a = tid_f } });
+        _ = try f.addRet(gpa, bb_cont, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try gpu_uniformity.analyze(gpa, &f, &cfg);
+        defer res.deinit(gpa);
+        try testing.expectEqual(gpu_uniformity.Uniformity.subgroup_uniform, res.val_uni[sg_max.index()]);
+        try testing.expectEqual(gpu_uniformity.Uniformity.subgroup_uniform, res.ctrl_uni[bb_cont.index()]);
+        try res.check(&f, &cfg);
+    }
+
+    // 16. Branching on subgroup_id allows gpu_subgroup but rejects gpu_barrier(.workgroup).
+    {
+        var f = Func.init("sg_id_rejects_wg_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const sg_id = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_id });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sg_id, .b = z } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 17. Reverse-RPO cyclic phi chain escalating across all 3 lattice transitions
+    // (grid_uniform -> group_uniform -> subgroup_uniform -> divergent) converges cleanly.
+    {
+        var f = Func.init("reverse_rpo_4pt_phi_chain", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_b1 = try f.addBlock(gpa);
+        const bb_b2 = try f.addBlock(gpa);
+        const bb_b3 = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        const g_id = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .group_id_x });
+        const sg_id = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_id });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0, c0, c0 });
+
+        // Each backedge shifts values right-to-left so each phi escalates step-by-step across RPO iterations:
+        // p0: grid_uniform -> group_uniform -> subgroup_uniform -> divergent.
+        const p_i = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const p0 = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const p1 = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const p2 = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const keep = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_i, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_hdr, keep, bb_b1, &.{}, bb_exit, &.{});
+
+        const next_i = try f.appendInst(gpa, bb_b1, .add, .i32, .{ .bin = .{ .a = p_i, .b = c1 } });
+        const step0 = try f.appendInst(gpa, bb_b1, .add, .i32, .{ .bin = .{ .a = p0, .b = g_id } });
+        const c_b1 = try f.appendInst(gpa, bb_b1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p_i, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_b1, c_b1, bb_hdr, &.{ next_i, step0, p1, p2 }, bb_b2, &.{});
+
+        const step1 = try f.appendInst(gpa, bb_b2, .add, .i32, .{ .bin = .{ .a = p1, .b = sg_id } });
+        const c_b2 = try f.appendInst(gpa, bb_b2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p_i, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_b2, c_b2, bb_hdr, &.{ next_i, step1, step1, p2 }, bb_b3, &.{});
+
+        const step2 = try f.appendInst(gpa, bb_b3, .add, .i32, .{ .bin = .{ .a = p2, .b = tid } });
+        _ = try f.addJmp(gpa, bb_b3, bb_hdr, &.{ next_i, p1, step2, step2 });
+
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try gpu_uniformity.analyze(gpa, &f, &cfg);
+        defer res.deinit(gpa);
+        try testing.expectEqual(gpu_uniformity.Uniformity.divergent, res.val_uni[p0.index()]);
+        try testing.expectEqual(gpu_uniformity.Uniformity.divergent, res.val_uni[p1.index()]);
+        try testing.expectEqual(gpu_uniformity.Uniformity.divergent, res.val_uni[p2.index()]);
+    }
+}
+
+test "gpu_cfg_norm: FailingAllocator OOM sweep on multi-exit loop + br_table shared loop exit rejection" {
+    const gpa = testing.allocator;
+    const gpu_t: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. OOM sweep over `gpu_cfg_norm.normalize` on a multi-exit loop with params & escaped SSA value:
+    // every failing allocation index must return `error.OutOfMemory` cleanly with zero panics and zero leaks.
+    {
+        var f = Func.init("oom_multi_exit", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_ea = try f.addBlock(gpa);
+        const bb_eb = try f.addBlock(gpa);
+        const bb_done = try f.addBlock(gpa);
+
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const p_i = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const keep = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_i, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_hdr, keep, bb_body, &.{}, bb_ea, &.{p_i});
+
+        const esc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = tid, .b = p_i } });
+        const brk = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = p_i } });
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = p_i, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_body, brk, bb_eb, &.{next_i}, bb_hdr, &.{next_i});
+
+        const pa = try f.addBlockParam(gpa, bb_ea, .i32);
+        _ = try f.addJmp(gpa, bb_ea, bb_done, &.{pa});
+
+        const pb = try f.addBlockParam(gpa, bb_eb, .i32);
+        const sum = try f.appendInst(gpa, bb_eb, .add, .i32, .{ .bin = .{ .a = pb, .b = esc } });
+        _ = try f.addJmp(gpa, bb_eb, bb_done, &.{sum});
+
+        _ = try f.addBlockParam(gpa, bb_done, .i32);
+        _ = try f.addRet(gpa, bb_done, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var fail_idx: usize = 0;
+        while (fail_idx < 512) : (fail_idx += 1) {
+            var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            if (gpu_cfg_norm.normalize(fa.allocator(), &f, .{})) |norm_val| {
+                var n = norm_val;
+                defer n.deinit(fa.allocator());
+                try verify_mod.verify(gpa, n.activeFunc(&f));
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try testing.expect(fail_idx > 0 and fail_idx < 512);
+    }
+
+    // 2. Single-exit loop whose latch exits via `.br_table` into a merge block shared with
+    // an external predecessor must return `error.Unsupported` cleanly (never silently miss rewriting).
+    {
+        var f = Func.init("shared_loop_exit_br_table", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const enter = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = tid, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, enter, bb_hdr, &.{c0}, bb_merge, &.{});
+
+        const p_i = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const next_i = try f.appendInst(gpa, bb_hdr, .add, .i32, .{ .bin = .{ .a = p_i, .b = c1 } });
+        const cases = [_]Func.SwitchCaseInput{
+            .{ .lo = 0, .hi = 0, .target = bb_hdr, .args = &.{next_i} },
+            .{ .lo = 1, .hi = 1, .target = bb_merge, .args = &.{} },
+        };
+        _ = try f.addBrTable(gpa, bb_hdr, p_i, bb_merge, &.{}, &cases);
+
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectError(error.Unsupported, gpu_cfg_norm.normalize(gpa, &f, .{}));
     }
 }

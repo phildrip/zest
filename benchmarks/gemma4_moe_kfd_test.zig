@@ -1501,6 +1501,21 @@ fn verifyGpuArgmax(dev: *kfd.KfdDevice, kernels: *const KfdKernels) !void {
     std.debug.print("\n[KFD GPU Argmax Parity] 4/4 cases (NaN, all-neg, all-NaN, 262k cross-WG tie): bit-exact OK\n", .{});
 }
 
+/// Resolves the `.hsaco` directory from `ZEST_HSACO_DIR`, falling back to `default_hsaco_dir`
+/// whenever the environment variable is unset or empty.
+fn resolveHsacoDir(env_val: ?[]const u8) []const u8 {
+    if (env_val) |v| {
+        if (v.len > 0) return v;
+    }
+    return default_hsaco_dir;
+}
+
+test "resolveHsacoDir falls back on null or empty env value" {
+    try testing.expectEqualStrings(default_hsaco_dir, resolveHsacoDir(null));
+    try testing.expectEqualStrings(default_hsaco_dir, resolveHsacoDir(""));
+    try testing.expectEqualStrings("/custom/hsaco", resolveHsacoDir("/custom/hsaco"));
+}
+
 test "gemma4: live gfx90c /dev/kfd Layer 0 (sliding) & Layer 5 (global) parity + timing" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const kfd_rc = linux.open("/dev/kfd", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
@@ -1515,7 +1530,8 @@ test "gemma4: live gfx90c /dev/kfd Layer 0 (sliding) & Layer 5 (global) parity +
     const target_name = dev.topology.gfxTargetName(&gfx_buf);
     if (!std.mem.eql(u8, target_name, "gfx90c")) return error.SkipZigTest;
 
-    var kernels = try KfdKernels.loadAll(gpa, &dev, default_hsaco_dir);
+    const hsaco_dir = resolveHsacoDir(testing.environ.getPosix("ZEST_HSACO_DIR"));
+    var kernels = try KfdKernels.loadAll(gpa, &dev, hsaco_dir);
     defer kernels.deinit(&dev);
 
     var act = try KfdActivations.init(&dev);
