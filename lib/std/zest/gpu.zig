@@ -33,6 +33,9 @@ pub const vulkan = @import("gpu/vulkan.zig");
 /// Pure-Zig bare-metal AMD `/dev/kfd` userspace compute runtime (zero ROCm/HIP/libc).
 pub const kfd = @import("gpu/kfd.zig");
 
+/// Zero-sync unified CPU+GPU dispatch and Wave64 hardware execution tracer (Core Zest).
+pub const trace = @import("gpu/trace.zest");
+
 /// Backend-neutral allocation metadata returned by raw buffer allocators.
 pub const RawBuffer = struct {
     /// Generational backend registry handle used to release or validate the allocation.

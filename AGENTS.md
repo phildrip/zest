@@ -47,6 +47,20 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## Language Choice: Prefer Core Zest (`.zest`) Over Zig
+
+**Always write new code in Core Zest (`.zest`, `-fzest`-verified) wherever possible** — do not default to `.zig` out of habit.
+
+- **Use `.zest` (`-fzest`) for:**
+  - Pure stdlib logic, data structures, schedulers, tracers, math/layout helpers (e.g., `lib/std/zest/slot_map.zest`, `uring_sched.zest`, `arena_math.zest`, `gpu/trace.zest`)
+  - All GPU kernels (via `std.zest.gpu.kernel` — zero raw pointers, zero `@ptrFromInt`, zero `@extern`, zero `addrspace(...)`)
+  - Tools, CLI apps, benchmarks, and high-level orchestration
+- **Use `.zig` only for:**
+  - The compiler implementation under `src/`
+  - Thin unsafe substrate boundaries that require raw OS syscalls, `mmap`/`munmap`, FFI, or hardware ring/MMIO pointers (e.g., `uring_kernel.zig`, `kfd.zig`, `vulkan.zig`, `gpu/kernel.zig`)
+
+Keep unsafe `.zig` substrates as thin as possible and move all non-syscall logic into `-fzest`-verified `.zest` modules.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
 ## Beads Issue Tracker
 

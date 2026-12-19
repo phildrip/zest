@@ -73,7 +73,18 @@ pub const EmitOptions = struct {
     check_uniformity: bool = true,
     /// Optional diagnostic output receiving a static reason string on failure.
     why_out: ?*?[]const u8 = null,
+    /// Injects zero-sync Wave64 hardware tracing (`s_memrealtime` + `HW_REG_HW_ID`)
+    /// writing a 32-byte `WaveRecord` per wave via a 24-byte trailing kernarg trailer
+    /// located at `alignForward(push_const_size, 8)`.
+    trace_waves: bool = false,
 };
+
+/// Size of the trailing kernarg descriptor appended when `EmitOptions.trace_waves = true`.
+///
+/// Layout relative to `trace_off = alignForward(push_const_size, 8)`:
+/// `[+0] trace_ptr: u64`, `[+8] base_slot: u32`, `[+12] dispatch_id: u32`,
+/// `[+16] grid_x: u32`, `[+20] waves_per_wg: u32`.
+pub const trace_trailer_bytes: u32 = 24;
 
 /// Compiled ELF64 `.hsaco` container paired with static register/LDS telemetry.
 pub const EmitResult = struct {
@@ -223,13 +234,25 @@ pub const enc = struct {
         pub const ge_u32: u7 = 9;
         pub const lt_u32: u7 = 10;
         pub const le_u32: u7 = 11;
+        pub const eq_u64: u7 = 18;
     };
+
+    /// SOPK opcodes (`bits 27..23`, verified against `llvm-mc -mcpu=gfx90c`).
+    pub const Sopk = struct {
+        pub const getreg_b32: u5 = 0x01;
+    };
+
+    /// `HW_REG_HW_ID` selector for `s_getreg_b32`: `id=4, offset=0, size=32 (encoded as 31)`.
+    pub const hwreg_hw_id: i16 = @bitCast(@as(u16, (31 << 11) | 4));
 
     /// SMEM opcodes (`bits 25..18`).
     pub const Smem = struct {
         pub const load_dword: u8 = 0x00;
         pub const load_dwordx2: u8 = 0x01;
         pub const load_dwordx4: u8 = 0x02;
+        pub const store_dwordx4: u8 = 0x12;
+        pub const dcache_wb: u8 = 0x21;
+        pub const memrealtime: u8 = 0x25;
     };
 
     /// VOP1 opcodes (`bits 16..9`).
@@ -314,6 +337,7 @@ pub const enc = struct {
         pub const store_short: u8 = 0x1a;
         pub const store_dword: u8 = 0x1c;
         pub const store_dwordx2: u8 = 0x1d;
+        pub const store_dwordx4: u8 = 0x1f;
     };
 
     /// DS (LDS) opcodes (`bits 24..17` of word 0, `gds = 0`, verified against `llvm-mc -mcpu=gfx90c`).
@@ -368,6 +392,12 @@ pub const enc = struct {
         return (0b101111110 << 23) | (@as(u32, op) << 16) | (@as(u32, ssrc1) << 8) | ssrc0;
     }
 
+    /// Encodes a 32-bit SOPK instruction word (e.g. `s_getreg_b32`).
+    pub inline fn sopk(op: u5, sdst: u7, simm16: i16) u32 {
+        const imm: u16 = @bitCast(simm16);
+        return (0b101110 << 26) | (@as(u32, op) << 23) | (@as(u32, sdst) << 16) | imm;
+    }
+
     /// Encodes a 64-bit SMEM immediate-offset load (`sbase` must be an even SGPR index).
     pub inline fn smemLoad(op: u8, sdata: u7, sbase_even: u7, offset: u20) [2]u32 {
         assert((sbase_even & 1) == 0);
@@ -377,6 +407,38 @@ pub const enc = struct {
             (@as(u32, sdata) << 6) |
             @as(u32, sbase_even >> 1);
         return .{ w0, offset };
+    }
+
+    /// Encodes a 64-bit SMEM immediate-offset store (`sbase` must be an even SGPR index).
+    pub inline fn smemStore(op: u8, sdata: u7, sbase_even: u7, offset: u20, glc: bool) [2]u32 {
+        assert((sbase_even & 1) == 0);
+        const w0: u32 = (0b110000 << 26) |
+            (@as(u32, op) << 18) |
+            (1 << 17) | // imm = 1
+            (@as(u32, @intFromBool(glc)) << 16) |
+            (@as(u32, sdata) << 6) |
+            @as(u32, sbase_even >> 1);
+        return .{ w0, offset };
+    }
+
+    /// Encodes a 64-bit `s_memrealtime s[sdst_even:sdst_even+1]` scalar clock read.
+    pub inline fn smemMemRealTime(sdst_even: u7) [2]u32 {
+        assert((sdst_even & 1) == 0);
+        const w0: u32 = (0b110000 << 26) |
+            (@as(u32, Smem.memrealtime) << 18) |
+            (@as(u32, sdst_even) << 6);
+        return .{ w0, 0 };
+    }
+
+    /// Encodes a 64-bit zero-operand SMEM maintenance instruction (e.g. `s_dcache_wb`).
+    pub inline fn smemNoArg(op: u8) [2]u32 {
+        const w0: u32 = (0b110000 << 26) | (@as(u32, op) << 18);
+        return .{ w0, 0 };
+    }
+
+    /// Encodes a 32-bit `v_readfirstlane_b32 sdst, vsrc`.
+    pub inline fn vop1ReadFirstLane(sdst: u7, vsrc: u8) u32 {
+        return (0b0111111 << 25) | (@as(u32, sdst) << 17) | (@as(u32, 0x02) << 9) | vgpr(vsrc);
     }
 
     /// Encodes a 32-bit VOP1 instruction word (`src0` may be SGPR, inline, literal=255, or VGPR=256+v).
@@ -449,8 +511,13 @@ pub const enc = struct {
 
     /// Encodes a 64-bit `FLAT_GLOBAL` store instruction (`seg = 0b10`, signed 13-bit offset).
     pub inline fn globalStore(op: u8, vaddr: u8, data: u8, saddr: u7, offset: i13) [2]u32 {
+        return globalStoreGlc(op, vaddr, data, saddr, offset, false);
+    }
+
+    /// Encodes a 64-bit `FLAT_GLOBAL` store instruction with optional `glc` bit (L2 bypass/write-through).
+    pub inline fn globalStoreGlc(op: u8, vaddr: u8, data: u8, saddr: u7, offset: i13, glc: bool) [2]u32 {
         const off_u13: u13 = @bitCast(offset);
-        const w0: u32 = (0b110111 << 26) | (@as(u32, op) << 18) | (0b10 << 14) | @as(u32, off_u13);
+        const w0: u32 = (0b110111 << 26) | (@as(u32, op) << 18) | (@as(u32, @intFromBool(glc)) << 16) | (0b10 << 14) | @as(u32, off_u13);
         const w1: u32 = (@as(u32, saddr) << 16) | (@as(u32, data) << 8) | @as(u32, vaddr);
         return .{ w0, w1 };
     }
@@ -1094,6 +1161,11 @@ pub fn emitHsacoWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOption
         @as(u64, opts.workgroup_size[1]) *
         @as(u64, opts.workgroup_size[2]);
     if (wg_total > 1024) return failWhy(opts, error.Unsupported, "workgroup size exceeds 1024");
+    // The Wave64 trace epilogue indexes `wave_in_wg` from 1D `local_id_x >> 6`; 2D/3D
+    // workgroups would alias `wave_in_wg = 0` across Y/Z waves and race on trace slots.
+    if (opts.trace_waves and (opts.workgroup_size[1] != 1 or opts.workgroup_size[2] != 1)) {
+        return failWhy(opts, error.Unsupported, "trace_waves requires 1D workgroup_size (y == 1 and z == 1)");
+    }
     if (func_in.blocks.items.len == 0) return failWhy(opts, error.Unsupported, "empty function");
     if (func_in.ret_types.items.len != 0) {
         return failWhy(opts, error.Unsupported, "kernel must have void return type");
@@ -1460,6 +1532,9 @@ const Compiler = struct {
     uses_wg_size_x: bool = false,
     uses_wg_id_y: bool = false,
     wg_size_x_sgpr: ?u7 = null,
+    // Persistent SGPRs reserved strictly above scratch/exec/wg_size_x when `opts.trace_waves == true`.
+    trace_tstart_sgpr: ?u7 = null,
+    trace_hwid_sgpr: ?u7 = null,
 
     // Per-block active loop stack during emission.
     active_loops: std.ArrayListUnmanaged(LoopCtx) = .empty,
@@ -1574,6 +1649,20 @@ const Compiler = struct {
         try self.computeStructuredOrder();
         try self.allocateRegisters();
 
+        // Optional zero-sync Wave64 trace prologue: issue `s_memrealtime` asynchronously
+        // (hidden behind the kernel's initial memory loads) and snapshot `HW_REG_HW_ID`.
+        if (self.opts.trace_waves) {
+            const trace_off_u64 = std.mem.alignForward(u64, self.opts.push_const_size, 8);
+            if (trace_off_u64 + trace_trailer_bytes > (1 << 20)) {
+                return failWhy(self.opts, error.InvalidPushConstantOffset, "trace trailer offset exceeds u20 SMEM range");
+            }
+            const t0 = self.trace_tstart_sgpr.?;
+            const hwid = self.trace_hwid_sgpr.?;
+            const rt = enc.smemMemRealTime(t0);
+            try self.code.appendSlice(self.gpa, &rt);
+            try self.code.append(self.gpa, enc.sopk(enc.Sopk.getreg_b32, hwid, enc.hwreg_hw_id));
+        }
+
         // Preload `workgroup_size_x` once at kernel entry so it strictly dominates every use.
         if (self.wg_size_x_sgpr) |wg_s| {
             const w = enc.smemLoad(enc.Smem.load_dword, wg_s, sgpr_user_dispatch_lo, 4);
@@ -1587,16 +1676,23 @@ const Compiler = struct {
         // Emit structured control flow starting at bb0.
         try self.emitRegion(BlockId.fromIndex(0), null, null);
         try self.flushAllWaits();
+        if (self.opts.trace_waves) {
+            try self.emitTraceEpilogue();
+        }
         try self.code.append(self.gpa, enc.sopp(enc.Sopp.endpgm, 0));
 
         const code_bytes_len = std.math.cast(u32, self.code.items.len * 4) orelse {
             return failWhy(self.opts, error.Unsupported, "code buffer exceeds u32");
         };
+        const kernarg_size: u32 = if (self.opts.trace_waves)
+            std.mem.alignForward(u32, self.opts.push_const_size, 8) + trace_trailer_bytes
+        else
+            self.opts.push_const_size;
         const hsaco = try buildHsacoElfWithAbi(
             self.gpa,
             self.opts.entry_name,
             self.code.items,
-            self.opts.push_const_size,
+            kernarg_size,
             self.group_segment_size,
             self.total_vgprs,
             self.total_sgprs,
@@ -1609,6 +1705,107 @@ const Compiler = struct {
             .group_segment_size = self.group_segment_size,
             .code_bytes = code_bytes_len,
         };
+    }
+
+    /// Emits the shared zero-sync Wave64 trace epilogue executed once per wave before `s_endpgm`.
+    ///
+    /// Uses only the 3 persistent trace SGPRs (`t0:t1`, `hwid`), the 4 dead scratch SGPRs
+    /// (`sc_s0[0:1]`, `sc_s1[0:1]`), and the 7 dead scratch VGPRs (`sc_v0+0..6`).
+    /// Writes via lane-0 `global_store_dwordx4 glc` through unified L2 so host reads of
+    /// cached UMA `USERPTR` see every 32-byte `WaveRecord` immediately after the existing
+    /// AQL completion signal release fence, with zero atomics and zero extra barriers.
+    fn emitTraceEpilogue(self: *Compiler) EmitError!void {
+        const trace_off: u20 = @intCast(std.mem.alignForward(u32, self.opts.push_const_size, 8));
+        const t0: u7 = self.trace_tstart_sgpr.?;
+        const t1: u7 = t0 + 1;
+        const hwid: u7 = self.trace_hwid_sgpr.?;
+        const a0: u7 = self.sc_s0;
+        const a1: u7 = self.sc_s0 + 1;
+        const b0: u7 = self.sc_s1;
+        const b1: u7 = self.sc_s1 + 1;
+
+        const v_off: u8 = self.sc_v0;
+        const v_d0: u8 = self.sc_v0 + 1;
+        const v_save_disp: u8 = self.sc_v0 + 5;
+        const v_save_hwid: u8 = self.sc_v0 + 6;
+
+        // Guarantee lane 0 is active even if user code terminated with `exec == 0`.
+        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, enc.inlineConst(1).?));
+
+        // Capture end timestamp and load `trace_ptr` concurrently via SMEM.
+        const rt_end = enc.smemMemRealTime(a0);
+        try self.code.appendSlice(self.gpa, &rt_end);
+        const ld_ptr = enc.smemLoad(enc.Smem.load_dwordx2, b0, sgpr_user_kernarg_lo, trace_off);
+        try self.code.appendSlice(self.gpa, &ld_ptr);
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0x3f, 7, 0)));
+
+        // If `trace_ptr == 0`, tracing is dynamically disabled for this dispatch: skip cleanly.
+        try self.code.append(self.gpa, enc.sopc(enc.Sopc.eq_u64, b0, enc.src_zero));
+        const skip_br = try self.emitBranchPlaceholder(enc.Sopp.cbranch_scc1);
+
+        // Stash `v_off = 0` and timestamps `{t_start_lo, t_start_hi, t_end_lo, t_end_hi}` in VGPRs,
+        // freeing `s[t0:t1]` and `s[a0:a1]` to load the rest of the kernarg trailer.
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_off, enc.src_zero));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 0, enc.sgpr(t0)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 1, enc.sgpr(t1)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 2, enc.sgpr(a0)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 3, enc.sgpr(a1)));
+
+        // Load `[base_slot, dispatch_id]` into `s[t0:t1]` and `[grid_x, waves_per_wg]` into `s[a0:a1]`.
+        const ld_slot_disp = enc.smemLoad(enc.Smem.load_dwordx2, t0, sgpr_user_kernarg_lo, trace_off + 8);
+        try self.code.appendSlice(self.gpa, &ld_slot_disp);
+        const ld_grid_wpw = enc.smemLoad(enc.Smem.load_dwordx2, a0, sgpr_user_kernarg_lo, trace_off + 16);
+        try self.code.appendSlice(self.gpa, &ld_grid_wpw);
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0x3f, 7, 0)));
+
+        // Save `dispatch_id` and `hw_id` before reusing `t1` and `hwid` for slot math.
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_save_disp, enc.sgpr(t1)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_save_hwid, enc.sgpr(hwid)));
+
+        // `wg_id` -> `t1` (`wg_x + wg_y * grid_x` when 2D grid is enabled).
+        if (self.uses_wg_id_y) {
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.mul_i32, t1, sgpr_sys_wg_id_y, a0));
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, t1, t1, sgpr_sys_wg_id_x));
+        } else {
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, t1, sgpr_sys_wg_id_x));
+        }
+
+        // `wave_in_wg` -> `a0` (constant `0` for <=64-thread workgroups; `local_id_x >> 6` otherwise).
+        if (self.opts.workgroup_size[0] > 64) {
+            try self.code.append(self.gpa, enc.vop1ReadFirstLane(a0, vgpr_sys_tid_x));
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.lshr_b32, a0, a0, enc.inlineConst(6).?));
+        } else {
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, a0, enc.src_zero));
+        }
+
+        // `slot = base_slot + wg_id * waves_per_wg + wave_in_wg` -> `t0`.
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.mul_i32, hwid, t1, a1));
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, hwid, hwid, a0));
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, t0, t0, hwid));
+
+        // 64-bit byte address: `s[b0:b1] += slot * 32` (overflow-safe up to 128 GiB).
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.lshr_b32, a1, t0, enc.inlineConst(27).?));
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.lshl_b32, t0, t0, enc.inlineConst(5).?));
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, b0, b0, t0));
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.addc_u32, b1, b1, a1));
+
+        // Store bytes [16..31]: `{t_start_lo, t_start_hi, t_end_lo, t_end_hi}`.
+        const st_hi = enc.globalStoreGlc(enc.Global.store_dwordx4, v_off, v_d0, b0, 16, true);
+        try self.code.appendSlice(self.gpa, &st_hi);
+        // GFX9 (`gfx90c`) wide-VMEM-store -> VALU WAR hazard: `global_store_dwordx4`
+        // reads `v[v_d0:v_d0+3]` across multiple cycles, so insert one wait state
+        // (`s_nop 0`) before VALU overwrites `v_d0+0`.
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.nop, 0));
+
+        // Populate bytes [0..15]: `{dispatch_id, wg_id, hw_id, wave_in_wg}` and store.
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 0, enc.vgpr(v_save_disp)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 1, enc.sgpr(t1)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 2, enc.vgpr(v_save_hwid)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, v_d0 + 3, enc.sgpr(a0)));
+        const st_lo = enc.globalStoreGlc(enc.Global.store_dwordx4, v_off, v_d0, b0, 0, true);
+        try self.code.appendSlice(self.gpa, &st_lo);
+
+        try self.patchBranch(skip_br, self.code.items.len);
     }
 
     /// Discovers single-exit metadata for every natural loop and computes conservative
@@ -2309,6 +2506,16 @@ const Compiler = struct {
             }
             self.wg_size_x_sgpr = @intCast(s_end);
             s_end += 1;
+        }
+        if (self.opts.trace_waves) {
+            // Reserve even-aligned `t_start[0:1]` + `hw_id` strictly above all user/scratch SGPRs.
+            const t_base: u16 = (s_end + 1) & ~@as(u16, 1);
+            if (t_base + 3 > sgpr_limit) {
+                return failWhy(self.opts, error.OutOfRegisters, "SGPR budget exceeded by trace_waves");
+            }
+            self.trace_tstart_sgpr = @intCast(t_base);
+            self.trace_hwid_sgpr = @intCast(t_base + 2);
+            s_end = t_base + 3;
         }
         if (s_end > sgpr_limit) {
             return failWhy(self.opts, error.OutOfRegisters, "SGPR scratch/exec budget exceeded");

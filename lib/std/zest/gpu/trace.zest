@@ -1,0 +1,1259 @@
+//! Zero-sync, unified CPU+GPU dispatch and Wave64 hardware execution tracer (Core Zest `.zest`).
+//!
+//! Why: Captures exact per-wave start/end hardware timestamps (`s_memrealtime`),
+//! hardware placement (`HW_REG_HW_ID`: SE/SH/CU/SIMD/pipe/wave), host scheduling
+//! spans, and dispatch metadata with ZERO extra AQL barriers, ZERO extra completion
+//! signal waits, and ZERO atomics on the GPU hot path.
+//!
+//! How:
+//! - Each dispatched wave writes one direct-indexed 32-byte `WaveRecord` into a
+//!   pre-allocated cached UMA `USERPTR` ring slot:
+//!   `base_slot + (wg_x + wg_y * grid_x) * waves_per_wg + wave_in_wg`.
+//! - Host code appends flat 48-byte `DispatchMeta` and 32-byte `HostSpan` records
+//!   indexed by interned `u16` name IDs (no heap strings on hot paths).
+//! - After an existing completion signal returns (or at teardown), `drainWaves`
+//!   ingests valid records (skipping unwritten `t_start == 0 and t_end == 0` slots).
+//! - Offline `summarize()` computes merged-interval GPU busy/bubble time, exact
+//!   sweep-line Active Waves / Active CUs counters, tail imbalance ratios, and
+//!   achieved decimal GB/s bandwidth.
+//! - `writePerfettoJson()` emits Chrome Trace / Perfetto JSON ready for
+//!   `https://ui.perfetto.dev` with Host, GPU Dispatch, per-CU/SIMD Wave64
+//!   swimlanes, flow arrows, and derived Active Waves/CUs counter tracks.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+/// Byte size of the trailing kernarg trace trailer appended when `trace_waves = true`.
+///
+/// Layout relative to `trace_off = alignForward(push_const_size, 8)`:
+/// - `[+0]`:  `trace_ptr: u64` (`0` skips GPU writes cleanly with zero faults)
+/// - `[+8]`:  `base_slot: u32`
+/// - `[+12]`: `dispatch_id: u32`
+/// - `[+16]`: `grid_x: u32`
+/// - `[+20]`: `waves_per_wg: u32`
+pub const kernarg_trailer_bytes: usize = 24;
+
+/// GPU hardware `WaveRecord` written once per wave directly into UMA memory.
+///
+/// Exact 32-byte layout matches the compiler-injected epilogue stores in
+/// `src/zest_ssa/arch/amdgcn/emit_amdgcn.zig` (`offset:0` and `offset:16`).
+pub const WaveRecord = extern struct {
+    dispatch_id: u32,
+    wg_id: u32,
+    hw_id: u32,
+    wave_in_wg: u32,
+    t_start: u64,
+    t_end: u64,
+
+    /// Returns `true` when this slot was never written by a wave.
+    pub inline fn isEmpty(self: WaveRecord) bool {
+        return self.t_start == 0 and self.t_end == 0;
+    }
+
+    /// Wave slot within its SIMD (`HW_REG_HW_ID[3:0]`).
+    pub inline fn waveId(self: WaveRecord) u32 {
+        return self.hw_id & 0xf;
+    }
+
+    /// SIMD index within its CU (`HW_REG_HW_ID[5:4]`, `0..3` on GCN5/Vega).
+    pub inline fn simdId(self: WaveRecord) u32 {
+        return (self.hw_id >> 4) & 0x3;
+    }
+
+    /// Hardware ACE/pipe index (`HW_REG_HW_ID[7:6]`).
+    pub inline fn pipeId(self: WaveRecord) u32 {
+        return (self.hw_id >> 6) & 0x3;
+    }
+
+    /// Compute unit index within its shader array (`HW_REG_HW_ID[11:8]`).
+    pub inline fn cuId(self: WaveRecord) u32 {
+        return (self.hw_id >> 8) & 0xf;
+    }
+
+    /// Shader array index within its shader engine (`HW_REG_HW_ID[12]`).
+    pub inline fn shId(self: WaveRecord) u32 {
+        return (self.hw_id >> 12) & 0x1;
+    }
+
+    /// Shader engine index (`HW_REG_HW_ID[14:13]`).
+    pub inline fn seId(self: WaveRecord) u32 {
+        return (self.hw_id >> 13) & 0x3;
+    }
+
+    /// Flat global CU index across shader engines and shader arrays (up to 16 CUs/SA on GCN5).
+    pub inline fn globalCuId(self: WaveRecord) u32 {
+        return ((self.seId() * 2 + self.shId()) * 16) + self.cuId();
+    }
+};
+
+/// Flat host-side metadata for one GPU dispatch (exact 48 bytes, zero implicit padding).
+pub const DispatchMeta = extern struct {
+    name_id: u16,
+    flags: u16 = 0,
+    layer_idx: i16 = -1,
+    grid_y: u16 = 1,
+    grid_x: u32,
+    wg_size_x: u32,
+    base_slot: u32,
+    wave_count: u32,
+    bytes_moved: u64 = 0,
+    t_enqueue_ns: u64 = 0,
+    t_submit_ns: u64 = 0,
+};
+
+/// Flat host-side span (embedding reconstruct, argmax, submit, drain, etc.), exact 32 bytes.
+pub const HostSpan = extern struct {
+    name_id: u16,
+    kind: u16 = 0,
+    lane_id: u32 = 0,
+    bytes: u64 = 0,
+    t_start_ns: u64,
+    t_end_ns: u64,
+};
+
+/// Trailing 24-byte ABI struct appended to kernarg buffers when `trace_waves = true`.
+pub const KernargTrailer = extern struct {
+    trace_ptr: u64,
+    base_slot: u32,
+    dispatch_id: u32,
+    grid_x: u32,
+    waves_per_wg: u32,
+};
+
+comptime {
+    assert(@sizeOf(WaveRecord) == 32);
+    assert(@alignOf(WaveRecord) == 8);
+    assert(@offsetOf(WaveRecord, "dispatch_id") == 0);
+    assert(@offsetOf(WaveRecord, "wg_id") == 4);
+    assert(@offsetOf(WaveRecord, "hw_id") == 8);
+    assert(@offsetOf(WaveRecord, "wave_in_wg") == 12);
+    assert(@offsetOf(WaveRecord, "t_start") == 16);
+    assert(@offsetOf(WaveRecord, "t_end") == 24);
+
+    assert(@sizeOf(DispatchMeta) == 48);
+    assert(@alignOf(DispatchMeta) == 8);
+    assert(@offsetOf(DispatchMeta, "grid_x") == 8);
+    assert(@offsetOf(DispatchMeta, "bytes_moved") == 24);
+    assert(@offsetOf(DispatchMeta, "t_enqueue_ns") == 32);
+    assert(@offsetOf(DispatchMeta, "t_submit_ns") == 40);
+
+    assert(@sizeOf(HostSpan) == 32);
+    assert(@alignOf(HostSpan) == 8);
+    assert(@offsetOf(HostSpan, "bytes") == 8);
+    assert(@offsetOf(HostSpan, "t_start_ns") == 16);
+    assert(@offsetOf(HostSpan, "t_end_ns") == 24);
+
+    assert(@sizeOf(KernargTrailer) == kernarg_trailer_bytes);
+    assert(@offsetOf(KernargTrailer, "trace_ptr") == 0);
+    assert(@offsetOf(KernargTrailer, "base_slot") == 8);
+    assert(@offsetOf(KernargTrailer, "dispatch_id") == 12);
+    assert(@offsetOf(KernargTrailer, "grid_x") == 16);
+    assert(@offsetOf(KernargTrailer, "waves_per_wg") == 20);
+}
+
+/// Converts GPU `s_memrealtime` counter ticks into `CLOCK_MONOTONIC_RAW` nanoseconds.
+pub const ClockCalib = struct {
+    /// Fixed reference clock frequency on `gfx90c` (`s_memrealtime` = 100 MHz).
+    pub const default_gfx90c_hz: u64 = 100_000_000;
+
+    freq_hz: u64 = default_gfx90c_hz,
+    gpu_origin_ticks: u64 = 0,
+    host_origin_ns: u64 = 0,
+
+    /// Returns a default 100 MHz `gfx90c` calibration anchored at `gpu_origin_ticks = 0`.
+    pub fn measureOrDefault(freq_hz_override: ?u64) ClockCalib {
+        const freq = freq_hz_override orelse default_gfx90c_hz;
+        return .{ .freq_hz = if (freq == 0) default_gfx90c_hz else freq };
+    }
+
+    /// Anchors GPU tick `gpu_origin_ticks` to wall timestamp `host_origin_ns` so GPU
+    /// wave swimlanes align directly after host enqueue/doorbell timestamps in Perfetto.
+    pub fn anchor(self: *ClockCalib, gpu_origin_ticks: u64, host_origin_ns: u64) void {
+        self.gpu_origin_ticks = gpu_origin_ticks;
+        self.host_origin_ns = host_origin_ns;
+    }
+
+    /// Converts a raw tick delta `dt` to nanoseconds using overflow-safe 128-bit math.
+    pub inline fn deltaTicksToNs(self: ClockCalib, dt: u64) u64 {
+        if (self.freq_hz == 0) return 0;
+        const scaled: u128 = (@as(u128, dt) * 1_000_000_000) / @as(u128, self.freq_hz);
+        return if (scaled > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(scaled);
+    }
+
+    /// Converts an absolute GPU `s_memrealtime` tick value into aligned host nanoseconds.
+    pub inline fn ticksToNs(self: ClockCalib, ticks: u64) u64 {
+        if (ticks >= self.gpu_origin_ticks) {
+            return self.host_origin_ns +| self.deltaTicksToNs(ticks - self.gpu_origin_ticks);
+        }
+        return self.host_origin_ns -| self.deltaTicksToNs(self.gpu_origin_ticks - ticks);
+    }
+};
+
+/// Maximum hardware global CU index supported (`SE[1:0] * 2 + SH[0]` * 16 + `CU[3:0]` = 0..127).
+const max_global_cus: usize = 128;
+
+/// Returns `true` when `t_start` is nonzero (hardware clock never starts at 0)
+/// and timestamps are monotonically ordered (`t_end >= t_start`).
+inline fn isValidWave(w: WaveRecord) bool {
+    return w.t_start != 0 and w.t_end >= w.t_start;
+}
+
+/// Per-kernel aggregate metrics returned by `TraceSession.summarize`.
+///
+/// Pure Value struct (no borrowed string slices): resolve `name_id` via `TraceSession.nameOf`.
+pub const KernelSummary = struct {
+    name_id: u16,
+    dispatches: u32,
+    wave_count: u64,
+    total_gpu_ns: u64,
+    avg_gpu_ns: u64,
+    min_gpu_ns: u64,
+    max_gpu_ns: u64,
+    total_bytes: u64,
+    bw_gbs: f64,
+    avg_concurrent_waves: f64,
+    max_concurrent_waves: u32,
+    unique_cus: u32,
+    /// `sum(dispatch_span) / sum(ideal_balanced_span)` (`1.0` = balanced, `> 1.0` = tail wave drag).
+    tail_ratio: f64,
+};
+
+/// Complete offline rollup of a `TraceSession`.
+///
+/// Stores `kernels` as an owning `ArrayListUnmanaged(KernelSummary)` (pure Core Zest
+/// movable owner with zero borrowed views); consume via `deinit(allocator)`.
+pub const TraceSummary = struct {
+    kernels: std.ArrayListUnmanaged(KernelSummary) = .empty,
+    total_dispatches: u32,
+    total_waves: u64,
+    total_bytes: u64,
+    total_gpu_span_ns: u64,
+    gpu_busy_ns: u64,
+    gpu_bubble_ns: u64,
+    gpu_active_pct: f64,
+    max_concurrent_waves: u32,
+    max_concurrent_cus: u32,
+    unique_cus: u32,
+    gpu_min_ns: u64,
+    gpu_max_ns: u64,
+
+    /// Consumes this `TraceSummary` by value and releases its owned `kernels` buffer.
+    pub fn deinit(self: TraceSummary, allocator: Allocator) void {
+        var s = self;
+        s.kernels.deinit(allocator);
+    }
+};
+
+/// Options controlling Chrome Trace / Perfetto JSON serialization.
+pub const PerfettoOptions = struct {
+    /// Hard cap on individual Wave64 slice events emitted under `pid=3`.
+    max_wave_events: usize = 50_000,
+    /// Emit per-CU/SIMD Wave64 swimlane slices (`pid=3`).
+    emit_waves: bool = true,
+    /// Emit derived sweep-line Active Waves / Active CUs counter tracks (`pid=4`).
+    emit_counters: bool = true,
+    /// Emit host->GPU dispatch flow arrows (`ph:"s"`/`"f"`).
+    emit_flows: bool = true,
+    /// Maximum number of counter points emitted per counter track.
+    max_counter_events: usize = 20_000,
+};
+
+/// Compact `(off, len)` index range into `TraceSession.name_bytes` (flat Value type, zero pointers).
+const NameSpan = struct {
+    off: u32,
+    len: u32,
+};
+
+/// Flat, zero-hot-path-allocation trace collector spanning host and GPU Wave64 execution.
+///
+/// Why: Stores interned names in a single contiguous byte slab (`name_bytes` + `name_spans`)
+/// instead of per-string heap allocations or borrowed slice views, satisfying Core Zest's
+/// `-fzest` type wall while avoiding pointer chasing and hash-table reallocation.
+pub const TraceSession = struct {
+    gpa: Allocator,
+    calib: ClockCalib,
+    name_bytes: std.ArrayListUnmanaged(u8) = .empty,
+    name_spans: std.ArrayListUnmanaged(NameSpan) = .empty,
+    dispatches: std.ArrayListUnmanaged(DispatchMeta) = .empty,
+    host_spans: std.ArrayListUnmanaged(HostSpan) = .empty,
+    waves: std.ArrayListUnmanaged(WaveRecord) = .empty,
+
+    pub fn init(gpa: Allocator, calib: ClockCalib) TraceSession {
+        return .{ .gpa = gpa, .calib = calib };
+    }
+
+    /// Consumes this `TraceSession` by value and releases all owned slab and trace buffers.
+    pub fn deinit(self: TraceSession) void {
+        var s = self;
+        s.name_bytes.deinit(s.gpa);
+        s.name_spans.deinit(s.gpa);
+        s.dispatches.deinit(s.gpa);
+        s.host_spans.deinit(s.gpa);
+        s.waves.deinit(s.gpa);
+    }
+
+    /// Pre-reserves flat backing storage so hot-path recording avoids allocations.
+    pub fn reserve(self: *TraceSession, n_dispatches: usize, n_host_spans: usize, n_waves: usize) Allocator.Error!void {
+        try self.dispatches.ensureTotalCapacity(self.gpa, n_dispatches);
+        try self.host_spans.ensureTotalCapacity(self.gpa, n_host_spans);
+        try self.waves.ensureTotalCapacity(self.gpa, n_waves);
+    }
+
+    /// Interns a kernel or host span name into the flat byte slab and returns its `u16` ID.
+    pub fn internName(self: *TraceSession, name: []const u8) (Allocator.Error || error{TooManyNames})!u16 {
+        for (self.name_spans.items, 0..) |sp, idx| {
+            const existing = self.name_bytes.items[sp.off .. sp.off + sp.len];
+            if (std.mem.eql(u8, existing, name)) return @intCast(idx);
+        }
+        if (self.name_spans.items.len >= std.math.maxInt(u16)) return error.TooManyNames;
+        const off = std.math.cast(u32, self.name_bytes.items.len) orelse return error.TooManyNames;
+        const len = std.math.cast(u32, name.len) orelse return error.TooManyNames;
+        if (@as(u64, off) + @as(u64, len) > std.math.maxInt(u32)) return error.TooManyNames;
+
+        try self.name_bytes.appendSlice(self.gpa, name);
+        errdefer while (self.name_bytes.items.len > off) {
+            _ = self.name_bytes.pop();
+        };
+        const id: u16 = @intCast(self.name_spans.items.len);
+        try self.name_spans.append(self.gpa, .{ .off = off, .len = len });
+        return id;
+    }
+
+    /// Resolves an interned `name_id` back to its UTF-8 string slice inside `name_bytes`.
+    pub fn nameOf(self: *const TraceSession, name_id: u16) []const u8 {
+        if (name_id >= self.name_spans.items.len) return "<unknown>";
+        const sp = self.name_spans.items[name_id];
+        const bytes: []const u8 = self.name_bytes.items;
+        return bytes[sp.off .. sp.off + sp.len];
+    }
+
+    /// Appends a dispatch record and returns its monotonically increasing `dispatch_id`.
+    pub fn recordDispatch(self: *TraceSession, meta: DispatchMeta) Allocator.Error!u32 {
+        const id: u32 = @intCast(self.dispatches.items.len);
+        try self.dispatches.append(self.gpa, meta);
+        return id;
+    }
+
+    /// Appends a host span record.
+    pub fn recordHostSpan(self: *TraceSession, span: HostSpan) Allocator.Error!void {
+        try self.host_spans.append(self.gpa, span);
+    }
+
+    /// Copies all written `WaveRecord`s (`!(t_start == 0 and t_end == 0)`) from UMA memory.
+    ///
+    /// Call only after an existing completion signal returns or at program teardown;
+    /// this never issues extra GPU barriers or waits.
+    pub fn drainWaves(self: *TraceSession, records: []const WaveRecord) Allocator.Error!usize {
+        var added: usize = 0;
+        for (records) |rec| {
+            if (rec.isEmpty()) continue;
+            try self.waves.append(self.gpa, rec);
+            added += 1;
+        }
+        return added;
+    }
+
+    /// Computes exact offline per-kernel and global rollups using merged intervals and sweep-lines.
+    pub fn summarize(self: *const TraceSession, allocator: Allocator) Allocator.Error!TraceSummary {
+        const n_disp = self.dispatches.items.len;
+        const n_names = self.name_spans.items.len;
+
+        const DispStats = struct {
+            min_t: u64 = std.math.maxInt(u64),
+            max_t: u64 = 0,
+            sum_wave_ns: u64 = 0,
+            wave_count: u64 = 0,
+            cu_mask: u128 = 0,
+            valid: bool = false,
+        };
+
+        var disp_stats_list: std.ArrayListUnmanaged(DispStats) = .empty;
+        defer disp_stats_list.deinit(allocator);
+        try disp_stats_list.appendNTimes(allocator, .{}, n_disp);
+        const disp_stats = disp_stats_list.items;
+
+        // One pass over all valid waves: accumulate per-dispatch bounds, CU bitset, and global intervals.
+        var valid_wave_count: usize = 0;
+        var global_intervals: std.ArrayListUnmanaged(Interval) = .empty;
+        defer global_intervals.deinit(allocator);
+        try global_intervals.ensureTotalCapacity(allocator, self.waves.items.len);
+
+        var global_cu_mask: u128 = 0;
+        var global_min_ns: u64 = std.math.maxInt(u64);
+        var global_max_ns: u64 = 0;
+
+        for (self.waves.items) |w| {
+            if (!isValidWave(w)) continue;
+            const t0 = self.calib.ticksToNs(w.t_start);
+            const t1 = self.calib.ticksToNs(w.t_end);
+            const dur = t1 -| t0;
+            valid_wave_count += 1;
+
+            if (t0 < global_min_ns) global_min_ns = t0;
+            if (t1 > global_max_ns) global_max_ns = t1;
+            global_intervals.appendAssumeCapacity(.{ .start = t0, .end = t1 });
+
+            const gcu = w.globalCuId();
+            if (gcu < max_global_cus) global_cu_mask |= (@as(u128, 1) << @intCast(gcu));
+
+            if (w.dispatch_id < n_disp) {
+                const ds = &disp_stats[w.dispatch_id];
+                if (t0 < ds.min_t) ds.min_t = t0;
+                if (t1 > ds.max_t) ds.max_t = t1;
+                ds.sum_wave_ns +|= dur;
+                ds.wave_count += 1;
+                if (gcu < max_global_cus) ds.cu_mask |= (@as(u128, 1) << @intCast(gcu));
+                ds.valid = true;
+            }
+        }
+
+        // Global sweep-line for exact peak concurrent waves and CUs.
+        const global_sweep = try computeSweepLine(allocator, self.waves.items, self.calib, null);
+        const total_gpu_span_ns = if (global_max_ns > global_min_ns) global_max_ns - global_min_ns else 0;
+        const gpu_busy_ns = mergeAndSumIntervals(global_intervals.items);
+        const gpu_bubble_ns = total_gpu_span_ns -| gpu_busy_ns;
+        const gpu_active_pct: f64 = if (total_gpu_span_ns > 0)
+            (@as(f64, @floatFromInt(gpu_busy_ns)) * 100.0) / @as(f64, @floatFromInt(total_gpu_span_ns))
+        else
+            0.0;
+
+        // Per-kernel accumulators indexed by `name_id`.
+        const KernelAcc = struct {
+            present: bool = false,
+            dispatches: u32 = 0,
+            wave_count: u64 = 0,
+            total_gpu_ns: u64 = 0,
+            min_gpu_ns: u64 = std.math.maxInt(u64),
+            max_gpu_ns: u64 = 0,
+            total_bytes: u64 = 0,
+            sum_wave_ns: u64 = 0,
+            cu_mask: u128 = 0,
+            sum_ideal_ns: f64 = 0.0,
+            max_concurrent_waves: u32 = 0,
+        };
+
+        var accs_list: std.ArrayListUnmanaged(KernelAcc) = .empty;
+        defer accs_list.deinit(allocator);
+        try accs_list.appendNTimes(allocator, .{}, n_names);
+        const accs = accs_list.items;
+
+        // Bucket wave intervals per dispatch only if we need exact per-dispatch peak concurrency.
+        // Group waves by dispatch_id via counting sort (O(W + D), zero hash overhead).
+        var disp_counts_list: std.ArrayListUnmanaged(u32) = .empty;
+        defer disp_counts_list.deinit(allocator);
+        try disp_counts_list.appendNTimes(allocator, 0, n_disp);
+        const disp_counts = disp_counts_list.items;
+        for (self.waves.items) |w| {
+            if (!isValidWave(w) or w.dispatch_id >= n_disp) continue;
+            disp_counts[w.dispatch_id] += 1;
+        }
+        var disp_offsets_list: std.ArrayListUnmanaged(usize) = .empty;
+        defer disp_offsets_list.deinit(allocator);
+        try disp_offsets_list.appendNTimes(allocator, 0, n_disp + 1);
+        const disp_offsets = disp_offsets_list.items;
+        for (0..n_disp) |di| disp_offsets[di + 1] = disp_offsets[di] + disp_counts[di];
+        var sorted_waves_list: std.ArrayListUnmanaged(WaveRecord) = .empty;
+        defer sorted_waves_list.deinit(allocator);
+        try sorted_waves_list.appendNTimes(allocator, std.mem.zeroes(WaveRecord), disp_offsets[n_disp]);
+        const sorted_waves = sorted_waves_list.items;
+        var disp_cursor_list: std.ArrayListUnmanaged(usize) = .empty;
+        defer disp_cursor_list.deinit(allocator);
+        try disp_cursor_list.appendSlice(allocator, disp_offsets[0..n_disp]);
+        const disp_cursor = disp_cursor_list.items;
+        for (self.waves.items) |w| {
+            if (!isValidWave(w) or w.dispatch_id >= n_disp) continue;
+            sorted_waves[disp_cursor[w.dispatch_id]] = w;
+            disp_cursor[w.dispatch_id] += 1;
+        }
+
+        var sweep_events: std.ArrayListUnmanaged(SweepEvent) = .empty;
+        defer sweep_events.deinit(allocator);
+
+        var total_bytes: u64 = 0;
+        for (self.dispatches.items, 0..) |dm, di| {
+            if (dm.name_id >= n_names) continue;
+            const acc = &accs[dm.name_id];
+            acc.present = true;
+            acc.dispatches += 1;
+            acc.total_bytes +|= dm.bytes_moved;
+            total_bytes +|= dm.bytes_moved;
+
+            const ds = disp_stats[di];
+            if (!ds.valid) continue;
+            const span_ns = ds.max_t -| ds.min_t;
+            acc.total_gpu_ns +|= span_ns;
+            if (span_ns < acc.min_gpu_ns) acc.min_gpu_ns = span_ns;
+            if (span_ns > acc.max_gpu_ns) acc.max_gpu_ns = span_ns;
+            acc.wave_count += ds.wave_count;
+            acc.sum_wave_ns +|= ds.sum_wave_ns;
+            acc.cu_mask |= ds.cu_mask;
+
+            const slice = sorted_waves[disp_offsets[di]..disp_offsets[di + 1]];
+            const sw = try sweepWaveSlice(&sweep_events, allocator, slice, self.calib);
+            if (sw.max_waves > acc.max_concurrent_waves) acc.max_concurrent_waves = sw.max_waves;
+
+            const peak_w: f64 = @floatFromInt(@max(sw.max_waves, 1));
+            const ideal_ns: f64 = @as(f64, @floatFromInt(ds.sum_wave_ns)) / peak_w;
+            acc.sum_ideal_ns += ideal_ns;
+        }
+
+        var present_count: usize = 0;
+        for (accs) |acc| {
+            if (acc.present) present_count += 1;
+        }
+        var kernels: std.ArrayListUnmanaged(KernelSummary) = .empty;
+        errdefer kernels.deinit(allocator);
+        try kernels.ensureTotalCapacity(allocator, present_count);
+
+        for (accs, 0..) |acc, nid| {
+            if (!acc.present) continue;
+            const avg_gpu_ns = if (acc.dispatches > 0) acc.total_gpu_ns / acc.dispatches else 0;
+            const min_gpu_ns = if (acc.min_gpu_ns == std.math.maxInt(u64)) 0 else acc.min_gpu_ns;
+            const bw_gbs: f64 = if (acc.total_gpu_ns > 0)
+                @as(f64, @floatFromInt(acc.total_bytes)) / @as(f64, @floatFromInt(acc.total_gpu_ns))
+            else
+                0.0;
+            const avg_conc: f64 = if (acc.total_gpu_ns > 0)
+                @as(f64, @floatFromInt(acc.sum_wave_ns)) / @as(f64, @floatFromInt(acc.total_gpu_ns))
+            else
+                0.0;
+            const tail_ratio: f64 = if (acc.sum_ideal_ns > 0.0)
+                @as(f64, @floatFromInt(acc.total_gpu_ns)) / acc.sum_ideal_ns
+            else
+                1.0;
+
+            kernels.appendAssumeCapacity(.{
+                .name_id = @intCast(nid),
+                .dispatches = acc.dispatches,
+                .wave_count = acc.wave_count,
+                .total_gpu_ns = acc.total_gpu_ns,
+                .avg_gpu_ns = avg_gpu_ns,
+                .min_gpu_ns = min_gpu_ns,
+                .max_gpu_ns = acc.max_gpu_ns,
+                .total_bytes = acc.total_bytes,
+                .bw_gbs = bw_gbs,
+                .avg_concurrent_waves = avg_conc,
+                .max_concurrent_waves = acc.max_concurrent_waves,
+                .unique_cus = @popCount(acc.cu_mask),
+                .tail_ratio = tail_ratio,
+            });
+        }
+
+        std.mem.sort(KernelSummary, kernels.items, {}, struct {
+            fn desc(_: void, a: KernelSummary, b: KernelSummary) bool {
+                if (a.total_gpu_ns != b.total_gpu_ns) return a.total_gpu_ns > b.total_gpu_ns;
+                return a.name_id < b.name_id;
+            }
+        }.desc);
+
+        return .{
+            .kernels = kernels,
+            .total_dispatches = @intCast(n_disp),
+            .total_waves = valid_wave_count,
+            .total_bytes = total_bytes,
+            .total_gpu_span_ns = total_gpu_span_ns,
+            .gpu_busy_ns = gpu_busy_ns,
+            .gpu_bubble_ns = gpu_bubble_ns,
+            .gpu_active_pct = gpu_active_pct,
+            .max_concurrent_waves = global_sweep.max_waves,
+            .max_concurrent_cus = global_sweep.max_cus,
+            .unique_cus = @popCount(global_cu_mask),
+            .gpu_min_ns = if (global_min_ns == std.math.maxInt(u64)) 0 else global_min_ns,
+            .gpu_max_ns = global_max_ns,
+        };
+    }
+
+    /// Formats a compact human-readable CLI bottleneck table sorted by total GPU time.
+    pub fn writeSummaryTable(self: *const TraceSession, writer: *Writer, summary: *const TraceSummary) Writer.Error!void {
+        var total_kernel_ns: u64 = 0;
+        for (summary.kernels.items) |k| total_kernel_ns +|= k.total_gpu_ns;
+        const denom_ns: f64 = @floatFromInt(@max(total_kernel_ns, 1));
+
+        try writer.print(
+            "------------------------------------------------------------------------------------------------\n" ++
+                "  {s:<24} {s:>5} {s:>8} {s:>6} {s:>7} {s:>8} {s:>7} {s:>4} {s:>6}\n" ++
+                "------------------------------------------------------------------------------------------------\n",
+            .{ "Kernel", "Disp", "GPU ms", "Share", "GB/s", "Waves", "Avg/Pk", "CUs", "Tail" },
+        );
+        for (summary.kernels.items) |k| {
+            const ms = @as(f64, @floatFromInt(k.total_gpu_ns)) / 1_000_000.0;
+            const share = (@as(f64, @floatFromInt(k.total_gpu_ns)) * 100.0) / denom_ns;
+            try writer.print(
+                "  {s:<24} {d:>5} {d:>8.3} {d:>5.1}% {d:>7.1} {d:>8} {d:>4.1}/{d:<2} {d:>4} {d:>5.2}x\n",
+                .{
+                    self.nameOf(k.name_id),
+                    k.dispatches,
+                    ms,
+                    share,
+                    k.bw_gbs,
+                    k.wave_count,
+                    k.avg_concurrent_waves,
+                    k.max_concurrent_waves,
+                    k.unique_cus,
+                    k.tail_ratio,
+                },
+            );
+        }
+        const span_ms = @as(f64, @floatFromInt(summary.total_gpu_span_ns)) / 1_000_000.0;
+        const busy_ms = @as(f64, @floatFromInt(summary.gpu_busy_ns)) / 1_000_000.0;
+        const bubble_ms = @as(f64, @floatFromInt(summary.gpu_bubble_ns)) / 1_000_000.0;
+        const bubble_pct = if (summary.total_gpu_span_ns > 0) 100.0 - summary.gpu_active_pct else 0.0;
+        try writer.print(
+            "------------------------------------------------------------------------------------------------\n" ++
+                "  GPU Span: {d:.3} ms | Busy: {d:.3} ms ({d:.1}%) | Bubble: {d:.3} ms ({d:.1}%)\n" ++
+                "  Peak    : {d} concurrent waves | {d} active CUs ({d} unique CUs) | {d} waves across {d} dispatches\n" ++
+                "------------------------------------------------------------------------------------------------\n",
+            .{
+                span_ms,
+                busy_ms,
+                summary.gpu_active_pct,
+                bubble_ms,
+                bubble_pct,
+                summary.max_concurrent_waves,
+                summary.max_concurrent_cus,
+                summary.unique_cus,
+                summary.total_waves,
+                summary.total_dispatches,
+            },
+        );
+    }
+
+    /// Writes a machine-readable JSON summary suitable for autotuners and agent pipelines.
+    pub fn writeSummaryJson(self: *const TraceSession, writer: *Writer, summary: *const TraceSummary) Writer.Error!void {
+        try writer.print(
+            "{{\n" ++
+                "  \"total_dispatches\": {d},\n" ++
+                "  \"total_waves\": {d},\n" ++
+                "  \"total_bytes\": {d},\n" ++
+                "  \"total_gpu_span_ns\": {d},\n" ++
+                "  \"gpu_busy_ns\": {d},\n" ++
+                "  \"gpu_bubble_ns\": {d},\n" ++
+                "  \"gpu_active_pct\": {d:.4},\n" ++
+                "  \"max_concurrent_waves\": {d},\n" ++
+                "  \"max_concurrent_cus\": {d},\n" ++
+                "  \"unique_cus\": {d},\n" ++
+                "  \"kernels\": [\n",
+            .{
+                summary.total_dispatches,
+                summary.total_waves,
+                summary.total_bytes,
+                summary.total_gpu_span_ns,
+                summary.gpu_busy_ns,
+                summary.gpu_bubble_ns,
+                summary.gpu_active_pct,
+                summary.max_concurrent_waves,
+                summary.max_concurrent_cus,
+                summary.unique_cus,
+            },
+        );
+        const k_slice = summary.kernels.items;
+        for (k_slice, 0..) |k, i| {
+            const comma: []const u8 = if (i + 1 < k_slice.len) "," else "";
+            try writer.writeAll("    {\"name\": ");
+            try writeJsonString(writer, self.nameOf(k.name_id));
+            try writer.print(
+                ", \"dispatches\": {d}, \"wave_count\": {d}, \"total_gpu_ns\": {d}, " ++
+                    "\"avg_gpu_ns\": {d}, \"min_gpu_ns\": {d}, \"max_gpu_ns\": {d}, " ++
+                    "\"total_bytes\": {d}, \"bw_gbs\": {d:.4}, " ++
+                    "\"avg_concurrent_waves\": {d:.4}, \"max_concurrent_waves\": {d}, " ++
+                    "\"unique_cus\": {d}, \"tail_ratio\": {d:.4}}}{s}\n",
+                .{
+                    k.dispatches,
+                    k.wave_count,
+                    k.total_gpu_ns,
+                    k.avg_gpu_ns,
+                    k.min_gpu_ns,
+                    k.max_gpu_ns,
+                    k.total_bytes,
+                    k.bw_gbs,
+                    k.avg_concurrent_waves,
+                    k.max_concurrent_waves,
+                    k.unique_cus,
+                    k.tail_ratio,
+                    comma,
+                },
+            );
+        }
+        try writer.writeAll("  ]\n}\n");
+    }
+
+    /// Writes Chrome Trace / Perfetto JSON directly openable at `https://ui.perfetto.dev`.
+    ///
+    /// Why: Perfetto rejects partial overlaps between Complete (`"X"`) events on the same
+    /// `(pid, tid)` track (`slice_spill_overlapping_complete_event`). On AMD `gfx90c`, both
+    /// non-barrier parallel dispatches and up to 10 concurrent hardware wave slots per SIMD
+    /// legitimately overlap in wall time.
+    ///
+    /// How:
+    /// - `pid=1`: Host spans (`tid=lane_id`), sorted in nesting order with partial-overlap clamping.
+    /// - `pid=2`: GPU Dispatches packed greedily onto non-overlapping `"GPU Queue {lane}"` tracks
+    ///   so parallel dispatches stack cleanly with zero partial overlaps.
+    /// - `pid=3`: Hardware Wave64 swimlanes with one `tid` per `(gcu, simd, wave_id)` slot
+    ///   (`((gcu * 4 + simd) * 16) + wave_id`), sorted chronologically per slot with back-to-back
+    ///   quantization clamping so consecutive waves on the same hardware slot never overlap.
+    /// - `pid=4`: Derived sweep-line counter tracks (`"Active Waves"`, `"Active CUs"`) across
+    ///   all 128 global CUs with monotonic stride downsampling.
+    pub fn writePerfettoJson(
+        self: *const TraceSession,
+        allocator: Allocator,
+        writer: *Writer,
+        options: PerfettoOptions,
+    ) (Allocator.Error || Writer.Error)!void {
+        const n_disp = self.dispatches.items.len;
+
+        // Per-dispatch aggregate bounds derived from waves so GPU dispatch bars reflect exact HW time.
+        const DispBound = struct {
+            min_ns: u64 = std.math.maxInt(u64),
+            max_ns: u64 = 0,
+            waves: u32 = 0,
+            cu_mask: u128 = 0,
+            has_wave: bool = false,
+        };
+        var disp_bounds_list: std.ArrayListUnmanaged(DispBound) = .empty;
+        defer disp_bounds_list.deinit(allocator);
+        try disp_bounds_list.appendNTimes(allocator, .{}, n_disp);
+        const disp_bounds = disp_bounds_list.items;
+
+        for (self.waves.items) |w| {
+            if (!isValidWave(w) or w.dispatch_id >= n_disp) continue;
+            const t0 = self.calib.ticksToNs(w.t_start);
+            const t1 = self.calib.ticksToNs(w.t_end);
+            const db = &disp_bounds[w.dispatch_id];
+            if (t0 < db.min_ns) db.min_ns = t0;
+            if (t1 > db.max_ns) db.max_ns = t1;
+            db.waves += 1;
+            const gcu = w.globalCuId();
+            if (gcu < max_global_cus) db.cu_mask |= (@as(u128, 1) << @intCast(gcu));
+            db.has_wave = true;
+        }
+
+        // Normalize Perfetto display timestamps relative to earliest host or GPU timestamp.
+        var origin_ns: u64 = std.math.maxInt(u64);
+        for (self.host_spans.items) |hs| {
+            if (hs.t_start_ns < origin_ns) origin_ns = hs.t_start_ns;
+        }
+        for (self.dispatches.items, 0..) |dm, di| {
+            if (dm.t_enqueue_ns > 0 and dm.t_enqueue_ns < origin_ns) origin_ns = dm.t_enqueue_ns;
+            if (disp_bounds[di].has_wave and disp_bounds[di].min_ns < origin_ns) origin_ns = disp_bounds[di].min_ns;
+        }
+        for (self.waves.items) |w| {
+            if (!isValidWave(w)) continue;
+            const t0 = self.calib.ticksToNs(w.t_start);
+            if (t0 < origin_ns) origin_ns = t0;
+        }
+        if (origin_ns == std.math.maxInt(u64)) origin_ns = 0;
+
+        try writer.writeAll("{\"displayTimeUnit\":\"ns\",\"traceEvents\":[\n");
+        var first = true;
+
+        // Top-level process/host metadata events for clean swimlane grouping in ui.perfetto.dev.
+        const meta_events = [_]struct { name: []const u8, pid: u32, tid: u32, label: []const u8 }{
+            .{ .name = "process_name", .pid = 1, .tid = 0, .label = "Host (CPU)" },
+            .{ .name = "thread_name", .pid = 1, .tid = 0, .label = "Host Scheduler" },
+            .{ .name = "process_name", .pid = 2, .tid = 0, .label = "GPU Dispatches" },
+            .{ .name = "process_name", .pid = 3, .tid = 0, .label = "GPU Wave64 (CU/SIMD/Wave)" },
+            .{ .name = "process_name", .pid = 4, .tid = 0, .label = "GPU Counters" },
+        };
+        for (meta_events) |me| {
+            try writeComma(writer, &first);
+            try writer.print(
+                "{{\"ph\":\"M\",\"pid\":{d},\"tid\":{d},\"name\":\"{s}\",\"args\":{{\"name\":\"{s}\"}}}}",
+                .{ me.pid, me.tid, me.name, me.label },
+            );
+        }
+
+        // Host spans (`pid=1`, `tid=lane_id`), sorted per lane in canonical nesting order
+        // (start asc, end desc) with partial-overlap sanitization.
+        if (self.host_spans.items.len > 0) {
+            const HostItem = struct {
+                lane_id: u32,
+                start_ns: u64,
+                end_ns: u64,
+                idx: u32,
+            };
+            var host_items: std.ArrayListUnmanaged(HostItem) = .empty;
+            defer host_items.deinit(allocator);
+            try host_items.ensureTotalCapacity(allocator, self.host_spans.items.len);
+            for (self.host_spans.items, 0..) |hs, hi| {
+                const s = hs.t_start_ns -| origin_ns;
+                const e = @max(hs.t_end_ns, hs.t_start_ns) -| origin_ns;
+                host_items.appendAssumeCapacity(.{
+                    .lane_id = hs.lane_id,
+                    .start_ns = s,
+                    .end_ns = e,
+                    .idx = @intCast(hi),
+                });
+            }
+            std.mem.sort(HostItem, host_items.items, {}, struct {
+                fn lt(_: void, a: HostItem, b: HostItem) bool {
+                    if (a.lane_id != b.lane_id) return a.lane_id < b.lane_id;
+                    if (a.start_ns != b.start_ns) return a.start_ns < b.start_ns;
+                    if (a.end_ns != b.end_ns) return a.end_ns > b.end_ns;
+                    return a.idx < b.idx;
+                }
+            }.lt);
+
+            var end_stack: std.ArrayListUnmanaged(u64) = .empty;
+            defer end_stack.deinit(allocator);
+            var cur_lane: ?u32 = null;
+            var last_start_ns: u64 = 0;
+
+            for (host_items.items) |item| {
+                if (cur_lane == null or cur_lane.? != item.lane_id) {
+                    cur_lane = item.lane_id;
+                    last_start_ns = 0;
+                    while (end_stack.items.len > 0) _ = end_stack.pop();
+                }
+                // Keep emitted starts monotonic per lane so a prior spill-clamped span
+                // never lets a later span start behind it and partially overlap an ancestor.
+                var s = @max(item.start_ns, last_start_ns);
+                var e = @max(item.end_ns, s);
+                while (end_stack.items.len > 0 and end_stack.items[end_stack.items.len - 1] <= s) {
+                    _ = end_stack.pop();
+                }
+                // If `item` partially spills past an enclosing span, advance its start past
+                // each spilled ancestor so Perfetto sees disjoint or strictly nested spans.
+                while (end_stack.items.len > 0 and e > end_stack.items[end_stack.items.len - 1]) {
+                    s = end_stack.items[end_stack.items.len - 1];
+                    _ = end_stack.pop();
+                }
+                if (e < s) e = s;
+                last_start_ns = s;
+                try end_stack.append(allocator, e);
+
+                const hs = self.host_spans.items[item.idx];
+                try writeComma(writer, &first);
+                try writer.print("{{\"ph\":\"X\",\"cat\":\"host\",\"pid\":1,\"tid\":{d},\"ts\":", .{hs.lane_id});
+                try writeNsAsUs(writer, s);
+                try writer.writeAll(",\"dur\":");
+                try writeNsAsUs(writer, e -| s);
+                try writer.writeAll(",\"name\":");
+                try writeJsonString(writer, self.nameOf(hs.name_id));
+                try writer.print(",\"args\":{{\"kind\":{d},\"bytes\":{d}}}}}", .{ hs.kind, hs.bytes });
+            }
+        }
+
+        // GPU dispatch bars (`pid=2`), greedily packed onto non-overlapping `"GPU Queue {lane}"`
+        // tracks so concurrent non-barrier dispatches stack cleanly with zero partial overlaps.
+        {
+            const DispItem = struct {
+                di: u32,
+                start_ns: u64,
+                end_ns: u64,
+                lane: u32 = 0,
+            };
+            var disp_items: std.ArrayListUnmanaged(DispItem) = .empty;
+            defer disp_items.deinit(allocator);
+            try disp_items.ensureTotalCapacity(allocator, n_disp);
+
+            for (self.dispatches.items, 0..) |dm, di| {
+                const db = disp_bounds[di];
+                if (!db.has_wave and dm.t_enqueue_ns == 0) continue;
+                const raw_s = if (db.has_wave) db.min_ns else dm.t_enqueue_ns;
+                const raw_e = if (db.has_wave) db.max_ns else dm.t_submit_ns;
+                const s = raw_s -| origin_ns;
+                const e = @max(raw_e, raw_s) -| origin_ns;
+                disp_items.appendAssumeCapacity(.{ .di = @intCast(di), .start_ns = s, .end_ns = e });
+            }
+
+            std.mem.sort(DispItem, disp_items.items, {}, struct {
+                fn lt(_: void, a: DispItem, b: DispItem) bool {
+                    if (a.start_ns != b.start_ns) return a.start_ns < b.start_ns;
+                    if (a.end_ns != b.end_ns) return a.end_ns < b.end_ns;
+                    return a.di < b.di;
+                }
+            }.lt);
+
+            var lane_ends: std.ArrayListUnmanaged(u64) = .empty;
+            defer lane_ends.deinit(allocator);
+            for (disp_items.items) |*item| {
+                var assigned: ?u32 = null;
+                for (lane_ends.items, 0..) |*le, li| {
+                    if (le.* <= item.start_ns) {
+                        le.* = item.end_ns;
+                        assigned = @intCast(li);
+                        break;
+                    }
+                }
+                if (assigned) |l| {
+                    item.lane = l;
+                } else {
+                    item.lane = @intCast(lane_ends.items.len);
+                    try lane_ends.append(allocator, item.end_ns);
+                }
+            }
+
+            for (0..lane_ends.items.len) |li| {
+                try writeComma(writer, &first);
+                try writer.print(
+                    "{{\"ph\":\"M\",\"pid\":2,\"tid\":{d},\"name\":\"thread_name\",\"args\":{{\"name\":\"GPU Queue {d}\"}}}}",
+                    .{ li, li },
+                );
+                try writeComma(writer, &first);
+                try writer.print(
+                    "{{\"ph\":\"M\",\"pid\":2,\"tid\":{d},\"name\":\"thread_sort_index\",\"args\":{{\"sort_index\":{d}}}}}",
+                    .{ li, li },
+                );
+            }
+
+            for (disp_items.items) |item| {
+                const di = item.di;
+                const dm = self.dispatches.items[di];
+                const db = disp_bounds[di];
+                const dur_ns = item.end_ns -| item.start_ns;
+                const bw_gbs: f64 = if (dur_ns > 0) @as(f64, @floatFromInt(dm.bytes_moved)) / @as(f64, @floatFromInt(dur_ns)) else 0.0;
+                const queue_wait_us: f64 = if (dm.t_submit_ns > 0 and db.has_wave)
+                    nsToUs(db.min_ns -| dm.t_submit_ns)
+                else
+                    0.0;
+                const name = self.nameOf(dm.name_id);
+
+                try writeComma(writer, &first);
+                try writer.print("{{\"ph\":\"X\",\"cat\":\"gpu_dispatch\",\"pid\":2,\"tid\":{d},\"ts\":", .{item.lane});
+                try writeNsAsUs(writer, item.start_ns);
+                try writer.writeAll(",\"dur\":");
+                try writeNsAsUs(writer, dur_ns);
+                try writer.writeAll(",\"name\":");
+                try writeJsonString(writer, name);
+                try writer.print(
+                    ",\"args\":{{\"dispatch_id\":{d},\"layer\":{d},\"grid\":\"{d}x{d}\",\"wg_size\":{d},\"bytes\":{d},\"gb_s\":{d:.2},\"queue_wait_us\":{d:.3},\"waves\":{d},\"cus\":{d}}}}}",
+                    .{ di, dm.layer_idx, dm.grid_x, dm.grid_y, dm.wg_size_x, dm.bytes_moved, bw_gbs, queue_wait_us, db.waves, @popCount(db.cu_mask) },
+                );
+
+                if (options.emit_flows and dm.t_enqueue_ns > 0 and db.has_wave) {
+                    try writeComma(writer, &first);
+                    try writer.writeAll("{\"ph\":\"s\",\"cat\":\"dispatch\",\"name\":\"enqueue\",\"pid\":1,\"tid\":0,\"ts\":");
+                    try writeNsAsUs(writer, dm.t_enqueue_ns -| origin_ns);
+                    try writer.print(",\"id\":{d}}}", .{di});
+                    try writeComma(writer, &first);
+                    try writer.print(
+                        "{{\"ph\":\"f\",\"cat\":\"dispatch\",\"name\":\"enqueue\",\"bp\":\"e\",\"pid\":2,\"tid\":{d},\"ts\":",
+                        .{item.lane},
+                    );
+                    try writeNsAsUs(writer, item.start_ns);
+                    try writer.print(",\"id\":{d}}}", .{di});
+                }
+            }
+        }
+
+        // Per-hardware-wave-slot swimlanes (`pid=3`, `tid = ((gcu * 4 + simd) * 16) + wave_id`).
+        // Giving each hardware wave slot its own `tid` prevents concurrent waves on the same
+        // SIMD from overlapping in Perfetto, and chronological clamping prevents 1-tick
+        // `s_memrealtime` quantization overlaps between back-to-back waves on the same slot.
+        if (options.emit_waves and options.max_wave_events > 0) {
+            const WaveItem = struct {
+                tid: u32,
+                start_ns: u64,
+                end_ns: u64,
+                gcu: u16,
+                simd: u8,
+                wave_id: u8,
+                rec_idx: u32,
+            };
+            const cap = @min(self.waves.items.len, options.max_wave_events);
+            var wave_items: std.ArrayListUnmanaged(WaveItem) = .empty;
+            defer wave_items.deinit(allocator);
+            try wave_items.ensureTotalCapacity(allocator, cap);
+
+            for (self.waves.items, 0..) |w, ri| {
+                if (wave_items.items.len >= options.max_wave_events) break;
+                if (!isValidWave(w)) continue;
+                const gcu = w.globalCuId();
+                const simd = w.simdId();
+                const wid = w.waveId();
+                const tid = ((gcu * 4 + simd) * 16) + wid;
+                const t0 = self.calib.ticksToNs(w.t_start) -| origin_ns;
+                const t1 = self.calib.ticksToNs(w.t_end) -| origin_ns;
+                wave_items.appendAssumeCapacity(.{
+                    .tid = tid,
+                    .start_ns = t0,
+                    .end_ns = @max(t1, t0),
+                    .gcu = @intCast(gcu),
+                    .simd = @intCast(simd),
+                    .wave_id = @intCast(wid),
+                    .rec_idx = @intCast(ri),
+                });
+            }
+
+            std.mem.sort(WaveItem, wave_items.items, {}, struct {
+                fn lt(_: void, a: WaveItem, b: WaveItem) bool {
+                    if (a.tid != b.tid) return a.tid < b.tid;
+                    if (a.start_ns != b.start_ns) return a.start_ns < b.start_ns;
+                    if (a.end_ns != b.end_ns) return a.end_ns < b.end_ns;
+                    return a.rec_idx < b.rec_idx;
+                }
+            }.lt);
+
+            var cur_tid: ?u32 = null;
+            var last_end_ns: u64 = 0;
+
+            for (wave_items.items) |item| {
+                if (cur_tid == null or cur_tid.? != item.tid) {
+                    cur_tid = item.tid;
+                    last_end_ns = 0;
+                    try writeComma(writer, &first);
+                    try writer.print(
+                        "{{\"ph\":\"M\",\"pid\":3,\"tid\":{d},\"name\":\"thread_name\",\"args\":{{\"name\":\"CU{d} SIMD{d} W{d}\"}}}}",
+                        .{ item.tid, item.gcu, item.simd, item.wave_id },
+                    );
+                    try writeComma(writer, &first);
+                    try writer.print(
+                        "{{\"ph\":\"M\",\"pid\":3,\"tid\":{d},\"name\":\"thread_sort_index\",\"args\":{{\"sort_index\":{d}}}}}",
+                        .{ item.tid, item.tid },
+                    );
+                }
+
+                // Clamp against back-to-back quantization overlap on the same hardware slot.
+                const s = @max(item.start_ns, last_end_ns);
+                const e = @max(item.end_ns, s);
+                last_end_ns = e;
+
+                const w_slice: []const WaveRecord = self.waves.items;
+                const w = w_slice[item.rec_idx];
+                const nid_opt: ?u16 = if (w.dispatch_id < n_disp) blk: {
+                    const d_slice: []const DispatchMeta = self.dispatches.items;
+                    break :blk d_slice[w.dispatch_id].name_id;
+                } else null;
+                const kname = if (nid_opt) |nid| self.nameOf(nid) else "<unknown>";
+
+                var label_buf: [96]u8 = @splat(0);
+                const label = std.fmt.bufPrint(&label_buf, "W{d} {s}", .{ item.wave_id, kname }) catch kname;
+
+                try writeComma(writer, &first);
+                try writer.print("{{\"ph\":\"X\",\"cat\":\"wave64\",\"pid\":3,\"tid\":{d},\"ts\":", .{item.tid});
+                try writeNsAsUs(writer, s);
+                try writer.writeAll(",\"dur\":");
+                try writeNsAsUs(writer, e -| s);
+                try writer.writeAll(",\"name\":");
+                try writeJsonString(writer, label);
+                try writer.print(
+                    ",\"args\":{{\"dispatch_id\":{d},\"wg_id\":{d},\"wave_in_wg\":{d},\"se\":{d},\"sh\":{d},\"cu\":{d},\"simd\":{d},\"pipe\":{d}}}}}",
+                    .{ w.dispatch_id, w.wg_id, w.wave_in_wg, w.seId(), w.shId(), w.cuId(), item.simd, w.pipeId() },
+                );
+            }
+        }
+
+        // Derived sweep-line counter tracks (`pid=4`): zero runtime overhead.
+        if (options.emit_counters and options.max_counter_events > 0) {
+            var events: std.ArrayListUnmanaged(SweepEvent) = .empty;
+            defer events.deinit(allocator);
+            _ = try computeSweepLine(allocator, self.waves.items, self.calib, &events);
+            if (events.items.len > 0) {
+                var active_waves: i64 = 0;
+                var cu_counts: [max_global_cus]u32 = @splat(0);
+                var active_cus: u32 = 0;
+                const stride = @max(@as(usize, 1), (events.items.len + options.max_counter_events - 1) / options.max_counter_events);
+
+                // Monotonic threshold downsampling guarantees both the first and last
+                // timestamps are always emitted regardless of event-batch parity vs stride.
+                var next_emit: usize = 0;
+                var i: usize = 0;
+                while (i < events.items.len) {
+                    const ts = events.items[i].ts_ns;
+                    while (i < events.items.len and events.items[i].ts_ns == ts) : (i += 1) {
+                        const ev = events.items[i];
+                        if (ev.kind == .start) {
+                            active_waves += 1;
+                            if (ev.gcu < max_global_cus) {
+                                if (cu_counts[ev.gcu] == 0) active_cus += 1;
+                                cu_counts[ev.gcu] += 1;
+                            }
+                        } else {
+                            active_waves -= 1;
+                            if (ev.gcu < max_global_cus and cu_counts[ev.gcu] > 0) {
+                                cu_counts[ev.gcu] -= 1;
+                                if (cu_counts[ev.gcu] == 0) active_cus -= 1;
+                            }
+                        }
+                    }
+                    if (i >= next_emit or i == events.items.len) {
+                        const delta_ns = ts -| origin_ns;
+                        try writeComma(writer, &first);
+                        try writer.writeAll("{\"ph\":\"C\",\"name\":\"Active Waves\",\"pid\":4,\"tid\":0,\"ts\":");
+                        try writeNsAsUs(writer, delta_ns);
+                        try writer.print(",\"args\":{{\"value\":{d}}}}}", .{active_waves});
+                        try writeComma(writer, &first);
+                        try writer.writeAll("{\"ph\":\"C\",\"name\":\"Active CUs\",\"pid\":4,\"tid\":1,\"ts\":");
+                        try writeNsAsUs(writer, delta_ns);
+                        try writer.print(",\"args\":{{\"value\":{d}}}}}", .{active_cus});
+                        next_emit = i + stride;
+                    }
+                }
+            }
+        }
+
+        try writer.writeAll("\n]}\n");
+    }
+};
+
+// --- Internal interval merge & sweep-line helpers ---
+
+const Interval = struct {
+    start: u64,
+    end: u64,
+};
+
+const SweepEvent = struct {
+    ts_ns: u64,
+    /// `end = 0` sorts before `start = 1` at identical timestamps so back-to-back
+    /// waves do not inflate peak concurrency.
+    kind: enum(u8) { end = 0, start = 1 },
+    gcu: u8,
+};
+
+const SweepStats = struct {
+    max_waves: u32 = 0,
+    max_cus: u32 = 0,
+};
+
+fn mergeAndSumIntervals(intervals: []Interval) u64 {
+    if (intervals.len == 0) return 0;
+    std.mem.sort(Interval, intervals, {}, struct {
+        fn lt(_: void, a: Interval, b: Interval) bool {
+            if (a.start != b.start) return a.start < b.start;
+            return a.end < b.end;
+        }
+    }.lt);
+
+    var busy: u64 = 0;
+    var cur_start = intervals[0].start;
+    var cur_end = intervals[0].end;
+    for (intervals[1..]) |iv| {
+        if (iv.start <= cur_end) {
+            if (iv.end > cur_end) cur_end = iv.end;
+        } else {
+            busy +|= cur_end -| cur_start;
+            cur_start = iv.start;
+            cur_end = iv.end;
+        }
+    }
+    busy +|= cur_end -| cur_start;
+    return busy;
+}
+
+fn computeSweepLine(
+    allocator: Allocator,
+    waves: []const WaveRecord,
+    calib: ClockCalib,
+    events_out: ?*std.ArrayListUnmanaged(SweepEvent),
+) Allocator.Error!SweepStats {
+    if (events_out) |events| {
+        return sweepWaveSlice(events, allocator, waves, calib);
+    }
+    var local_events: std.ArrayListUnmanaged(SweepEvent) = .empty;
+    defer local_events.deinit(allocator);
+    return sweepWaveSlice(&local_events, allocator, waves, calib);
+}
+
+fn sweepWaveSlice(
+    events: *std.ArrayListUnmanaged(SweepEvent),
+    allocator: Allocator,
+    waves: []const WaveRecord,
+    calib: ClockCalib,
+) Allocator.Error!SweepStats {
+    while (events.items.len > 0) _ = events.pop();
+    try events.ensureTotalCapacity(allocator, waves.len * 2);
+
+    var has_zero_dur = false;
+    var has_zero_dur_cu = false;
+    for (waves) |w| {
+        if (!isValidWave(w)) continue;
+        const t0 = calib.ticksToNs(w.t_start);
+        const t1 = calib.ticksToNs(w.t_end);
+        const gcu_u32 = w.globalCuId();
+        const gcu: u8 = if (gcu_u32 < max_global_cus) @intCast(gcu_u32) else 255;
+        // Skip pushing open intervals for zero-duration waves (`t1 <= t0`): because `.end`
+        // sorts before `.start` at identical timestamps, emitting `(end, start)` would leave
+        // a leaked +1 phantom wave/CU open forever. Track instantaneous peak >= 1 instead.
+        if (t1 <= t0) {
+            has_zero_dur = true;
+            if (gcu < max_global_cus) has_zero_dur_cu = true;
+            continue;
+        }
+        events.appendAssumeCapacity(.{ .ts_ns = t0, .kind = .start, .gcu = gcu });
+        events.appendAssumeCapacity(.{ .ts_ns = t1, .kind = .end, .gcu = gcu });
+    }
+    if (events.items.len == 0) {
+        return .{
+            .max_waves = if (has_zero_dur) 1 else 0,
+            .max_cus = if (has_zero_dur_cu) 1 else 0,
+        };
+    }
+
+    std.mem.sort(SweepEvent, events.items, {}, struct {
+        fn lt(_: void, a: SweepEvent, b: SweepEvent) bool {
+            if (a.ts_ns != b.ts_ns) return a.ts_ns < b.ts_ns;
+            return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        }
+    }.lt);
+
+    var cur_waves: u32 = 0;
+    var max_waves: u32 = 0;
+    var cu_counts: [max_global_cus]u32 = @splat(0);
+    var cur_cus: u32 = 0;
+    var max_cus: u32 = 0;
+
+    for (events.items) |ev| {
+        if (ev.kind == .start) {
+            cur_waves += 1;
+            if (ev.gcu < max_global_cus) {
+                if (cu_counts[ev.gcu] == 0) cur_cus += 1;
+                cu_counts[ev.gcu] += 1;
+            }
+            if (cur_waves > max_waves) max_waves = cur_waves;
+            if (cur_cus > max_cus) max_cus = cur_cus;
+        } else {
+            cur_waves -|= 1;
+            if (ev.gcu < max_global_cus and cu_counts[ev.gcu] > 0) {
+                cu_counts[ev.gcu] -= 1;
+                if (cu_counts[ev.gcu] == 0) cur_cus -|= 1;
+            }
+        }
+    }
+    if (has_zero_dur) {
+        if (max_waves == 0) max_waves = 1;
+        if (has_zero_dur_cu and max_cus == 0) max_cus = 1;
+    }
+    return .{ .max_waves = max_waves, .max_cus = max_cus };
+}
+
+inline fn nsToUs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1000.0;
+}
+
+/// Formats nanosecond offset/duration `ns` as exact decimal microseconds (`{d}.{d:0>3}`)
+/// without floating-point rounding drift, keeping Perfetto slice boundaries exact.
+inline fn writeNsAsUs(writer: *Writer, ns: u64) Writer.Error!void {
+    try writer.print("{d}.{d:0>3}", .{ ns / 1000, ns % 1000 });
+}
+
+inline fn writeComma(writer: *Writer, first: *bool) Writer.Error!void {
+    if (first.*) {
+        first.* = false;
+    } else {
+        try writer.writeAll(",\n");
+    }
+}
+
+fn writeJsonString(writer: *Writer, s: []const u8) Writer.Error!void {
+    try writer.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{c});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}

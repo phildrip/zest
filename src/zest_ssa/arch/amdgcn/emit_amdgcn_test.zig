@@ -2333,4 +2333,258 @@ test "amdgcn: live gfx90c /dev/kfd suite (SAXPY, ReLU-scale, Q4_0 split-plane GE
         }
         std.debug.print("[AMDGCN LIVE] cfg_norm_suite (multi-ret + same-target br_if + shared loop exit): OK\n", .{});
     }
+
+    // -------------------------------------------------------------------------
+    // Live Wave64 Hardware Tracing: 16 WGs across CUs, trace_ptr=0 skip, 2D multi-wave
+    // -------------------------------------------------------------------------
+    {
+        const trace = std.zest.gpu.trace;
+        const dev_trace = &dev;
+
+        // 1D kernel writing `gid` into `out[gid]` with `trace_waves = true`.
+        var f1 = Func.init("trace_1d", gpu_target);
+        defer f1.deinit(gpa);
+        const bb0 = try f1.addBlock(gpa);
+        const out_p = try f1.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const gid = try f1.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .global_id_x });
+        const gid64 = try f1.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = gid } });
+        const c4 = try f1.addIconst(gpa, bb0, .i64, 4);
+        const off = try f1.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = gid64, .b = c4 } });
+        const addr = try f1.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_p, .b = off } });
+        _ = try f1.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = addr, .val = gid, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f1.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f1);
+
+        var c_untraced = try emit_amdgcn.emitHsacoWithStats(gpa, &f1, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "trace_1d",
+            .trace_waves = false,
+        });
+        defer c_untraced.deinit(gpa);
+
+        var c_traced = try emit_amdgcn.emitHsacoWithStats(gpa, &f1, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "trace_1d",
+            .trace_waves = true,
+        });
+        defer c_traced.deinit(gpa);
+        // Verify kernarg_size increased by exactly 24 bytes (align8(8) + 24 = 32).
+        try testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, c_untraced.hsaco[0x108..0x10c], .little));
+        try testing.expectEqual(@as(u32, 32), std.mem.readInt(u32, c_traced.hsaco[0x108..0x10c], .little));
+
+        const mod1 = try dev_trace.loadHsaco(c_traced.hsaco);
+        try live_mods.append(gpa, mod1);
+        const kern1 = try live_mods.items[live_mods.items.len - 1].getKernel("trace_1d");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0 .. 16 * 64];
+        @memset(out_u32, 0xdeadbeef);
+        var out_gpu = try dev_trace.registerUserPtr(out_pages);
+        defer dev_trace.freeBuffer(&out_gpu);
+
+        const trace_pages = try mmapHostPages(4096 * 4);
+        defer munmapHostPages(trace_pages);
+        @memset(trace_pages, 0);
+        const records: []trace.WaveRecord = @as([*]trace.WaveRecord, @ptrCast(@alignCast(trace_pages.ptr)))[0..64];
+        var trace_gpu = try dev_trace.registerUserPtr(trace_pages);
+        defer dev_trace.freeBuffer(&trace_gpu);
+
+        const Args1 = extern struct {
+            out_ptr: u64,
+            trailer: trace.KernargTrailer,
+        };
+        // 16 workgroups across all 8 CUs on gfx90c.
+        const args1: Args1 = .{
+            .out_ptr = out_gpu.va_addr,
+            .trailer = .{
+                .trace_ptr = trace_gpu.va_addr,
+                .base_slot = 0,
+                .dispatch_id = 42,
+                .grid_x = 16,
+                .waves_per_wg = 1,
+            },
+        };
+        try dev_trace.dispatchSync(kern1, .{ 16 * 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args1), false);
+
+        for (0..16 * 64) |i| try testing.expectEqual(@as(u32, @intCast(i)), out_u32[i]);
+
+        var cu_seen: u64 = 0;
+        for (0..16) |wg| {
+            const r = records[wg];
+            try testing.expect(!r.isEmpty());
+            try testing.expectEqual(@as(u32, 42), r.dispatch_id);
+            try testing.expectEqual(@as(u32, @intCast(wg)), r.wg_id);
+            try testing.expectEqual(@as(u32, 0), r.wave_in_wg);
+            try testing.expect(r.cuId() < 16);
+            try testing.expect(r.simdId() < 4);
+            try testing.expect(r.t_start != 0);
+            try testing.expect(r.t_end >= r.t_start);
+            if (r.globalCuId() < 64) cu_seen |= (@as(u64, 1) << @intCast(r.globalCuId()));
+        }
+        try testing.expect(records[16].isEmpty()); // untouched slot past grid
+        try testing.expect(@popCount(cu_seen) >= 2); // multiple hardware CUs participated
+
+        // Dispatch with `trace_ptr = 0` must skip writes cleanly with zero faults.
+        @memset(out_u32, 0);
+        const args_zero: Args1 = .{
+            .out_ptr = out_gpu.va_addr,
+            .trailer = .{ .trace_ptr = 0, .base_slot = 0, .dispatch_id = 99, .grid_x = 16, .waves_per_wg = 1 },
+        };
+        try dev_trace.dispatchSync(kern1, .{ 16 * 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args_zero), false);
+        for (0..16 * 64) |i| try testing.expectEqual(@as(u32, @intCast(i)), out_u32[i]);
+        try testing.expectEqual(@as(u32, 42), records[0].dispatch_id); // untouched
+
+        std.debug.print("[AMDGCN LIVE] trace_waves 1D (16 WGs, {d} distinct CUs, dt_ticks={d}, trace_ptr=0 OK)\n", .{
+            @popCount(cu_seen),
+            records[0].t_end - records[0].t_start,
+        });
+
+        // 2D multi-wave test: wg_size_x = 128 (waves_per_wg = 2), grid = 3x2 workgroups (12 waves).
+        var f2 = Func.init("trace_2d_mw", gpu_target);
+        defer f2.deinit(gpa);
+        const b2 = try f2.addBlock(gpa);
+        const op2 = try f2.appendInst(gpa, b2, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const gx = try f2.appendInst(gpa, b2, .gpu_builtin, .i32, .{ .gpu_builtin = .group_id_x });
+        const gy = try f2.appendInst(gpa, b2, .gpu_builtin, .i32, .{ .gpu_builtin = .group_id_y });
+        const lx = try f2.appendInst(gpa, b2, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c3 = try f2.addIconst(gpa, b2, .i32, 3);
+        const c128 = try f2.addIconst(gpa, b2, .i32, 128);
+        const wgy = try f2.appendInst(gpa, b2, .mul, .i32, .{ .bin = .{ .a = gy, .b = c3 } });
+        const wgid = try f2.appendInst(gpa, b2, .add, .i32, .{ .bin = .{ .a = wgy, .b = gx } });
+        const base_idx = try f2.appendInst(gpa, b2, .mul, .i32, .{ .bin = .{ .a = wgid, .b = c128 } });
+        const idx = try f2.appendInst(gpa, b2, .add, .i32, .{ .bin = .{ .a = base_idx, .b = lx } });
+        const idx64 = try f2.appendInst(gpa, b2, .zext, .i64, .{ .un = .{ .a = idx } });
+        const c4_2 = try f2.addIconst(gpa, b2, .i64, 4);
+        const off2 = try f2.appendInst(gpa, b2, .mul, .i64, .{ .bin = .{ .a = idx64, .b = c4_2 } });
+        const addr2 = try f2.appendInst(gpa, b2, .ptr_add, .ptr, .{ .bin = .{ .a = op2, .b = off2 } });
+        _ = try f2.appendInst(gpa, b2, .store, .void, .{ .store = .{ .ptr = addr2, .val = idx, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f2.addRet(gpa, b2, &.{});
+        try verify_mod.verify(gpa, &f2);
+
+        var c2 = try emit_amdgcn.emitHsacoWithStats(gpa, &f2, .{
+            .workgroup_size = .{ 128, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "trace_2d_mw",
+            .trace_waves = true,
+        });
+        defer c2.deinit(gpa);
+        const mod2 = try dev_trace.loadHsaco(c2.hsaco);
+        try live_mods.append(gpa, mod2);
+        const kern2 = try live_mods.items[live_mods.items.len - 1].getKernel("trace_2d_mw");
+
+        @memset(trace_pages, 0);
+        @memset(out_u32, 0);
+        const args2: Args1 = .{
+            .out_ptr = out_gpu.va_addr,
+            .trailer = .{
+                .trace_ptr = trace_gpu.va_addr,
+                .base_slot = 4,
+                .dispatch_id = 77,
+                .grid_x = 3,
+                .waves_per_wg = 2,
+            },
+        };
+        try dev_trace.dispatchSync(kern2, .{ 3 * 128, 2, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&args2), false);
+        for (0..3 * 2 * 128) |i| try testing.expectEqual(@as(u32, @intCast(i)), out_u32[i]);
+
+        for (0..6) |wg| {
+            for (0..2) |wiw| {
+                const slot = 4 + wg * 2 + wiw;
+                const r = records[slot];
+                try testing.expect(!r.isEmpty());
+                try testing.expectEqual(@as(u32, 77), r.dispatch_id);
+                try testing.expectEqual(@as(u32, @intCast(wg)), r.wg_id);
+                try testing.expectEqual(@as(u32, @intCast(wiw)), r.wave_in_wg);
+                try testing.expect(r.t_end >= r.t_start);
+            }
+        }
+        std.debug.print("[AMDGCN LIVE] trace_waves 2D multi-wave (3x2 WGs, wg=128, base_slot=4): OK\n", .{});
+    }
+}
+
+test "emit_amdgcn trace instructions match llvm-mc gfx90c bit-for-bit" {
+    const enc = emit_amdgcn.enc;
+    // All expected words verified directly via `llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90c -show-encoding`.
+    try testing.expectEqual([2]u32{ 0xc0941600, 0x00000000 }, enc.smemMemRealTime(88));
+    try testing.expectEqual(@as(u32, 0xb8daf804), enc.sopk(enc.Sopk.getreg_b32, 90, enc.hwreg_hw_id));
+    try testing.expectEqual(@as(u32, 0xbf128054), enc.sopc(enc.Sopc.eq_u64, 84, @intCast(enc.src_zero)));
+    try testing.expectEqual([2]u32{ 0xc04b142a, 0x00000010 }, enc.smemStore(enc.Smem.store_dwordx4, 80, 84, 0x10, true));
+    try testing.expectEqual([2]u32{ 0xc04a142a, 0x00000000 }, enc.smemStore(enc.Smem.store_dwordx4, 80, 84, 0x00, false));
+    try testing.expectEqual([2]u32{ 0xc0840000, 0x00000000 }, enc.smemNoArg(enc.Smem.dcache_wb));
+    try testing.expectEqual([2]u32{ 0xdc7d8010, 0x00540402 }, enc.globalStoreGlc(enc.Global.store_dwordx4, 2, 4, 84, 16, true));
+    try testing.expectEqual([2]u32{ 0xdc7c8010, 0x00540402 }, enc.globalStoreGlc(enc.Global.store_dwordx4, 2, 4, 84, 16, false));
+    try testing.expectEqual(@as(u32, 0x7eb60500), enc.vop1ReadFirstLane(91, 0));
+    try testing.expectEqual(@as(u32, 0xbf800000), enc.sopp(enc.Sopp.nop, 0));
+}
+
+test "emit_amdgcn trace epilogue emits s_nop 0 immediately after global_store_dwordx4 (GFX9 WAR hazard)" {
+    const gpa = testing.allocator;
+    var f = Func.init("trace_war_nop", gpu_target);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    const out_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const gid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .global_id_x });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_p, .val = gid, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &f);
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 8,
+        .entry_name = "trace_war_nop",
+        .trace_waves = true,
+    });
+    defer compiled.deinit(gpa);
+
+    // `.text` resides at fixed offset `0x200` with byte length `compiled.code_bytes`.
+    const text_off: usize = 0x200;
+    const text_bytes = compiled.hsaco[text_off .. text_off + compiled.code_bytes];
+    const n_words = text_bytes.len / 4;
+    const st_hi_word0 = emit_amdgcn.enc.globalStoreGlc(emit_amdgcn.enc.Global.store_dwordx4, 0, 0, 0, 16, true)[0];
+    try testing.expectEqual(@as(u32, 0xdc7d8010), st_hi_word0);
+
+    var found_st_hi = false;
+    var i: usize = 0;
+    while (i + 2 < n_words) : (i += 1) {
+        const w = std.mem.readInt(u32, text_bytes[i * 4 ..][0..4], .little);
+        if (w == st_hi_word0) {
+            const next_inst = std.mem.readInt(u32, text_bytes[(i + 2) * 4 ..][0..4], .little);
+            try testing.expectEqual(@as(u32, 0xbf800000), next_inst); // `s_nop 0`
+            found_st_hi = true;
+            break;
+        }
+    }
+    try testing.expect(found_st_hi);
+}
+
+test "emit_amdgcn rejects 2D and 3D workgroups when trace_waves is enabled" {
+    const gpa = testing.allocator;
+    var f = Func.init("trace_2d_wg_reject", gpu_target);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    _ = try f.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &f);
+
+    var why: ?[]const u8 = null;
+    try testing.expectError(error.Unsupported, emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 16, 8, 1 },
+        .push_const_size = 8,
+        .entry_name = "trace_2d_wg_reject",
+        .trace_waves = true,
+        .why_out = &why,
+    }));
+    try testing.expect(why != null);
+
+    why = null;
+    try testing.expectError(error.Unsupported, emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 16, 1, 2 },
+        .push_const_size = 8,
+        .entry_name = "trace_2d_wg_reject",
+        .trace_waves = true,
+        .why_out = &why,
+    }));
+    try testing.expect(why != null);
 }

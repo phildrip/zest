@@ -813,6 +813,10 @@ pub fn tryGenerateSpirv(
         std.mem.eql(u8, v, "1")
     else
         false;
+    const trace_amdgcn = if (comp.environ_map.get("ZEST_SSA_AMDGCN_TRACE")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
     const use_spirv = if (comp.environ_map.get("ZEST_SSA_SPIRV")) |v|
         std.mem.eql(u8, v, "1")
     else
@@ -993,6 +997,7 @@ pub fn tryGenerateSpirv(
             .entry_name = entry_name,
             .check_uniformity = false,
             .why_out = if (trace_matched or print_stats) &emit_why else null,
+            .trace_waves = trace_amdgcn,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported,
