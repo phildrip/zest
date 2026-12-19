@@ -1,0 +1,3374 @@
+//! Pure-Zig, zero-LLVM, zero-Mesa, zero-ROCm `ZestSSA -> AMDGCN (gfx90c)` backend.
+//!
+//! Why: Compiles target-independent `ZestSSA` compute kernels directly into native
+//! GCN5/Vega (`gfx90c`) 32-bit/64-bit machine words wrapped in a minimal, bounds-clean
+//! ELF64 `.hsaco` container loadable straight by `std.zest.gpu.kfd.KfdDevice.loadHsaco`,
+//! eliminating LLVM, Mesa/RADV, and ROCm from the GPU compile path.
+//!
+//! How:
+//! 1. Validates options, supported opcodes/types, CFG reducibility, and static 3-point
+//!    uniformity (`gpu_uniformity.analyzeWithPostDom` + `check`).
+//! 2. Builds a structured emission plan (`If` diamonds, early-return branches, and
+//!    single-exit natural loops via `cfg.Cfg` and reverse post-dominators `ipdom`),
+//!    guaranteeing every block emits once in dominating order with explicit `exec`
+//!    save/restore semantics.
+//! 3. Runs CFG-exact backward liveness (`live_in`/`live_out` bitsets) mapped onto the
+//!    planned emission order, followed by Poletto-Sarkar linear-scan register allocation
+//!    over SGPRs (`s5..s101`, even-aligned pairs for 64-bit/masks) and VGPRs
+//!    (`v1..v255`, even-aligned pairs for 64-bit values).
+//! 4. Emits native `gfx90c` instructions using `pub const enc` (SOPP, SOP1, SOP2, SOPC,
+//!    SMEM, VOP1, VOP2, VOP2-DPP, VOP3A/B, VOPC-e64, FLAT_GLOBAL) with per-register
+//!    `s_waitcnt` hazard tracking, constant-bus enforcement, `s_nop` scheduling for
+//!    GCN5 non-interlocked VALU->DPP and VALU->`v_readlane_b32` hazards, zero-LDS
+//!    Wave64 DPP `gpu_subgroup(.fadd)`, and cycle-safe parallel copies for block params.
+//! 5. Wraps the 64-byte `amdhsa` kernel descriptor (`vaddr = 0x100`) and `.text`
+//!    (`vaddr = 0x200`, `kernel_code_entry_byte_offset = 256`) into an ELF64 `ET_DYN`
+//!    `EM_AMDGPU` `.hsaco` image (`PHDR`s aligned modulo `0x1000`, `.symtab`, `.strtab`,
+//!    `.shstrtab`).
+//!
+//! ABI (matching `saxpy.s` verified live on `gfx90c`):
+//! - `s[0:1]`: `dispatch_ptr` (`enable_sgpr_dispatch_ptr = 1`)
+//! - `s[2:3]`: `kernarg_segment_ptr` (`enable_sgpr_kernarg_segment_ptr = 1`)
+//! - `s4`:     `workgroup_id_x` (`enable_sgpr_workgroup_id_x = 1`)
+//! - `v0`:     `workitem_id_x` (`system_vgpr_workitem_id = 0`)
+//! - `user_sgpr_count = 4`, `reserve_vcc = 1`, `ieee_mode = 1`, `dx10_clamp = 1`,
+//!   `float_denorm_mode_32 = 3`, `float_denorm_mode_16_64 = 3`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const ir = @import("../../ir.zig");
+const cfg_mod = @import("../../cfg.zig");
+const gpu_uniformity = @import("../../gpu_uniformity.zig");
+
+const Func = ir.Func;
+const Inst = ir.Inst;
+const InstId = ir.InstId;
+const BlockId = ir.BlockId;
+const ScalarType = ir.ScalarType;
+const ICmpCond = ir.ICmpCond;
+const FCmpCond = ir.FCmpCond;
+const ExtraRange = ir.ExtraRange;
+const Cfg = cfg_mod.Cfg;
+const LoopId = cfg_mod.LoopId;
+const Uniformity = gpu_uniformity.Uniformity;
+
+/// Errors returned when lowering a ZestSSA function to AMDGCN (`gfx90c`) `.hsaco`.
+pub const EmitError = error{
+    Unsupported,
+    InvalidPushConstantOffset,
+    OutOfRegisters,
+} || gpu_uniformity.UniformityError;
+
+/// Target ABI and compilation options for AMDGCN `gfx90c` `.hsaco` emission.
+pub const EmitOptions = struct {
+    /// Workgroup dimensions (`x, y, z`) dispatched with this kernel.
+    workgroup_size: [3]u32,
+    /// Size in bytes of the `kernarg` root block backing `gpu_push_const`.
+    push_const_size: u32,
+    /// Bare UTF-8 kernel entry symbol name (`.kd` descriptor is exported as `<entry_name>.kd`).
+    entry_name: []const u8 = "main",
+    /// Enables static 3-point uniformity verification before code emission.
+    check_uniformity: bool = true,
+    /// Optional diagnostic output receiving a static reason string on failure.
+    why_out: ?*?[]const u8 = null,
+};
+
+/// Compiled ELF64 `.hsaco` container paired with static register/LDS telemetry.
+pub const EmitResult = struct {
+    /// Owned ELF64 `.hsaco` binary ready for `KfdDevice.loadHsaco`.
+    hsaco: []u8,
+    /// Total hardware VGPRs allocated (including `v0` and scratch VGPRs).
+    vgpr_count: u32,
+    /// Total general SGPRs allocated (including `s0..s4`, scratch, and `saved_exec` pairs).
+    sgpr_count: u32,
+    /// Fixed LDS (group segment) bytes declared in the kernel descriptor.
+    group_segment_size: u32,
+    /// Length of emitted `.text` machine code in bytes.
+    code_bytes: u32,
+
+    /// Releases the owned ELF64 `.hsaco` byte buffer.
+    pub fn deinit(self: *EmitResult, gpa: Allocator) void {
+        gpa.free(self.hsaco);
+        self.* = undefined;
+    }
+};
+
+// --- Hardware register budget & ABI constants for `gfx90c` (GCN5 / Vega) ---
+
+const sgpr_user_dispatch_lo: u7 = 0; // s[0:1]
+const sgpr_user_kernarg_lo: u7 = 2; // s[2:3]
+const sgpr_sys_wg_id_x: u7 = 4; // s4
+const sgpr_alloc_start: u8 = 5;
+const sgpr_limit: u8 = 102; // s102..105 flat_scratch/xnack, s106..107 vcc, s126..127 exec
+
+const vgpr_sys_tid_x: u8 = 0; // v0
+const vgpr_alloc_start: u16 = 1;
+const vgpr_limit: u16 = 256;
+
+const saddr_off: u7 = 0x7f;
+
+// `amdhsa` kernel descriptor fixed layout flags matching `gfx90c` (`saxpy.hsaco`).
+const kd_entry_byte_offset: i64 = 256;
+const kd_vaddr: u64 = 0x100;
+const text_vaddr: u64 = 0x200;
+const rsrc1_float_flags: u32 = 0x00af0000; // ieee_mode=1, dx10_clamp=1, denorm_32=3, denorm_16_64=3
+const rsrc2_abi_flags: u32 = (4 << 1) | (1 << 7); // user_sgpr_count=4, enable_sgpr_workgroup_id_x=1
+const kd_props_flags: u32 = (1 << 1) | (1 << 3); // dispatch_ptr | kernarg_segment_ptr
+const elf_e_flags_gfx90c: u32 = 0x132; // EF_AMDGPU_MACH_AMDGCN_GFX90C | xnack any
+
+// --- Public pure-Zig `gfx90c` instruction encoder ---
+
+/// Pure-Zig GCN5/Vega (`gfx90c`) machine-word encoding primitives.
+///
+/// Exposed publicly so unit tests can verify every emitted instruction word
+/// byte-for-byte against `/usr/bin/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90c`.
+pub const enc = struct {
+    pub const src_vcc_lo: u9 = 106;
+    pub const src_m0: u9 = 124;
+    pub const src_exec_lo: u9 = 126;
+    pub const src_zero: u9 = 128;
+    pub const src_neg1: u9 = 193;
+    pub const src_literal: u9 = 255;
+
+    /// Returns the 9-bit operand code for general SGPR `s`.
+    pub inline fn sgpr(s: u7) u9 {
+        return s;
+    }
+
+    /// Returns the 9-bit operand code for VGPR `v`.
+    pub inline fn vgpr(v: u8) u9 {
+        return 256 + @as(u9, v);
+    }
+
+    /// Returns the GCN5 inline constant code for exact 32-bit bit pattern `bits`, or `null`.
+    pub fn inlineConst(bits: u32) ?u8 {
+        if (bits <= 64) return @intCast(128 + bits);
+        if (bits >= 0xffff_fff0) return @intCast(193 + (0xffff_ffff - bits));
+        return switch (bits) {
+            0x3f00_0000 => 240, // 0.5
+            0xbf00_0000 => 241, // -0.5
+            0x3f80_0000 => 242, // 1.0
+            0xbf80_0000 => 243, // -1.0
+            0x4000_0000 => 244, // 2.0
+            0xc000_0000 => 245, // -2.0
+            0x4080_0000 => 246, // 4.0
+            0xc080_0000 => 247, // -4.0
+            else => null,
+        };
+    }
+
+    /// SOPP opcodes (`bits 22..16`).
+    pub const Sopp = struct {
+        pub const nop: u7 = 0;
+        pub const endpgm: u7 = 1;
+        pub const branch: u7 = 2;
+        pub const cbranch_scc0: u7 = 4;
+        pub const cbranch_scc1: u7 = 5;
+        pub const cbranch_vccz: u7 = 6;
+        pub const cbranch_vccnz: u7 = 7;
+        pub const cbranch_execz: u7 = 8;
+        pub const cbranch_execnz: u7 = 9;
+        pub const barrier: u7 = 10;
+        pub const waitcnt: u7 = 12;
+    };
+
+    /// SOP1 opcodes (`bits 15..8`).
+    pub const Sop1 = struct {
+        pub const mov_b32: u8 = 0;
+        pub const mov_b64: u8 = 1;
+        pub const not_b32: u8 = 4;
+        pub const not_b64: u8 = 5;
+        pub const and_saveexec_b64: u8 = 0x20;
+        pub const or_saveexec_b64: u8 = 0x21;
+    };
+
+    /// SOP2 opcodes (`bits 29..23`, verified against `llvm-mc -mcpu=gfx90c`).
+    pub const Sop2 = struct {
+        pub const add_u32: u7 = 0;
+        pub const sub_u32: u7 = 1;
+        pub const addc_u32: u7 = 4;
+        pub const subb_u32: u7 = 5;
+        pub const cselect_b32: u7 = 10;
+        pub const cselect_b64: u7 = 11;
+        pub const and_b32: u7 = 12;
+        pub const and_b64: u7 = 13;
+        pub const or_b32: u7 = 14;
+        pub const or_b64: u7 = 15;
+        pub const xor_b32: u7 = 16;
+        pub const xor_b64: u7 = 17;
+        pub const andn2_b64: u7 = 19;
+        pub const lshl_b32: u7 = 28;
+        pub const lshr_b32: u7 = 30;
+        pub const ashr_i32: u7 = 32;
+        pub const mul_i32: u7 = 36;
+    };
+
+    /// SOPC opcodes (`bits 22..16`).
+    pub const Sopc = struct {
+        pub const eq_i32: u7 = 0;
+        pub const lg_i32: u7 = 1;
+        pub const gt_i32: u7 = 2;
+        pub const ge_i32: u7 = 3;
+        pub const lt_i32: u7 = 4;
+        pub const le_i32: u7 = 5;
+        pub const eq_u32: u7 = 6;
+        pub const lg_u32: u7 = 7;
+        pub const gt_u32: u7 = 8;
+        pub const ge_u32: u7 = 9;
+        pub const lt_u32: u7 = 10;
+        pub const le_u32: u7 = 11;
+    };
+
+    /// SMEM opcodes (`bits 25..18`).
+    pub const Smem = struct {
+        pub const load_dword: u8 = 0x00;
+        pub const load_dwordx2: u8 = 0x01;
+        pub const load_dwordx4: u8 = 0x02;
+    };
+
+    /// VOP1 opcodes (`bits 16..9`).
+    pub const Vop1 = struct {
+        pub const mov_b32: u8 = 0x01;
+        pub const cvt_f32_i32: u8 = 0x05;
+        pub const cvt_f32_u32: u8 = 0x06;
+        pub const cvt_u32_f32: u8 = 0x07;
+        pub const cvt_i32_f32: u8 = 0x08;
+        pub const sqrt_f32: u8 = 0x27;
+        pub const not_b32: u8 = 0x2b;
+    };
+
+    /// VOP2 opcodes (`bits 30..25`).
+    pub const Vop2 = struct {
+        pub const cndmask_b32: u6 = 0x00;
+        pub const add_f32: u6 = 0x01;
+        pub const sub_f32: u6 = 0x02;
+        pub const subrev_f32: u6 = 0x03;
+        pub const mul_f32: u6 = 0x05;
+        pub const min_f32: u6 = 0x0a;
+        pub const max_f32: u6 = 0x0b;
+        pub const lshrrev_b32: u6 = 0x10;
+        pub const ashrrev_i32: u6 = 0x11;
+        pub const lshlrev_b32: u6 = 0x12;
+        pub const and_b32: u6 = 0x13;
+        pub const or_b32: u6 = 0x14;
+        pub const xor_b32: u6 = 0x15;
+        pub const add_co_u32: u6 = 0x19;
+        pub const add_u32: u6 = 0x34;
+        pub const sub_u32: u6 = 0x35;
+        pub const subrev_u32: u6 = 0x36;
+    };
+
+    /// VOP3A/B opcodes (`bits 25..16` of word 0).
+    pub const Vop3 = struct {
+        pub const cndmask_b32: u10 = 0x100;
+        pub const add_f32: u10 = 0x101;
+        pub const sub_f32: u10 = 0x102;
+        pub const mul_f32: u10 = 0x105;
+        pub const min_f32: u10 = 0x10a;
+        pub const max_f32: u10 = 0x10b;
+        pub const lshrrev_b32: u10 = 0x110;
+        pub const ashrrev_i32: u10 = 0x111;
+        pub const lshlrev_b32: u10 = 0x112;
+        pub const and_b32: u10 = 0x113;
+        pub const or_b32: u10 = 0x114;
+        pub const xor_b32: u10 = 0x115;
+        pub const add_co_u32: u10 = 0x119;
+        pub const sub_co_u32: u10 = 0x11a;
+        pub const addc_co_u32: u10 = 0x11c;
+        pub const subb_co_u32: u10 = 0x11d;
+        pub const add_u32: u10 = 0x134;
+        pub const sub_u32: u10 = 0x135;
+        pub const bfe_u32: u10 = 0x1c8;
+        pub const bfe_i32: u10 = 0x1c9;
+        pub const fma_f32: u10 = 0x1cb;
+        pub const mul_lo_u32: u10 = 0x285;
+        pub const mul_hi_u32: u10 = 0x286;
+        pub const mul_hi_i32: u10 = 0x287;
+        pub const readlane_b32: u10 = 0x289;
+        pub const lshlrev_b64: u10 = 0x28f;
+        pub const lshrrev_b64: u10 = 0x290;
+        pub const ashrrev_i64: u10 = 0x291;
+    };
+
+    /// FLAT_GLOBAL opcodes (`bits 25..18` of word 0, `seg = 0b10`).
+    pub const Global = struct {
+        pub const load_ubyte: u8 = 0x10;
+        pub const load_sbyte: u8 = 0x11;
+        pub const load_ushort: u8 = 0x12;
+        pub const load_sshort: u8 = 0x13;
+        pub const load_dword: u8 = 0x14;
+        pub const load_dwordx2: u8 = 0x15;
+        pub const store_byte: u8 = 0x18;
+        pub const store_short: u8 = 0x1a;
+        pub const store_dword: u8 = 0x1c;
+        pub const store_dwordx2: u8 = 0x1d;
+    };
+
+    /// DPP 9-bit control constants used for zero-LDS Wave64 reductions.
+    pub const Dpp = struct {
+        pub const row_shr_1: u9 = 0x111;
+        pub const row_shr_2: u9 = 0x112;
+        pub const row_shr_4: u9 = 0x114;
+        pub const row_shr_8: u9 = 0x118;
+        pub const row_bcast_15: u9 = 0x142;
+        pub const row_bcast_31: u9 = 0x143;
+    };
+
+    /// Encodes a 32-bit SOPP instruction word.
+    pub inline fn sopp(op: u7, simm16: i16) u32 {
+        const imm: u16 = @bitCast(simm16);
+        return (0b101111111 << 23) | (@as(u32, op) << 16) | imm;
+    }
+
+    /// Encodes `s_waitcnt` immediate bits for `gfx90c` (`vmcnt` is split across `[3:0]` and `[15:14]`).
+    pub inline fn waitcntImm(vmcnt: u6, expcnt: u3, lgkmcnt: u4) i16 {
+        const raw: u16 = (@as(u16, vmcnt >> 4) << 14) |
+            (@as(u16, lgkmcnt) << 8) |
+            (@as(u16, expcnt) << 4) |
+            @as(u16, vmcnt & 0xf);
+        return @bitCast(raw);
+    }
+
+    /// Encodes a 32-bit SOP1 instruction word.
+    pub inline fn sop1(op: u8, sdst: u7, ssrc0: u8) u32 {
+        return (0b101111101 << 23) | (@as(u32, sdst) << 16) | (@as(u32, op) << 8) | ssrc0;
+    }
+
+    /// Encodes a 32-bit SOP2 instruction word.
+    pub inline fn sop2(op: u7, sdst: u7, ssrc0: u8, ssrc1: u8) u32 {
+        return (0b10 << 30) | (@as(u32, op) << 23) | (@as(u32, sdst) << 16) | (@as(u32, ssrc1) << 8) | ssrc0;
+    }
+
+    /// Encodes a 32-bit SOPC instruction word.
+    pub inline fn sopc(op: u7, ssrc0: u8, ssrc1: u8) u32 {
+        return (0b101111110 << 23) | (@as(u32, op) << 16) | (@as(u32, ssrc1) << 8) | ssrc0;
+    }
+
+    /// Encodes a 64-bit SMEM immediate-offset load (`sbase` must be an even SGPR index).
+    pub inline fn smemLoad(op: u8, sdata: u7, sbase_even: u7, offset: u20) [2]u32 {
+        assert((sbase_even & 1) == 0);
+        const w0: u32 = (0b110000 << 26) |
+            (@as(u32, op) << 18) |
+            (1 << 17) | // imm = 1
+            (@as(u32, sdata) << 6) |
+            @as(u32, sbase_even >> 1);
+        return .{ w0, offset };
+    }
+
+    /// Encodes a 32-bit VOP1 instruction word (`src0` may be SGPR, inline, literal=255, or VGPR=256+v).
+    pub inline fn vop1(op: u8, vdst: u8, src0: u9) u32 {
+        return (0b0111111 << 25) | (@as(u32, vdst) << 17) | (@as(u32, op) << 9) | src0;
+    }
+
+    /// Encodes a 32-bit VOP2 instruction word (`vsrc1` is a VGPR index `0..255`).
+    pub inline fn vop2(op: u6, vdst: u8, src0: u9, vsrc1: u8) u32 {
+        return (@as(u32, op) << 25) | (@as(u32, vdst) << 17) | (@as(u32, vsrc1) << 9) | src0;
+    }
+
+    /// Encodes a 64-bit VOP2-DPP instruction (`src0 = 0xfa`, `dpp_ctrl` is 9-bit).
+    pub inline fn vop2Dpp(
+        op: u6,
+        vdst: u8,
+        src0_vgpr: u8,
+        vsrc1: u8,
+        dpp_ctrl: u9,
+        row_mask: u4,
+        bank_mask: u4,
+        bound_ctrl: bool,
+    ) [2]u32 {
+        const w0 = vop2(op, vdst, 0xfa, vsrc1);
+        const w1: u32 = (@as(u32, row_mask) << 28) |
+            (@as(u32, bank_mask) << 24) |
+            (@as(u32, @intFromBool(bound_ctrl)) << 19) |
+            (@as(u32, dpp_ctrl) << 8) |
+            @as(u32, src0_vgpr);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit VOP3A instruction (no literals allowed in `src0/1/2`).
+    pub inline fn vop3a(op: u10, vdst: u8, src0: u9, src1: u9, src2: u9) [2]u32 {
+        assert(src0 != src_literal and src1 != src_literal and src2 != src_literal);
+        const w0: u32 = (0b110100 << 26) | (@as(u32, op) << 16) | @as(u32, vdst);
+        const w1: u32 = (@as(u32, src2) << 18) | (@as(u32, src1) << 9) | @as(u32, src0);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit VOP3B instruction producing both `vdst` and carry/borrow `sdst`.
+    pub inline fn vop3b(op: u10, vdst: u8, sdst: u7, src0: u9, src1: u9, src2: u9) [2]u32 {
+        assert(src0 != src_literal and src1 != src_literal and src2 != src_literal);
+        const w0: u32 = (0b110100 << 26) | (@as(u32, op) << 16) | (@as(u32, sdst) << 8) | @as(u32, vdst);
+        const w1: u32 = (@as(u32, src2) << 18) | (@as(u32, src1) << 9) | @as(u32, src0);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit VOPC (`e64`) compare writing predicate mask into `sdst_even..sdst_even+1`.
+    pub inline fn vopcE64(op: u8, sdst_even: u7, src0: u9, src1: u9) [2]u32 {
+        assert((sdst_even & 1) == 0);
+        assert(src0 != src_literal and src1 != src_literal);
+        const w0: u32 = (0b110100 << 26) | (@as(u32, op) << 16) | @as(u32, sdst_even);
+        const w1: u32 = (@as(u32, src1) << 9) | @as(u32, src0);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit `FLAT_GLOBAL` load instruction (`seg = 0b10`, signed 13-bit offset).
+    pub inline fn globalLoad(op: u8, vdst: u8, vaddr: u8, saddr: u7, offset: i13) [2]u32 {
+        const off_u13: u13 = @bitCast(offset);
+        const w0: u32 = (0b110111 << 26) | (@as(u32, op) << 18) | (0b10 << 14) | @as(u32, off_u13);
+        const w1: u32 = (@as(u32, vdst) << 24) | (@as(u32, saddr) << 16) | @as(u32, vaddr);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit `FLAT_GLOBAL` store instruction (`seg = 0b10`, signed 13-bit offset).
+    pub inline fn globalStore(op: u8, vaddr: u8, data: u8, saddr: u7, offset: i13) [2]u32 {
+        const off_u13: u13 = @bitCast(offset);
+        const w0: u32 = (0b110111 << 26) | (@as(u32, op) << 18) | (0b10 << 14) | @as(u32, off_u13);
+        const w1: u32 = (@as(u32, saddr) << 16) | (@as(u32, data) << 8) | @as(u32, vaddr);
+        return .{ w0, w1 };
+    }
+
+    /// Maps `ICmpCond` on 32-bit integers to the `gfx90c` VOPC opcode.
+    pub fn vopcICmp32(cond: ICmpCond) u8 {
+        return switch (cond) {
+            .slt => 0xc1,
+            .eq => 0xc2,
+            .sle => 0xc3,
+            .sgt => 0xc4,
+            .ne => 0xc5,
+            .sge => 0xc6,
+            .ult => 0xc9,
+            .ule => 0xcb,
+            .ugt => 0xcc,
+            .uge => 0xce,
+        };
+    }
+
+    /// Maps `ICmpCond` on 64-bit integers to the `gfx90c` VOPC opcode.
+    pub fn vopcICmp64(cond: ICmpCond) u8 {
+        return switch (cond) {
+            .slt => 0xe1,
+            .eq => 0xe2,
+            .sle => 0xe3,
+            .sgt => 0xe4,
+            .ne => 0xe5,
+            .sge => 0xe6,
+            .ult => 0xe9,
+            .ule => 0xeb,
+            .ugt => 0xec,
+            .uge => 0xee,
+        };
+    }
+
+    /// Maps `ICmpCond` on uniform 32-bit integers to the `gfx90c` SOPC opcode.
+    pub fn sopcICmp32(cond: ICmpCond) u7 {
+        return switch (cond) {
+            .eq => Sopc.eq_u32,
+            .ne => Sopc.lg_u32,
+            .slt => Sopc.lt_i32,
+            .sle => Sopc.le_i32,
+            .sgt => Sopc.gt_i32,
+            .sge => Sopc.ge_i32,
+            .ult => Sopc.lt_u32,
+            .ule => Sopc.le_u32,
+            .ugt => Sopc.gt_u32,
+            .uge => Sopc.ge_u32,
+        };
+    }
+
+    /// Maps all 14 `FCmpCond` variants on `f32` to exact `gfx90c` VOPC opcodes.
+    pub fn vopcFCmp32(cond: FCmpCond) u8 {
+        return switch (cond) {
+            .olt => 0x41,
+            .oeq => 0x42,
+            .ole => 0x43,
+            .ogt => 0x44,
+            .one => 0x45,
+            .oge => 0x46,
+            .ord => 0x47,
+            .uno => 0x48,
+            .ult => 0x49,
+            .ueq => 0x4a,
+            .ule => 0x4b,
+            .ugt => 0x4c,
+            .une => 0x4d,
+            .uge => 0x4e,
+        };
+    }
+};
+
+// --- Public entry points ---
+
+/// Compiles `func` into a standalone ELF64 `.hsaco` byte slice for `gfx90c`.
+pub fn emitHsaco(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError![]u8 {
+    const res = try emitHsacoWithStats(gpa, func, opts);
+    return res.hsaco;
+}
+
+/// Compiles `func` into an ELF64 `.hsaco` image and returns register/code statistics.
+pub fn emitHsacoWithStats(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError!EmitResult {
+    if (opts.why_out) |p| p.* = null;
+    if (opts.entry_name.len == 0) return failWhy(opts, error.Unsupported, "empty entry name");
+    if (std.mem.indexOfScalar(u8, opts.entry_name, 0) != null) {
+        return failWhy(opts, error.Unsupported, "entry name contains embedded NUL");
+    }
+    if (opts.workgroup_size[0] == 0 or opts.workgroup_size[1] == 0 or opts.workgroup_size[2] == 0) {
+        return failWhy(opts, error.Unsupported, "zero workgroup dimension");
+    }
+    const wg_total: u64 = @as(u64, opts.workgroup_size[0]) *
+        @as(u64, opts.workgroup_size[1]) *
+        @as(u64, opts.workgroup_size[2]);
+    if (wg_total > 1024) return failWhy(opts, error.Unsupported, "workgroup size exceeds 1024");
+    if (func.blocks.items.len == 0) return failWhy(opts, error.Unsupported, "empty function");
+    if (func.target.ptr_bits != 64 or func.target.endian != .little) {
+        return failWhy(opts, error.Unsupported, "target must be 64-bit little-endian");
+    }
+    if (func.gpu_shared_slots.items.len > 0) {
+        return failWhy(opts, error.Unsupported, "shared memory slots unsupported");
+    }
+    if (func.blocks.items[0].params.items.len > 0) {
+        return failWhy(opts, error.Unsupported, "kernel entry block must not have parameters");
+    }
+
+    var cfg = try Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+    if (cfg.is_irreducible) return failWhy(opts, error.Unsupported, "irreducible CFG");
+
+    const ipdom = try cfg_mod.computePostDom(gpa, func, &cfg);
+    defer gpa.free(ipdom);
+
+    var uni = try gpu_uniformity.analyzeWithPostDom(gpa, func, &cfg, ipdom);
+    defer uni.deinit(gpa);
+    if (opts.check_uniformity) {
+        try uni.check(func, &cfg);
+    }
+
+    try validateSupportedIr(func, &cfg, opts);
+
+    var compiler = try Compiler.init(gpa, func, &cfg, ipdom, &uni, opts);
+    defer compiler.deinit();
+
+    return compiler.compile();
+}
+
+fn failWhy(opts: EmitOptions, err: EmitError, reason: []const u8) EmitError {
+    if (opts.why_out) |p| p.* = reason;
+    return err;
+}
+
+/// Returns true for scalar types natively lowered by this `gfx90c` backend.
+fn isSupportedType(ty: ScalarType) bool {
+    return switch (ty) {
+        .void, .i1, .i8, .i16, .i32, .i64, .f32, .ptr => true,
+        .i128, .f64, .v128, .v256 => false,
+    };
+}
+
+/// Pre-validates opcodes, types, builtins, address spaces, and push-constant offsets
+/// so codegen fails cleanly before allocating registers or emitting machine words.
+fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) EmitError!void {
+    const is_1d_wg = opts.workgroup_size[1] == 1 and opts.workgroup_size[2] == 1;
+    for (cfg.rpo) |bb| {
+        const blk = func.blockConst(bb);
+        for (blk.params.items) |pid| {
+            const p = func.instConst(pid);
+            if (!isSupportedType(p.ty) or p.ty == .void) {
+                return failWhy(opts, error.Unsupported, "unsupported block parameter type");
+            }
+        }
+        for (blk.insts.items) |iid| {
+            const inst = func.instConst(iid);
+            if (!isSupportedType(inst.ty)) {
+                return failWhy(opts, error.Unsupported, "unsupported scalar type");
+            }
+            switch (inst.op) {
+                .iconst, .fconst, .undef => {},
+                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .neg, .bit_not => {
+                    if (!inst.ty.isInt() or inst.ty == .i1) {
+                        // Allow bitwise ops on `i1` (`mask64`).
+                        if (inst.ty == .i1 and (inst.op == .bit_and or inst.op == .bit_or or inst.op == .bit_xor or inst.op == .bit_not)) {
+                            continue;
+                        }
+                        return failWhy(opts, error.Unsupported, "unsupported integer ALU type");
+                    }
+                },
+                .ptr_add => {},
+                .fadd, .fsub, .fmul, .fneg, .fabs, .fma, .fsqrt, .fmin, .fmax => {
+                    if (inst.ty != .f32) return failWhy(opts, error.Unsupported, "only f32 float ALU supported");
+                },
+                .icmp => {
+                    const a_ty = func.instConst(inst.data.icmp.a).ty;
+                    if (!isSupportedType(a_ty) or a_ty == .f32 or a_ty == .void) {
+                        return failWhy(opts, error.Unsupported, "unsupported icmp operand type");
+                    }
+                    if (a_ty == .i1 and inst.data.icmp.cond != .eq and inst.data.icmp.cond != .ne) {
+                        return failWhy(opts, error.Unsupported, "ordered icmp on i1 unsupported");
+                    }
+                },
+                .fcmp => {
+                    const a_ty = func.instConst(inst.data.fcmp.a).ty;
+                    if (a_ty != .f32) return failWhy(opts, error.Unsupported, "only f32 fcmp supported");
+                },
+                .select => {
+                    if (inst.ty == .void) return failWhy(opts, error.Unsupported, "void select");
+                },
+                .zext, .sext => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (!isSupportedType(a_ty) or !a_ty.isInt() or !inst.ty.isInt() or
+                        inst.ty.bitSize(func.target) <= a_ty.bitSize(func.target))
+                    {
+                        return failWhy(opts, error.Unsupported, "invalid zext/sext operand types");
+                    }
+                },
+                .trunc => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (!isSupportedType(a_ty) or !a_ty.isInt() or !inst.ty.isInt() or
+                        inst.ty.bitSize(func.target) >= a_ty.bitSize(func.target))
+                    {
+                        return failWhy(opts, error.Unsupported, "invalid trunc operand types");
+                    }
+                },
+                .bitcast => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (!isSupportedType(a_ty) or a_ty == .void or a_ty == .i1 or inst.ty == .i1 or
+                        a_ty.bitSize(func.target) != inst.ty.bitSize(func.target))
+                    {
+                        return failWhy(opts, error.Unsupported, "invalid bitcast operand types");
+                    }
+                },
+                .ptr_to_int => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (a_ty != .ptr or inst.ty != .i64) {
+                        return failWhy(opts, error.Unsupported, "ptr_to_int requires ptr -> i64");
+                    }
+                },
+                .int_to_ptr => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (a_ty != .i64 or inst.ty != .ptr) {
+                        return failWhy(opts, error.Unsupported, "int_to_ptr requires i64 -> ptr");
+                    }
+                },
+                .int_to_float_s, .int_to_float_u => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (inst.ty != .f32 or (a_ty != .i32 and a_ty != .i16 and a_ty != .i8)) {
+                        return failWhy(opts, error.Unsupported, "only i8/i16/i32 -> f32 supported");
+                    }
+                },
+                .float_to_int_s, .float_to_int_u => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (a_ty != .f32 or inst.ty != .i32) {
+                        return failWhy(opts, error.Unsupported, "only f32 -> i32 supported");
+                    }
+                },
+                .load => {
+                    const fl = inst.data.load.flags;
+                    if (fl.addr_space != .global and fl.addr_space != .generic) {
+                        return failWhy(opts, error.Unsupported, "only global/generic load supported");
+                    }
+                    if (fl.is_atomic or fl.is_volatile) {
+                        return failWhy(opts, error.Unsupported, "atomic/volatile load unsupported");
+                    }
+                    if (inst.ty == .i1) return failWhy(opts, error.Unsupported, "i1 memory load unsupported");
+                },
+                .store => {
+                    const fl = inst.data.store.flags;
+                    if (fl.addr_space != .global and fl.addr_space != .generic) {
+                        return failWhy(opts, error.Unsupported, "only global/generic store supported");
+                    }
+                    if (fl.is_atomic or fl.is_volatile) {
+                        return failWhy(opts, error.Unsupported, "atomic/volatile store unsupported");
+                    }
+                    const v_ty = func.instConst(inst.data.store.val).ty;
+                    if (v_ty == .i1) return failWhy(opts, error.Unsupported, "i1 memory store unsupported");
+                },
+                .gpu_builtin => switch (inst.data.gpu_builtin) {
+                    .group_id_x, .local_id_x, .workgroup_size_x, .subgroup_size => {},
+                    .global_id_x, .subgroup_lane_id => {
+                        if (!is_1d_wg) return failWhy(opts, error.Unsupported, "2D/3D workgroup unsupported for builtin");
+                    },
+                    else => return failWhy(opts, error.Unsupported, "unsupported gpu_builtin"),
+                },
+                .gpu_push_const => {
+                    const off = inst.data.gpu_push_const;
+                    const sz: u32 = switch (inst.ty) {
+                        .i32, .f32 => 4,
+                        .i64, .ptr => 8,
+                        else => return failWhy(opts, error.Unsupported, "unsupported gpu_push_const type"),
+                    };
+                    const end = std.math.add(u32, off, sz) catch return error.InvalidPushConstantOffset;
+                    const max_smem_off: u32 = std.math.maxInt(u20);
+                    const last_load_off: u32 = if (sz == 8 and (off & 7) != 0) off + 4 else off;
+                    if ((off & 3) != 0 or end > opts.push_const_size or last_load_off > max_smem_off) {
+                        return error.InvalidPushConstantOffset;
+                    }
+                },
+                .gpu_barrier => {},
+                .gpu_subgroup => {
+                    if (inst.data.gpu_subgroup.op != .fadd or inst.ty != .f32) {
+                        return failWhy(opts, error.Unsupported, "only gpu_subgroup(.fadd) f32 supported");
+                    }
+                },
+                .jmp, .br_if, .ret, .trap, .unreach => {},
+                else => return failWhy(opts, error.Unsupported, "unsupported ZestSSA opcode for gfx90c"),
+            }
+        }
+    }
+}
+
+// --- Register allocation & structured emission types ---
+
+const RegKind = enum(u8) {
+    none,
+    sgpr32,
+    sgpr64, // even-aligned SGPR pair
+    vgpr32,
+    vgpr64, // even-aligned VGPR pair
+    mask64, // even-aligned SGPR pair holding per-lane i1 mask
+};
+
+const ValLoc = struct {
+    kind: RegKind = .none,
+    reg: u8 = 0,
+};
+
+const LoopPlan = struct {
+    header: BlockId,
+    exit_bb: BlockId,
+    divergent: bool,
+    saved_exec_slot: u16 = 0,
+    /// True if loop exits from a `br_if` in `header`; false if latch-exit.
+    exit_in_header: bool = false,
+};
+
+const Interval = struct {
+    iid: u32,
+    start: u32,
+    end: u32,
+    width: u8, // 1 or 2 (2 always even-aligned)
+    is_vgpr: bool,
+    kind: RegKind,
+};
+
+/// Single-pass lowering state compiling one `ZestSSA` function into `gfx90c` ELF64 `.hsaco`.
+const Compiler = struct {
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const Cfg,
+    ipdom: []const u32,
+    uni: *const gpu_uniformity.UniformityResult,
+    opts: EmitOptions,
+
+    num_insts: u32,
+    num_blocks: u32,
+
+    // Per-loop metadata indexed by `LoopId`.
+    loop_plans: []LoopPlan,
+    // Marks blocks whose emitted values or params must reside in VGPRs.
+    div_loop_block: []bool,
+    // Whether each SSA value is allocated in VGPRs (false => SGPR / mask64).
+    val_is_vgpr: []bool,
+    // Allocated physical locations per SSA value.
+    locs: []ValLoc,
+
+    // Structured emission order computed by simulating structured traversal before regalloc.
+    emit_order: std.ArrayListUnmanaged(BlockId) = .empty,
+    block_start_pos: []u32,
+    block_end_pos: []u32,
+    inst_pos: []u32,
+    term_pos: []u32,
+
+    // Scratch & `saved_exec` register base indices placed directly above linear-scan high-water mark.
+    sc_s0: u7 = 0, // even SGPR pair 0
+    sc_s1: u7 = 0, // even SGPR pair 1
+    exec_slots_base: u7 = 0, // contiguous even SGPR pairs for nested ifs & loops
+    max_exec_slots: u16 = 0,
+    used_exec_slots: u16 = 0,
+    sc_v0: u8 = 0, // even VGPR pair 0
+    sc_v1: u8 = 0, // even VGPR pair 1
+    sc_v2: u8 = 0, // even VGPR pair 2
+    total_sgprs: u32 = 0,
+    total_vgprs: u32 = 0,
+
+    // Emitted machine code buffer (little-endian 32-bit dwords).
+    code: std.ArrayListUnmanaged(u32) = .empty,
+    block_code_off: []u32,
+    emitted_blocks: []bool,
+
+    // Pending `s_waitcnt` hazard state (conservative per-register + store-to-load flag).
+    sgpr_lgkm_pending: [102]bool = @splat(false),
+    vgpr_vm_pending: [256]bool = @splat(false),
+    store_vm_pending: bool = false,
+    any_lgkm_pending: bool = false,
+    any_vm_pending: bool = false,
+
+    // Dedicated dominating SGPR holding `workgroup_size_x` (reserved iff any builtin needs it).
+    uses_wg_size_x: bool = false,
+    wg_size_x_sgpr: ?u7 = null,
+
+    // Per-block active loop stack during emission.
+    active_loops: std.ArrayListUnmanaged(LoopCtx) = .empty,
+    // True while emitting a block inside a divergent loop (`div_loop_block[bb]`),
+    // forcing `mask64` (`i1`) writes to preserve bits of already-exited inactive lanes.
+    preserve_inactive_mask64: bool = false,
+
+    const LoopCtx = struct {
+        loop_id: LoopId,
+        header: BlockId,
+        exit_bb: BlockId,
+        header_off: u32,
+        saved_exec: ?u7,
+        exit_patches: std.ArrayListUnmanaged(usize) = .empty,
+    };
+
+    fn init(
+        gpa: Allocator,
+        func: *const Func,
+        cfg: *const Cfg,
+        ipdom: []const u32,
+        uni: *const gpu_uniformity.UniformityResult,
+        opts: EmitOptions,
+    ) EmitError!Compiler {
+        const num_insts: u32 = @intCast(func.insts.items.len);
+        const num_blocks: u32 = @intCast(func.blocks.items.len);
+        const num_loops = cfg.loops.len;
+
+        const loop_plans = try gpa.alloc(LoopPlan, num_loops);
+        errdefer gpa.free(loop_plans);
+        const div_loop_block = try gpa.alloc(bool, num_blocks);
+        errdefer gpa.free(div_loop_block);
+        @memset(div_loop_block, false);
+
+        const val_is_vgpr = try gpa.alloc(bool, num_insts);
+        errdefer gpa.free(val_is_vgpr);
+        @memset(val_is_vgpr, false);
+
+        const locs = try gpa.alloc(ValLoc, num_insts);
+        errdefer gpa.free(locs);
+        @memset(locs, .{});
+
+        const block_start_pos = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(block_start_pos);
+        const block_end_pos = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(block_end_pos);
+        @memset(block_start_pos, 0);
+        @memset(block_end_pos, 0);
+
+        const inst_pos = try gpa.alloc(u32, num_insts);
+        errdefer gpa.free(inst_pos);
+        @memset(inst_pos, 0);
+
+        const term_pos = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(term_pos);
+        @memset(term_pos, 0);
+
+        const block_code_off = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(block_code_off);
+        @memset(block_code_off, 0);
+
+        const emitted_blocks = try gpa.alloc(bool, num_blocks);
+        errdefer gpa.free(emitted_blocks);
+        @memset(emitted_blocks, false);
+
+        return .{
+            .gpa = gpa,
+            .func = func,
+            .cfg = cfg,
+            .ipdom = ipdom,
+            .uni = uni,
+            .opts = opts,
+            .num_insts = num_insts,
+            .num_blocks = num_blocks,
+            .loop_plans = loop_plans,
+            .div_loop_block = div_loop_block,
+            .val_is_vgpr = val_is_vgpr,
+            .locs = locs,
+            .block_start_pos = block_start_pos,
+            .block_end_pos = block_end_pos,
+            .inst_pos = inst_pos,
+            .term_pos = term_pos,
+            .block_code_off = block_code_off,
+            .emitted_blocks = emitted_blocks,
+        };
+    }
+
+    fn deinit(self: *Compiler) void {
+        self.gpa.free(self.loop_plans);
+        self.gpa.free(self.div_loop_block);
+        self.gpa.free(self.val_is_vgpr);
+        self.gpa.free(self.locs);
+        self.emit_order.deinit(self.gpa);
+        self.gpa.free(self.block_start_pos);
+        self.gpa.free(self.block_end_pos);
+        self.gpa.free(self.inst_pos);
+        self.gpa.free(self.term_pos);
+        self.code.deinit(self.gpa);
+        self.gpa.free(self.block_code_off);
+        self.gpa.free(self.emitted_blocks);
+        for (self.active_loops.items) |*lc| lc.exit_patches.deinit(self.gpa);
+        self.active_loops.deinit(self.gpa);
+    }
+
+    fn compile(self: *Compiler) EmitError!EmitResult {
+        try self.analyzeLoopsAndUniformity();
+        try self.computeStructuredOrder();
+        try self.allocateRegisters();
+
+        // Preload `workgroup_size_x` once at kernel entry so it strictly dominates every use.
+        if (self.wg_size_x_sgpr) |wg_s| {
+            const w = enc.smemLoad(enc.Smem.load_dword, wg_s, sgpr_user_dispatch_lo, 4);
+            try self.code.appendSlice(self.gpa, &w);
+            self.markSgprLgkm(wg_s, 1);
+            try self.waitSgpr(wg_s, 1);
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b32, wg_s, wg_s, enc.src_literal));
+            try self.code.append(self.gpa, 0x0000_ffff);
+        }
+
+        // Emit structured control flow starting at bb0.
+        try self.emitRegion(BlockId.fromIndex(0), null, null);
+        try self.flushAllWaits();
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.endpgm, 0));
+
+        const code_bytes_len = std.math.cast(u32, self.code.items.len * 4) orelse {
+            return failWhy(self.opts, error.Unsupported, "code buffer exceeds u32");
+        };
+        const hsaco = try buildHsacoElf(
+            self.gpa,
+            self.opts.entry_name,
+            self.code.items,
+            self.opts.push_const_size,
+            0, // group_segment_size (DPP uses zero LDS)
+            self.total_vgprs,
+            self.total_sgprs,
+        );
+        return .{
+            .hsaco = hsaco,
+            .vgpr_count = self.total_vgprs,
+            .sgpr_count = self.total_sgprs,
+            .group_segment_size = 0,
+            .code_bytes = code_bytes_len,
+        };
+    }
+
+    /// Discovers single-exit metadata for every natural loop and computes conservative
+    /// `val_is_vgpr` flags so divergent control flow never clobbers scalar SGPR state.
+    fn analyzeLoopsAndUniformity(self: *Compiler) EmitError!void {
+        // Compute loop exit blocks and whether each loop has a divergent exit condition.
+        for (self.cfg.loops, 0..) |lp, li| {
+            const loop_blocks = self.cfg.loop_blocks_buf[lp.blocks_start .. lp.blocks_start + lp.blocks_len];
+            var exit_bb: BlockId = .none;
+            var exit_divergent = false;
+            var exit_in_header = false;
+
+            for (loop_blocks) |bb| {
+                const term_id = self.func.blockConst(bb).terminator() orelse continue;
+                const term = self.func.instConst(term_id);
+                const CheckCtx = struct {
+                    c: *Compiler,
+                    loop_id: usize,
+                    src_bb: BlockId,
+                    term: *const Inst,
+                    exit_bb: *BlockId,
+                    exit_divergent: *bool,
+                    exit_in_header: *bool,
+                };
+                var ctx: CheckCtx = .{
+                    .c = self,
+                    .loop_id = li,
+                    .src_bb = bb,
+                    .term = term,
+                    .exit_bb = &exit_bb,
+                    .exit_divergent = &exit_divergent,
+                    .exit_in_header = &exit_in_header,
+                };
+                try self.func.forEachSuccEdge(term, &ctx, EmitError, struct {
+                    fn cb(cx: *CheckCtx, tgt: BlockId, _: ExtraRange) EmitError!void {
+                        if (cx.c.isInLoop(tgt, cx.loop_id)) return;
+                        if (cx.exit_bb.* == .none) {
+                            cx.exit_bb.* = tgt;
+                        } else if (cx.exit_bb.* != tgt) {
+                            return failWhy(cx.c.opts, error.Unsupported, "multi-exit loop unsupported");
+                        }
+                        if (cx.src_bb == cx.c.cfg.loops[cx.loop_id].header) {
+                            cx.exit_in_header.* = true;
+                        }
+                        if (cx.c.uni.ctrl_uni[cx.src_bb.index()] == .divergent) {
+                            cx.exit_divergent.* = true;
+                        } else if (cx.term.op == .br_if) {
+                            if (cx.c.uni.val_uni[cx.term.data.br_if.cond.index()] == .divergent) {
+                                cx.exit_divergent.* = true;
+                            }
+                        }
+                    }
+                }.cb);
+            }
+            if (exit_bb == .none) {
+                return failWhy(self.opts, error.Unsupported, "infinite loop unsupported");
+            }
+            // Reject headers where both `br_if` arms remain inside the loop (matches `emitLoop`).
+            if (self.func.blockConst(lp.header).terminator()) |hdr_tid| {
+                const hdr_term = self.func.instConst(hdr_tid);
+                if (hdr_term.op == .br_if) {
+                    const hbr = self.func.getBrIf(hdr_term.data.br_if.payload);
+                    const then_in = self.isInLoop(hbr.then_bb, li);
+                    const else_in = self.isInLoop(hbr.else_bb, li);
+                    if (then_in == else_in) {
+                        return failWhy(self.opts, error.Unsupported, "complex loop header branch unsupported");
+                    }
+                }
+            }
+            self.loop_plans[li] = .{
+                .header = lp.header,
+                .exit_bb = exit_bb,
+                .divergent = exit_divergent,
+                .exit_in_header = exit_in_header,
+            };
+            if (exit_divergent) {
+                for (loop_blocks) |bb| {
+                    self.div_loop_block[bb.index()] = true;
+                }
+            }
+        }
+
+        // Fixed-point propagation of `val_is_vgpr` (any instruction depending on a VGPR,
+        // living in divergent control flow, or belonging to a divergent loop becomes VGPR).
+        for (self.cfg.rpo) |bb| {
+            const bi = bb.index();
+            const blk_div = self.uni.ctrl_uni[bi] == .divergent or self.div_loop_block[bi];
+            const blk = self.func.blockConst(bb);
+            for (blk.params.items) |pid| {
+                const p = self.func.instConst(pid);
+                if (p.ty == .i1) continue; // always `mask64` SGPR pair
+                if (blk_div or self.uni.val_uni[pid.index()] == .divergent) {
+                    self.val_is_vgpr[pid.index()] = true;
+                }
+            }
+            for (blk.insts.items) |iid| {
+                const inst = self.func.instConst(iid);
+                if (inst.op == .gpu_builtin and
+                    (inst.data.gpu_builtin == .workgroup_size_x or inst.data.gpu_builtin == .global_id_x))
+                {
+                    self.uses_wg_size_x = true;
+                }
+                if (inst.ty == .void or inst.ty == .i1) continue;
+                const force_vgpr = blk_div or
+                    self.uni.val_uni[iid.index()] == .divergent or
+                    switch (inst.op) {
+                        .load, .gpu_subgroup, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .fsqrt, .fadd, .fsub, .fmul, .fneg, .fabs, .fma, .fmin, .fmax => true,
+                        .mul, .shl, .shr_u, .shr_s => inst.ty == .i64,
+                        .gpu_builtin => switch (inst.data.gpu_builtin) {
+                            .global_id_x, .local_id_x, .subgroup_lane_id => true,
+                            else => false,
+                        },
+                        else => false,
+                    };
+                if (force_vgpr) self.val_is_vgpr[iid.index()] = true;
+            }
+        }
+        // Any block param whose predecessor passes a VGPR arg must also be VGPR (unless `i1`).
+        var changed = true;
+        var guard: usize = 0;
+        while (changed and guard < @as(usize, self.num_insts) + 4) : (guard += 1) {
+            changed = false;
+            for (self.cfg.rpo) |bb| {
+                const term_id = self.func.blockConst(bb).terminator() orelse continue;
+                const term = self.func.instConst(term_id);
+                // First propagate through non-terminator instructions.
+                for (self.func.blockConst(bb).insts.items) |iid| {
+                    const inst = self.func.instConst(iid);
+                    if (inst.op.isTerminator() or inst.ty == .void or inst.ty == .i1) continue;
+                    if (self.val_is_vgpr[iid.index()]) continue;
+                    var any_v = false;
+                    const Ctx = struct { c: *Compiler, any_v: *bool };
+                    var cx: Ctx = .{ .c = self, .any_v = &any_v };
+                    try self.func.forEachOperand(inst, &cx, error{}, struct {
+                        fn cb(x: *Ctx, op_id: InstId) error{}!void {
+                            if (op_id == .none) return;
+                            if (x.c.val_is_vgpr[op_id.index()]) x.any_v.* = true;
+                        }
+                    }.cb);
+                    if (any_v) {
+                        self.val_is_vgpr[iid.index()] = true;
+                        changed = true;
+                    }
+                }
+                const ECtx = struct { c: *Compiler, changed: *bool };
+                var ecx: ECtx = .{ .c = self, .changed = &changed };
+                try self.func.forEachSuccEdge(term, &ecx, error{}, struct {
+                    fn cb(x: *ECtx, tgt: BlockId, args_r: ExtraRange) error{}!void {
+                        const args = x.c.func.extraInsts(args_r);
+                        const params = x.c.func.blockConst(tgt).params.items;
+                        for (params, args) |pid, aid| {
+                            if (x.c.func.instConst(pid).ty == .i1) continue;
+                            if (!x.c.val_is_vgpr[pid.index()] and x.c.val_is_vgpr[aid.index()]) {
+                                x.c.val_is_vgpr[pid.index()] = true;
+                                x.changed.* = true;
+                            }
+                        }
+                    }
+                }.cb);
+            }
+        }
+    }
+
+    fn isInLoop(self: *const Compiler, bb: BlockId, target_loop_idx: usize) bool {
+        var cur = self.cfg.block_loop[bb.index()];
+        while (cur != .none) {
+            if (cur.index() == target_loop_idx) return true;
+            cur = self.cfg.loops[cur.index()].parent;
+        }
+        return false;
+    }
+
+    fn headerLoopId(self: *const Compiler, bb: BlockId) ?LoopId {
+        const lid = self.cfg.block_loop[bb.index()];
+        if (lid == .none) return null;
+        if (self.cfg.loops[lid.index()].header == bb) return lid;
+        return null;
+    }
+
+    /// Simulates structured region traversal to obtain the exact flat emission order
+    /// and the maximum number of simultaneously live `saved_exec` SGPR pairs needed.
+    fn computeStructuredOrder(self: *Compiler) EmitError!void {
+        const visited = try self.gpa.alloc(bool, self.num_blocks);
+        defer self.gpa.free(visited);
+        @memset(visited, false);
+
+        try self.planRegion(BlockId.fromIndex(0), null, null, 0, 0, visited);
+
+        // Assign monotonic linear positions to every block and instruction in emit order.
+        var pos: u32 = 1; // Reserve 0 as "unassigned".
+        for (self.emit_order.items) |bb| {
+            const bi = bb.index();
+            self.block_start_pos[bi] = pos;
+            const blk = self.func.blockConst(bb);
+            for (blk.params.items) |pid| {
+                self.inst_pos[pid.index()] = pos;
+                pos += 1;
+            }
+            for (blk.insts.items) |iid| {
+                self.inst_pos[iid.index()] = pos;
+                pos += 1;
+            }
+            self.term_pos[bi] = if (pos > self.block_start_pos[bi]) pos - 1 else pos;
+            self.block_end_pos[bi] = pos;
+        }
+    }
+
+    fn planRegion(
+        self: *Compiler,
+        entry: BlockId,
+        stop_bb: ?BlockId,
+        active_loop: ?LoopId,
+        exec_depth: u16,
+        div_if_depth: u16,
+        visited: []bool,
+    ) EmitError!void {
+        var cur: BlockId = entry;
+        while (true) {
+            if (stop_bb) |s| {
+                if (cur == s) return;
+            }
+            // Any revisit of a non-stop block indicates a shared non-hammock DAG node
+            // (e.g. short-circuit `c1 || c2` or an early-return path sharing an exit block).
+            if (visited[cur.index()]) {
+                return failWhy(self.opts, error.Unsupported, "non-hammock shared block unsupported");
+            }
+
+            // Check if entering a new natural loop (not the one already enclosing this call).
+            if (self.headerLoopId(cur)) |lid| {
+                if (active_loop == null or active_loop.?.index() != lid.index()) {
+                    const lp = self.loop_plans[lid.index()];
+                    const next_depth = exec_depth + @intFromBool(lp.divergent);
+                    if (next_depth > self.max_exec_slots) self.max_exec_slots = next_depth;
+                    try self.planLoopBody(lid, next_depth, visited);
+                    cur = lp.exit_bb;
+                    if (active_loop) |outer_lid| {
+                        const outer_lp = self.loop_plans[outer_lid.index()];
+                        if (cur == outer_lp.header or cur == outer_lp.exit_bb) {
+                            if (div_if_depth > 0) {
+                                return failWhy(self.opts, error.Unsupported, "break/continue inside divergent if unsupported");
+                            }
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            visited[cur.index()] = true;
+            try self.emit_order.append(self.gpa, cur);
+
+            const term_id = self.func.blockConst(cur).terminator() orelse return;
+            const term = self.func.instConst(term_id);
+            switch (term.op) {
+                .ret, .trap, .unreach => return,
+                .jmp => {
+                    const tgt = term.data.jmp.target;
+                    if (active_loop) |lid| {
+                        const is_loop_ctrl = tgt == self.cfg.loops[lid.index()].header or tgt == self.loop_plans[lid.index()].exit_bb;
+                        if (is_loop_ctrl) {
+                            if (div_if_depth > 0) {
+                                return failWhy(self.opts, error.Unsupported, "break/continue inside divergent if unsupported");
+                            }
+                            return;
+                        }
+                    }
+                    cur = tgt;
+                },
+                .br_if => {
+                    const br = self.func.getBrIf(term.data.br_if.payload);
+                    if (active_loop) |lid| {
+                        const lp = self.loop_plans[lid.index()];
+                        const then_in = self.isInLoop(br.then_bb, lid.index());
+                        const else_in = self.isInLoop(br.else_bb, lid.index());
+                        if (then_in != else_in) {
+                            if (div_if_depth > 0) {
+                                return failWhy(self.opts, error.Unsupported, "break/continue inside divergent if unsupported");
+                            }
+                            const exit_args = self.func.extraInsts(if (then_in) br.else_args else br.then_args);
+                            if (lp.divergent and exit_args.len > 0) {
+                                if (exec_depth + 1 > self.max_exec_slots) self.max_exec_slots = exec_depth + 1;
+                            }
+                            const stay_bb = if (then_in) br.then_bb else br.else_bb;
+                            if (stay_bb == lp.header) return;
+                            cur = stay_bb;
+                            continue;
+                        }
+                    }
+
+                    const ipd_u32 = self.ipdom[cur.index()];
+                    const merge_bb: ?BlockId = if (ipd_u32 < self.num_blocks) BlockId.fromIndex(ipd_u32) else null;
+                    if (active_loop) |lid| {
+                        if (merge_bb) |mb| {
+                            if (!self.isInLoop(mb, lid.index())) {
+                                return failWhy(self.opts, error.Unsupported, "loop-exiting hammock unsupported");
+                            }
+                        }
+                    }
+                    const cond_div = self.uni.val_uni[term.data.br_if.cond.index()] == .divergent or
+                        self.uni.ctrl_uni[cur.index()] == .divergent;
+                    const inner_stop = merge_bb orelse stop_bb;
+                    const then_has_ret = try self.regionMayReturn(br.then_bb, inner_stop);
+                    const need_else = (br.else_bb != merge_bb and br.else_bb != br.then_bb) or
+                        self.func.extraInsts(br.else_args).len > 0;
+                    const extra_exec: u16 = if (cond_div) (if (then_has_ret and need_else) @as(u16, 2) else 1) else 0;
+                    const next_depth = exec_depth + extra_exec;
+                    if (next_depth > self.max_exec_slots) self.max_exec_slots = next_depth;
+                    const next_div_if = div_if_depth + @intFromBool(cond_div);
+
+                    if (br.then_bb != merge_bb) {
+                        try self.planRegion(br.then_bb, inner_stop, active_loop, next_depth, next_div_if, visited);
+                    }
+                    if (br.else_bb != merge_bb and br.else_bb != br.then_bb) {
+                        try self.planRegion(br.else_bb, inner_stop, active_loop, next_depth, next_div_if, visited);
+                    }
+                    if (merge_bb) |mb| {
+                        cur = mb;
+                        if (active_loop) |lid| {
+                            const lp = self.loop_plans[lid.index()];
+                            if (cur == lp.header or cur == lp.exit_bb) {
+                                if (div_if_depth > 0) {
+                                    return failWhy(self.opts, error.Unsupported, "break/continue inside divergent if unsupported");
+                                }
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    return;
+                },
+                else => return failWhy(self.opts, error.Unsupported, "unsupported terminator"),
+            }
+        }
+    }
+
+    fn planLoopBody(self: *Compiler, lid: LoopId, exec_depth: u16, visited: []bool) EmitError!void {
+        const lp = self.loop_plans[lid.index()];
+        const header = lp.header;
+        if (visited[header.index()]) {
+            return failWhy(self.opts, error.Unsupported, "non-hammock shared loop header unsupported");
+        }
+        visited[header.index()] = true;
+        try self.emit_order.append(self.gpa, header);
+
+        const term_id = self.func.blockConst(header).terminator() orelse return;
+        const term = self.func.instConst(term_id);
+        switch (term.op) {
+            .jmp => {
+                if (term.data.jmp.target != header and term.data.jmp.target != lp.exit_bb) {
+                    try self.planRegion(term.data.jmp.target, header, lid, exec_depth, 0, visited);
+                }
+            },
+            .br_if => {
+                const br = self.func.getBrIf(term.data.br_if.payload);
+                const then_in = self.isInLoop(br.then_bb, lid.index());
+                const else_in = self.isInLoop(br.else_bb, lid.index());
+                if (then_in != else_in) {
+                    const exit_args = self.func.extraInsts(if (then_in) br.else_args else br.then_args);
+                    if (lp.divergent and exit_args.len > 0) {
+                        if (exec_depth + 1 > self.max_exec_slots) self.max_exec_slots = exec_depth + 1;
+                    }
+                    const stay_bb = if (then_in) br.then_bb else br.else_bb;
+                    if (stay_bb != header) {
+                        try self.planRegion(stay_bb, header, lid, exec_depth, 0, visited);
+                    }
+                } else {
+                    return failWhy(self.opts, error.Unsupported, "complex loop header branch unsupported");
+                }
+            },
+            else => return failWhy(self.opts, error.Unsupported, "unsupported loop header terminator"),
+        }
+    }
+
+    /// Computes CFG-exact `live_in`/`live_out` bitsets over `cfg.rpo`, maps them onto
+    /// `emit_order` intervals, and runs Poletto-Sarkar linear-scan register allocation.
+    fn allocateRegisters(self: *Compiler) EmitError!void {
+        const n_i: usize = self.num_insts;
+        const n_b: usize = self.num_blocks;
+        const words: usize = (n_i + 63) / 64;
+        if (words == 0) {
+            try self.finalizeRegisterBudget(sgpr_alloc_start, vgpr_alloc_start);
+            return;
+        }
+
+        const use_bits = try self.gpa.alloc(u64, n_b * words);
+        defer self.gpa.free(use_bits);
+        @memset(use_bits, 0);
+        const def_bits = try self.gpa.alloc(u64, n_b * words);
+        defer self.gpa.free(def_bits);
+        @memset(def_bits, 0);
+        const live_in = try self.gpa.alloc(u64, n_b * words);
+        defer self.gpa.free(live_in);
+        @memset(live_in, 0);
+        const live_out = try self.gpa.alloc(u64, n_b * words);
+        defer self.gpa.free(live_out);
+        @memset(live_out, 0);
+        const tmp_bits = try self.gpa.alloc(u64, words);
+        defer self.gpa.free(tmp_bits);
+
+        // Populate per-block `use` and `def` bitsets.
+        for (self.cfg.rpo) |bb| {
+            const bi: usize = bb.index();
+            const blk = self.func.blockConst(bb);
+            const u_row = use_bits[bi * words .. (bi + 1) * words];
+            const d_row = def_bits[bi * words .. (bi + 1) * words];
+
+            for (blk.params.items) |pid| {
+                setBit(d_row, pid.index());
+            }
+            for (blk.insts.items) |iid| {
+                const inst = self.func.instConst(iid);
+                const UCtx = struct { u: []u64, d: []u64 };
+                var ucx: UCtx = .{ .u = u_row, .d = d_row };
+                try self.func.forEachOperand(inst, &ucx, error{}, struct {
+                    fn cb(x: *UCtx, op_id: InstId) error{}!void {
+                        if (op_id == .none) return;
+                        if (!testBit(x.d, op_id.index())) setBit(x.u, op_id.index());
+                    }
+                }.cb);
+                // Terminator edge arguments are also read at the end of `bb`.
+                if (inst.op.isTerminator()) {
+                    const ACtx = struct { func: *const Func, u: []u64, d: []u64 };
+                    var acx: ACtx = .{ .func = self.func, .u = u_row, .d = d_row };
+                    try self.func.forEachSuccEdge(inst, &acx, error{}, struct {
+                        fn cb(x: *ACtx, _: BlockId, args_r: ExtraRange) error{}!void {
+                            for (x.func.extraInsts(args_r)) |aid| {
+                                if (!testBit(x.d, aid.index())) setBit(x.u, aid.index());
+                            }
+                        }
+                    }.cb);
+                }
+                if (inst.ty != .void) setBit(d_row, iid.index());
+            }
+        }
+
+        // Backward fixed-point liveness iteration.
+        var changed = true;
+        var iter: usize = 0;
+        const max_iters = self.cfg.rpo.len * 4 + 8;
+        while (changed and iter < max_iters) : (iter += 1) {
+            changed = false;
+            var ri = self.cfg.rpo.len;
+            while (ri > 0) {
+                ri -= 1;
+                const bb = self.cfg.rpo[ri];
+                const bi: usize = bb.index();
+                const in_row = live_in[bi * words .. (bi + 1) * words];
+                const out_row = live_out[bi * words .. (bi + 1) * words];
+                const u_row = use_bits[bi * words .. (bi + 1) * words];
+                const d_row = def_bits[bi * words .. (bi + 1) * words];
+
+                @memset(tmp_bits, 0);
+                if (self.func.blockConst(bb).terminator()) |term_id| {
+                    const term = self.func.instConst(term_id);
+                    const SCtx = struct { live_in: []const u64, words: usize, dst: []u64 };
+                    var scx: SCtx = .{ .live_in = live_in, .words = words, .dst = tmp_bits };
+                    try self.func.forEachSuccEdge(term, &scx, error{}, struct {
+                        fn cb(x: *SCtx, tgt: BlockId, _: ExtraRange) error{}!void {
+                            // `def_bits[tgt]` already excludes `tgt`'s own block params from `live_in[tgt]`;
+                            // never clear `tgt.params` from `x.dst`, which would erase a sibling successor's live-in!
+                            const s_in = x.live_in[@as(usize, tgt.index()) * x.words .. (@as(usize, tgt.index()) + 1) * x.words];
+                            for (0..x.words) |w| x.dst[w] |= s_in[w];
+                        }
+                    }.cb);
+                }
+                for (0..words) |w| {
+                    if (out_row[w] != tmp_bits[w]) {
+                        out_row[w] = tmp_bits[w];
+                        changed = true;
+                    }
+                    const next_in = u_row[w] | (out_row[w] & ~d_row[w]);
+                    if (in_row[w] != next_in) {
+                        in_row[w] = next_in;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Convert CFG liveness + uses into conservative intervals over `emit_order`.
+        const start_pos = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(start_pos);
+        @memset(start_pos, std.math.maxInt(u32));
+        const end_pos = try self.gpa.alloc(u32, n_i);
+        defer self.gpa.free(end_pos);
+        @memset(end_pos, 0);
+
+        for (self.emit_order.items) |bb| {
+            const bi: usize = bb.index();
+            const b_start = self.block_start_pos[bi];
+            const b_end = self.block_end_pos[bi];
+            const blk = self.func.blockConst(bb);
+
+            for (blk.params.items) |pid| {
+                const pi = pid.index();
+                start_pos[pi] = @min(start_pos[pi], b_start);
+                end_pos[pi] = @max(end_pos[pi], b_start + 1);
+            }
+            for (blk.insts.items) |iid| {
+                const inst = self.func.instConst(iid);
+                const ip = self.inst_pos[iid.index()];
+                if (inst.ty != .void) {
+                    start_pos[iid.index()] = @min(start_pos[iid.index()], ip);
+                    end_pos[iid.index()] = @max(end_pos[iid.index()], ip + 1);
+                }
+                const ExtCtx = struct { end_p: []u32, use_p: u32 };
+                var ecx: ExtCtx = .{ .end_p = end_pos, .use_p = ip + 1 };
+                try self.func.forEachOperand(inst, &ecx, error{}, struct {
+                    fn cb(x: *ExtCtx, op_id: InstId) error{}!void {
+                        if (op_id == .none) return;
+                        x.end_p[op_id.index()] = @max(x.end_p[op_id.index()], x.use_p);
+                    }
+                }.cb);
+                if (inst.op.isTerminator()) {
+                    // `forEachOperand` already extended `end_pos` for terminator edge args;
+                    // record earliest incoming-edge start for each target block parameter.
+                    const TCtx = struct { func: *const Func, sp: []u32, ep: []u32, tp: u32 };
+                    var tcx: TCtx = .{ .func = self.func, .sp = start_pos, .ep = end_pos, .tp = ip };
+                    try self.func.forEachSuccEdge(inst, &tcx, error{}, struct {
+                        fn cb(x: *TCtx, tgt: BlockId, args_r: ExtraRange) error{}!void {
+                            const args = x.func.extraInsts(args_r);
+                            const params = x.func.blockConst(tgt).params.items;
+                            for (params, args) |pid, _| {
+                                x.sp[pid.index()] = @min(x.sp[pid.index()], x.tp);
+                                x.ep[pid.index()] = @max(x.ep[pid.index()], x.tp + 1);
+                            }
+                        }
+                    }.cb);
+                }
+            }
+
+            // Extend intervals for every value live-in or live-out across `bb`.
+            const in_row = live_in[bi * words .. (bi + 1) * words];
+            const out_row = live_out[bi * words .. (bi + 1) * words];
+            for (0..words) |w| {
+                var mask = in_row[w];
+                while (mask != 0) {
+                    const bit: u32 = @intCast(@ctz(mask));
+                    mask &= mask - 1;
+                    const id = @as(u32, @intCast(w)) * 64 + bit;
+                    if (id < self.num_insts) {
+                        start_pos[id] = @min(start_pos[id], b_start);
+                        end_pos[id] = @max(end_pos[id], b_start + 1);
+                    }
+                }
+                mask = out_row[w];
+                while (mask != 0) {
+                    const bit: u32 = @intCast(@ctz(mask));
+                    mask &= mask - 1;
+                    const id = @as(u32, @intCast(w)) * 64 + bit;
+                    if (id < self.num_insts) {
+                        end_pos[id] = @max(end_pos[id], b_end);
+                    }
+                }
+            }
+        }
+
+        // Extend every loop-header block param to cover the entire loop span so backedge
+        // updates never alias loop-body temporaries. For divergent loops, also extend every
+        // `exit_bb` block param backwards to `lp.header` so lanes exiting on an earlier
+        // iteration never have their exit-param register clobbered by header/body temporaries
+        // on subsequent iterations.
+        for (self.cfg.loops, 0..) |lp, li| {
+            const loop_blocks = self.cfg.loop_blocks_buf[lp.blocks_start .. lp.blocks_start + lp.blocks_len];
+            var max_loop_end: u32 = 0;
+            for (loop_blocks) |lb| {
+                max_loop_end = @max(max_loop_end, self.block_end_pos[lb.index()]);
+            }
+            for (self.func.blockConst(lp.header).params.items) |pid| {
+                end_pos[pid.index()] = @max(end_pos[pid.index()], max_loop_end);
+            }
+            if (self.loop_plans[li].divergent) {
+                const hdr_start = self.block_start_pos[lp.header.index()];
+                for (self.func.blockConst(self.loop_plans[li].exit_bb).params.items) |pid| {
+                    start_pos[pid.index()] = @min(start_pos[pid.index()], hdr_start);
+                    end_pos[pid.index()] = @max(end_pos[pid.index()], max_loop_end);
+                }
+            }
+        }
+
+        var sgpr_intervals: std.ArrayListUnmanaged(Interval) = .empty;
+        defer sgpr_intervals.deinit(self.gpa);
+        var vgpr_intervals: std.ArrayListUnmanaged(Interval) = .empty;
+        defer vgpr_intervals.deinit(self.gpa);
+
+        for (self.emit_order.items) |bb| {
+            const blk = self.func.blockConst(bb);
+            for (blk.params.items) |pid| {
+                const pi = pid.index();
+                if (start_pos[pi] == std.math.maxInt(u32)) continue;
+                try self.appendInterval(&sgpr_intervals, &vgpr_intervals, pi, start_pos[pi], end_pos[pi]);
+            }
+            for (blk.insts.items) |iid| {
+                const inst = self.func.instConst(iid);
+                if (inst.ty == .void) continue;
+                const ii = iid.index();
+                if (start_pos[ii] == std.math.maxInt(u32)) continue;
+                try self.appendInterval(&sgpr_intervals, &vgpr_intervals, ii, start_pos[ii], end_pos[ii]);
+            }
+        }
+
+        // Reserve 2 SGPRs if `global_id_x` or `workgroup_size_x` may lazily load `wg_size_x`.
+        const sgpr_hi = try self.linearScan(sgpr_intervals.items, sgpr_alloc_start, sgpr_limit);
+        const vgpr_hi = try self.linearScan(vgpr_intervals.items, vgpr_alloc_start, vgpr_limit);
+        try self.finalizeRegisterBudget(sgpr_hi, vgpr_hi);
+    }
+
+    fn appendInterval(
+        self: *const Compiler,
+        sgpr_list: *std.ArrayListUnmanaged(Interval),
+        vgpr_list: *std.ArrayListUnmanaged(Interval),
+        iid: u32,
+        start: u32,
+        end: u32,
+    ) Allocator.Error!void {
+        const ty = self.func.instConst(InstId.fromIndex(iid)).ty;
+        const is_wide = (ty == .i64 or ty == .ptr);
+        if (ty == .i1) {
+            try sgpr_list.append(self.gpa, .{
+                .iid = iid,
+                .start = start,
+                .end = end,
+                .width = 2,
+                .is_vgpr = false,
+                .kind = .mask64,
+            });
+            return;
+        }
+        if (self.val_is_vgpr[iid]) {
+            try vgpr_list.append(self.gpa, .{
+                .iid = iid,
+                .start = start,
+                .end = end,
+                .width = if (is_wide) 2 else 1,
+                .is_vgpr = true,
+                .kind = if (is_wide) .vgpr64 else .vgpr32,
+            });
+        } else {
+            try sgpr_list.append(self.gpa, .{
+                .iid = iid,
+                .start = start,
+                .end = end,
+                .width = if (is_wide) 2 else 1,
+                .is_vgpr = false,
+                .kind = if (is_wide) .sgpr64 else .sgpr32,
+            });
+        }
+    }
+
+    /// Poletto-Sarkar linear scan assigning lowest free register (even-aligned for pairs).
+    fn linearScan(self: *Compiler, intervals: []Interval, start_reg: u16, limit: u16) EmitError!u16 {
+        std.mem.sort(Interval, intervals, {}, struct {
+            fn lt(_: void, a: Interval, b: Interval) bool {
+                if (a.start != b.start) return a.start < b.start;
+                return a.end < b.end;
+            }
+        }.lt);
+
+        var active_end: [256]u32 = @splat(0);
+        var high_water: u16 = start_reg;
+
+        for (intervals) |iv| {
+            // Expire finished intervals strictly before `iv.start`.
+            const step: u16 = if (iv.width == 2) 2 else 1;
+            const first: u16 = if (iv.width == 2) (start_reg + 1) & ~@as(u16, 1) else start_reg;
+            var chosen: ?u16 = null;
+            var r: u16 = first;
+            while (r + iv.width <= limit) : (r += step) {
+                var ok = active_end[r] <= iv.start;
+                if (iv.width == 2 and active_end[r + 1] > iv.start) ok = false;
+                if (ok) {
+                    chosen = r;
+                    break;
+                }
+            }
+            const reg = chosen orelse {
+                return failWhy(self.opts, error.OutOfRegisters, "register pool exhausted");
+            };
+            active_end[reg] = iv.end;
+            if (iv.width == 2) active_end[reg + 1] = iv.end;
+            if (reg + iv.width > high_water) high_water = reg + iv.width;
+            self.locs[iv.iid] = .{ .kind = iv.kind, .reg = @intCast(reg) };
+        }
+        return high_water;
+    }
+
+    /// Places scratch pairs, nested `saved_exec` SGPR pairs, and optional `wg_size_x` SGPR
+    /// directly above the linear-scan high-water marks.
+    fn finalizeRegisterBudget(self: *Compiler, sgpr_hi: u16, vgpr_hi: u16) EmitError!void {
+        const s_base: u16 = (sgpr_hi + 1) & ~@as(u16, 1);
+        const exec_slots_regs: u16 = self.max_exec_slots * 2;
+        var s_end: u16 = s_base + 4 + exec_slots_regs;
+        if (self.uses_wg_size_x) {
+            if (s_end >= sgpr_limit) {
+                return failWhy(self.opts, error.OutOfRegisters, "SGPR budget exceeded by workgroup_size_x");
+            }
+            self.wg_size_x_sgpr = @intCast(s_end);
+            s_end += 1;
+        }
+        if (s_end > sgpr_limit) {
+            return failWhy(self.opts, error.OutOfRegisters, "SGPR scratch/exec budget exceeded");
+        }
+        self.sc_s0 = @intCast(s_base);
+        self.sc_s1 = @intCast(s_base + 2);
+        self.exec_slots_base = @intCast(s_base + 4);
+        self.total_sgprs = s_end;
+
+        const v_base: u16 = (vgpr_hi + 1) & ~@as(u16, 1);
+        const v_end: u16 = v_base + 6;
+        if (v_end > vgpr_limit) {
+            return failWhy(self.opts, error.OutOfRegisters, "VGPR scratch budget exceeded");
+        }
+        self.sc_v0 = @intCast(v_base);
+        self.sc_v1 = @intCast(v_base + 2);
+        self.sc_v2 = @intCast(v_base + 4);
+        self.total_vgprs = v_end;
+    }
+
+    fn allocExecSlot(self: *Compiler) EmitError!u7 {
+        if (self.used_exec_slots >= self.max_exec_slots) {
+            return failWhy(self.opts, error.OutOfRegisters, "exec save stack overflow");
+        }
+        const reg: u7 = self.exec_slots_base + @as(u7, @intCast(self.used_exec_slots * 2));
+        self.used_exec_slots += 1;
+        return reg;
+    }
+
+    fn freeExecSlot(self: *Compiler) void {
+        assert(self.used_exec_slots > 0);
+        self.used_exec_slots -= 1;
+    }
+
+    // --- Waitcnt & hazard tracking helpers ---
+
+    fn flushLgkm(self: *Compiler) Allocator.Error!void {
+        if (!self.any_lgkm_pending) return;
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0x3f, 7, 0)));
+        @memset(&self.sgpr_lgkm_pending, false);
+        self.any_lgkm_pending = false;
+    }
+
+    fn flushVm(self: *Compiler) Allocator.Error!void {
+        if (!self.any_vm_pending and !self.store_vm_pending) return;
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0, 7, 0xf)));
+        @memset(&self.vgpr_vm_pending, false);
+        self.any_vm_pending = false;
+        self.store_vm_pending = false;
+    }
+
+    fn flushAllWaits(self: *Compiler) Allocator.Error!void {
+        const need_lgkm = self.any_lgkm_pending;
+        const need_vm = self.any_vm_pending or self.store_vm_pending;
+        if (!need_lgkm and !need_vm) return;
+        const vmcnt: u6 = if (need_vm) 0 else 0x3f;
+        const lgkmcnt: u4 = if (need_lgkm) 0 else 0xf;
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(vmcnt, 7, lgkmcnt)));
+        @memset(&self.sgpr_lgkm_pending, false);
+        @memset(&self.vgpr_vm_pending, false);
+        self.any_lgkm_pending = false;
+        self.any_vm_pending = false;
+        self.store_vm_pending = false;
+    }
+
+    fn waitSgpr(self: *Compiler, s: u7, width: u8) Allocator.Error!void {
+        if (!self.any_lgkm_pending) return;
+        if (self.sgpr_lgkm_pending[s] or (width == 2 and self.sgpr_lgkm_pending[s + 1])) {
+            try self.flushLgkm();
+        }
+    }
+
+    fn waitVgpr(self: *Compiler, v: u8, width: u8) Allocator.Error!void {
+        if (!self.any_vm_pending) return;
+        if (self.vgpr_vm_pending[v] or (width == 2 and self.vgpr_vm_pending[v + 1])) {
+            try self.flushVm();
+        }
+    }
+
+    fn waitLoc(self: *Compiler, loc: ValLoc) Allocator.Error!void {
+        switch (loc.kind) {
+            .sgpr32 => try self.waitSgpr(@intCast(loc.reg), 1),
+            .sgpr64, .mask64 => try self.waitSgpr(@intCast(loc.reg), 2),
+            .vgpr32 => try self.waitVgpr(loc.reg, 1),
+            .vgpr64 => try self.waitVgpr(loc.reg, 2),
+            .none => {},
+        }
+    }
+
+    fn markSgprLgkm(self: *Compiler, s: u7, width: u8) void {
+        self.sgpr_lgkm_pending[s] = true;
+        if (width == 2) self.sgpr_lgkm_pending[s + 1] = true;
+        self.any_lgkm_pending = true;
+    }
+
+    fn markVgprVm(self: *Compiler, v: u8, width: u8) void {
+        self.vgpr_vm_pending[v] = true;
+        if (width == 2) self.vgpr_vm_pending[v + 1] = true;
+        self.any_vm_pending = true;
+    }
+
+    // --- Structured emission ---
+
+    fn emitBranchPlaceholder(self: *Compiler, op: u7) Allocator.Error!usize {
+        const idx = self.code.items.len;
+        try self.code.append(self.gpa, enc.sopp(op, 0));
+        return idx;
+    }
+
+    fn patchBranch(self: *Compiler, branch_idx: usize, target_idx: usize) EmitError!void {
+        const rel: i64 = @as(i64, @intCast(target_idx)) - @as(i64, @intCast(branch_idx + 1));
+        if (rel < std.math.minInt(i16) or rel > std.math.maxInt(i16)) {
+            return failWhy(self.opts, error.Unsupported, "branch offset exceeds simm16");
+        }
+        const op: u7 = @truncate((self.code.items[branch_idx] >> 16) & 0x7f);
+        self.code.items[branch_idx] = enc.sopp(op, @intCast(rel));
+    }
+
+    /// If `target` is the enclosing loop's header or exit block, emits the required
+    /// backedge or deferred exit branch (flushing pending waits first) and returns `true`.
+    fn emitLoopBoundaryJump(self: *Compiler, loop_idx: usize, target: BlockId) EmitError!bool {
+        const lp = self.loop_plans[loop_idx];
+        if (target == lp.header) {
+            try self.flushAllWaits();
+            const lc = self.findLoopCtx(loop_idx).?;
+            const back = try self.emitBranchPlaceholder(enc.Sopp.branch);
+            try self.patchBranch(back, lc.header_off);
+            return true;
+        }
+        if (target == lp.exit_bb) {
+            try self.flushAllWaits();
+            const lc = self.findLoopCtx(loop_idx).?;
+            const br = try self.emitBranchPlaceholder(enc.Sopp.branch);
+            try lc.exit_patches.append(self.gpa, br);
+            return true;
+        }
+        return false;
+    }
+
+    fn emitRegion(self: *Compiler, entry: BlockId, stop_bb: ?BlockId, active_loop_idx: ?usize) EmitError!void {
+        var cur: BlockId = entry;
+        while (true) {
+            if (stop_bb) |s| {
+                if (cur == s) return;
+            }
+            if (self.emitted_blocks[cur.index()]) {
+                return failWhy(self.opts, error.Unsupported, "non-hammock shared block unsupported");
+            }
+
+            if (self.headerLoopId(cur)) |lid| {
+                if (active_loop_idx == null or active_loop_idx.? != lid.index()) {
+                    try self.emitLoop(lid);
+                    cur = self.loop_plans[lid.index()].exit_bb;
+                    if (active_loop_idx) |outer_li| {
+                        if (try self.emitLoopBoundaryJump(outer_li, cur)) return;
+                    }
+                    continue;
+                }
+            }
+
+            self.emitted_blocks[cur.index()] = true;
+            self.block_code_off[cur.index()] = @intCast(self.code.items.len);
+            try self.emitBlockInsts(cur);
+
+            const term_id = self.func.blockConst(cur).terminator() orelse return;
+            const term = self.func.instConst(term_id);
+            switch (term.op) {
+                .ret, .trap, .unreach => {
+                    try self.flushAllWaits();
+                    return;
+                },
+                .jmp => {
+                    const tgt = term.data.jmp.target;
+                    const args = self.func.extraInsts(term.data.jmp.args);
+                    try self.emitParallelCopies(tgt, args);
+                    try self.flushAllWaits();
+                    if (active_loop_idx) |li| {
+                        if (try self.emitLoopBoundaryJump(li, tgt)) return;
+                    }
+                    cur = tgt;
+                },
+                .br_if => {
+                    const br = self.func.getBrIf(term.data.br_if.payload);
+                    const cond_loc = self.locs[term.data.br_if.cond.index()];
+                    const then_args = self.func.extraInsts(br.then_args);
+                    const else_args = self.func.extraInsts(br.else_args);
+
+                    // Check if this `br_if` exits the currently active natural loop.
+                    if (active_loop_idx) |li| {
+                        const lp = self.loop_plans[li];
+                        const then_in = self.isInLoop(br.then_bb, li);
+                        const else_in = self.isInLoop(br.else_bb, li);
+                        if (then_in != else_in) {
+                            try self.emitLoopExitBranch(li, cond_loc, then_in, br.then_bb, then_args, br.else_bb, else_args);
+                            const stay_bb = if (then_in) br.then_bb else br.else_bb;
+                            if (stay_bb == lp.header) return;
+                            cur = stay_bb;
+                            continue;
+                        }
+                    }
+
+                    const ipd_u32 = self.ipdom[cur.index()];
+                    const merge_bb: ?BlockId = if (ipd_u32 < self.num_blocks) BlockId.fromIndex(ipd_u32) else null;
+                    const cond_div = self.uni.val_uni[term.data.br_if.cond.index()] == .divergent or
+                        self.uni.ctrl_uni[cur.index()] == .divergent;
+                    const inner_stop = merge_bb orelse stop_bb;
+
+                    if (!cond_div) {
+                        // Uniform branch: test active lanes against `cond_loc` (SCC=0 => false).
+                        try self.waitLoc(cond_loc);
+                        try self.flushAllWaits();
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s0, enc.src_exec_lo, cond_loc.reg));
+                        const to_else = try self.emitBranchPlaceholder(enc.Sopp.cbranch_scc0);
+
+                        if (then_args.len > 0) try self.emitParallelCopies(br.then_bb, then_args);
+                        if (br.then_bb != merge_bb) {
+                            try self.emitRegion(br.then_bb, inner_stop, active_loop_idx);
+                        }
+                        try self.flushAllWaits();
+                        const need_else = (br.else_bb != merge_bb and br.else_bb != br.then_bb) or else_args.len > 0;
+                        if (need_else) {
+                            const to_merge = try self.emitBranchPlaceholder(enc.Sopp.branch);
+                            try self.patchBranch(to_else, self.code.items.len);
+                            if (else_args.len > 0) try self.emitParallelCopies(br.else_bb, else_args);
+                            if (br.else_bb != merge_bb and br.else_bb != br.then_bb) {
+                                try self.emitRegion(br.else_bb, inner_stop, active_loop_idx);
+                            }
+                            try self.flushAllWaits();
+                            try self.patchBranch(to_merge, self.code.items.len);
+                        } else {
+                            try self.patchBranch(to_else, self.code.items.len);
+                        }
+                    } else {
+                        // Divergent branch: save `exec`, mask to `then`, invert for `else`, restore.
+                        try self.waitLoc(cond_loc);
+                        try self.flushAllWaits();
+                        const saved = try self.allocExecSlot();
+                        defer self.freeExecSlot();
+                        const then_has_ret = try self.regionMayReturn(br.then_bb, inner_stop);
+                        const need_else = (br.else_bb != merge_bb and br.else_bb != br.then_bb) or else_args.len > 0;
+                        const else_exec_opt: ?u7 = if (then_has_ret and need_else) try self.allocExecSlot() else null;
+                        defer if (else_exec_opt != null) self.freeExecSlot();
+
+                        if (else_exec_opt) |else_exec| {
+                            // Preserve original `saved & ~cond` upfront because `then` may narrow `exec`.
+                            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, saved, enc.src_exec_lo));
+                            try self.code.append(self.gpa, enc.sop2(enc.Sop2.andn2_b64, else_exec, saved, cond_loc.reg));
+                            try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, enc.src_exec_lo, saved, cond_loc.reg));
+                        } else {
+                            try self.code.append(self.gpa, enc.sop1(enc.Sop1.and_saveexec_b64, saved, cond_loc.reg));
+                        }
+                        const to_else = try self.emitBranchPlaceholder(enc.Sopp.cbranch_execz);
+
+                        if (then_args.len > 0) try self.emitParallelCopies(br.then_bb, then_args);
+                        if (br.then_bb != merge_bb) {
+                            try self.emitRegion(br.then_bb, inner_stop, active_loop_idx);
+                        }
+                        try self.flushAllWaits();
+                        try self.patchBranch(to_else, self.code.items.len);
+
+                        if (need_else) {
+                            if (else_exec_opt) |else_exec| {
+                                try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, else_exec));
+                            } else {
+                                // Safe even when `then` skipped (`exec == 0` -> `saved & ~0 == saved`).
+                                try self.code.append(self.gpa, enc.sop2(enc.Sop2.andn2_b64, enc.src_exec_lo, saved, enc.src_exec_lo));
+                            }
+                            const to_merge = try self.emitBranchPlaceholder(enc.Sopp.cbranch_execz);
+                            if (else_args.len > 0) try self.emitParallelCopies(br.else_bb, else_args);
+                            if (br.else_bb != merge_bb and br.else_bb != br.then_bb) {
+                                try self.emitRegion(br.else_bb, inner_stop, active_loop_idx);
+                            }
+                            try self.flushAllWaits();
+                            try self.patchBranch(to_merge, self.code.items.len);
+                        }
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, saved));
+                    }
+
+                    if (merge_bb) |mb| {
+                        cur = mb;
+                        if (active_loop_idx) |li| {
+                            if (try self.emitLoopBoundaryJump(li, cur)) return;
+                        }
+                        continue;
+                    }
+                    return;
+                },
+                else => return failWhy(self.opts, error.Unsupported, "unsupported terminator"),
+            }
+        }
+    }
+
+    /// Returns true if any block reachable from `entry` before `stop_bb` ends in
+    /// `ret`/`trap`/`unreach`, using an iterative worklist to avoid exponential blowup.
+    fn regionMayReturn(self: *const Compiler, entry: BlockId, stop_bb: ?BlockId) Allocator.Error!bool {
+        if (stop_bb) |s| {
+            if (entry == s) return false;
+        }
+        const seen = try self.gpa.alloc(bool, self.num_blocks);
+        defer self.gpa.free(seen);
+        @memset(seen, false);
+        var stack: std.ArrayListUnmanaged(BlockId) = .empty;
+        defer stack.deinit(self.gpa);
+        seen[entry.index()] = true;
+        try stack.append(self.gpa, entry);
+
+        while (stack.pop()) |cur| {
+            const term_id = self.func.blockConst(cur).terminator() orelse continue;
+            const term = self.func.instConst(term_id);
+            switch (term.op) {
+                .ret, .trap, .unreach => return true,
+                .jmp => {
+                    const t = term.data.jmp.target;
+                    if (stop_bb == null or t != stop_bb.?) {
+                        if (!seen[t.index()]) {
+                            seen[t.index()] = true;
+                            try stack.append(self.gpa, t);
+                        }
+                    }
+                },
+                .br_if => {
+                    const br = self.func.getBrIf(term.data.br_if.payload);
+                    const targets = [_]BlockId{ br.then_bb, br.else_bb };
+                    for (targets) |t| {
+                        if (stop_bb == null or t != stop_bb.?) {
+                            if (!seen[t.index()]) {
+                                seen[t.index()] = true;
+                                try stack.append(self.gpa, t);
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn findLoopCtx(self: *Compiler, loop_idx: usize) ?*LoopCtx {
+        var i = self.active_loops.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.active_loops.items[i].loop_id.index() == loop_idx) {
+                return &self.active_loops.items[i];
+            }
+        }
+        return null;
+    }
+
+    fn emitLoop(self: *Compiler, lid: LoopId) EmitError!void {
+        const li = lid.index();
+        const lp = self.loop_plans[li];
+        try self.flushAllWaits();
+
+        const saved_exec: ?u7 = if (lp.divergent) blk: {
+            const reg = try self.allocExecSlot();
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, reg, enc.src_exec_lo));
+            break :blk reg;
+        } else null;
+        defer if (saved_exec != null) self.freeExecSlot();
+
+        const header_off: u32 = @intCast(self.code.items.len);
+        try self.active_loops.append(self.gpa, .{
+            .loop_id = lid,
+            .header = lp.header,
+            .exit_bb = lp.exit_bb,
+            .header_off = header_off,
+            .saved_exec = saved_exec,
+        });
+        defer {
+            var popped = self.active_loops.pop().?;
+            popped.exit_patches.deinit(self.gpa);
+        }
+
+        const header = lp.header;
+        self.emitted_blocks[header.index()] = true;
+        self.block_code_off[header.index()] = header_off;
+        try self.emitBlockInsts(header);
+
+        const term_id = self.func.blockConst(header).terminator() orelse return;
+        const term = self.func.instConst(term_id);
+        switch (term.op) {
+            .jmp => {
+                const tgt = term.data.jmp.target;
+                const args = self.func.extraInsts(term.data.jmp.args);
+                try self.emitParallelCopies(tgt, args);
+                try self.flushAllWaits();
+                if (tgt == header) {
+                    const back = try self.emitBranchPlaceholder(enc.Sopp.branch);
+                    try self.patchBranch(back, header_off);
+                } else {
+                    try self.emitRegion(tgt, header, li);
+                }
+            },
+            .br_if => {
+                const br = self.func.getBrIf(term.data.br_if.payload);
+                const cond_loc = self.locs[term.data.br_if.cond.index()];
+                const then_args = self.func.extraInsts(br.then_args);
+                const else_args = self.func.extraInsts(br.else_args);
+                const then_in = self.isInLoop(br.then_bb, li);
+                const else_in = self.isInLoop(br.else_bb, li);
+                if (then_in != else_in) {
+                    try self.emitLoopExitBranch(li, cond_loc, then_in, br.then_bb, then_args, br.else_bb, else_args);
+                    const stay_bb = if (then_in) br.then_bb else br.else_bb;
+                    if (stay_bb != header) {
+                        try self.emitRegion(stay_bb, header, li);
+                    }
+                } else {
+                    return failWhy(self.opts, error.Unsupported, "complex loop header branch unsupported");
+                }
+            },
+            else => return failWhy(self.opts, error.Unsupported, "unsupported loop header terminator"),
+        }
+
+        // Patch all loop exits to land here, then restore `exec` for divergent loops.
+        const exit_off = self.code.items.len;
+        const lc = &self.active_loops.items[self.active_loops.items.len - 1];
+        for (lc.exit_patches.items) |patch_idx| {
+            try self.patchBranch(patch_idx, exit_off);
+        }
+        if (saved_exec) |s_reg| {
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, s_reg));
+        }
+    }
+
+    fn emitLoopExitBranch(
+        self: *Compiler,
+        loop_idx: usize,
+        cond_loc: ValLoc,
+        then_stays: bool,
+        then_bb: BlockId,
+        then_args: []const InstId,
+        else_bb: BlockId,
+        else_args: []const InstId,
+    ) EmitError!void {
+        const lc = self.findLoopCtx(loop_idx).?;
+        const header_off = lc.header_off;
+        const stay_bb = if (then_stays) then_bb else else_bb;
+        const stay_args = if (then_stays) then_args else else_args;
+        const exit_bb = if (then_stays) else_bb else then_bb;
+        const exit_args = if (then_stays) else_args else then_args;
+
+        try self.waitLoc(cond_loc);
+        try self.flushAllWaits();
+
+        if (!self.loop_plans[loop_idx].divergent) {
+            // Uniform loop exit: test active lanes vs `cond_loc` without touching `exec`.
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s0, enc.src_exec_lo, cond_loc.reg));
+            const exit_op: u7 = if (then_stays) enc.Sopp.cbranch_scc0 else enc.Sopp.cbranch_scc1;
+            const to_exit_copy = try self.emitBranchPlaceholder(exit_op);
+            if (stay_args.len > 0) try self.emitParallelCopies(stay_bb, stay_args);
+            try self.flushAllWaits();
+            if (stay_bb == lc.header) {
+                const back = try self.emitBranchPlaceholder(enc.Sopp.branch);
+                try self.patchBranch(back, header_off);
+            }
+            const after_stay = try self.emitBranchPlaceholder(enc.Sopp.branch);
+            try self.patchBranch(to_exit_copy, self.code.items.len);
+            if (exit_args.len > 0) try self.emitParallelCopies(exit_bb, exit_args);
+            try self.flushAllWaits();
+            const jmp_exit = try self.emitBranchPlaceholder(enc.Sopp.branch);
+            try lc.exit_patches.append(self.gpa, jmp_exit);
+            try self.patchBranch(after_stay, self.code.items.len);
+            return;
+        }
+
+        // Divergent loop exit:
+        // Compute `stay_mask = exec & (then_stays ? cond : ~cond)`.
+        // When `exit_args` are present, keep `stay_mask` in a dedicated exec slot so
+        // `emitParallelCopies` cycle breaking (which uses `self.sc_s0`) cannot clobber it.
+        const stay_reg: u7 = if (exit_args.len > 0) try self.allocExecSlot() else self.sc_s0;
+        defer if (exit_args.len > 0) self.freeExecSlot();
+
+        if (then_stays) {
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, stay_reg, enc.src_exec_lo, cond_loc.reg));
+        } else {
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.andn2_b64, stay_reg, enc.src_exec_lo, cond_loc.reg));
+        }
+        // Copy exit args strictly for lanes exiting on this iteration (`exit_lanes = exec & ~stay_mask`).
+        if (exit_args.len > 0) {
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.andn2_b64, self.sc_s1, enc.src_exec_lo, stay_reg));
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, self.sc_s1));
+            const skip_exit_copy = try self.emitBranchPlaceholder(enc.Sopp.cbranch_execz);
+            try self.emitParallelCopies(exit_bb, exit_args);
+            try self.flushAllWaits();
+            try self.patchBranch(skip_exit_copy, self.code.items.len);
+        }
+        // Keep only continuing lanes active; exit loop when none remain.
+        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, stay_reg));
+        const to_exit = try self.emitBranchPlaceholder(enc.Sopp.cbranch_execz);
+        try lc.exit_patches.append(self.gpa, to_exit);
+
+        if (stay_args.len > 0) try self.emitParallelCopies(stay_bb, stay_args);
+        try self.flushAllWaits();
+        if (stay_bb == lc.header) {
+            const back = try self.emitBranchPlaceholder(enc.Sopp.branch);
+            try self.patchBranch(back, header_off);
+        }
+    }
+
+    // --- Parallel copies for SSA block parameters ---
+
+    fn emitParallelCopies(self: *Compiler, target: BlockId, args: []const InstId) EmitError!void {
+        const params = self.func.blockConst(target).params.items;
+        assert(params.len == args.len);
+        if (params.len == 0) return;
+
+        const Copy = struct { dst: ValLoc, src: ValLoc, ty: ScalarType, done: bool };
+        var copies: std.ArrayListUnmanaged(Copy) = .empty;
+        defer copies.deinit(self.gpa);
+
+        for (params, args) |pid, aid| {
+            const dst = self.locs[pid.index()];
+            const src = self.locs[aid.index()];
+            if (dst.kind == .none or src.kind == .none) continue;
+            if (dst.kind == src.kind and dst.reg == src.reg) continue;
+            try copies.append(self.gpa, .{
+                .dst = dst,
+                .src = src,
+                .ty = self.func.instConst(pid).ty,
+                .done = false,
+            });
+        }
+
+        var remaining = copies.items.len;
+        while (remaining > 0) {
+            var progressed = false;
+            for (copies.items) |*cp| {
+                if (cp.done) continue;
+                var clobbered = false;
+                for (copies.items) |other| {
+                    if (other.done) continue;
+                    if (locsOverlap(cp.dst, other.src)) {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                if (!clobbered) {
+                    try self.emitCopy(cp.dst, cp.src);
+                    cp.done = true;
+                    remaining -= 1;
+                    progressed = true;
+                }
+            }
+            if (!progressed) {
+                // Break cycle via dedicated scratch pair.
+                var idx: usize = 0;
+                while (copies.items[idx].done) : (idx += 1) {}
+                const first = &copies.items[idx];
+                const tmp_loc: ValLoc = switch (first.dst.kind) {
+                    .sgpr32 => .{ .kind = .sgpr32, .reg = self.sc_s0 },
+                    .sgpr64 => .{ .kind = .sgpr64, .reg = self.sc_s0 },
+                    .mask64 => .{ .kind = .mask64, .reg = self.sc_s0 },
+                    .vgpr32 => .{ .kind = .vgpr32, .reg = self.sc_v0 },
+                    .vgpr64 => .{ .kind = .vgpr64, .reg = self.sc_v0 },
+                    .none => unreachable,
+                };
+                try self.emitCopy(tmp_loc, first.dst);
+                const old_dst = first.dst;
+                for (copies.items) |*other| {
+                    if (!other.done and locsOverlap(other.src, old_dst)) {
+                        other.src = tmp_loc;
+                    }
+                }
+                try self.emitCopy(first.dst, first.src);
+                first.done = true;
+                remaining -= 1;
+            }
+        }
+    }
+
+    fn locsOverlap(a: ValLoc, b: ValLoc) bool {
+        const a_is_v = (a.kind == .vgpr32 or a.kind == .vgpr64);
+        const b_is_v = (b.kind == .vgpr32 or b.kind == .vgpr64);
+        if (a_is_v != b_is_v) return false;
+        const a_w: u8 = if (a.kind == .sgpr64 or a.kind == .vgpr64 or a.kind == .mask64) 2 else 1;
+        const b_w: u8 = if (b.kind == .sgpr64 or b.kind == .vgpr64 or b.kind == .mask64) 2 else 1;
+        return a.reg < b.reg + b_w and b.reg < a.reg + a_w;
+    }
+
+    /// Merges a 64-bit lane mask in `raw_reg` into `dst_reg` while preserving inactive
+    /// lanes (`dst ^= (dst ^ raw) & exec`). Uses `self.sc_s1` as scratch so `self.sc_s0`
+    /// remains untouched for callers such as `emitParallelCopies` cycle breaking.
+    fn emitMaskedMask64Write(self: *Compiler, dst_reg: u7, raw_reg: u7) Allocator.Error!void {
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.xor_b64, self.sc_s1, dst_reg, raw_reg));
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s1, self.sc_s1, enc.src_exec_lo));
+        try self.code.append(self.gpa, enc.sop2(enc.Sop2.xor_b64, dst_reg, dst_reg, self.sc_s1));
+    }
+
+    fn emitCopy(self: *Compiler, dst: ValLoc, src: ValLoc) EmitError!void {
+        if (dst.kind == src.kind and dst.reg == src.reg) return;
+        try self.waitLoc(src);
+        try self.waitLoc(dst); // avoid WAW with unconsumed global load
+        switch (dst.kind) {
+            .mask64 => {
+                if (src.kind != .mask64) {
+                    return failWhy(self.opts, error.Unsupported, "invalid mask64 copy source");
+                }
+                try self.emitMaskedMask64Write(@intCast(dst.reg), @intCast(src.reg));
+            },
+            .sgpr32 => {
+                const s: u8 = switch (src.kind) {
+                    .sgpr32 => src.reg,
+                    else => return failWhy(self.opts, error.Unsupported, "cannot copy VGPR to SGPR"),
+                };
+                try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), s));
+            },
+            .sgpr64 => {
+                const s: u8 = switch (src.kind) {
+                    .sgpr64 => src.reg,
+                    else => return failWhy(self.opts, error.Unsupported, "cannot copy VGPR64 to SGPR64"),
+                };
+                try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, @intCast(dst.reg), s));
+            },
+            .vgpr32 => {
+                const s: u9 = switch (src.kind) {
+                    .sgpr32 => enc.sgpr(@intCast(src.reg)),
+                    .vgpr32 => enc.vgpr(src.reg),
+                    else => return failWhy(self.opts, error.Unsupported, "invalid vgpr32 copy source"),
+                };
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, s));
+            },
+            .vgpr64 => {
+                switch (src.kind) {
+                    .sgpr64 => {
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(@intCast(src.reg))));
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.sgpr(@intCast(src.reg + 1))));
+                    },
+                    .vgpr64 => {
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.vgpr(src.reg)));
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.vgpr(src.reg + 1)));
+                    },
+                    else => return failWhy(self.opts, error.Unsupported, "invalid vgpr64 copy source"),
+                }
+            },
+            .none => {},
+        }
+    }
+
+    // --- Per-instruction `gfx90c` lowering ---
+
+    fn emitBlockInsts(self: *Compiler, bb: BlockId) EmitError!void {
+        const prev_preserve = self.preserve_inactive_mask64;
+        self.preserve_inactive_mask64 = self.div_loop_block[bb.index()];
+        defer self.preserve_inactive_mask64 = prev_preserve;
+
+        const blk = self.func.blockConst(bb);
+        for (blk.insts.items) |iid| {
+            const inst = self.func.instConst(iid);
+            if (inst.op.isTerminator()) break;
+            const dst = self.locs[iid.index()];
+            try self.emitInst(inst, dst);
+        }
+    }
+
+    fn emitInst(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        // Guard against overwriting an unconsumed load destination (WAW).
+        if (dst.kind != .none) try self.waitLoc(dst);
+
+        switch (inst.op) {
+            .iconst, .fconst => try self.emitConst(inst, dst),
+            .undef => {
+                if (dst.kind == .vgpr32) {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.src_zero));
+                } else if (dst.kind == .vgpr64) {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.src_zero));
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.src_zero));
+                } else if (dst.kind == .sgpr32) {
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), enc.src_zero));
+                } else if (dst.kind == .sgpr64) {
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, @intCast(dst.reg), enc.src_zero));
+                } else if (dst.kind == .mask64) {
+                    const d: u7 = @intCast(dst.reg);
+                    if (self.preserve_inactive_mask64) {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.andn2_b64, d, d, enc.src_exec_lo));
+                    } else {
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, d, enc.src_zero));
+                    }
+                }
+            },
+            .gpu_builtin => try self.emitBuiltin(inst.data.gpu_builtin, dst),
+            .gpu_push_const => try self.emitPushConst(inst.ty, inst.data.gpu_push_const, dst),
+            .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s => try self.emitIntBin(inst, dst),
+            .neg, .bit_not => try self.emitIntUn(inst, dst),
+            .ptr_add => try self.emitAdd64(dst, self.locs[inst.data.bin.a.index()], self.locs[inst.data.bin.b.index()]),
+            .fadd, .fsub, .fmul, .fmin, .fmax => try self.emitFloatBin(inst, dst),
+            .fneg => {
+                const a = self.locs[inst.data.un.a.index()];
+                try self.waitLoc(a);
+                const av = try self.toVgpr32(a, self.sc_v0);
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.xor_b32, dst.reg, enc.src_literal, @intCast(av - 256)));
+                try self.code.append(self.gpa, 0x8000_0000);
+            },
+            .fabs => {
+                const a = self.locs[inst.data.un.a.index()];
+                try self.waitLoc(a);
+                const av = try self.toVgpr32(a, self.sc_v0);
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, dst.reg, enc.src_literal, @intCast(av - 256)));
+                try self.code.append(self.gpa, 0x7fff_ffff);
+            },
+            .fma => {
+                const a = self.locs[inst.data.fma.a.index()];
+                const b = self.locs[inst.data.fma.b.index()];
+                const c = self.locs[inst.data.fma.c.index()];
+                try self.waitLoc(a);
+                try self.waitLoc(b);
+                try self.waitLoc(c);
+                const av = try self.toVgpr32(a, self.sc_v0);
+                const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+                const cv = try self.toVgpr32(c, self.sc_v1);
+                const w = enc.vop3a(enc.Vop3.fma_f32, dst.reg, av, bv, cv);
+                try self.code.appendSlice(self.gpa, &w);
+            },
+            .fsqrt => {
+                const a = self.locs[inst.data.un.a.index()];
+                try self.waitLoc(a);
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.sqrt_f32, dst.reg, try self.locToSrc9(a)));
+            },
+            .icmp => try self.emitICmp(inst, dst),
+            .fcmp => try self.emitFCmp(inst, dst),
+            .select => try self.emitSelect(inst, dst),
+            .zext, .sext, .trunc, .bitcast, .ptr_to_int, .int_to_ptr, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u => try self.emitCast(inst, dst),
+            .load => try self.emitGlobalLoad(inst, dst),
+            .store => try self.emitGlobalStore(inst),
+            .gpu_barrier => {
+                try self.flushAllWaits();
+                if (inst.data.gpu_barrier == .workgroup) {
+                    try self.code.append(self.gpa, enc.sopp(enc.Sopp.barrier, 0));
+                }
+            },
+            .gpu_subgroup => try self.emitSubgroupFadd(inst.data.gpu_subgroup.a, dst),
+            else => return failWhy(self.opts, error.Unsupported, "unhandled opcode during emission"),
+        }
+    }
+
+    fn emitConst(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const val = inst.data.imm64;
+        switch (dst.kind) {
+            .mask64 => {
+                const d: u7 = @intCast(dst.reg);
+                if (self.preserve_inactive_mask64) {
+                    if ((val & 1) != 0) {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.or_b64, d, d, enc.src_exec_lo));
+                    } else {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.andn2_b64, d, d, enc.src_exec_lo));
+                    }
+                } else {
+                    const src: u8 = if ((val & 1) != 0) enc.src_neg1 else enc.src_zero;
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, d, src));
+                }
+            },
+            .sgpr32 => try self.emitMovImm32S(@intCast(dst.reg), @truncate(val)),
+            .sgpr64 => {
+                try self.emitMovImm32S(@intCast(dst.reg), @truncate(val));
+                try self.emitMovImm32S(@intCast(dst.reg + 1), @truncate(val >> 32));
+            },
+            .vgpr32 => try self.emitMovLitV(dst.reg, @truncate(val)),
+            .vgpr64 => {
+                try self.emitMovLitV(dst.reg, @truncate(val));
+                try self.emitMovLitV(dst.reg + 1, @truncate(val >> 32));
+            },
+            .none => {},
+        }
+    }
+
+    fn emitMovImm32S(self: *Compiler, sdst: u7, bits: u32) Allocator.Error!void {
+        if (enc.inlineConst(bits)) |ic| {
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, sdst, ic));
+        } else {
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, sdst, enc.src_literal));
+            try self.code.append(self.gpa, bits);
+        }
+    }
+
+    fn emitMovLitV(self: *Compiler, vdst: u8, bits: u32) Allocator.Error!void {
+        if (enc.inlineConst(bits)) |ic| {
+            try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, vdst, ic));
+        } else {
+            try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, vdst, enc.src_literal));
+            try self.code.append(self.gpa, bits);
+        }
+    }
+
+    fn locToSrc9(self: *const Compiler, loc: ValLoc) EmitError!u9 {
+        return switch (loc.kind) {
+            .sgpr32 => enc.sgpr(@intCast(loc.reg)),
+            .vgpr32 => enc.vgpr(loc.reg),
+            else => failWhy(self.opts, error.Unsupported, "expected 32-bit operand"),
+        };
+    }
+
+    /// Ensures `loc` resides in a VGPR (copying into `scratch` if it lives in an SGPR).
+    fn toVgpr32(self: *Compiler, loc: ValLoc, scratch: u8) EmitError!u9 {
+        return switch (loc.kind) {
+            .vgpr32 => enc.vgpr(loc.reg),
+            .sgpr32 => {
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, scratch, enc.sgpr(@intCast(loc.reg))));
+                return enc.vgpr(scratch);
+            },
+            else => failWhy(self.opts, error.Unsupported, "expected 32-bit operand for VGPR"),
+        };
+    }
+
+    /// Ensures `loc` resides in a 64-bit VGPR pair (copying into `scratch_even` if SGPR64).
+    fn toVgpr64(self: *Compiler, loc: ValLoc, scratch_even: u8) EmitError!u8 {
+        return switch (loc.kind) {
+            .vgpr64 => loc.reg,
+            .sgpr64 => {
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, scratch_even, enc.sgpr(@intCast(loc.reg))));
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, scratch_even + 1, enc.sgpr(@intCast(loc.reg + 1))));
+                return scratch_even;
+            },
+            else => failWhy(self.opts, error.Unsupported, "expected 64-bit operand for VGPR64"),
+        };
+    }
+
+    fn emitBuiltin(self: *Compiler, bi: ir.GpuBuiltin, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        switch (bi) {
+            .group_id_x => {
+                if (dst.kind == .sgpr32) {
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), sgpr_sys_wg_id_x));
+                } else {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(sgpr_sys_wg_id_x)));
+                }
+            },
+            .local_id_x => {
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.vgpr(vgpr_sys_tid_x)));
+            },
+            .workgroup_size_x => {
+                const wg = self.wg_size_x_sgpr.?;
+                if (dst.kind == .sgpr32) {
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), wg));
+                } else {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(wg)));
+                }
+            },
+            .global_id_x => {
+                const wg = self.wg_size_x_sgpr.?;
+                try self.code.append(self.gpa, enc.sop2(enc.Sop2.mul_i32, self.sc_s0, sgpr_sys_wg_id_x, wg));
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, dst.reg, enc.sgpr(self.sc_s0), vgpr_sys_tid_x));
+            },
+            .subgroup_lane_id => {
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, dst.reg, enc.inlineConst(63).?, vgpr_sys_tid_x));
+            },
+            .subgroup_size => {
+                const c64 = enc.inlineConst(64).?;
+                if (dst.kind == .sgpr32) {
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), c64));
+                } else {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, c64));
+                }
+            },
+            else => return failWhy(self.opts, error.Unsupported, "unsupported gpu_builtin"),
+        }
+    }
+
+    fn emitPushConst(self: *Compiler, ty: ScalarType, off: u32, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const is_64 = (ty == .i64 or ty == .ptr);
+        const sdst: u7 = switch (dst.kind) {
+            .sgpr32, .sgpr64 => @intCast(dst.reg),
+            .vgpr32, .vgpr64 => self.sc_s0,
+            else => return failWhy(self.opts, error.Unsupported, "invalid push_const destination"),
+        };
+        if (is_64) {
+            if ((off & 7) == 0) {
+                const w = enc.smemLoad(enc.Smem.load_dwordx2, sdst, sgpr_user_kernarg_lo, @intCast(off));
+                try self.code.appendSlice(self.gpa, &w);
+                self.markSgprLgkm(sdst, 2);
+            } else {
+                const w0 = enc.smemLoad(enc.Smem.load_dword, sdst, sgpr_user_kernarg_lo, @intCast(off));
+                const w1 = enc.smemLoad(enc.Smem.load_dword, sdst + 1, sgpr_user_kernarg_lo, @intCast(off + 4));
+                try self.code.appendSlice(self.gpa, &w0);
+                try self.code.appendSlice(self.gpa, &w1);
+                self.markSgprLgkm(sdst, 2);
+            }
+            if (dst.kind == .vgpr64) {
+                try self.waitSgpr(sdst, 2);
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(sdst)));
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.sgpr(sdst + 1)));
+            }
+        } else {
+            const w = enc.smemLoad(enc.Smem.load_dword, sdst, sgpr_user_kernarg_lo, @intCast(off));
+            try self.code.appendSlice(self.gpa, &w);
+            self.markSgprLgkm(sdst, 1);
+            if (dst.kind == .vgpr32) {
+                try self.waitSgpr(sdst, 1);
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(sdst)));
+            }
+        }
+    }
+
+    fn emitIntBin(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a = self.locs[inst.data.bin.a.index()];
+        const b = self.locs[inst.data.bin.b.index()];
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+
+        if (inst.ty == .i1) {
+            const op: u7 = switch (inst.op) {
+                .bit_and => enc.Sop2.and_b64,
+                .bit_or => enc.Sop2.or_b64,
+                .bit_xor => enc.Sop2.xor_b64,
+                else => return failWhy(self.opts, error.Unsupported, "unsupported i1 binop"),
+            };
+            const d: u7 = @intCast(dst.reg);
+            const raw: u7 = if (self.preserve_inactive_mask64) self.sc_s0 else d;
+            try self.code.append(self.gpa, enc.sop2(op, raw, a.reg, b.reg));
+            if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+            return;
+        }
+        if (inst.ty == .i64) {
+            return self.emitIntBin64(inst.op, dst, a, b);
+        }
+
+        if (dst.kind == .sgpr32) {
+            const d: u7 = @intCast(dst.reg);
+            var sa: u8 = a.reg;
+            const sb: u8 = b.reg;
+            // Normalize dirty upper bits before sub-32-bit right shifts (`i8` / `i16`).
+            if ((inst.ty == .i8 or inst.ty == .i16) and (inst.op == .shr_u or inst.op == .shr_s)) {
+                if (inst.op == .shr_u) {
+                    const mask: u32 = if (inst.ty == .i8) 0xff else 0xffff;
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b32, self.sc_s0, sa, enc.src_literal));
+                    try self.code.append(self.gpa, mask);
+                } else {
+                    const sh: u32 = if (inst.ty == .i8) 24 else 16;
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.lshl_b32, self.sc_s0, sa, enc.inlineConst(sh).?));
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.ashr_i32, self.sc_s0, self.sc_s0, enc.inlineConst(sh).?));
+                }
+                sa = self.sc_s0;
+            }
+            const op: u7 = switch (inst.op) {
+                .add => enc.Sop2.add_u32,
+                .sub => enc.Sop2.sub_u32,
+                .mul => enc.Sop2.mul_i32,
+                .bit_and => enc.Sop2.and_b32,
+                .bit_or => enc.Sop2.or_b32,
+                .bit_xor => enc.Sop2.xor_b32,
+                .shl => enc.Sop2.lshl_b32,
+                .shr_u => enc.Sop2.lshr_b32,
+                .shr_s => enc.Sop2.ashr_i32,
+                else => unreachable,
+            };
+            try self.code.append(self.gpa, enc.sop2(op, d, sa, sb));
+            return;
+        }
+
+        const av: u9 = if ((inst.ty == .i8 or inst.ty == .i16) and (inst.op == .shr_u or inst.op == .shr_s))
+            try self.normalizeSub32V(a, inst.ty, inst.op == .shr_s, self.sc_v0)
+        else
+            try self.toVgpr32(a, self.sc_v0);
+        const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+        const v_a: u8 = @intCast(av - 256);
+        const v_b: u8 = @intCast(bv - 256);
+        switch (inst.op) {
+            .add => try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, dst.reg, av, v_b)),
+            .sub => try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, dst.reg, av, v_b)),
+            .mul => {
+                const w = enc.vop3a(enc.Vop3.mul_lo_u32, dst.reg, av, bv, 0);
+                try self.code.appendSlice(self.gpa, &w);
+            },
+            .bit_and => try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, dst.reg, av, v_b)),
+            .bit_or => try self.code.append(self.gpa, enc.vop2(enc.Vop2.or_b32, dst.reg, av, v_b)),
+            .bit_xor => try self.code.append(self.gpa, enc.vop2(enc.Vop2.xor_b32, dst.reg, av, v_b)),
+            // AMDGCN `v_*rev` takes `(shift_amt, value)` operand order!
+            .shl => try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshlrev_b32, dst.reg, bv, v_a)),
+            .shr_u => try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshrrev_b32, dst.reg, bv, v_a)),
+            .shr_s => try self.code.append(self.gpa, enc.vop2(enc.Vop2.ashrrev_i32, dst.reg, bv, v_a)),
+            else => unreachable,
+        }
+    }
+
+    fn emitIntBin64(self: *Compiler, op: ir.Opcode, dst: ValLoc, a: ValLoc, b: ValLoc) EmitError!void {
+        switch (op) {
+            .add => try self.emitAdd64(dst, a, b),
+            .sub => {
+                if (dst.kind == .sgpr64) {
+                    const d: u7 = @intCast(dst.reg);
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.sub_u32, d, a.reg, b.reg));
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.subb_u32, d + 1, a.reg + 1, b.reg + 1));
+                } else {
+                    const av = try self.toVgpr64(a, self.sc_v0);
+                    const bv = try self.toVgpr64(b, self.sc_v1);
+                    const w0 = enc.vop3b(enc.Vop3.sub_co_u32, dst.reg, self.sc_s0, enc.vgpr(av), enc.vgpr(bv), 0);
+                    const w1 = enc.vop3b(enc.Vop3.subb_co_u32, dst.reg + 1, self.sc_s0, enc.vgpr(av + 1), enc.vgpr(bv + 1), enc.sgpr(self.sc_s0));
+                    try self.code.appendSlice(self.gpa, &w0);
+                    try self.code.appendSlice(self.gpa, &w1);
+                }
+            },
+            .mul => {
+                // Full 64-bit product computed into scratch pair to stay aliasing-safe.
+                const av = try self.toVgpr64(a, self.sc_v0);
+                const bv = try self.toVgpr64(b, self.sc_v1);
+                const out_lo = self.sc_v2;
+                const out_hi = self.sc_v2 + 1;
+                const w_lo = enc.vop3a(enc.Vop3.mul_lo_u32, out_lo, enc.vgpr(av), enc.vgpr(bv), 0);
+                const w_hi0 = enc.vop3a(enc.Vop3.mul_hi_u32, out_hi, enc.vgpr(av), enc.vgpr(bv), 0);
+                try self.code.appendSlice(self.gpa, &w_lo);
+                try self.code.appendSlice(self.gpa, &w_hi0);
+                // `cross0_dst` may alias `av.lo` (not `av.hi`/`bv`) because `w_c1` only reads `av.hi` and `bv.lo`.
+                const cross0_dst = if (dst.reg != av and dst.reg != bv) dst.reg else self.sc_v0;
+                const w_c0 = enc.vop3a(enc.Vop3.mul_lo_u32, cross0_dst, enc.vgpr(av), enc.vgpr(bv + 1), 0);
+                try self.code.appendSlice(self.gpa, &w_c0);
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, out_hi, enc.vgpr(out_hi), cross0_dst));
+                const w_c1 = enc.vop3a(enc.Vop3.mul_lo_u32, cross0_dst, enc.vgpr(av + 1), enc.vgpr(bv), 0);
+                try self.code.appendSlice(self.gpa, &w_c1);
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, out_hi, enc.vgpr(out_hi), cross0_dst));
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.vgpr(out_lo)));
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.vgpr(out_hi)));
+            },
+            .bit_and, .bit_or, .bit_xor => {
+                if (dst.kind == .sgpr64) {
+                    const sop: u7 = switch (op) {
+                        .bit_and => enc.Sop2.and_b32,
+                        .bit_or => enc.Sop2.or_b32,
+                        .bit_xor => enc.Sop2.xor_b32,
+                        else => unreachable,
+                    };
+                    const d: u7 = @intCast(dst.reg);
+                    try self.code.append(self.gpa, enc.sop2(sop, d, a.reg, b.reg));
+                    try self.code.append(self.gpa, enc.sop2(sop, d + 1, a.reg + 1, b.reg + 1));
+                } else {
+                    const vop: u6 = switch (op) {
+                        .bit_and => enc.Vop2.and_b32,
+                        .bit_or => enc.Vop2.or_b32,
+                        .bit_xor => enc.Vop2.xor_b32,
+                        else => unreachable,
+                    };
+                    const av = try self.toVgpr64(a, self.sc_v0);
+                    const bv = try self.toVgpr64(b, self.sc_v1);
+                    try self.code.append(self.gpa, enc.vop2(vop, dst.reg, enc.vgpr(av), bv));
+                    try self.code.append(self.gpa, enc.vop2(vop, dst.reg + 1, enc.vgpr(av + 1), bv + 1));
+                }
+            },
+            .shl, .shr_u, .shr_s => {
+                const av = try self.toVgpr64(a, self.sc_v0);
+                const sh_lo: ValLoc = switch (b.kind) {
+                    .sgpr64 => .{ .kind = .sgpr32, .reg = b.reg },
+                    .vgpr64 => .{ .kind = .vgpr32, .reg = b.reg },
+                    else => b,
+                };
+                const sh = try self.toVgpr32(sh_lo, self.sc_v1);
+                const vop: u10 = switch (op) {
+                    .shl => enc.Vop3.lshlrev_b64,
+                    .shr_u => enc.Vop3.lshrrev_b64,
+                    .shr_s => enc.Vop3.ashrrev_i64,
+                    else => unreachable,
+                };
+                const w = enc.vop3a(vop, dst.reg, sh, enc.vgpr(av), 0);
+                try self.code.appendSlice(self.gpa, &w);
+            },
+            else => return failWhy(self.opts, error.Unsupported, "unsupported i64 binop"),
+        }
+    }
+
+    fn emitAdd64(self: *Compiler, dst: ValLoc, a: ValLoc, b: ValLoc) EmitError!void {
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+        if (dst.kind == .sgpr64) {
+            const d: u7 = @intCast(dst.reg);
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, d, a.reg, b.reg));
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.addc_u32, d + 1, a.reg + 1, b.reg + 1));
+            return;
+        }
+        const av = try self.toVgpr64(a, self.sc_v0);
+        const bv = try self.toVgpr64(b, self.sc_v1);
+        const w0 = enc.vop3b(enc.Vop3.add_co_u32, dst.reg, self.sc_s0, enc.vgpr(av), enc.vgpr(bv), 0);
+        const w1 = enc.vop3b(enc.Vop3.addc_co_u32, dst.reg + 1, self.sc_s0, enc.vgpr(av + 1), enc.vgpr(bv + 1), enc.sgpr(self.sc_s0));
+        try self.code.appendSlice(self.gpa, &w0);
+        try self.code.appendSlice(self.gpa, &w1);
+    }
+
+    fn emitIntUn(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a = self.locs[inst.data.un.a.index()];
+        try self.waitLoc(a);
+        switch (inst.op) {
+            .bit_not => {
+                if (inst.ty == .i1) {
+                    const d: u7 = @intCast(dst.reg);
+                    const raw: u7 = if (self.preserve_inactive_mask64) self.sc_s0 else d;
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.not_b64, raw, a.reg));
+                    if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+                } else if (inst.ty == .i64) {
+                    if (dst.kind == .sgpr64) {
+                        const d: u7 = @intCast(dst.reg);
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.not_b32, d, a.reg));
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.not_b32, d + 1, a.reg + 1));
+                    } else {
+                        const av = try self.toVgpr64(a, self.sc_v0);
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.not_b32, dst.reg, enc.vgpr(av)));
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.not_b32, dst.reg + 1, enc.vgpr(av + 1)));
+                    }
+                } else if (dst.kind == .sgpr32) {
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.not_b32, @intCast(dst.reg), a.reg));
+                } else {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.not_b32, dst.reg, try self.locToSrc9(a)));
+                }
+            },
+            .neg => {
+                if (inst.ty == .i64) {
+                    if (dst.kind == .sgpr64) {
+                        const d: u7 = @intCast(dst.reg);
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.sub_u32, d, enc.src_zero, a.reg));
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.subb_u32, d + 1, enc.src_zero, a.reg + 1));
+                    } else {
+                        const av = try self.toVgpr64(a, self.sc_v0);
+                        const w0 = enc.vop3b(enc.Vop3.sub_co_u32, dst.reg, self.sc_s0, enc.src_zero, enc.vgpr(av), 0);
+                        const w1 = enc.vop3b(enc.Vop3.subb_co_u32, dst.reg + 1, self.sc_s0, enc.src_zero, enc.vgpr(av + 1), enc.sgpr(self.sc_s0));
+                        try self.code.appendSlice(self.gpa, &w0);
+                        try self.code.appendSlice(self.gpa, &w1);
+                    }
+                } else if (dst.kind == .sgpr32) {
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.sub_u32, @intCast(dst.reg), enc.src_zero, a.reg));
+                } else {
+                    const av = try self.toVgpr32(a, self.sc_v0);
+                    try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, dst.reg, enc.src_zero, @intCast(av - 256)));
+                }
+            },
+            else => unreachable,
+        }
+    }
+
+    fn emitFloatBin(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a = self.locs[inst.data.bin.a.index()];
+        const b = self.locs[inst.data.bin.b.index()];
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+        const av = try self.toVgpr32(a, self.sc_v0);
+        const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+        const v_b: u8 = @intCast(bv - 256);
+        const op: u6 = switch (inst.op) {
+            .fadd => enc.Vop2.add_f32,
+            .fsub => enc.Vop2.sub_f32,
+            .fmul => enc.Vop2.mul_f32,
+            .fmin => enc.Vop2.min_f32,
+            .fmax => enc.Vop2.max_f32,
+            else => unreachable,
+        };
+        try self.code.append(self.gpa, enc.vop2(op, dst.reg, av, v_b));
+    }
+
+    /// Normalizes a sub-32-bit integer operand into `dst_v` (zero- or sign-extended).
+    fn normalizeSub32V(self: *Compiler, loc: ValLoc, ty: ScalarType, signed: bool, scratch_v: u8) EmitError!u9 {
+        const src_v = try self.toVgpr32(loc, scratch_v);
+        if (ty == .i32) return src_v;
+        const bits: u32 = switch (ty) {
+            .i8 => 8,
+            .i16 => 16,
+            else => return src_v,
+        };
+        const op: u10 = if (signed) enc.Vop3.bfe_i32 else enc.Vop3.bfe_u32;
+        const w = enc.vop3a(op, scratch_v, src_v, enc.src_zero, enc.inlineConst(bits).?);
+        try self.code.appendSlice(self.gpa, &w);
+        return enc.vgpr(scratch_v);
+    }
+
+    fn emitICmp(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const ic = inst.data.icmp;
+        const a_ty = self.func.instConst(ic.a).ty;
+        const a = self.locs[ic.a.index()];
+        const b = self.locs[ic.b.index()];
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+        const d: u7 = @intCast(dst.reg);
+        const raw: u7 = if (self.preserve_inactive_mask64) self.sc_s0 else d;
+
+        if (a_ty == .i1) {
+            switch (ic.cond) {
+                .eq => {
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.xor_b64, self.sc_s0, a.reg, b.reg));
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.not_b64, raw, self.sc_s0));
+                },
+                .ne => try self.code.append(self.gpa, enc.sop2(enc.Sop2.xor_b64, raw, a.reg, b.reg)),
+                else => return failWhy(self.opts, error.Unsupported, "ordered icmp on i1 unsupported"),
+            }
+            if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+            return;
+        }
+        if (a_ty == .i64 or a_ty == .ptr) {
+            const av = try self.toVgpr64(a, self.sc_v0);
+            const bv = try self.toVgpr64(b, self.sc_v1);
+            const w = enc.vopcE64(enc.vopcICmp64(ic.cond), raw, enc.vgpr(av), enc.vgpr(bv));
+            try self.code.appendSlice(self.gpa, &w);
+            if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+            return;
+        }
+        // Fast scalar compare when both operands are uniform SGPR32 `i32`.
+        if (a_ty == .i32 and a.kind == .sgpr32 and b.kind == .sgpr32) {
+            try self.code.append(self.gpa, enc.sopc(enc.sopcICmp32(ic.cond), a.reg, b.reg));
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b64, raw, enc.src_neg1, enc.src_zero));
+            if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+            return;
+        }
+        const signed = switch (ic.cond) {
+            .slt, .sle, .sgt, .sge => true,
+            else => false,
+        };
+        const av = try self.normalizeSub32V(a, a_ty, signed, self.sc_v0);
+        const bv = try self.normalizeSub32V(b, a_ty, signed, self.sc_v0 + 1);
+        const w = enc.vopcE64(enc.vopcICmp32(ic.cond), raw, av, bv);
+        try self.code.appendSlice(self.gpa, &w);
+        if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+    }
+
+    fn emitFCmp(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const fc = inst.data.fcmp;
+        const a = self.locs[fc.a.index()];
+        const b = self.locs[fc.b.index()];
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+        const d: u7 = @intCast(dst.reg);
+        const raw: u7 = if (self.preserve_inactive_mask64) self.sc_s0 else d;
+        const av = try self.toVgpr32(a, self.sc_v0);
+        const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+        const w = enc.vopcE64(enc.vopcFCmp32(fc.cond), raw, av, bv);
+        try self.code.appendSlice(self.gpa, &w);
+        if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+    }
+
+    fn emitSelect(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const sl = inst.data.select;
+        const c = self.locs[sl.cond.index()];
+        const t = self.locs[sl.t.index()];
+        const f = self.locs[sl.f.index()];
+        try self.waitLoc(c);
+        try self.waitLoc(t);
+        try self.waitLoc(f);
+
+        if (dst.kind == .mask64) {
+            const d: u7 = @intCast(dst.reg);
+            const raw: u7 = if (self.preserve_inactive_mask64) self.sc_s0 else d;
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s0, c.reg, t.reg));
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.andn2_b64, self.sc_s1, f.reg, c.reg));
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.or_b64, raw, self.sc_s0, self.sc_s1));
+            if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+            return;
+        }
+        if (dst.kind == .sgpr32 or dst.kind == .sgpr64) {
+            // `cond` is a uniform 64-bit mask: test active lanes (`SCC=1` iff true).
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s0, enc.src_exec_lo, c.reg));
+            const d: u7 = @intCast(dst.reg);
+            try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b32, d, t.reg, f.reg));
+            if (dst.kind == .sgpr64) {
+                try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b32, d + 1, t.reg + 1, f.reg + 1));
+            }
+            return;
+        }
+        // IMPORTANT: AMDGCN `v_cndmask_b32` operand order is `(false_val, true_val, cond_mask)`.
+        // Materialize both data operands to VGPRs so `cond_mask` owns the sole constant bus.
+        if (dst.kind == .vgpr32) {
+            const fv = try self.toVgpr32(f, self.sc_v0);
+            const tv = try self.toVgpr32(t, self.sc_v0 + 1);
+            const w = enc.vop3a(enc.Vop3.cndmask_b32, dst.reg, fv, tv, enc.sgpr(@intCast(c.reg)));
+            try self.code.appendSlice(self.gpa, &w);
+        } else {
+            const fv = try self.toVgpr64(f, self.sc_v0);
+            const tv = try self.toVgpr64(t, self.sc_v1);
+            const w0 = enc.vop3a(enc.Vop3.cndmask_b32, dst.reg, enc.vgpr(fv), enc.vgpr(tv), enc.sgpr(@intCast(c.reg)));
+            const w1 = enc.vop3a(enc.Vop3.cndmask_b32, dst.reg + 1, enc.vgpr(fv + 1), enc.vgpr(tv + 1), enc.sgpr(@intCast(c.reg)));
+            try self.code.appendSlice(self.gpa, &w0);
+            try self.code.appendSlice(self.gpa, &w1);
+        }
+    }
+
+    fn emitCast(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a_inst = self.func.instConst(inst.data.un.a);
+        const a_ty = a_inst.ty;
+        const a = self.locs[inst.data.un.a.index()];
+        try self.waitLoc(a);
+
+        switch (inst.op) {
+            .bitcast, .ptr_to_int, .int_to_ptr => try self.emitCopy(dst, a),
+            .zext => {
+                if (a_ty == .i1) {
+                    if (dst.kind == .sgpr32 or dst.kind == .sgpr64) {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s0, enc.src_exec_lo, a.reg));
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b32, @intCast(dst.reg), enc.inlineConst(1).?, enc.src_zero));
+                        if (dst.kind == .sgpr64) {
+                            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg + 1), enc.src_zero));
+                        }
+                    } else {
+                        const w = enc.vop3a(enc.Vop3.cndmask_b32, dst.reg, enc.src_zero, enc.inlineConst(1).?, enc.sgpr(@intCast(a.reg)));
+                        try self.code.appendSlice(self.gpa, &w);
+                        if (dst.kind == .vgpr64) {
+                            try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.src_zero));
+                        }
+                    }
+                    return;
+                }
+                const mask: ?u32 = switch (a_ty) {
+                    .i8 => 0xff,
+                    .i16 => 0xffff,
+                    else => null,
+                };
+                if (dst.kind == .sgpr32) {
+                    if (mask) |m| {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b32, @intCast(dst.reg), a.reg, enc.src_literal));
+                        try self.code.append(self.gpa, m);
+                    } else {
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), a.reg));
+                    }
+                } else if (dst.kind == .sgpr64) {
+                    if (mask) |m| {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b32, @intCast(dst.reg), a.reg, enc.src_literal));
+                        try self.code.append(self.gpa, m);
+                    } else {
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), a.reg));
+                    }
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg + 1), enc.src_zero));
+                } else {
+                    const av = try self.toVgpr32(a, self.sc_v0);
+                    if (mask) |m| {
+                        try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, dst.reg, enc.src_literal, @intCast(av - 256)));
+                        try self.code.append(self.gpa, m);
+                    } else {
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, av));
+                    }
+                    if (dst.kind == .vgpr64) {
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.src_zero));
+                    }
+                }
+            },
+            .sext => {
+                if (a_ty == .i1) {
+                    if (dst.kind == .vgpr32 or dst.kind == .vgpr64) {
+                        const w = enc.vop3a(enc.Vop3.cndmask_b32, dst.reg, enc.src_zero, enc.src_neg1, enc.sgpr(@intCast(a.reg)));
+                        try self.code.appendSlice(self.gpa, &w);
+                        if (dst.kind == .vgpr64) {
+                            try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg + 1, enc.vgpr(dst.reg)));
+                        }
+                    } else {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s0, enc.src_exec_lo, a.reg));
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b32, @intCast(dst.reg), enc.src_neg1, enc.src_zero));
+                        if (dst.kind == .sgpr64) {
+                            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg + 1), @intCast(dst.reg)));
+                        }
+                    }
+                    return;
+                }
+                if (dst.kind == .sgpr32 or dst.kind == .sgpr64) {
+                    if (a_ty == .i32 and dst.kind == .sgpr64) {
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), a.reg));
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.ashr_i32, @intCast(dst.reg + 1), a.reg, enc.inlineConst(31).?));
+                        return;
+                    }
+                    // Shift left then arithmetic shift right for sub-32 SGPR sext.
+                    const sh: u32 = if (a_ty == .i8) 24 else 16;
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.lshl_b32, @intCast(dst.reg), a.reg, enc.inlineConst(sh).?));
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.ashr_i32, @intCast(dst.reg), @intCast(dst.reg), enc.inlineConst(sh).?));
+                    if (dst.kind == .sgpr64) {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.ashr_i32, @intCast(dst.reg + 1), @intCast(dst.reg), enc.inlineConst(31).?));
+                    }
+                    return;
+                }
+                const av = try self.toVgpr32(a, self.sc_v0);
+                if (a_ty == .i8 or a_ty == .i16) {
+                    const bits: u32 = if (a_ty == .i8) 8 else 16;
+                    const w = enc.vop3a(enc.Vop3.bfe_i32, dst.reg, av, enc.src_zero, enc.inlineConst(bits).?);
+                    try self.code.appendSlice(self.gpa, &w);
+                } else {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, av));
+                }
+                if (dst.kind == .vgpr64) {
+                    try self.code.append(self.gpa, enc.vop2(enc.Vop2.ashrrev_i32, dst.reg + 1, enc.inlineConst(31).?, dst.reg));
+                }
+            },
+            .trunc => {
+                const lo_src: ValLoc = switch (a.kind) {
+                    .sgpr64 => .{ .kind = .sgpr32, .reg = a.reg },
+                    .vgpr64 => .{ .kind = .vgpr32, .reg = a.reg },
+                    else => a,
+                };
+                if (inst.ty == .i1) {
+                    const d: u7 = @intCast(dst.reg);
+                    const raw: u7 = if (self.preserve_inactive_mask64) self.sc_s0 else d;
+                    if (lo_src.kind == .sgpr32) {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b32, self.sc_s0, lo_src.reg, enc.inlineConst(1).?));
+                        try self.code.append(self.gpa, enc.sopc(enc.Sopc.lg_u32, self.sc_s0, enc.src_zero));
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.cselect_b64, raw, enc.src_neg1, enc.src_zero));
+                        if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+                        return;
+                    }
+                    const av = try self.toVgpr32(lo_src, self.sc_v0);
+                    try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, self.sc_v1, enc.inlineConst(1).?, @intCast(av - 256)));
+                    const w = enc.vopcE64(enc.vopcICmp32(.ne), raw, enc.vgpr(self.sc_v1), enc.src_zero);
+                    try self.code.appendSlice(self.gpa, &w);
+                    if (self.preserve_inactive_mask64) try self.emitMaskedMask64Write(d, raw);
+                    return;
+                }
+                const mask: ?u32 = switch (inst.ty) {
+                    .i8 => 0xff,
+                    .i16 => 0xffff,
+                    else => null,
+                };
+                if (dst.kind == .sgpr32) {
+                    if (mask) |m| {
+                        try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b32, @intCast(dst.reg), lo_src.reg, enc.src_literal));
+                        try self.code.append(self.gpa, m);
+                    } else {
+                        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), lo_src.reg));
+                    }
+                } else {
+                    const av = try self.toVgpr32(lo_src, self.sc_v0);
+                    if (mask) |m| {
+                        try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, dst.reg, enc.src_literal, @intCast(av - 256)));
+                        try self.code.append(self.gpa, m);
+                    } else {
+                        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, av));
+                    }
+                }
+            },
+            .int_to_float_s => {
+                const av = try self.normalizeSub32V(a, a_ty, true, self.sc_v0);
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_f32_i32, dst.reg, av));
+            },
+            .int_to_float_u => {
+                const av = try self.normalizeSub32V(a, a_ty, false, self.sc_v0);
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_f32_u32, dst.reg, av));
+            },
+            .float_to_int_s => {
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_i32_f32, dst.reg, try self.locToSrc9(a)));
+            },
+            .float_to_int_u => {
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_u32_f32, dst.reg, try self.locToSrc9(a)));
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Prepares a 64-bit VGPR address pair and 13-bit signed immediate offset for `FLAT_GLOBAL`.
+    fn prepareGlobalAddr(self: *Compiler, ptr_loc: ValLoc, off: i32) EmitError!struct { vaddr: u8, imm13: i13 } {
+        try self.waitLoc(ptr_loc);
+        if (off >= -4096 and off <= 4095) {
+            const vaddr = try self.toVgpr64(ptr_loc, self.sc_v2);
+            return .{ .vaddr = vaddr, .imm13 = @intCast(off) };
+        }
+        const base = try self.toVgpr64(ptr_loc, self.sc_v2);
+        const off_u32: u32 = @bitCast(off);
+        const hi_u32: u32 = if (off < 0) 0xffff_ffff else 0;
+        try self.emitMovLitV(self.sc_v0, off_u32);
+        try self.emitMovLitV(self.sc_v0 + 1, hi_u32);
+        const w0 = enc.vop3b(enc.Vop3.add_co_u32, self.sc_v2, self.sc_s0, enc.vgpr(base), enc.vgpr(self.sc_v0), 0);
+        const w1 = enc.vop3b(enc.Vop3.addc_co_u32, self.sc_v2 + 1, self.sc_s0, enc.vgpr(base + 1), enc.vgpr(self.sc_v0 + 1), enc.sgpr(self.sc_s0));
+        try self.code.appendSlice(self.gpa, &w0);
+        try self.code.appendSlice(self.gpa, &w1);
+        return .{ .vaddr = self.sc_v2, .imm13 = 0 };
+    }
+
+    fn emitGlobalLoad(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        // Order potential same-lane store-to-load aliasing strictly.
+        if (self.store_vm_pending) try self.flushVm();
+        const ld = inst.data.load;
+        const addr = try self.prepareGlobalAddr(self.locs[ld.ptr.index()], ld.off);
+        const op: u8 = switch (inst.ty) {
+            .i8 => enc.Global.load_ubyte,
+            .i16 => enc.Global.load_ushort,
+            .i32, .f32 => enc.Global.load_dword,
+            .i64, .ptr => enc.Global.load_dwordx2,
+            else => return failWhy(self.opts, error.Unsupported, "unsupported load type"),
+        };
+        const width: u8 = if (inst.ty == .i64 or inst.ty == .ptr) 2 else 1;
+        const w = enc.globalLoad(op, dst.reg, addr.vaddr, saddr_off, addr.imm13);
+        try self.code.appendSlice(self.gpa, &w);
+        self.markVgprVm(dst.reg, width);
+    }
+
+    fn emitGlobalStore(self: *Compiler, inst: *const Inst) EmitError!void {
+        const st = inst.data.store;
+        const val_ty = self.func.instConst(st.val).ty;
+        const val_loc = self.locs[st.val.index()];
+        try self.waitLoc(val_loc);
+        const addr = try self.prepareGlobalAddr(self.locs[st.ptr.index()], st.off);
+        const data_v: u8 = switch (val_ty) {
+            .i64, .ptr => try self.toVgpr64(val_loc, self.sc_v0),
+            else => @intCast((try self.toVgpr32(val_loc, self.sc_v0)) - 256),
+        };
+        const op: u8 = switch (val_ty) {
+            .i8 => enc.Global.store_byte,
+            .i16 => enc.Global.store_short,
+            .i32, .f32 => enc.Global.store_dword,
+            .i64, .ptr => enc.Global.store_dwordx2,
+            else => return failWhy(self.opts, error.Unsupported, "unsupported store type"),
+        };
+        const w = enc.globalStore(op, addr.vaddr, data_v, saddr_off, addr.imm13);
+        try self.code.appendSlice(self.gpa, &w);
+        self.store_vm_pending = true;
+    }
+
+    /// Emits zero-LDS, zero-barrier exact Wave64 `gpu_subgroup(.fadd)` using DPP row
+    /// shift/broadcast + `v_readlane_b32` with GCN5 non-interlocked `s_nop` spacing.
+    ///
+    /// Why: Pre-clears `v_tmp` to `+0.0` across all 64 lanes under `exec = -1` so partial
+    /// waves and inactive lanes never contribute stale VGPR garbage, then runs the 6-step
+    /// DPP tree reduction across all 4x16 rows so lane 63 holds the exact Wave64 sum.
+    fn emitSubgroupFadd(self: *Compiler, src_id: InstId, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const src = self.locs[src_id.index()];
+        try self.waitLoc(src);
+        const tmp_v = self.sc_v2;
+        const saved_exec = self.sc_s0;
+        const sum_s = self.sc_s1;
+
+        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, saved_exec, enc.src_exec_lo));
+        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, enc.src_neg1));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, tmp_v, enc.src_zero));
+        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, saved_exec));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, tmp_v, try self.locToSrc9(src)));
+        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, enc.src_neg1));
+
+        const steps = [_]struct { ctrl: u9, row_mask: u4 }{
+            .{ .ctrl = enc.Dpp.row_shr_1, .row_mask = 0xf },
+            .{ .ctrl = enc.Dpp.row_shr_2, .row_mask = 0xf },
+            .{ .ctrl = enc.Dpp.row_shr_4, .row_mask = 0xf },
+            .{ .ctrl = enc.Dpp.row_shr_8, .row_mask = 0xf },
+            .{ .ctrl = enc.Dpp.row_bcast_15, .row_mask = 0xa },
+            .{ .ctrl = enc.Dpp.row_bcast_31, .row_mask = 0x8 },
+        };
+        for (steps) |st| {
+            // GCN5/Vega hazard: VALU/DPP write -> DPP src0 read requires 2 wait states (`s_nop 1`).
+            try self.code.append(self.gpa, enc.sopp(enc.Sopp.nop, 1));
+            const w = enc.vop2Dpp(enc.Vop2.add_f32, tmp_v, tmp_v, tmp_v, st.ctrl, st.row_mask, 0xf, true);
+            try self.code.appendSlice(self.gpa, &w);
+        }
+        // GCN5/Vega hazard: VALU/DPP write -> `v_readlane_b32` src0 read requires 4 wait states (`s_nop 3`).
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.nop, 3));
+        const rl = enc.vop3a(enc.Vop3.readlane_b32, sum_s, enc.vgpr(tmp_v), enc.inlineConst(63).?, 0);
+        try self.code.appendSlice(self.gpa, &rl);
+        try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, saved_exec));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(sum_s)));
+    }
+};
+
+// --- Bitset helpers ---
+
+inline fn testBit(bits: []const u64, idx: u32) bool {
+    return (bits[idx >> 6] & (@as(u64, 1) << @intCast(idx & 63))) != 0;
+}
+
+inline fn setBit(bits: []u64, idx: u32) void {
+    bits[idx >> 6] |= (@as(u64, 1) << @intCast(idx & 63));
+}
+
+// --- Minimal valid ELF64 `.hsaco` container builder ---
+
+/// Packages a 64-byte `amdhsa` kernel descriptor (`vaddr = 0x100`) and `gfx90c` `.text`
+/// (`vaddr = 0x200`, `kernel_code_entry_byte_offset = 256`) into a standalone ELF64 `.hsaco`.
+///
+/// Both `PT_LOAD` segments keep `p_offset == p_vaddr` so they satisfy `p_align = 0x1000`
+/// congruence as well as `std.zest.gpu.kfd.parseHsaco` strict bounds checking.
+pub fn buildHsacoElf(
+    gpa: Allocator,
+    entry_name: []const u8,
+    code_words: []const u32,
+    kernarg_size: u32,
+    group_segment_size: u32,
+    vgpr_count: u32,
+    sgpr_count: u32,
+) EmitError![]u8 {
+    if (entry_name.len == 0) return error.Unsupported;
+    if (std.mem.indexOfScalar(u8, entry_name, 0) != null) return error.Unsupported;
+    if (vgpr_count > vgpr_limit or sgpr_count > sgpr_limit) return error.OutOfRegisters;
+
+    // Exact GCN5 (`gfx90c`) granule formulas: allocates `(g+1)*4` VGPRs and `(g+1)*8` SGPRs,
+    // reserving +4 extra SGPRs (+2 `xnack_mask`, +2 `vcc`) matching `llvm-mc -mcpu=gfx90c`.
+    const gran_vgpr: u32 = (@max(vgpr_count, 4) - 1) / 4;
+    const gran_sgpr: u32 = (@max(sgpr_count + 4, 8) - 1) / 8;
+    const lds_padded = std.math.add(u32, group_segment_size, 511) catch return error.OutOfRegisters;
+    const lds_gran: u32 = if (group_segment_size == 0) 0 else lds_padded / 512;
+    if (gran_vgpr > 63 or gran_sgpr > 15 or lds_gran > 511) return error.OutOfRegisters;
+
+    const rsrc1: u32 = rsrc1_float_flags | (gran_sgpr << 6) | gran_vgpr;
+    const rsrc2: u32 = rsrc2_abi_flags | (lds_gran << 15);
+
+    const code_bytes = std.math.mul(usize, code_words.len, 4) catch return error.OutOfMemory;
+    const text_off: usize = @intCast(text_vaddr);
+    const kd_off: usize = @intCast(kd_vaddr);
+
+    // String tables.
+    const shstrtab = "\x00.rodata\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00";
+    // `.strtab` layout: `\x00<entry>.kd\x00<entry>\x00`.
+    const kd_name_off: u32 = 1;
+    const entry_len_u32 = std.math.cast(u32, entry_name.len) orelse return error.OutOfMemory;
+    const fn_name_off: u32 = std.math.add(u32, std.math.add(u32, 1, entry_len_u32) catch return error.OutOfMemory, 4) catch return error.OutOfMemory;
+    const strtab_len: usize = std.math.add(
+        usize,
+        std.math.add(usize, 1 + 4 + 1, entry_name.len) catch return error.OutOfMemory,
+        entry_name.len,
+    ) catch return error.OutOfMemory;
+
+    const text_end = std.math.add(usize, text_off, code_bytes) catch return error.OutOfMemory;
+    const symtab_off: usize = alignUpChecked(text_end, 8) catch return error.OutOfMemory;
+    const symtab_len: usize = 3 * 24; // NULL, <entry>.kd, <entry>
+    const strtab_off: usize = std.math.add(usize, symtab_off, symtab_len) catch return error.OutOfMemory;
+    const shstrtab_off: usize = std.math.add(usize, strtab_off, strtab_len) catch return error.OutOfMemory;
+    const shstrtab_end: usize = std.math.add(usize, shstrtab_off, shstrtab.len) catch return error.OutOfMemory;
+    const shoff: usize = alignUpChecked(shstrtab_end, 8) catch return error.OutOfMemory;
+    const total_len: usize = std.math.add(usize, shoff, 6 * 64) catch return error.OutOfMemory;
+
+    const out = try gpa.alloc(u8, total_len);
+    @memset(out, 0);
+
+    // 1. ELF64 header (64 bytes).
+    out[0] = 0x7f;
+    out[1] = 'E';
+    out[2] = 'L';
+    out[3] = 'F';
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[7] = 64; // ELFOSABI_AMDGPU_HSA
+    out[8] = 2; // ABI version 2
+    writeInt(u16, out, 16, 3); // ET_DYN
+    writeInt(u16, out, 18, 224); // EM_AMDGPU
+    writeInt(u32, out, 20, 1); // EV_CURRENT
+    writeInt(u64, out, 32, 64); // e_phoff
+    writeInt(u64, out, 40, shoff); // e_shoff
+    writeInt(u32, out, 48, elf_e_flags_gfx90c); // e_flags
+    writeInt(u16, out, 52, 64); // e_ehsize
+    writeInt(u16, out, 54, 56); // e_phentsize
+    writeInt(u16, out, 56, 2); // e_phnum
+    writeInt(u16, out, 58, 64); // e_shentsize
+    writeInt(u16, out, 60, 6); // e_shnum
+    writeInt(u16, out, 62, 5); // e_shstrndx = .shstrtab
+
+    // 2. Program headers: PH0 (.rodata, PF_R), PH1 (.text, PF_R | PF_X).
+    writePhdr(out[0x40..0x78], 1, 4, kd_off, kd_vaddr, 64, 64, 0x1000);
+    writePhdr(out[0x78..0xb0], 1, 5, text_off, text_vaddr, code_bytes, code_bytes, 0x1000);
+
+    // 3. 64-byte `amdhsa` kernel descriptor at `kd_off` (`0x100`).
+    writeInt(u32, out, kd_off + 0x00, group_segment_size);
+    writeInt(u32, out, kd_off + 0x04, 0); // private_segment_fixed_size
+    writeInt(u32, out, kd_off + 0x08, kernarg_size);
+    writeInt(i64, out, kd_off + 0x10, kd_entry_byte_offset);
+    writeInt(u32, out, kd_off + 0x30, rsrc1);
+    writeInt(u32, out, kd_off + 0x34, rsrc2);
+    writeInt(u32, out, kd_off + 0x38, kd_props_flags);
+
+    // 4. `.text` machine words at `text_off` (`0x200`).
+    for (code_words, 0..) |w, i| {
+        writeInt(u32, out, text_off + i * 4, w);
+    }
+
+    // 5. `.symtab`: [0]=UNDEF, [1]=<entry>.kd (STT_OBJECT), [2]=<entry> (STT_FUNC).
+    writeSym(out[symtab_off + 24 .. symtab_off + 48], kd_name_off, 0x11, 2, 1, kd_vaddr, 64);
+    writeSym(out[symtab_off + 48 .. symtab_off + 72], fn_name_off, 0x12, 2, 2, text_vaddr, code_bytes);
+
+    // 6. `.strtab` & `.shstrtab`.
+    @memcpy(out[strtab_off + 1 .. strtab_off + 1 + entry_name.len], entry_name);
+    @memcpy(out[strtab_off + 1 + entry_name.len .. strtab_off + 1 + entry_name.len + 3], ".kd");
+    @memcpy(out[strtab_off + fn_name_off .. strtab_off + fn_name_off + entry_name.len], entry_name);
+    @memcpy(out[shstrtab_off .. shstrtab_off + shstrtab.len], shstrtab);
+
+    // 7. Section headers: [0]=NULL, [1]=.rodata, [2]=.text, [3]=.symtab, [4]=.strtab, [5]=.shstrtab.
+    writeShdr(out[shoff + 1 * 64 ..][0..64], 1, 1, 0x02, kd_vaddr, kd_off, 64, 0, 0, 64, 0); // .rodata
+    writeShdr(out[shoff + 2 * 64 ..][0..64], 9, 1, 0x06, text_vaddr, text_off, code_bytes, 0, 0, 256, 0); // .text
+    writeShdr(out[shoff + 3 * 64 ..][0..64], 15, 2, 0x00, 0, symtab_off, symtab_len, 4, 1, 8, 24); // .symtab
+    writeShdr(out[shoff + 4 * 64 ..][0..64], 23, 3, 0x00, 0, strtab_off, strtab_len, 0, 0, 1, 0); // .strtab
+    writeShdr(out[shoff + 5 * 64 ..][0..64], 31, 3, 0x00, 0, shstrtab_off, shstrtab.len, 0, 0, 1, 0); // .shstrtab
+
+    return out;
+}
+
+inline fn alignUpChecked(val: usize, alignment: usize) error{Overflow}!usize {
+    const added = try std.math.add(usize, val, alignment - 1);
+    return added & ~(alignment - 1);
+}
+
+inline fn writeInt(comptime T: type, buf: []u8, off: usize, val: T) void {
+    const n = @sizeOf(T);
+    std.mem.writeInt(T, buf[off .. off + n][0..n], val, .little);
+}
+
+fn writePhdr(buf: []u8, p_type: u32, p_flags: u32, p_offset: usize, p_vaddr: u64, p_filesz: usize, p_memsz: usize, p_align: u64) void {
+    writeInt(u32, buf, 0, p_type);
+    writeInt(u32, buf, 4, p_flags);
+    writeInt(u64, buf, 8, p_offset);
+    writeInt(u64, buf, 16, p_vaddr);
+    writeInt(u64, buf, 24, p_vaddr); // p_paddr
+    writeInt(u64, buf, 32, p_filesz);
+    writeInt(u64, buf, 40, p_memsz);
+    writeInt(u64, buf, 48, p_align);
+}
+
+fn writeSym(buf: []u8, st_name: u32, st_info: u8, st_other: u8, st_shndx: u16, st_value: u64, st_size: usize) void {
+    writeInt(u32, buf, 0, st_name);
+    buf[4] = st_info;
+    buf[5] = st_other;
+    writeInt(u16, buf, 6, st_shndx);
+    writeInt(u64, buf, 8, st_value);
+    writeInt(u64, buf, 16, st_size);
+}
+
+fn writeShdr(
+    buf: []u8,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: usize,
+    sh_size: usize,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) void {
+    writeInt(u32, buf, 0, sh_name);
+    writeInt(u32, buf, 4, sh_type);
+    writeInt(u64, buf, 8, sh_flags);
+    writeInt(u64, buf, 16, sh_addr);
+    writeInt(u64, buf, 24, sh_offset);
+    writeInt(u64, buf, 32, sh_size);
+    writeInt(u32, buf, 40, sh_link);
+    writeInt(u32, buf, 44, sh_info);
+    writeInt(u64, buf, 48, sh_addralign);
+    writeInt(u64, buf, 56, sh_entsize);
+}

@@ -1,0 +1,1753 @@
+//! TDD unit tests and live AMD Cezanne `gfx90c` `/dev/kfd` verification suite for
+//! Zest's pure-Zig, zero-LLVM, zero-Mesa, zero-ROCm `ZestSSA -> AMDGCN (gfx90c)` backend.
+//!
+//! Runs with zero `-lc`, zero Vulkan, and zero external assembler:
+//!   `timeout -k 2s 120s ./zig-out/bin/zig test --zig-lib-dir lib src/zest_ssa/amdgcn_test.zig`
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const testing = std.testing;
+
+const kfd = std.zest.gpu.kfd;
+
+const ir = @import("../../ir.zig");
+const cfg_mod = @import("../../cfg.zig");
+const verify_mod = @import("../../verify.zig");
+const gvn = @import("../../gvn.zig");
+const licm = @import("../../licm.zig");
+const gpu_uniformity = @import("../../gpu_uniformity.zig");
+const emit_amdgcn = @import("emit_amdgcn.zig");
+
+const Func = ir.Func;
+const Cfg = cfg_mod.Cfg;
+const MemFlags = ir.MemFlags;
+const TargetConfig = ir.TargetConfig;
+
+const gpu_target: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+/// Push-constant / kernarg layout for `saxpy_f32`.
+const SaxpyArgs = extern struct {
+    x_ptr: u64,
+    y_ptr: u64,
+    a: f32,
+    n: u32,
+};
+
+/// Push-constant / kernarg layout for `relu_scale_f32`.
+const ReluScaleArgs = extern struct {
+    x_ptr: u64,
+    y_ptr: u64,
+    scale: f32,
+    bias: f32,
+    n: u32,
+    pad: u32 = 0,
+};
+
+/// Push-constant / kernarg layout for Gemma-4 split-plane `q4_0_gemv`.
+const Q4SplitArgs = extern struct {
+    packed_ptr: u64,
+    scales_ptr: u64,
+    x_ptr: u64,
+    y_ptr: u64,
+    m: u32,
+    k: u32,
+};
+
+/// Push-constant / kernarg layout for the combined edge-case hardware kernel.
+const EdgeArgs = extern struct {
+    in_ptr: u64,
+    out_ptr: u64,
+    n: u32,
+    pad: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(SaxpyArgs) == 24);
+    std.debug.assert(@sizeOf(ReluScaleArgs) == 32);
+    std.debug.assert(@sizeOf(Q4SplitArgs) == 40);
+    std.debug.assert(@sizeOf(EdgeArgs) == 24);
+}
+
+/// Returns monotonic wall clock time in nanoseconds via raw Linux syscall.
+fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    const rc = linux.clock_gettime(.MONOTONIC, &ts);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    return @as(u64, @intCast(@max(ts.sec, 0))) * 1_000_000_000 + @as(u64, @intCast(@max(ts.nsec, 0)));
+}
+
+/// Allocates page-aligned anonymous cached host RAM for zero-copy `USERPTR` UMA.
+fn mmapHostPages(byte_len: usize) ![]align(4096) u8 {
+    const rc = linux.mmap(
+        null,
+        byte_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
+    const ptr: [*]align(4096) u8 = @ptrFromInt(rc);
+    return ptr[0..byte_len];
+}
+
+/// Releases anonymous pages allocated by `mmapHostPages`.
+fn munmapHostPages(slice: []align(4096) u8) void {
+    _ = linux.munmap(slice.ptr, slice.len);
+}
+
+/// Checks whether `/dev/kfd` is accessible on this Linux host.
+fn kfdAvailable() bool {
+    if (builtin.target.os.tag != .linux) return false;
+    const rc = linux.open("/dev/kfd", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    _ = linux.close(@intCast(rc));
+    return true;
+}
+
+/// Builds `MemFlags` for a `.global` memory operation with the given power-of-two alignment.
+fn globalMemFlags(align_bytes: u32) MemFlags {
+    var flags = MemFlags.fromAlign(align_bytes);
+    flags.addr_space = .global;
+    return flags;
+}
+
+/// Runs `verify -> gvn -> licm -> verify -> gpu_uniformity.verify` on `func`.
+fn optimizeAndVerify(gpa: std.mem.Allocator, func: *Func) !void {
+    try verify_mod.verify(gpa, func);
+    var cfg = try Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+    _ = try gvn.run(gpa, func, &cfg);
+    var cfg2 = try Cfg.compute(gpa, func);
+    defer cfg2.deinit(gpa);
+    _ = try licm.run(gpa, func, &cfg2);
+    try verify_mod.verify(gpa, func);
+    var cfg3 = try Cfg.compute(gpa, func);
+    defer cfg3.deinit(gpa);
+    try gpu_uniformity.verify(gpa, func, &cfg3);
+}
+
+/// Builds `saxpy_f32`: `if (gid.x < n) y[gid.x] = a * x[gid.x] + y[gid.x];`.
+fn buildSaxpyIr(gpa: std.mem.Allocator) !Func {
+    var f = Func.init("saxpy_f32", gpu_target);
+    errdefer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const gid_x = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .global_id_x });
+    const n = try f.appendInst(gpa, bb_entry, .gpu_push_const, .i32, .{ .gpu_push_const = @offsetOf(SaxpyArgs, "n") });
+    const in_bounds = try f.appendInst(gpa, bb_entry, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = gid_x, .b = n } });
+    _ = try f.addBrIf(gpa, bb_entry, in_bounds, bb_body, &.{}, bb_exit, &.{});
+
+    const x_base = try f.appendInst(gpa, bb_body, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(SaxpyArgs, "x_ptr") });
+    const y_base = try f.appendInst(gpa, bb_body, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(SaxpyArgs, "y_ptr") });
+    const a = try f.appendInst(gpa, bb_body, .gpu_push_const, .f32, .{ .gpu_push_const = @offsetOf(SaxpyArgs, "a") });
+    const gid_u64 = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = gid_x } });
+    const four = try f.addIconst(gpa, bb_body, .i64, 4);
+    const byte_off = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = gid_u64, .b = four } });
+    const x_ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = x_base, .b = byte_off } });
+    const y_ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = y_base, .b = byte_off } });
+    const flags4 = globalMemFlags(4);
+    const xv = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = x_ptr, .off = 0, .flags = flags4 } });
+    const yv = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = y_ptr, .off = 0, .flags = flags4 } });
+    const ax = try f.appendInst(gpa, bb_body, .fmul, .f32, .{ .bin = .{ .a = a, .b = xv } });
+    const res = try f.appendInst(gpa, bb_body, .fadd, .f32, .{ .bin = .{ .a = ax, .b = yv } });
+    _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = y_ptr, .val = res, .off = 0, .flags = flags4 } });
+    _ = try f.addJmp(gpa, bb_body, bb_exit, &.{});
+
+    _ = try f.addRet(gpa, bb_exit, &.{});
+    return f;
+}
+
+/// Builds `relu_scale_f32`:
+/// `if (gid.x < n) { v = x[gid.x] * scale + bias; y[gid.x] = (v > 0.0) ? v : 0.0; }`.
+fn buildReluScaleIr(gpa: std.mem.Allocator) !Func {
+    var f = Func.init("relu_scale_f32", gpu_target);
+    errdefer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const gid_x = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .global_id_x });
+    const n = try f.appendInst(gpa, bb_entry, .gpu_push_const, .i32, .{ .gpu_push_const = @offsetOf(ReluScaleArgs, "n") });
+    const in_bounds = try f.appendInst(gpa, bb_entry, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = gid_x, .b = n } });
+    _ = try f.addBrIf(gpa, bb_entry, in_bounds, bb_body, &.{}, bb_exit, &.{});
+
+    const x_base = try f.appendInst(gpa, bb_body, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(ReluScaleArgs, "x_ptr") });
+    const y_base = try f.appendInst(gpa, bb_body, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(ReluScaleArgs, "y_ptr") });
+    const scale = try f.appendInst(gpa, bb_body, .gpu_push_const, .f32, .{ .gpu_push_const = @offsetOf(ReluScaleArgs, "scale") });
+    const bias = try f.appendInst(gpa, bb_body, .gpu_push_const, .f32, .{ .gpu_push_const = @offsetOf(ReluScaleArgs, "bias") });
+    const zero_f = try f.addFconst(gpa, bb_body, .f32, @as(u32, @bitCast(@as(f32, 0.0))));
+
+    const gid_u64 = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = gid_x } });
+    const four = try f.addIconst(gpa, bb_body, .i64, 4);
+    const byte_off = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = gid_u64, .b = four } });
+    const x_ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = x_base, .b = byte_off } });
+    const y_ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = y_base, .b = byte_off } });
+    const flags4 = globalMemFlags(4);
+
+    const xv = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = x_ptr, .off = 0, .flags = flags4 } });
+    const scaled = try f.appendInst(gpa, bb_body, .fmul, .f32, .{ .bin = .{ .a = xv, .b = scale } });
+    const biased = try f.appendInst(gpa, bb_body, .fadd, .f32, .{ .bin = .{ .a = scaled, .b = bias } });
+    const pos = try f.appendInst(gpa, bb_body, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = biased, .b = zero_f } });
+    const out_v = try f.appendInst(gpa, bb_body, .select, .f32, .{ .select = .{ .cond = pos, .t = biased, .f = zero_f } });
+    _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = y_ptr, .val = out_v, .off = 0, .flags = flags4 } });
+    _ = try f.addJmp(gpa, bb_body, bb_exit, &.{});
+
+    _ = try f.addRet(gpa, bb_exit, &.{});
+    return f;
+}
+
+/// Builds Gemma-4 split-plane `q4_0_gemv`: 1 Wave64 workgroup per output row (`grid = M * 64`, `local = 64`).
+///
+/// Each 32-weight block stores 4 contiguous `u32` words in `packed_ptr` (nibble `j` holds
+/// weight `x[w_idx * 8 + j] + 8` for `j = 0..7`) paired with one `f32` scale in `scales_ptr`.
+fn buildQ4SplitGemvIr(gpa: std.mem.Allocator) !Func {
+    var f = Func.init("q4_0_gemv", gpu_target);
+    errdefer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_loop = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_done = try f.addBlock(gpa);
+    const bb_write = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const row = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .group_id_x });
+    const tid = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const wg_size = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .workgroup_size_x });
+    const packed_base = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(Q4SplitArgs, "packed_ptr") });
+    const scales_base = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(Q4SplitArgs, "scales_ptr") });
+    const x_base = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(Q4SplitArgs, "x_ptr") });
+    const y_base = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(Q4SplitArgs, "y_ptr") });
+    const k = try f.appendInst(gpa, bb_entry, .gpu_push_const, .i32, .{ .gpu_push_const = @offsetOf(Q4SplitArgs, "k") });
+
+    const c0_i32 = try f.addIconst(gpa, bb_entry, .i32, 0);
+    const c2_i32 = try f.addIconst(gpa, bb_entry, .i32, 2);
+    const c3_i32 = try f.addIconst(gpa, bb_entry, .i32, 3);
+    const c5_i32 = try f.addIconst(gpa, bb_entry, .i32, 5);
+    const c0f_mask = try f.addIconst(gpa, bb_entry, .i32, 0x0f);
+    const c8_f = try f.addFconst(gpa, bb_entry, .f32, @as(u32, @bitCast(@as(f32, 8.0))));
+    const c0_f = try f.addFconst(gpa, bb_entry, .f32, @as(u32, @bitCast(@as(f32, 0.0))));
+    const c4_i64 = try f.addIconst(gpa, bb_entry, .i64, 4);
+    const flags4 = globalMemFlags(4);
+
+    const row_words = try f.appendInst(gpa, bb_entry, .shr_u, .i32, .{ .bin = .{ .a = k, .b = c3_i32 } });
+    const n_blocks = try f.appendInst(gpa, bb_entry, .shr_u, .i32, .{ .bin = .{ .a = k, .b = c5_i32 } });
+
+    const row_word_base = try f.appendInst(gpa, bb_entry, .mul, .i32, .{ .bin = .{ .a = row, .b = row_words } });
+    const row_word_base64 = try f.appendInst(gpa, bb_entry, .zext, .i64, .{ .un = .{ .a = row_word_base } });
+    const row_word_off = try f.appendInst(gpa, bb_entry, .mul, .i64, .{ .bin = .{ .a = row_word_base64, .b = c4_i64 } });
+    const packed_row_ptr = try f.appendInst(gpa, bb_entry, .ptr_add, .ptr, .{ .bin = .{ .a = packed_base, .b = row_word_off } });
+
+    const row_blk_base = try f.appendInst(gpa, bb_entry, .mul, .i32, .{ .bin = .{ .a = row, .b = n_blocks } });
+    const row_blk_base64 = try f.appendInst(gpa, bb_entry, .zext, .i64, .{ .un = .{ .a = row_blk_base } });
+    const row_blk_off = try f.appendInst(gpa, bb_entry, .mul, .i64, .{ .bin = .{ .a = row_blk_base64, .b = c4_i64 } });
+    const scales_row_ptr = try f.appendInst(gpa, bb_entry, .ptr_add, .ptr, .{ .bin = .{ .a = scales_base, .b = row_blk_off } });
+
+    _ = try f.addJmp(gpa, bb_entry, bb_loop, &.{ tid, c0_f });
+
+    const w_idx = try f.addBlockParam(gpa, bb_loop, .i32);
+    const acc = try f.addBlockParam(gpa, bb_loop, .f32);
+    const more = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = w_idx, .b = row_words } });
+    _ = try f.addBrIf(gpa, bb_loop, more, bb_body, &.{}, bb_done, &.{});
+
+    const w_idx64 = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = w_idx } });
+    const w_off = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = w_idx64, .b = c4_i64 } });
+    const p_ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = packed_row_ptr, .b = w_off } });
+    const packed_q = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = p_ptr, .off = 0, .flags = flags4 } });
+
+    const blk = try f.appendInst(gpa, bb_body, .shr_u, .i32, .{ .bin = .{ .a = w_idx, .b = c2_i32 } });
+    const blk64 = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = blk } });
+    const blk_off = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = blk64, .b = c4_i64 } });
+    const s_ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = scales_row_ptr, .b = blk_off } });
+    const scale = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = s_ptr, .off = 0, .flags = flags4 } });
+
+    const x_idx0 = try f.appendInst(gpa, bb_body, .shl, .i32, .{ .bin = .{ .a = w_idx, .b = c3_i32 } });
+    const x_idx0_64 = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = x_idx0 } });
+    const x_off0 = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = x_idx0_64, .b = c4_i64 } });
+    const x_ptr0 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = x_base, .b = x_off0 } });
+
+    var q_dot = c0_f;
+    var x_sum = c0_f;
+    inline for (0..8) |j| {
+        const shift = try f.addIconst(gpa, bb_body, .i32, j * 4);
+        const shifted = try f.appendInst(gpa, bb_body, .shr_u, .i32, .{ .bin = .{ .a = packed_q, .b = shift } });
+        const nib = try f.appendInst(gpa, bb_body, .bit_and, .i32, .{ .bin = .{ .a = shifted, .b = c0f_mask } });
+        const q_f = try f.appendInst(gpa, bb_body, .int_to_float_u, .f32, .{ .un = .{ .a = nib } });
+        const xv = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = x_ptr0, .off = @intCast(j * 4), .flags = flags4 } });
+        const prod = try f.appendInst(gpa, bb_body, .fmul, .f32, .{ .bin = .{ .a = q_f, .b = xv } });
+        q_dot = try f.appendInst(gpa, bb_body, .fadd, .f32, .{ .bin = .{ .a = q_dot, .b = prod } });
+        x_sum = try f.appendInst(gpa, bb_body, .fadd, .f32, .{ .bin = .{ .a = x_sum, .b = xv } });
+    }
+    const zero_bias = try f.appendInst(gpa, bb_body, .fmul, .f32, .{ .bin = .{ .a = c8_f, .b = x_sum } });
+    const centered = try f.appendInst(gpa, bb_body, .fsub, .f32, .{ .bin = .{ .a = q_dot, .b = zero_bias } });
+    const scaled = try f.appendInst(gpa, bb_body, .fmul, .f32, .{ .bin = .{ .a = centered, .b = scale } });
+    const next_acc = try f.appendInst(gpa, bb_body, .fadd, .f32, .{ .bin = .{ .a = acc, .b = scaled } });
+    const next_w = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = w_idx, .b = wg_size } });
+    _ = try f.addJmp(gpa, bb_body, bb_loop, &.{ next_w, next_acc });
+
+    const row_sum = try f.appendInst(gpa, bb_done, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fadd, .a = acc } });
+    const is_lane0 = try f.appendInst(gpa, bb_done, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0_i32 } });
+    _ = try f.addBrIf(gpa, bb_done, is_lane0, bb_write, &.{}, bb_exit, &.{});
+
+    const row64 = try f.appendInst(gpa, bb_write, .zext, .i64, .{ .un = .{ .a = row } });
+    const y_off = try f.appendInst(gpa, bb_write, .mul, .i64, .{ .bin = .{ .a = row64, .b = c4_i64 } });
+    const y_ptr = try f.appendInst(gpa, bb_write, .ptr_add, .ptr, .{ .bin = .{ .a = y_base, .b = y_off } });
+    _ = try f.appendInst(gpa, bb_write, .store, .void, .{ .store = .{ .ptr = y_ptr, .val = row_sum, .off = 0, .flags = flags4 } });
+    _ = try f.addJmp(gpa, bb_write, bb_exit, &.{});
+
+    _ = try f.addRet(gpa, bb_exit, &.{});
+    return f;
+}
+
+/// Builds a partial-wave / barrier / merge-phi / ALU coverage kernel.
+///
+/// For `tid < n`:
+///   `v = (tid & 1) == 0 ? fma(in[tid], 2.0, 1.0) : fsqrt(in[tid] + 4.0)`
+///   (via real divergent `if / else / merge` block parameter!)
+///   `barrier(.workgroup)`
+///   `sum = gpu_subgroup(.fadd, v)` (under full `exec` after merge, testing `subgroup_lane_id` and `subgroup_size`)
+///   `out[0] = sum`, `out[tid + 1] = v`, `out[65] = float(subgroup_size)`.
+fn buildEdgeCoverageIr(gpa: std.mem.Allocator) !Func {
+    var f = Func.init("edge_cov", gpu_target);
+    errdefer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_then = try f.addBlock(gpa);
+    const bb_else = try f.addBlock(gpa);
+    const bb_merge = try f.addBlock(gpa);
+    const bb_write = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const tid = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const lane = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_lane_id });
+    const sg_sz = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_size });
+    const in_base = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(EdgeArgs, "in_ptr") });
+    const out_base = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = @offsetOf(EdgeArgs, "out_ptr") });
+    const c0_i32 = try f.addIconst(gpa, bb_entry, .i32, 0);
+    const c1_i32 = try f.addIconst(gpa, bb_entry, .i32, 1);
+    const c4_i64 = try f.addIconst(gpa, bb_entry, .i64, 4);
+    const c1_f = try f.addFconst(gpa, bb_entry, .f32, @as(u32, @bitCast(@as(f32, 1.0))));
+    const c2_f = try f.addFconst(gpa, bb_entry, .f32, @as(u32, @bitCast(@as(f32, 2.0))));
+    const c4_f = try f.addFconst(gpa, bb_entry, .f32, @as(u32, @bitCast(@as(f32, 4.0))));
+    const flags4 = globalMemFlags(4);
+
+    const tid64 = try f.appendInst(gpa, bb_entry, .zext, .i64, .{ .un = .{ .a = tid } });
+    const in_off = try f.appendInst(gpa, bb_entry, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_i64 } });
+    const in_ptr = try f.appendInst(gpa, bb_entry, .ptr_add, .ptr, .{ .bin = .{ .a = in_base, .b = in_off } });
+    const iv = try f.appendInst(gpa, bb_entry, .load, .f32, .{ .load = .{ .ptr = in_ptr, .off = 0, .flags = flags4 } });
+    const is_odd_bits = try f.appendInst(gpa, bb_entry, .bit_and, .i32, .{ .bin = .{ .a = lane, .b = c1_i32 } });
+    const is_even = try f.appendInst(gpa, bb_entry, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = is_odd_bits, .b = c0_i32 } });
+    _ = try f.addBrIf(gpa, bb_entry, is_even, bb_then, &.{}, bb_else, &.{});
+
+    const t_val = try f.appendInst(gpa, bb_then, .fma, .f32, .{ .fma = .{ .a = iv, .b = c2_f, .c = c1_f } });
+    _ = try f.addJmp(gpa, bb_then, bb_merge, &.{t_val});
+
+    const e_in = try f.appendInst(gpa, bb_else, .fadd, .f32, .{ .bin = .{ .a = iv, .b = c4_f } });
+    const e_sq = try f.appendInst(gpa, bb_else, .fsqrt, .f32, .{ .un = .{ .a = e_in } });
+    const e_val = try f.appendInst(gpa, bb_else, .fneg, .f32, .{ .un = .{ .a = e_sq } });
+    _ = try f.addJmp(gpa, bb_else, bb_merge, &.{e_val});
+
+    const merged_v = try f.addBlockParam(gpa, bb_merge, .f32);
+    _ = try f.appendInst(gpa, bb_merge, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+    const sg_sum = try f.appendInst(gpa, bb_merge, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fadd, .a = merged_v } });
+    const out_ptr = try f.appendInst(gpa, bb_merge, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = in_off } });
+    _ = try f.appendInst(gpa, bb_merge, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = merged_v, .off = 4, .flags = flags4 } });
+    const is_l0 = try f.appendInst(gpa, bb_merge, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0_i32 } });
+    _ = try f.addBrIf(gpa, bb_merge, is_l0, bb_write, &.{}, bb_exit, &.{});
+
+    _ = try f.appendInst(gpa, bb_write, .store, .void, .{ .store = .{ .ptr = out_base, .val = sg_sum, .off = 0, .flags = flags4 } });
+    const sg_sz_f = try f.appendInst(gpa, bb_write, .int_to_float_u, .f32, .{ .un = .{ .a = sg_sz } });
+    _ = try f.appendInst(gpa, bb_write, .store, .void, .{ .store = .{ .ptr = out_base, .val = sg_sz_f, .off = 65 * 4, .flags = flags4 } });
+    _ = try f.addJmp(gpa, bb_write, bb_exit, &.{});
+
+    _ = try f.addRet(gpa, bb_exit, &.{});
+    return f;
+}
+
+test "amdgcn: ELF64 .hsaco format, kernel descriptor, and negative guard tests" {
+    const gpa = testing.allocator;
+
+    // 1. Valid SAXPY compilation -> kfd.parseHsaco validates ELF64, PT_LOAD, .kd, entry_byte_offset = 256.
+    {
+        var f = try buildSaxpyIr(gpa);
+        defer f.deinit(gpa);
+        try optimizeAndVerify(gpa, &f);
+
+        var res = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 256, 1, 1 },
+            .push_const_size = @sizeOf(SaxpyArgs),
+            .entry_name = "saxpy_f32",
+        });
+        defer res.deinit(gpa);
+
+        var parsed = try kfd.parseHsaco(gpa, res.hsaco);
+        defer parsed.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), parsed.kernels.len);
+        const name = parsed.name_slab[parsed.kernels[0].name_offset .. parsed.kernels[0].name_offset + parsed.kernels[0].name_len];
+        try testing.expectEqualStrings("saxpy_f32", name);
+        try testing.expectEqual(@as(i64, 256), parsed.kernels[0].kernel.entry_byte_offset);
+        try testing.expectEqual(@as(u32, @sizeOf(SaxpyArgs)), parsed.kernels[0].kernel.kernarg_size);
+        try testing.expectEqual(@as(u32, 0), parsed.kernels[0].kernel.private_segment_size);
+        try testing.expectEqual(@as(u32, 0), parsed.kernels[0].kernel.group_segment_size);
+        try testing.expect(res.vgpr_count >= 1 and res.vgpr_count <= 256);
+        try testing.expect(res.sgpr_count >= 5 and res.sgpr_count <= 102);
+        try testing.expect(res.code_bytes >= 4 and (res.code_bytes % 4) == 0);
+
+        // Verify exact `compute_pgm_rsrc1` / `rsrc2` / `kernel_code_properties` fields in `.kd` at 0x100.
+        const kd_off: usize = parsed.kernels[0].kernel.kd_offset;
+        const rsrc1 = std.mem.readInt(u32, res.hsaco[kd_off + 0x30 ..][0..4], .little);
+        const rsrc2 = std.mem.readInt(u32, res.hsaco[kd_off + 0x34 ..][0..4], .little);
+        const props = std.mem.readInt(u32, res.hsaco[kd_off + 0x38 ..][0..4], .little);
+        try testing.expectEqual(@as(u32, 0x00af0000), rsrc1 & 0xffff_fc00);
+        try testing.expectEqual(@as(u32, 0x88), rsrc2 & 0x0000_00ff); // user_sgpr_count=4 | enable_workgroup_id_x
+        try testing.expectEqual(@as(u32, 0x0a), props); // dispatch_ptr | kernarg_segment_ptr
+    }
+
+    // 2. Reject divergent workgroup barrier via `gpu_uniformity.verify`.
+    {
+        var f = Func.init("div_barrier", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = z } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_t, &.{}, bb_e, &.{});
+        _ = try f.appendInst(gpa, bb_t, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_t, bb_e, &.{});
+        _ = try f.addRet(gpa, bb_e, &.{});
+        try testing.expectError(error.DivergentWorkgroupBarrier, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+
+    // 3. Reject unsupported scalar type (`f64`).
+    {
+        var f = Func.init("bad_f64", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const c = try f.addFconst(gpa, bb0, .f64, @bitCast(@as(f64, 1.5)));
+        _ = try f.appendInst(gpa, bb0, .fneg, .f64, .{ .un = .{ .a = c } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+
+    // 4. Reject out-of-bounds push constant offset.
+    {
+        var f = Func.init("bad_pc", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 12 });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.InvalidPushConstantOffset, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 16,
+        }));
+    }
+
+    // 5. Reject unsupported op (`gpu_atomic`).
+    {
+        var f = Func.init("bad_atomic", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        var fl = globalMemFlags(4);
+        fl.is_atomic = true;
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = p, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+
+    // 6. Reject empty entry name, embedded NUL, and unsupported 2D/3D workgroup sizes.
+    {
+        var f = try buildSaxpyIr(gpa);
+        defer f.deinit(gpa);
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 256, 1, 1 },
+            .push_const_size = @sizeOf(SaxpyArgs),
+            .entry_name = "",
+        }));
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 256, 1, 1 },
+            .push_const_size = @sizeOf(SaxpyArgs),
+            .entry_name = "bad\x00name",
+        }));
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 2, 1 },
+            .push_const_size = @sizeOf(SaxpyArgs),
+        }));
+    }
+
+    // 7. Reject `buildHsacoElf` overflow and embedded NUL directly, and verify `gfx90c` `gran_sgpr`
+    //    accounts for `+4` SGPRs (+2 `xnack_mask`, +2 `vcc`) matching `llvm-mc -mcpu=gfx90c`.
+    {
+        try testing.expectError(error.Unsupported, emit_amdgcn.buildHsacoElf(gpa, "a\x00b", &.{0xbf810000}, 0, 0, 4, 8));
+        try testing.expectError(error.OutOfRegisters, emit_amdgcn.buildHsacoElf(gpa, "k", &.{0xbf810000}, 0, std.math.maxInt(u32), 4, 8));
+        try testing.expectError(error.OutOfRegisters, emit_amdgcn.buildHsacoElf(gpa, "k", &.{0xbf810000}, 0, 0, 4, 103));
+
+        const gran_cases = [_]struct { sgpr: u32, expected: u32 }{
+            .{ .sgpr = 5, .expected = 1 },
+            .{ .sgpr = 6, .expected = 1 },
+            .{ .sgpr = 13, .expected = 2 },
+            .{ .sgpr = 14, .expected = 2 },
+            .{ .sgpr = 101, .expected = 13 },
+            .{ .sgpr = 102, .expected = 13 },
+        };
+        for (gran_cases) |tc| {
+            const elf = try emit_amdgcn.buildHsacoElf(gpa, "g", &.{0xbf810000}, 0, 0, 4, tc.sgpr);
+            defer gpa.free(elf);
+            const rsrc1 = std.mem.readInt(u32, elf[0x100 + 0x30 ..][0..4], .little);
+            const got_gran = (rsrc1 >> 6) & 0xf;
+            try testing.expectEqual(tc.expected, got_gran);
+        }
+    }
+
+    // 8. Reject push-constant offset >= 1 MiB (SMEM u20 limit), ordered i1 icmp, atomic/volatile load, invalid casts.
+    {
+        var f = Func.init("bad_smem_off", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 1 << 20 });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.InvalidPushConstantOffset, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = (1 << 20) + 4,
+        }));
+    }
+    {
+        var f = Func.init("bad_i1_icmp", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const t = try f.addIconst(gpa, bb0, .i1, 1);
+        const z = try f.addIconst(gpa, bb0, .i1, 0);
+        _ = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = t, .b = z } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+    {
+        var f = Func.init("bad_volatile_load", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        var fl = globalMemFlags(4);
+        fl.is_volatile = true;
+        _ = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = fl } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+    {
+        var f = Func.init("bad_sext_same_width", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.appendInst(gpa, bb0, .sext, .i32, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+    {
+        var f = Func.init("bad_zext_ptr", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        _ = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = p } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+    {
+        var f = Func.init("bad_bitcast_i1", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const c = try f.addIconst(gpa, bb0, .i1, 1);
+        _ = try f.appendInst(gpa, bb0, .bitcast, .i32, .{ .un = .{ .a = c } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+
+    // 9. Reject non-hammock shared DAG (short-circuit `if (c1 || c2)`), nested early-return
+    //    sharing an exit block, break inside divergent `if`, loop-exiting hammock, and
+    //    `then_in && else_in` loop headers.
+    {
+        // Defect #3: bb_t reached from both bb0 and bb_check2 before bb_m.
+        var f = Func.init("bad_shared_dag", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_check2 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_c = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+        const c1 = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 0 });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const p1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = c1, .b = z } });
+        _ = try f.addBrIf(gpa, bb0, p1, bb_t, &.{}, bb_check2, &.{});
+        const c2 = try f.appendInst(gpa, bb_check2, .gpu_push_const, .i32, .{ .gpu_push_const = 4 });
+        const p2 = try f.appendInst(gpa, bb_check2, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = c2, .b = z } });
+        _ = try f.addBrIf(gpa, bb_check2, p2, bb_t, &.{}, bb_c, &.{});
+        _ = try f.addJmp(gpa, bb_t, bb_m, &.{});
+        _ = try f.addJmp(gpa, bb_c, bb_m, &.{});
+        _ = try f.addRet(gpa, bb_m, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+    {
+        // Defect #4: nested early-return sharing `bb_end` with outer else arm.
+        var f = Func.init("bad_early_ret_shared", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_ret = try f.addBlock(gpa);
+        const bb_x = try f.addBlock(gpa);
+        const bb_end = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const c0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = z } });
+        _ = try f.addBrIf(gpa, bb0, c0, bb1, &.{}, bb_end, &.{});
+        const c1 = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = one } });
+        _ = try f.addBrIf(gpa, bb1, c1, bb_ret, &.{}, bb_x, &.{});
+        _ = try f.addRet(gpa, bb_ret, &.{});
+        _ = try f.addJmp(gpa, bb_x, bb_end, &.{});
+        _ = try f.addRet(gpa, bb_end, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+    {
+        // Defect #5: divergent `break` inside nested divergent `if` inside a loop.
+        var f = Func.init("bad_div_break", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        _ = try f.addJmp(gpa, bb0, bb_h, &.{z});
+        const i = try f.addBlockParam(gpa, bb_h, .i32);
+        const keep = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_h, keep, bb_b, &.{}, bb_exit, &.{});
+        const brk = try f.appendInst(gpa, bb_b, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = i } });
+        _ = try f.addBrIf(gpa, bb_b, brk, bb_t, &.{}, bb_f, &.{});
+        _ = try f.addJmp(gpa, bb_t, bb_exit, &.{});
+        const ni = try f.appendInst(gpa, bb_f, .add, .i32, .{ .bin = .{ .a = i, .b = one } });
+        _ = try f.addJmp(gpa, bb_f, bb_h, &.{ni});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+    {
+        // Defect #9: loop header where both `then` and `else` stay inside the loop.
+        var f = Func.init("bad_loop_hdr_both_in", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_l = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        _ = try f.addJmp(gpa, bb0, bb_h, &.{z});
+        const i = try f.addBlockParam(gpa, bb_h, .i32);
+        const ev = try f.appendInst(gpa, bb_h, .bit_and, .i32, .{ .bin = .{ .a = i, .b = one } });
+        const cond = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ev, .b = z } });
+        _ = try f.addBrIf(gpa, bb_h, cond, bb_a, &.{}, bb_b, &.{});
+        _ = try f.addJmp(gpa, bb_a, bb_l, &.{});
+        _ = try f.addJmp(gpa, bb_b, bb_l, &.{});
+        const ni = try f.appendInst(gpa, bb_l, .add, .i32, .{ .bin = .{ .a = i, .b = one } });
+        const keep = try f.appendInst(gpa, bb_l, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = ni, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_l, keep, bb_h, &.{ni}, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+    {
+        // Reject inner loop exiting directly to outer loop header from inside a divergent `if`.
+        var f = Func.init("bad_div_if_inner_loop_continue", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_ho = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_hi = try f.addBlock(gpa);
+        const bb_bi = try f.addBlock(gpa);
+        const bb_else = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        _ = try f.addJmp(gpa, bb0, bb_ho, &.{z});
+        const oi = try f.addBlockParam(gpa, bb_ho, .i32);
+        const okeep = try f.appendInst(gpa, bb_ho, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = oi, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_ho, okeep, bb_body, &.{}, bb_exit, &.{});
+        const noi = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = oi, .b = one } });
+        const cond = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = z } });
+        _ = try f.addBrIf(gpa, bb_body, cond, bb_hi, &.{z}, bb_else, &.{});
+        const ij = try f.addBlockParam(gpa, bb_hi, .i32);
+        const ikeep = try f.appendInst(gpa, bb_hi, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = ij, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_hi, ikeep, bb_bi, &.{}, bb_ho, &.{noi});
+        const nij = try f.appendInst(gpa, bb_bi, .add, .i32, .{ .bin = .{ .a = ij, .b = one } });
+        _ = try f.addJmp(gpa, bb_bi, bb_hi, &.{nij});
+        _ = try f.addJmp(gpa, bb_else, bb_ho, &.{noi});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+}
+
+test "amdgcn: golden gfx90c instruction encodings (cross-checked with llvm-mc)" {
+    const enc = emit_amdgcn.enc;
+    // SOPP
+    try testing.expectEqual(@as(u32, 0xbf810000), enc.sopp(enc.Sopp.endpgm, 0));
+    try testing.expectEqual(@as(u32, 0xbf8a0000), enc.sopp(enc.Sopp.barrier, 0));
+    try testing.expectEqual(@as(u32, 0xbf8c0f70), enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0, 7, 0xf)));
+    try testing.expectEqual(@as(u32, 0xbf8cc07f), enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0x3f, 7, 0)));
+    try testing.expectEqual(@as(u32, 0xbf8c0070), enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0, 7, 0)));
+    try testing.expectEqual(@as(u32, 0xbf820004), enc.sopp(enc.Sopp.branch, 4));
+    try testing.expectEqual(@as(u32, 0xbf840004), enc.sopp(enc.Sopp.cbranch_scc0, 4));
+    try testing.expectEqual(@as(u32, 0xbf850004), enc.sopp(enc.Sopp.cbranch_scc1, 4));
+    try testing.expectEqual(@as(u32, 0xbf880004), enc.sopp(enc.Sopp.cbranch_execz, 4));
+    try testing.expectEqual(@as(u32, 0xbf890004), enc.sopp(enc.Sopp.cbranch_execnz, 4));
+    try testing.expectEqual(@as(u32, 0xbf800000), enc.sopp(enc.Sopp.nop, 0));
+
+    // SOP1 / SOP2 / SOPC / SMEM
+    try testing.expectEqual(@as(u32, 0xbe850004), enc.sop1(enc.Sop1.mov_b32, 5, 4));
+    try testing.expectEqual(@as(u32, 0xbefe01c1), enc.sop1(enc.Sop1.mov_b64, @intCast(enc.src_exec_lo), @intCast(enc.src_neg1)));
+    try testing.expectEqual(@as(u32, 0xbe86206a), enc.sop1(enc.Sop1.and_saveexec_b64, 6, @intCast(enc.src_vcc_lo)));
+    try testing.expectEqual(@as(u32, 0x80050604), enc.sop2(enc.Sop2.add_u32, 5, 4, 6));
+    try testing.expectEqual(@as(u32, 0x80850604), enc.sop2(enc.Sop2.sub_u32, 5, 4, 6));
+    try testing.expectEqual(@as(u32, 0x82050604), enc.sop2(enc.Sop2.addc_u32, 5, 4, 6));
+    try testing.expectEqual(@as(u32, 0x82850604), enc.sop2(enc.Sop2.subb_u32, 5, 4, 6));
+    try testing.expectEqual(@as(u32, 0x85050604), enc.sop2(enc.Sop2.cselect_b32, 5, 4, 6));
+    try testing.expectEqual(@as(u32, 0x85860a08), enc.sop2(enc.Sop2.cselect_b64, 6, 8, 10));
+    try testing.expectEqual(@as(u32, 0x88860a08), enc.sop2(enc.Sop2.xor_b64, 6, 8, 10));
+    try testing.expectEqual(@as(u32, 0x89860806), enc.sop2(enc.Sop2.andn2_b64, 6, 6, 8));
+    try testing.expectEqual(@as(u32, 0x8e058204), enc.sop2(enc.Sop2.lshl_b32, 5, 4, enc.inlineConst(2).?));
+    try testing.expectEqual(@as(u32, 0x8f058204), enc.sop2(enc.Sop2.lshr_b32, 5, 4, enc.inlineConst(2).?));
+    try testing.expectEqual(@as(u32, 0x90058204), enc.sop2(enc.Sop2.ashr_i32, 5, 4, enc.inlineConst(2).?));
+    try testing.expectEqual(@as(u32, 0x92050604), enc.sop2(enc.Sop2.mul_i32, 5, 4, 6));
+    try testing.expectEqual(@as(u32, 0xbf060504), enc.sopc(enc.Sopc.eq_u32, 4, 5));
+    try testing.expectEqual(@as(u32, 0xbf0a0504), enc.sopc(enc.Sopc.lt_u32, 4, 5));
+    try testing.expectEqual([2]u32{ 0xc0020140, 0x00000004 }, enc.smemLoad(enc.Smem.load_dword, 5, 0, 4));
+    try testing.expectEqual([2]u32{ 0xc0060181, 0x00000010 }, enc.smemLoad(enc.Smem.load_dwordx2, 6, 2, 16));
+
+    // VOP1 / VOP2 / VOP2-DPP / VOP3A / VOP3B / VOPC-e64 / FLAT_GLOBAL
+    try testing.expectEqual(@as(u32, 0x7e0202f2), enc.vop1(enc.Vop1.mov_b32, 1, enc.inlineConst(@bitCast(@as(f32, 1.0))).?));
+    try testing.expectEqual(@as(u32, 0x7e020b00), enc.vop1(enc.Vop1.cvt_f32_i32, 1, enc.vgpr(0)));
+    try testing.expectEqual(@as(u32, 0x7e020d00), enc.vop1(enc.Vop1.cvt_f32_u32, 1, enc.vgpr(0)));
+    try testing.expectEqual(@as(u32, 0x7e020f00), enc.vop1(enc.Vop1.cvt_u32_f32, 1, enc.vgpr(0)));
+    try testing.expectEqual(@as(u32, 0x7e021100), enc.vop1(enc.Vop1.cvt_i32_f32, 1, enc.vgpr(0)));
+    try testing.expectEqual(@as(u32, 0x7e024f00), enc.vop1(enc.Vop1.sqrt_f32, 1, enc.vgpr(0)));
+    try testing.expectEqual(@as(u32, 0x68020004), enc.vop2(enc.Vop2.add_u32, 1, enc.sgpr(4), 0));
+    try testing.expectEqual(@as(u32, 0x24020082), enc.vop2(enc.Vop2.lshlrev_b32, 1, enc.inlineConst(2).?, 0));
+    try testing.expectEqual(@as(u32, 0x02020500), enc.vop2(enc.Vop2.add_f32, 1, enc.vgpr(0), 2));
+    try testing.expectEqual(@as(u32, 0x0a020004), enc.vop2(enc.Vop2.mul_f32, 1, enc.sgpr(4), 0));
+    try testing.expectEqual(@as(u32, 0x2a0200ff), enc.vop2(enc.Vop2.xor_b32, 1, enc.src_literal, 0));
+    try testing.expectEqual(@as(u32, 0x260200ff), enc.vop2(enc.Vop2.and_b32, 1, enc.src_literal, 0));
+    try testing.expectEqual([2]u32{ 0x020202fa, 0xaf094201 }, enc.vop2Dpp(enc.Vop2.add_f32, 1, 1, 1, enc.Dpp.row_bcast_15, 0xa, 0xf, true));
+    try testing.expectEqual([2]u32{ 0x020202fa, 0x8f094301 }, enc.vop2Dpp(enc.Vop2.add_f32, 1, 1, 1, enc.Dpp.row_bcast_31, 0x8, 0xf, true));
+    try testing.expectEqual([2]u32{ 0xd1cb0001, 0x040e0500 }, enc.vop3a(enc.Vop3.fma_f32, 1, enc.vgpr(0), enc.vgpr(2), enc.vgpr(3)));
+    try testing.expectEqual([2]u32{ 0xd2850001, 0x00020500 }, enc.vop3a(enc.Vop3.mul_lo_u32, 1, enc.vgpr(0), enc.vgpr(2), 0));
+    try testing.expectEqual([2]u32{ 0xd1190601, 0x00020500 }, enc.vop3b(enc.Vop3.add_co_u32, 1, 6, enc.vgpr(0), enc.vgpr(2), 0));
+    try testing.expectEqual([2]u32{ 0xd11c0603, 0x001a0b04 }, enc.vop3b(enc.Vop3.addc_co_u32, 3, 6, enc.vgpr(4), enc.vgpr(5), enc.sgpr(6)));
+    try testing.expectEqual([2]u32{ 0xd1000002, 0x001a0903 }, enc.vop3a(enc.Vop3.cndmask_b32, 2, enc.vgpr(3), enc.vgpr(4), enc.sgpr(6)));
+    try testing.expectEqual([2]u32{ 0xd2890004, 0x00017f01 }, enc.vop3a(enc.Vop3.readlane_b32, 4, enc.vgpr(1), enc.inlineConst(63).?, 0));
+    try testing.expectEqual([2]u32{ 0xd1c90001, 0x02210100 }, enc.vop3a(enc.Vop3.bfe_i32, 1, enc.vgpr(0), enc.src_zero, enc.inlineConst(8).?));
+    try testing.expectEqual([2]u32{ 0xd1c80001, 0x02210100 }, enc.vop3a(enc.Vop3.bfe_u32, 1, enc.vgpr(0), enc.src_zero, enc.inlineConst(8).?));
+    try testing.expectEqual([2]u32{ 0xd28f0002, 0x00020082 }, enc.vop3a(enc.Vop3.lshlrev_b64, 2, enc.inlineConst(2).?, enc.vgpr(0), 0));
+    try testing.expectEqual([2]u32{ 0xd0440006, 0x00020300 }, enc.vopcE64(enc.vopcFCmp32(.ogt), 6, enc.vgpr(0), enc.vgpr(1)));
+    try testing.expectEqual([2]u32{ 0xd0cc0006, 0x00020004 }, enc.vopcE64(enc.vopcICmp32(.ugt), 6, enc.sgpr(4), enc.vgpr(0)));
+    try testing.expectEqual([2]u32{ 0xd0e90006, 0x00020500 }, enc.vopcE64(enc.vopcICmp64(.ult), 6, enc.vgpr(0), enc.vgpr(2)));
+    try testing.expectEqual([2]u32{ 0xdc508010, 0x027f0000 }, enc.globalLoad(enc.Global.load_dword, 2, 0, 0x7f, 16));
+    try testing.expectEqual([2]u32{ 0xdc548000, 0x027f0000 }, enc.globalLoad(enc.Global.load_dwordx2, 2, 0, 0x7f, 0));
+    try testing.expectEqual([2]u32{ 0xdc708010, 0x007f0200 }, enc.globalStore(enc.Global.store_dword, 0, 2, 0x7f, 16));
+    try testing.expectEqual([2]u32{ 0xdc748000, 0x007f0200 }, enc.globalStore(enc.Global.store_dwordx2, 0, 2, 0x7f, 0));
+}
+
+test "amdgcn: live gfx90c /dev/kfd suite (SAXPY, ReLU-scale, Q4_0 split-plane GEMV, edge cases)" {
+    if (!kfdAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var dev = try kfd.KfdDevice.init(gpa);
+    defer dev.deinit();
+
+    // Keep all loaded `.hsaco` modules live until test teardown so `munmap` never
+    // recycles a code VA behind `gfx90c`'s SQI instruction cache while the queue is active.
+    var live_mods: std.ArrayListUnmanaged(kfd.HsacoModule) = .empty;
+    defer {
+        for (live_mods.items) |*m| m.deinit(&dev);
+        live_mods.deinit(gpa);
+    }
+
+    var gfx_buf: [16]u8 = undefined;
+    const target_name = dev.topology.gfxTargetName(&gfx_buf);
+    if (!std.mem.eql(u8, target_name, "gfx90c")) return error.SkipZigTest;
+
+    // --- 1. Live `saxpy_f32` (N = 1,048,576, 100% bit-exact) ---
+    {
+        const n: u32 = 1_048_576;
+        const buf_bytes: usize = @as(usize, n) * @sizeOf(f32);
+        const a_scalar: f32 = 2.75;
+
+        var f = try buildSaxpyIr(gpa);
+        defer f.deinit(gpa);
+        const t_c0 = nowNs();
+        try optimizeAndVerify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 256, 1, 1 },
+            .push_const_size = @sizeOf(SaxpyArgs),
+            .entry_name = "saxpy_f32",
+        });
+        const compile_us = @as(f64, @floatFromInt(nowNs() - t_c0)) / 1.0e3;
+        defer compiled.deinit(gpa);
+
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("saxpy_f32");
+
+        const x_pages = try mmapHostPages(buf_bytes);
+        defer munmapHostPages(x_pages);
+        const y_pages = try mmapHostPages(buf_bytes);
+        defer munmapHostPages(y_pages);
+        const x_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(x_pages.ptr)))[0..n];
+        const y_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(y_pages.ptr)))[0..n];
+        const y_init = try gpa.alloc(f32, n);
+        defer gpa.free(y_init);
+
+        for (0..n) |i| {
+            const fi: f32 = @floatFromInt(@as(i32, @intCast(i % 1024)) - 512);
+            x_f32[i] = fi * 0.25 + 1.0;
+            const yv: f32 = @as(f32, @floatFromInt(i % 251)) * 0.5;
+            y_f32[i] = yv;
+            y_init[i] = yv;
+        }
+
+        var x_gpu = try dev.registerUserPtr(x_pages);
+        defer dev.freeBuffer(&x_gpu);
+        var y_gpu = try dev.registerUserPtr(y_pages);
+        defer dev.freeBuffer(&y_gpu);
+
+        const args: SaxpyArgs = .{
+            .x_ptr = x_gpu.va_addr,
+            .y_ptr = y_gpu.va_addr,
+            .a = a_scalar,
+            .n = n,
+        };
+        try dev.dispatchSync(kern, .{ n, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&args), false);
+
+        for (0..n) |i| {
+            const exp: f32 = a_scalar * x_f32[i] + y_init[i];
+            try testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(y_f32[i])));
+        }
+
+        const iters: usize = 20;
+        const t0 = nowNs();
+        for (0..iters) |_| {
+            try dev.dispatchSync(kern, .{ n, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&args), false);
+        }
+        const steady_us = @as(f64, @floatFromInt(nowNs() - t0)) / (@as(f64, iters) * 1.0e3);
+        const eff_gbs = (@as(f64, @floatFromInt(buf_bytes)) * 3.0 / 1.0e9) / (steady_us / 1.0e6);
+        std.debug.print(
+            "\n[AMDGCN LIVE] saxpy_f32 N={d}: compile={d:.1} us | code={d}B vgpr={d} sgpr={d} | latency={d:.2} us | bw={d:.2} GB/s | bit-exact=OK\n",
+            .{ n, compile_us, compiled.code_bytes, compiled.vgpr_count, compiled.sgpr_count, steady_us, eff_gbs },
+        );
+    }
+
+    // --- 2. Live `relu_scale_f32` (N = 262,144, fcmp + v_cndmask_b32, 100% bit-exact) ---
+    {
+        const n: u32 = 262_144;
+        const buf_bytes: usize = @as(usize, n) * @sizeOf(f32);
+        const scale: f32 = 1.5;
+        const bias: f32 = -0.75;
+
+        var f = try buildReluScaleIr(gpa);
+        defer f.deinit(gpa);
+        const t_c0 = nowNs();
+        try optimizeAndVerify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 256, 1, 1 },
+            .push_const_size = @sizeOf(ReluScaleArgs),
+            .entry_name = "relu_scale_f32",
+        });
+        const compile_us = @as(f64, @floatFromInt(nowNs() - t_c0)) / 1.0e3;
+        defer compiled.deinit(gpa);
+
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("relu_scale_f32");
+
+        const x_pages = try mmapHostPages(buf_bytes);
+        defer munmapHostPages(x_pages);
+        const y_pages = try mmapHostPages(buf_bytes);
+        defer munmapHostPages(y_pages);
+        const x_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(x_pages.ptr)))[0..n];
+        const y_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(y_pages.ptr)))[0..n];
+
+        for (0..n) |i| {
+            const iv: i32 = @as(i32, @intCast(i % 257)) - 128;
+            x_f32[i] = @as(f32, @floatFromInt(iv)) * 0.125;
+            y_f32[i] = -99.0;
+        }
+        // Inject IEEE edge cases: NaN, -Inf, +Inf, -0.0, +0.0.
+        x_f32[0] = std.math.nan(f32);
+        x_f32[1] = -std.math.inf(f32);
+        x_f32[2] = std.math.inf(f32);
+        x_f32[3] = -0.0;
+        x_f32[4] = 0.0;
+
+        var x_gpu = try dev.registerUserPtr(x_pages);
+        defer dev.freeBuffer(&x_gpu);
+        var y_gpu = try dev.registerUserPtr(y_pages);
+        defer dev.freeBuffer(&y_gpu);
+
+        const args: ReluScaleArgs = .{
+            .x_ptr = x_gpu.va_addr,
+            .y_ptr = y_gpu.va_addr,
+            .scale = scale,
+            .bias = bias,
+            .n = n,
+        };
+        try dev.dispatchSync(kern, .{ n, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&args), false);
+
+        for (0..n) |i| {
+            const v = x_f32[i] * scale + bias;
+            const exp: f32 = if (v > 0.0) v else 0.0;
+            try testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(y_f32[i])));
+        }
+
+        const iters: usize = 20;
+        const t0 = nowNs();
+        for (0..iters) |_| {
+            try dev.dispatchSync(kern, .{ n, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&args), false);
+        }
+        const steady_us = @as(f64, @floatFromInt(nowNs() - t0)) / (@as(f64, iters) * 1.0e3);
+        const eff_gbs = (@as(f64, @floatFromInt(buf_bytes)) * 2.0 / 1.0e9) / (steady_us / 1.0e6);
+        std.debug.print(
+            "[AMDGCN LIVE] relu_scale_f32 N={d}: compile={d:.1} us | code={d}B vgpr={d} sgpr={d} | latency={d:.2} us | bw={d:.2} GB/s | bit-exact=OK\n",
+            .{ n, compile_us, compiled.code_bytes, compiled.vgpr_count, compiled.sgpr_count, steady_us, eff_gbs },
+        );
+    }
+
+    // --- 3. Live Gemma-4 split-plane `q4_0_gemv` (M = 256, K = 1024, max_err = 0.00e0) ---
+    {
+        var f = try buildQ4SplitGemvIr(gpa);
+        defer f.deinit(gpa);
+        const t_c0 = nowNs();
+        try optimizeAndVerify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = @sizeOf(Q4SplitArgs),
+            .entry_name = "q4_0_gemv",
+        });
+        const compile_us = @as(f64, @floatFromInt(nowNs() - t_c0)) / 1.0e3;
+        defer compiled.deinit(gpa);
+
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("q4_0_gemv");
+
+        // Run both exact multiple-of-64-word K=1024 AND divergent-loop-tail K=1056!
+        const cases = [_]struct { m: u32, k: u32, bench: bool }{
+            .{ .m = 256, .k = 1024, .bench = true },
+            .{ .m = 16, .k = 1056, .bench = false },
+        };
+        for (cases) |tc| {
+            const m = tc.m;
+            const k = tc.k;
+            const n_blocks: usize = k / 32;
+            const row_words: usize = k / 8;
+            const packed_bytes = try kfd.alignUp4096(@as(usize, m) * row_words * @sizeOf(u32));
+            const scales_bytes = try kfd.alignUp4096(@as(usize, m) * n_blocks * @sizeOf(f32));
+            const x_bytes = try kfd.alignUp4096(@as(usize, k) * @sizeOf(f32));
+            const y_bytes = try kfd.alignUp4096(@as(usize, m) * @sizeOf(f32));
+
+            const packed_pages = try mmapHostPages(packed_bytes);
+            defer munmapHostPages(packed_pages);
+            const scales_pages = try mmapHostPages(scales_bytes);
+            defer munmapHostPages(scales_pages);
+            const x_pages = try mmapHostPages(x_bytes);
+            defer munmapHostPages(x_pages);
+            const y_pages = try mmapHostPages(y_bytes);
+            defer munmapHostPages(y_pages);
+
+            const packed_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(packed_pages.ptr)))[0 .. m * row_words];
+            const scales_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(scales_pages.ptr)))[0 .. m * n_blocks];
+            const x_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(x_pages.ptr)))[0..k];
+            const y_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(y_pages.ptr)))[0..m];
+
+            var rng = std.Random.DefaultPrng.init(0xC0DEC0DE);
+            const rand = rng.random();
+            for (0..k) |col| {
+                x_f32[col] = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, -16, 16))) * 0.0625;
+            }
+            for (0..m * n_blocks) |bi| {
+                scales_f32[bi] = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, 1, 15))) * 0.03125;
+            }
+            for (0..m * row_words) |wi| {
+                var w: u32 = 0;
+                for (0..8) |j| {
+                    const q: u32 = rand.intRangeAtMost(u32, 0, 15);
+                    w |= q << @intCast(j * 4);
+                }
+                packed_u32[wi] = w;
+            }
+            @memset(y_f32, -999.0);
+
+            var p_gpu = try dev.registerUserPtr(packed_pages);
+            defer dev.freeBuffer(&p_gpu);
+            var s_gpu = try dev.registerUserPtr(scales_pages);
+            defer dev.freeBuffer(&s_gpu);
+            var x_gpu = try dev.registerUserPtr(x_pages);
+            defer dev.freeBuffer(&x_gpu);
+            var y_gpu = try dev.registerUserPtr(y_pages);
+            defer dev.freeBuffer(&y_gpu);
+
+            const args: Q4SplitArgs = .{
+                .packed_ptr = p_gpu.va_addr,
+                .scales_ptr = s_gpu.va_addr,
+                .x_ptr = x_gpu.va_addr,
+                .y_ptr = y_gpu.va_addr,
+                .m = m,
+                .k = k,
+            };
+            try dev.dispatchSync(kern, .{ m * 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+
+            var max_err: f32 = 0.0;
+            for (0..m) |row| {
+                var ref_sum: f64 = 0.0;
+                for (0..row_words) |wi| {
+                    const w = packed_u32[row * row_words + wi];
+                    const sc = scales_f32[row * n_blocks + (wi >> 2)];
+                    var q_dot: f64 = 0.0;
+                    var x_sum: f64 = 0.0;
+                    for (0..8) |j| {
+                        const q: f64 = @floatFromInt((w >> @intCast(j * 4)) & 0x0f);
+                        const xv: f64 = x_f32[wi * 8 + j];
+                        q_dot += q * xv;
+                        x_sum += xv;
+                    }
+                    ref_sum += (q_dot - 8.0 * x_sum) * @as(f64, sc);
+                }
+                const err = @abs(y_f32[row] - @as(f32, @floatCast(ref_sum)));
+                if (err > max_err) max_err = err;
+                try testing.expectEqual(@as(f32, @floatCast(ref_sum)), y_f32[row]);
+            }
+
+            if (tc.bench) {
+                const iters: usize = 20;
+                const t0 = nowNs();
+                for (0..iters) |_| {
+                    try dev.dispatchSync(kern, .{ m * 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+                }
+                const steady_us = @as(f64, @floatFromInt(nowNs() - t0)) / (@as(f64, iters) * 1.0e3);
+                const bytes_touched: f64 = @floatFromInt((m * row_words + m * n_blocks + k + m) * @sizeOf(f32));
+                const eff_gbs = (bytes_touched / 1.0e9) / (steady_us / 1.0e6);
+                std.debug.print(
+                    "[AMDGCN LIVE] q4_0_gemv M={d} K={d}: compile={d:.1} us | code={d}B vgpr={d} sgpr={d} | max_err={e:.2} | latency={d:.2} us | bw={d:.2} GB/s\n",
+                    .{ m, k, compile_us, compiled.code_bytes, compiled.vgpr_count, compiled.sgpr_count, max_err, steady_us, eff_gbs },
+                );
+            } else {
+                std.debug.print(
+                    "[AMDGCN LIVE] q4_0_gemv (divergent tail) M={d} K={d}: max_err={e:.2} | bit-exact=OK\n",
+                    .{ m, k, max_err },
+                );
+            }
+        }
+    }
+
+    // --- 4. Live edge coverage (divergent if/else merge-phi, fma, fsqrt, fneg, barrier, Wave64 DPP) ---
+    {
+        var f = try buildEdgeCoverageIr(gpa);
+        defer f.deinit(gpa);
+        try optimizeAndVerify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = @sizeOf(EdgeArgs),
+            .entry_name = "edge_cov",
+        });
+        defer compiled.deinit(gpa);
+
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("edge_cov");
+
+        const in_pages = try mmapHostPages(4096);
+        defer munmapHostPages(in_pages);
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const in_f: []f32 = @as([*]f32, @ptrCast(@alignCast(in_pages.ptr)))[0..64];
+        const out_f: []f32 = @as([*]f32, @ptrCast(@alignCast(out_pages.ptr)))[0..66];
+        @memset(out_f, -777.0);
+        for (0..64) |i| {
+            in_f[i] = @as(f32, @floatFromInt(i % 16)) * 0.25;
+        }
+
+        var in_gpu = try dev.registerUserPtr(in_pages);
+        defer dev.freeBuffer(&in_gpu);
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+
+        const args: EdgeArgs = .{ .in_ptr = in_gpu.va_addr, .out_ptr = out_gpu.va_addr, .n = 64 };
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+
+        var expected_sum: f64 = 0.0;
+        for (0..64) |i| {
+            const exp: f32 = if ((i & 1) == 0)
+                @mulAdd(f32, in_f[i], 2.0, 1.0)
+            else
+                -@sqrt(in_f[i] + 4.0);
+            try testing.expect(@abs(out_f[i + 1] - exp) <= 1e-6);
+            expected_sum += exp;
+        }
+        try testing.expect(@abs(out_f[0] - @as(f32, @floatCast(expected_sum))) <= 1e-4);
+        try testing.expectEqual(@as(f32, 64.0), out_f[65]);
+        std.debug.print("[AMDGCN LIVE] edge_cov (if/else phi, fma, fsqrt, fneg, barrier, DPP, sg_size=64): OK\n", .{});
+    }
+
+    // --- 5. Live regression tests for Round 1 adversarial findings (#1, #2, #6, #7) +
+    //        partial-wave DPP (local=32), K=0 zero-trip loop, i64 mul/sub/shift/neg/squaring,
+    //        i8/i16 dirty-upper-bit shifts, global addr |off| > 4095, and latch-exit loop ---
+    {
+        // 5a. Partial-wave DPP reduction (`workgroup_size = 32` < Wave64!).
+        var f = Func.init("partial_wave_sg", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_w = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const tid_f = try f.appendInst(gpa, bb0, .int_to_float_u, .f32, .{ .un = .{ .a = tid } });
+        const wg_sum = try f.appendInst(gpa, bb0, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fadd, .a = tid_f } });
+        const is_0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, is_0, bb_w, &.{}, bb_e, &.{});
+        _ = try f.appendInst(gpa, bb_w, .store, .void, .{ .store = .{ .ptr = out_base, .val = wg_sum, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addJmp(gpa, bb_w, bb_e, &.{});
+        _ = try f.addRet(gpa, bb_e, &.{});
+
+        try optimizeAndVerify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "partial_wave_sg",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("partial_wave_sg");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_f: []f32 = @as([*]f32, @ptrCast(@alignCast(out_pages.ptr)))[0..4];
+        out_f[0] = -1.0;
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const p_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 32, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&p_args), false);
+        try testing.expectEqual(@as(f32, 496.0), out_f[0]); // sum(0..31) == 31 * 32 / 2
+    }
+
+    {
+        // 5b. Defect #1 (multiple `workgroup_size_x` uses across branches), Defect #2 (`i1`
+        //     block-param swap cycle), Defect #6 (sub-32 `i8`/`i16` dirty-upper-bit shifts),
+        //     Defect #7 (`trunc i64 -> i1`), `i64` `mul(x, x)` + `sub` + `shl`/`shr_u`/`shr_s`/`neg`,
+        //     `|off| > 4095`, `fabs`/`fmin`/`fmax`/`fsub`, and latch-exit uniform loop with `exit_args`.
+        var f = Func.init("round1_regs", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+        const bb_lh = try f.addBlock(gpa);
+        const bb_after = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const wg0 = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .workgroup_size_x });
+        const gid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .global_id_x });
+        const c0_i32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1_i32 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c_flag = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = gid, .b = c0_i32 } });
+        _ = try f.addBrIf(gpa, bb0, c_flag, bb_t, &.{}, bb_f, &.{});
+
+        // Use `workgroup_size_x` inside both arms (tests dedicated dominating SGPR).
+        const wgt = try f.appendInst(gpa, bb_t, .gpu_builtin, .i32, .{ .gpu_builtin = .workgroup_size_x });
+        const sum_t = try f.appendInst(gpa, bb_t, .add, .i32, .{ .bin = .{ .a = wg0, .b = wgt } });
+        _ = try f.addJmp(gpa, bb_t, bb_m, &.{sum_t});
+
+        const wgf = try f.appendInst(gpa, bb_f, .gpu_builtin, .i32, .{ .gpu_builtin = .workgroup_size_x });
+        _ = try f.addJmp(gpa, bb_f, bb_m, &.{wgf});
+
+        const wg_merged = try f.addBlockParam(gpa, bb_m, .i32);
+        // Dirty-upper-bit `i8` shifts: (200 + 100) >>_u 1 == 22, (0xff as i8) >>_s 1 == 0xff (-1 -> -1).
+        const c200_i8 = try f.addIconst(gpa, bb_m, .i8, 200);
+        const c100_i8 = try f.addIconst(gpa, bb_m, .i8, 100);
+        const c1_i8 = try f.addIconst(gpa, bb_m, .i8, 1);
+        const sum_i8 = try f.appendInst(gpa, bb_m, .add, .i8, .{ .bin = .{ .a = c200_i8, .b = c100_i8 } });
+        const shru_i8 = try f.appendInst(gpa, bb_m, .shr_u, .i8, .{ .bin = .{ .a = sum_i8, .b = c1_i8 } });
+        const shru_i32 = try f.appendInst(gpa, bb_m, .zext, .i32, .{ .un = .{ .a = shru_i8 } });
+        const neg1_i8 = try f.addIconst(gpa, bb_m, .i8, 0xff);
+        const shrs_i8 = try f.appendInst(gpa, bb_m, .shr_s, .i8, .{ .bin = .{ .a = neg1_i8, .b = c1_i8 } });
+        const shrs_i32 = try f.appendInst(gpa, bb_m, .sext, .i32, .{ .un = .{ .a = shrs_i8 } });
+
+        // `i64` arithmetic + squaring `x * x` + `trunc i64 -> i1`.
+        const c_x64 = try f.addIconst(gpa, bb_m, .i64, 0x1_0000_0003);
+        const sq64 = try f.appendInst(gpa, bb_m, .mul, .i64, .{ .bin = .{ .a = c_x64, .b = c_x64 } });
+        const lo_odd = try f.appendInst(gpa, bb_m, .trunc, .i1, .{ .un = .{ .a = sq64 } });
+        const lo_odd_u32 = try f.appendInst(gpa, bb_m, .zext, .i32, .{ .un = .{ .a = lo_odd } });
+
+        // Latch-exit uniform loop swapping two `i1` block params (`a, b = b, a`) for 1 iteration
+        // and passing `a` out via `exit_args`!
+        const b_true = try f.addIconst(gpa, bb_m, .i1, 1);
+        const b_false = try f.addIconst(gpa, bb_m, .i1, 0);
+        _ = try f.addJmp(gpa, bb_m, bb_lh, &.{ c0_i32, b_true, b_false });
+
+        const li = try f.addBlockParam(gpa, bb_lh, .i32);
+        const pa = try f.addBlockParam(gpa, bb_lh, .i1);
+        const pb = try f.addBlockParam(gpa, bb_lh, .i1);
+        const nli = try f.appendInst(gpa, bb_lh, .add, .i32, .{ .bin = .{ .a = li, .b = c1_i32 } });
+        const c2_i32 = try f.addIconst(gpa, bb_lh, .i32, 2);
+        const keep2 = try f.appendInst(gpa, bb_lh, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = nli, .b = c2_i32 } });
+        _ = try f.addBrIf(gpa, bb_lh, keep2, bb_lh, &.{ nli, pb, pa }, bb_after, &.{pb});
+
+        const exit_b = try f.addBlockParam(gpa, bb_after, .i1);
+        const exit_b_u32 = try f.appendInst(gpa, bb_after, .zext, .i32, .{ .un = .{ .a = exit_b } });
+
+        // Store results only from lane 0, including an offset > 4095 (tests `prepareGlobalAddr` fallback).
+        const bb_w0 = try f.addBlock(gpa);
+        const bb_done = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb_after, c_flag, bb_w0, &.{}, bb_done, &.{});
+        const fl4 = globalMemFlags(4);
+        const fl8 = globalMemFlags(8);
+        _ = try f.appendInst(gpa, bb_w0, .store, .void, .{ .store = .{ .ptr = out_base, .val = wg_merged, .off = 0, .flags = fl4 } });
+        _ = try f.appendInst(gpa, bb_w0, .store, .void, .{ .store = .{ .ptr = out_base, .val = shru_i32, .off = 4, .flags = fl4 } });
+        _ = try f.appendInst(gpa, bb_w0, .store, .void, .{ .store = .{ .ptr = out_base, .val = shrs_i32, .off = 8, .flags = fl4 } });
+        _ = try f.appendInst(gpa, bb_w0, .store, .void, .{ .store = .{ .ptr = out_base, .val = lo_odd_u32, .off = 12, .flags = fl4 } });
+        _ = try f.appendInst(gpa, bb_w0, .store, .void, .{ .store = .{ .ptr = out_base, .val = exit_b_u32, .off = 16, .flags = fl4 } });
+        _ = try f.appendInst(gpa, bb_w0, .store, .void, .{ .store = .{ .ptr = out_base, .val = sq64, .off = 4104, .flags = fl8 } });
+        _ = try f.addJmp(gpa, bb_w0, bb_done, &.{});
+        _ = try f.addRet(gpa, bb_done, &.{});
+
+        // Emit directly without GVN folding constants so every instruction path runs live on `gfx90c`.
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "round1_regs",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("round1_regs");
+
+        const out_pages = try mmapHostPages(8192);
+        defer munmapHostPages(out_pages);
+        @memset(out_pages, 0xaa);
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const r_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&r_args), false);
+
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0..1030];
+        try testing.expectEqual(@as(u32, 128), out_u32[0]); // 64 + 64
+        try testing.expectEqual(@as(u32, 22), out_u32[1]); // ((200+100) & 0xff) >> 1
+        try testing.expectEqual(@as(u32, 0xffff_ffff), out_u32[2]); // sext(-1 >>_s 1)
+        try testing.expectEqual(@as(u32, 1), out_u32[3]); // trunc_i1(0x1_0000_0003^2)
+        try testing.expectEqual(@as(u32, 1), out_u32[4]); // after 1 swap (1,0)->(0,1), exit_b = pb = 1
+        const sq_got = std.mem.readInt(u64, out_pages[4104..4112], .little);
+        const sq_exp: u64 = @as(u64, 0x1_0000_0003) *% 0x1_0000_0003;
+        try testing.expectEqual(sq_exp, sq_got);
+        std.debug.print("[AMDGCN LIVE] round1_regs (partial-wave DPP, wg_size_x, i1 swap, i8 shift, i64 mul/trunc, off>4095): OK\n", .{});
+    }
+
+    // --- 6. Live regression tests for Round 1 Neon High CRITICAL defects (#2a, #2b, #3, #4, #5, #6) ---
+
+    // 6a. Defect #2a: Nested loop whose inner loop exits directly to the outer loop header.
+    {
+        var f = Func.init("nested_inner_to_outer_hdr", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_outer = try f.addBlock(gpa);
+        const bb_inner = try f.addBlock(gpa);
+        const bb_inner_body = try f.addBlock(gpa);
+        const bb_done = try f.addBlock(gpa);
+        const bb_w = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c3 = try f.addIconst(gpa, bb0, .i32, 3);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        _ = try f.addJmp(gpa, bb0, bb_outer, &.{ c0, c0 });
+
+        const oi = try f.addBlockParam(gpa, bb_outer, .i32);
+        const oacc = try f.addBlockParam(gpa, bb_outer, .i32);
+        const noi = try f.appendInst(gpa, bb_outer, .add, .i32, .{ .bin = .{ .a = oi, .b = c1 } });
+        const okeep = try f.appendInst(gpa, bb_outer, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = oi, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_outer, okeep, bb_inner, &.{ c0, oacc }, bb_done, &.{});
+
+        const ij = try f.addBlockParam(gpa, bb_inner, .i32);
+        const iacc = try f.addBlockParam(gpa, bb_inner, .i32);
+        const ikeep = try f.appendInst(gpa, bb_inner, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = ij, .b = c3 } });
+        // Inner loop exits directly to `bb_outer` (enclosing loop header)!
+        _ = try f.addBrIf(gpa, bb_inner, ikeep, bb_inner_body, &.{}, bb_outer, &.{ noi, iacc });
+
+        const nij = try f.appendInst(gpa, bb_inner_body, .add, .i32, .{ .bin = .{ .a = ij, .b = c1 } });
+        const niacc = try f.appendInst(gpa, bb_inner_body, .add, .i32, .{ .bin = .{ .a = iacc, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_inner_body, bb_inner, &.{ nij, niacc });
+
+        const is0 = try f.appendInst(gpa, bb_done, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_done, is0, bb_w, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_w, .store, .void, .{ .store = .{ .ptr = out_base, .val = oacc, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addJmp(gpa, bb_w, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "nested_inner_to_outer_hdr",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("nested_inner_to_outer_hdr");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0..4];
+        out_u32[0] = 0xdeadbeef;
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const p_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&p_args), false);
+        try testing.expectEqual(@as(u32, 12), out_u32[0]); // 4 outer * 3 inner
+        std.debug.print("[AMDGCN LIVE] nested_inner_to_outer_hdr (Defect #2a): OK\n", .{});
+    }
+
+    // 6b. Defect #2b: `br_if` inside a loop whose `merge_bb == active_loop.header` (`if (c) continue; else ...`).
+    {
+        var f = Func.init("loop_br_if_merge_hdr", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_odd = try f.addBlock(gpa);
+        const bb_done = try f.addBlock(gpa);
+        const bb_w = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c6 = try f.addIconst(gpa, bb0, .i32, 6);
+        _ = try f.addJmp(gpa, bb0, bb_h, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_h, .i32);
+        const acc = try f.addBlockParam(gpa, bb_h, .i32);
+        const keep = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = c6 } });
+        _ = try f.addBrIf(gpa, bb_h, keep, bb_body, &.{}, bb_done, &.{});
+
+        const ni = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = i, .b = c1 } });
+        const lsb = try f.appendInst(gpa, bb_body, .bit_and, .i32, .{ .bin = .{ .a = i, .b = c1 } });
+        const is_even = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = lsb, .b = c0 } });
+        // `ipdom[bb_body] == bb_h` (merge directly at enclosing loop header!).
+        _ = try f.addBrIf(gpa, bb_body, is_even, bb_h, &.{ ni, acc }, bb_odd, &.{});
+
+        const acc2 = try f.appendInst(gpa, bb_odd, .add, .i32, .{ .bin = .{ .a = acc, .b = i } });
+        _ = try f.addJmp(gpa, bb_odd, bb_h, &.{ ni, acc2 });
+
+        const is0 = try f.appendInst(gpa, bb_done, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_done, is0, bb_w, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_w, .store, .void, .{ .store = .{ .ptr = out_base, .val = acc, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addJmp(gpa, bb_w, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "loop_br_if_merge_hdr",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("loop_br_if_merge_hdr");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0..4];
+        out_u32[0] = 0xdeadbeef;
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const p_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&p_args), false);
+        try testing.expectEqual(@as(u32, 9), out_u32[0]); // 1 + 3 + 5
+        std.debug.print("[AMDGCN LIVE] loop_br_if_merge_hdr (Defect #2b): OK\n", .{});
+    }
+
+    // 6c. Defect #3: Divergent loop exiting with swapped `i1` (`mask64`) exit args (true SGPR/`mask64`
+    //     parallel-copy cycle across `emitLoopExitBranch` must not corrupt `exec`!).
+    {
+        var f = Func.init("div_loop_exit_i1_swap", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_outer = try f.addBlock(gpa);
+        const bb_inner = try f.addBlock(gpa);
+        const bb_inner_body = try f.addBlock(gpa);
+        const bb_done = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i32, 2);
+        const c3 = try f.addIconst(gpa, bb0, .i32, 3);
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+        const b0 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c1 } });
+        const init_p0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = b0, .b = c0 } });
+        const b1 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c2 } });
+        const init_p1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = b1, .b = c0 } });
+        const tid_m3 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c3 } });
+        const inner_lim = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = tid_m3, .b = c1 } });
+        _ = try f.addJmp(gpa, bb0, bb_outer, &.{ c0, c0, init_p0, init_p1 });
+
+        const oi = try f.addBlockParam(gpa, bb_outer, .i32);
+        const oacc = try f.addBlockParam(gpa, bb_outer, .i32);
+        const p0 = try f.addBlockParam(gpa, bb_outer, .i1);
+        const p1 = try f.addBlockParam(gpa, bb_outer, .i1);
+        const noi = try f.appendInst(gpa, bb_outer, .add, .i32, .{ .bin = .{ .a = oi, .b = c1 } });
+        const okeep = try f.appendInst(gpa, bb_outer, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = oi, .b = c3 } });
+        _ = try f.addBrIf(gpa, bb_outer, okeep, bb_inner, &.{ c0, oacc }, bb_done, &.{});
+
+        const k = try f.addBlockParam(gpa, bb_inner, .i32);
+        const iacc = try f.addBlockParam(gpa, bb_inner, .i32);
+        const ikeep = try f.appendInst(gpa, bb_inner, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = k, .b = inner_lim } });
+        // Divergent inner loop exits directly to `bb_outer` swapping `(p0, p1) -> (p1, p0)`!
+        _ = try f.addBrIf(gpa, bb_inner, ikeep, bb_inner_body, &.{}, bb_outer, &.{ noi, iacc, p1, p0 });
+
+        const nk = try f.appendInst(gpa, bb_inner_body, .add, .i32, .{ .bin = .{ .a = k, .b = c1 } });
+        const niacc = try f.appendInst(gpa, bb_inner_body, .add, .i32, .{ .bin = .{ .a = iacc, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_inner_body, bb_inner, &.{ nk, niacc });
+
+        const p0_u = try f.appendInst(gpa, bb_done, .zext, .i32, .{ .un = .{ .a = p0 } });
+        const p1_u = try f.appendInst(gpa, bb_done, .zext, .i32, .{ .un = .{ .a = p1 } });
+        const p1_s = try f.appendInst(gpa, bb_done, .shl, .i32, .{ .bin = .{ .a = p1_u, .b = c1 } });
+        const acc_s = try f.appendInst(gpa, bb_done, .shl, .i32, .{ .bin = .{ .a = oacc, .b = c2 } });
+        const flags = try f.appendInst(gpa, bb_done, .bit_or, .i32, .{ .bin = .{ .a = p0_u, .b = p1_s } });
+        const packed_v = try f.appendInst(gpa, bb_done, .bit_or, .i32, .{ .bin = .{ .a = acc_s, .b = flags } });
+        const tid64 = try f.appendInst(gpa, bb_done, .zext, .i64, .{ .un = .{ .a = tid } });
+        const off = try f.appendInst(gpa, bb_done, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_64 } });
+        const ptr = try f.appendInst(gpa, bb_done, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = off } });
+        _ = try f.appendInst(gpa, bb_done, .store, .void, .{ .store = .{ .ptr = ptr, .val = packed_v, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb_done, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "div_loop_exit_i1_swap",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("div_loop_exit_i1_swap");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0..64];
+        @memset(out_u32, 0xdeadbeef);
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const p_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&p_args), false);
+
+        for (0..64) |lane| {
+            const exp_acc: u32 = 3 * (@as(u32, @intCast(lane & 3)) + 1);
+            // 3 swaps => p0 == init_p1, p1 == init_p0
+            const exp_p0: u32 = @intFromBool((lane & 2) == 0);
+            const exp_p1: u32 = @intFromBool((lane & 1) == 0);
+            const exp: u32 = (exp_acc << 2) | (exp_p1 << 1) | exp_p0;
+            try testing.expectEqual(exp, out_u32[lane]);
+        }
+        std.debug.print("[AMDGCN LIVE] div_loop_exit_i1_swap (Defect #3): OK\n", .{});
+    }
+
+    // 6d. Defect #4: Latch-exit divergent loop with an `i1` exit block param AND multiple `i1`
+    //     temporaries in the header.
+    {
+        var f = Func.init("div_latch_exit_i1_param", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c7 = try f.addIconst(gpa, bb0, .i32, 7);
+        const c99 = try f.addIconst(gpa, bb0, .i32, 99);
+        const c100 = try f.addIconst(gpa, bb0, .i32, 100);
+        const c101 = try f.addIconst(gpa, bb0, .i32, 101);
+        const c102 = try f.addIconst(gpa, bb0, .i32, 102);
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+        const tid_m7 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c7 } });
+        const lim = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = tid_m7, .b = c1 } });
+        _ = try f.addJmp(gpa, bb0, bb_h, &.{c0});
+
+        // Header with multiple short-lived `i1` temporaries (dead before `bb_latch`).
+        const i = try f.addBlockParam(gpa, bb_h, .i32);
+        const t0 = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = i, .b = c99 } });
+        const t1 = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = i, .b = c100 } });
+        const t2 = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = i, .b = c101 } });
+        const t3 = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = i, .b = c102 } });
+        const m01 = try f.appendInst(gpa, bb_h, .bit_or, .i1, .{ .bin = .{ .a = t0, .b = t1 } });
+        const m23 = try f.appendInst(gpa, bb_h, .bit_or, .i1, .{ .bin = .{ .a = t2, .b = t3 } });
+        const mix = try f.appendInst(gpa, bb_h, .bit_xor, .i1, .{ .bin = .{ .a = m01, .b = m23 } });
+        const mix_u = try f.appendInst(gpa, bb_h, .zext, .i32, .{ .un = .{ .a = mix } });
+        const di = try f.appendInst(gpa, bb_h, .add, .i32, .{ .bin = .{ .a = i, .b = mix_u } });
+        _ = try f.addJmp(gpa, bb_h, bb_latch, &.{di});
+
+        const d = try f.addBlockParam(gpa, bb_latch, .i32);
+        const ni = try f.appendInst(gpa, bb_latch, .add, .i32, .{ .bin = .{ .a = d, .b = c1 } });
+        const exited_iter0 = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = d, .b = c0 } });
+        const keep = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = ni, .b = lim } });
+        _ = try f.addBrIf(gpa, bb_latch, keep, bb_h, &.{ni}, bb_exit, &.{exited_iter0});
+
+        const out_flag = try f.addBlockParam(gpa, bb_exit, .i1);
+        const out_val = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = out_flag } });
+        const tid64 = try f.appendInst(gpa, bb_exit, .zext, .i64, .{ .un = .{ .a = tid } });
+        const off = try f.appendInst(gpa, bb_exit, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_64 } });
+        const ptr = try f.appendInst(gpa, bb_exit, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = off } });
+        _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = ptr, .val = out_val, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "div_latch_exit_i1_param",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("div_latch_exit_i1_param");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0..64];
+        @memset(out_u32, 0xdeadbeef);
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const p_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&p_args), false);
+
+        for (0..64) |lane| {
+            const exp: u32 = @intFromBool((lane & 7) == 0);
+            try testing.expectEqual(exp, out_u32[lane]);
+        }
+        std.debug.print("[AMDGCN LIVE] div_latch_exit_i1_param (Defect #4): OK\n", .{});
+    }
+
+    // 6e. Defect #5: Non-param `i1` (`mask64`) values defined inside a divergent loop and used
+    //     after the loop must preserve bits of already-exited lanes across all `mask64` producers.
+    {
+        var f = Func.init("div_loop_nonparam_i1_escape", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i32, 2);
+        const c3 = try f.addIconst(gpa, bb0, .i32, 3);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        const c5 = try f.addIconst(gpa, bb0, .i32, 5);
+        const c6 = try f.addIconst(gpa, bb0, .i32, 6);
+        const c2_f = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 2.0))));
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+        _ = try f.addJmp(gpa, bb0, bb_h, &.{c0});
+
+        const i = try f.addBlockParam(gpa, bb_h, .i32);
+        const flag_icmp = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = i, .b = c1 } });
+        const flag_not = try f.appendInst(gpa, bb_h, .bit_not, .i1, .{ .un = .{ .a = flag_icmp } });
+        const flag_trunc = try f.appendInst(gpa, bb_h, .trunc, .i1, .{ .un = .{ .a = i } });
+        const i_f = try f.appendInst(gpa, bb_h, .int_to_float_u, .f32, .{ .un = .{ .a = i } });
+        const flag_fcmp = try f.appendInst(gpa, bb_h, .fcmp, .i1, .{ .fcmp = .{ .cond = .oeq, .a = i_f, .b = c2_f } });
+        const flag_or = try f.appendInst(gpa, bb_h, .bit_or, .i1, .{ .bin = .{ .a = flag_icmp, .b = flag_fcmp } });
+        const flag_sel = try f.appendInst(gpa, bb_h, .select, .i1, .{ .select = .{ .cond = flag_icmp, .t = flag_trunc, .f = flag_fcmp } });
+        const flag_const = try f.addIconst(gpa, bb_h, .i1, 1);
+        const keep = try f.appendInst(gpa, bb_h, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = tid } });
+        _ = try f.addBrIf(gpa, bb_h, keep, bb_body, &.{}, bb_exit, &.{});
+
+        const ni = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_h, &.{ni});
+
+        const b0 = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = flag_icmp } });
+        const b1 = try f.appendInst(gpa, bb_exit, .shl, .i32, .{ .bin = .{ .a = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = flag_not } }), .b = c1 } });
+        const b2 = try f.appendInst(gpa, bb_exit, .shl, .i32, .{ .bin = .{ .a = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = flag_trunc } }), .b = c2 } });
+        const b3 = try f.appendInst(gpa, bb_exit, .shl, .i32, .{ .bin = .{ .a = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = flag_fcmp } }), .b = c3 } });
+        const b4 = try f.appendInst(gpa, bb_exit, .shl, .i32, .{ .bin = .{ .a = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = flag_or } }), .b = c4 } });
+        const b5 = try f.appendInst(gpa, bb_exit, .shl, .i32, .{ .bin = .{ .a = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = flag_sel } }), .b = c5 } });
+        const b6 = try f.appendInst(gpa, bb_exit, .shl, .i32, .{ .bin = .{ .a = try f.appendInst(gpa, bb_exit, .zext, .i32, .{ .un = .{ .a = flag_const } }), .b = c6 } });
+        var acc_bits = try f.appendInst(gpa, bb_exit, .bit_or, .i32, .{ .bin = .{ .a = b0, .b = b1 } });
+        acc_bits = try f.appendInst(gpa, bb_exit, .bit_or, .i32, .{ .bin = .{ .a = acc_bits, .b = b2 } });
+        acc_bits = try f.appendInst(gpa, bb_exit, .bit_or, .i32, .{ .bin = .{ .a = acc_bits, .b = b3 } });
+        acc_bits = try f.appendInst(gpa, bb_exit, .bit_or, .i32, .{ .bin = .{ .a = acc_bits, .b = b4 } });
+        acc_bits = try f.appendInst(gpa, bb_exit, .bit_or, .i32, .{ .bin = .{ .a = acc_bits, .b = b5 } });
+        acc_bits = try f.appendInst(gpa, bb_exit, .bit_or, .i32, .{ .bin = .{ .a = acc_bits, .b = b6 } });
+        const tid64 = try f.appendInst(gpa, bb_exit, .zext, .i64, .{ .un = .{ .a = tid } });
+        const off = try f.appendInst(gpa, bb_exit, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_64 } });
+        const ptr = try f.appendInst(gpa, bb_exit, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = off } });
+        _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = ptr, .val = acc_bits, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "div_loop_nonparam_i1_escape",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("div_loop_nonparam_i1_escape");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0..64];
+        @memset(out_u32, 0xdeadbeef);
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const p_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&p_args), false);
+
+        for (0..64) |lane| {
+            const f_icmp: u32 = @intFromBool(lane == 1);
+            const f_not: u32 = @intFromBool(lane != 1);
+            const f_trunc: u32 = @intCast(lane & 1);
+            const f_fcmp: u32 = @intFromBool(lane == 2);
+            const f_or: u32 = @intFromBool(lane == 1 or lane == 2);
+            const f_sel: u32 = if (lane == 1) f_trunc else f_fcmp;
+            const f_const: u32 = 1;
+            const exp: u32 = f_icmp | (f_not << 1) | (f_trunc << 2) | (f_fcmp << 3) | (f_or << 4) | (f_sel << 5) | (f_const << 6);
+            try testing.expectEqual(exp, out_u32[lane]);
+        }
+        std.debug.print("[AMDGCN LIVE] div_loop_nonparam_i1_escape (Defect #5): OK\n", .{});
+    }
+
+    // 6f. Defect #6: Latch `br_if` exits to `bb_exit` (which reads `H_loop`'s block param `p`
+    //     directly) and loops back to `H_loop(next_p)` (visiting `bb_exit` before `H_loop` so
+    //     liveness must never erase `p` from `live_out[bb_latch]`).
+    {
+        var f = Func.init("latch_exit_reads_hdr_param", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c7 = try f.addIconst(gpa, bb0, .i32, 7);
+        const c10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+        const lim = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c7 } });
+        _ = try f.addJmp(gpa, bb0, bb_h, &.{ c0, tid });
+
+        const cnt = try f.addBlockParam(gpa, bb_h, .i32);
+        const p = try f.addBlockParam(gpa, bb_h, .i32);
+        _ = try f.addJmp(gpa, bb_h, bb_latch, &.{});
+
+        const next_cnt = try f.appendInst(gpa, bb_latch, .add, .i32, .{ .bin = .{ .a = cnt, .b = c1 } });
+        const next_p = try f.appendInst(gpa, bb_latch, .add, .i32, .{ .bin = .{ .a = p, .b = c10 } });
+        const done = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = cnt, .b = lim } });
+        // `then_bb = bb_exit` (reads `p` directly!), `else_bb = bb_h` (redefines `p`).
+        _ = try f.addBrIf(gpa, bb_latch, done, bb_exit, &.{}, bb_h, &.{ next_cnt, next_p });
+
+        const tid64 = try f.appendInst(gpa, bb_exit, .zext, .i64, .{ .un = .{ .a = tid } });
+        const off = try f.appendInst(gpa, bb_exit, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_64 } });
+        const ptr = try f.appendInst(gpa, bb_exit, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = off } });
+        _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = ptr, .val = p, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "latch_exit_reads_hdr_param",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("latch_exit_reads_hdr_param");
+
+        const out_pages = try mmapHostPages(4096);
+        defer munmapHostPages(out_pages);
+        const out_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0..64];
+        @memset(out_u32, 0xdeadbeef);
+        var out_gpu = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_gpu);
+        const p_args: [1]u64 = .{out_gpu.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&p_args), false);
+
+        for (0..64) |lane| {
+            const exp: u32 = @intCast(lane + 10 * (lane & 7));
+            try testing.expectEqual(exp, out_u32[lane]);
+        }
+        std.debug.print("[AMDGCN LIVE] latch_exit_reads_hdr_param (Defect #6): OK\n", .{});
+    }
+}
