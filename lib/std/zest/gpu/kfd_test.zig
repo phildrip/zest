@@ -685,3 +685,58 @@ test "kfd: live AMD KFD full suite (topology, hardening, USERPTR Layer 0, SAXPY,
     // Double `dev.deinit()` must also be safe.
     dev.deinit();
 }
+
+test "kfd: releaseSignal and discardPendingBatch roll back unsubmitted batches safely" {
+    // Use an in-memory mock ring and signal slab so this test runs everywhere with no GPU.
+    const ring_mem = try testing.allocator.alignedAlloc(kfd.AqlDispatchPacket, .@"64", kfd.ring_capacity);
+    defer testing.allocator.free(ring_mem);
+    @memset(std.mem.sliceAsBytes(ring_mem), 0);
+
+    var sig_mem: [4]kfd.AmdSignal align(64) = @splat(.{});
+    var dev: kfd.KfdDevice = .{
+        .allocator = testing.allocator,
+        .ring_buf = .{
+            .cpu_addr = @intFromPtr(ring_mem.ptr),
+            .va_addr = @intFromPtr(ring_mem.ptr),
+            .byte_size = ring_mem.len * @sizeOf(kfd.AqlDispatchPacket),
+        },
+        .signal_buf = .{
+            .cpu_addr = @intFromPtr(&sig_mem),
+            .va_addr = @intFromPtr(&sig_mem),
+            .byte_size = @sizeOf(@TypeOf(sig_mem)),
+        },
+        .packet_idx = kfd.ring_capacity - 1, // exercise wraparound across slot 1023 -> 0
+        .doorbell_count = 7,
+        .pending_doorbell = false,
+    };
+
+    const sig = try dev.allocSignal();
+    try testing.expectEqual(@as(i64, 1), sig.cpu_ptr.value);
+
+    // Simulate two unpublished packets wrapping from slot 1023 -> slot 0.
+    const saved_pkt = dev.packet_idx;
+    const saved_db = dev.doorbell_count;
+    const saved_pending = dev.pending_doorbell;
+    ring_mem[kfd.ring_capacity - 1].header = kfd.aql_header_barrier;
+    ring_mem[0].header = kfd.aql_header_no_barrier;
+    dev.packet_idx +%= 2;
+    dev.pending_doorbell = true;
+
+    // Refuses rollback if a doorbell was rung mid-batch.
+    dev.doorbell_count += 1;
+    try testing.expect(!dev.discardPendingBatch(saved_pkt, saved_db, saved_pending));
+    try testing.expectEqual(saved_pkt +% 2, dev.packet_idx);
+    try testing.expectEqual(kfd.aql_header_barrier, ring_mem[kfd.ring_capacity - 1].header);
+
+    // Succeeds when doorbell has not advanced, invalidating both headers and restoring state.
+    dev.doorbell_count = saved_db;
+    try testing.expect(dev.discardPendingBatch(saved_pkt, saved_db, saved_pending));
+    try testing.expectEqual(saved_pkt, dev.packet_idx);
+    try testing.expectEqual(saved_pending, dev.pending_doorbell);
+    try testing.expectEqual(kfd.aql_header_invalid, ring_mem[kfd.ring_capacity - 1].header);
+    try testing.expectEqual(kfd.aql_header_invalid, ring_mem[0].header);
+
+    // Releasing an unsubmitted signal clears value back to 0 so the pool never exhausts.
+    dev.releaseSignal(sig);
+    try testing.expectEqual(@as(i64, 0), sig.cpu_ptr.value);
+}

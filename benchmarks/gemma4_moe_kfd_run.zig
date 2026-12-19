@@ -1,0 +1,1737 @@
+//! Standalone full 30-layer Gemma-4 26B-A4B MoE inference runner over bare-metal
+//! Linux `/dev/kfd` using zero-LLVM `ZestSSA -> AMDGCN (gfx90c)` ELF64 `.hsaco`
+//! compute kernels.
+//!
+//! Why: Executes the entire 15.31 GiB quantized Gemma-4 MoE model + 440 MiB tied
+//! Q4_0 embedding/LM-head directly out of zero-copy cached host RAM (`KFD USERPTR`)
+//! with zero LLVM, zero Mesa, zero ROCm, zero Vulkan, and zero libc for GPU work.
+//! All 30 layers + `final_norm` + 262k LM head (747 AQL packets total, fitting
+//! inside the 1024-slot ring) submit in ONE AQL batch with ONE MMIO doorbell write
+//! and ONE completion `AmdSignal` wait per token.
+//!
+//! AMD KFD PASID rule: all host slabs (`mmapHostPages`) are allocated and
+//! registered once at startup, kept live for the entire run, and unmapped strictly
+//! AFTER `dev.deinit()` destroys the hardware AQL queue and closes `/dev/kfd`.
+//!
+//! Test (fast unit tests, no 15 GiB load):
+//!   timeout -k 2s 120s ./zig-out/bin/zig test -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_run.zig
+//!
+//! Build:
+//!   timeout -k 2s 120s ./zig-out/bin/zig build-exe -OReleaseFast --zig-lib-dir lib benchmarks/gemma4_moe_kfd_run.zig -femit-bin=/home/phil/scratch/zest-work/gemma4_kfd/gemma4_moe_kfd_run
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const testing = std.testing;
+const kfd = std.zest.gpu.kfd;
+
+pub const default_weights_path = "/home/phil/git/llm-mojo/gemma4_moe_weights_q4.bin";
+pub const default_embed_path = "/home/phil/git/llm-mojo/gemma4_moe_embed_q4.bin";
+pub const default_final_norm_path = "/home/phil/git/llm-mojo/gemma4_moe_final_norm.bin";
+pub const default_tokenizer_path =
+    "/home/phil/git/llm-mojo/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant/tokenizer.json";
+pub const default_hsaco_dir = "/home/phil/scratch/zest-work/gemma4_kfd";
+
+pub const default_max_seq_len: u32 = 256;
+pub const default_gen_tokens: usize = 32;
+pub const eos_token_id: u32 = 1; // <eos>
+pub const turn_end_token_id: u32 = 106; // <turn|>
+
+// Tokenization of:
+//   "<bos><|turn>user\nExplain what a GPU warp is in two sentences.<turn|>\n<|turn>model\n"
+// Verified verbatim against `tokenizer.json` and identical to `benchmarks/gemma4_moe_run.zig`.
+pub const default_prompt_text = "Explain what a GPU warp is in two sentences.";
+pub const default_prompt_ids = [_]u32{
+    2,      105,    2364,   107,   155122, 1144,  496,   39937,
+    89914,  563,    528,    1156,  23974,  236761, 106,  107,
+    105,    4368,   107,
+};
+
+// Measured Vulkan RADV `wc-alloc` reference numbers from `benchmarks/gemma4_moe_run.zig`
+// for side-by-side reporting.
+const radv_warm_load_s: f64 = 18.13;
+const radv_decode_tps: f64 = 13.68;
+const radv_lm_head_gbs: f64 = 41.9;
+
+pub const MoEConfig = struct {
+    pub const num_layers: usize = 30;
+    pub const embed_dim: u32 = 2816;
+    pub const standard_mlp_dim: u32 = 2112;
+    pub const expert_mlp_dim: u32 = 704;
+    pub const num_experts: u32 = 128;
+    pub const top_k_experts: u32 = 8;
+    pub const vocab_size: u32 = 262144;
+    pub const max_seq_len: u32 = 256;
+    pub const rms_norm_eps: f32 = 1e-6;
+    pub const attn_scale: f32 = 1.0;
+    pub const softmax_eps: f32 = 1e-10;
+    pub const router_prune_thresh: f32 = 0.05;
+};
+
+/// Parameterized byte offsets for one Gemma-4 MoE decoder layer (sliding or global),
+/// matching `convert_gemma4_moe.py` and `benchmarks/gemma4_moe_run.zig`.
+pub const LayerLayout = struct {
+    is_global: bool,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    q_dim: u32,
+    kv_dim: u32,
+    rotary_pairs: u32,
+    rope_theta: f32,
+
+    wq_packed: usize,
+    wk_packed: usize,
+    wv_packed: usize,
+    wo_packed: usize,
+    w_gate_packed: usize,
+    w_up_packed: usize,
+    w_down_packed: usize,
+    w_router_packed: usize,
+    experts_gate_up_packed: usize,
+    experts_down_packed: usize,
+
+    wq_scales: usize,
+    wk_scales: usize,
+    wv_scales: usize,
+    wo_scales: usize,
+    w_gate_scales: usize,
+    w_up_scales: usize,
+    w_down_scales: usize,
+    w_router_scales: usize,
+    experts_gate_up_scales: usize,
+    experts_down_scales: usize,
+
+    input_layernorm: usize,
+    post_attention_layernorm: usize,
+    pre_feedforward_layernorm: usize,
+    pre_feedforward_layernorm_2: usize,
+    post_feedforward_layernorm: usize,
+    post_feedforward_layernorm_1: usize,
+    post_feedforward_layernorm_2: usize,
+    q_norm: usize,
+    k_norm: usize,
+    router_scale: usize,
+    router_per_expert_scale: usize,
+    layer_scalar: usize,
+
+    raw_size: usize,
+    aligned_size: usize,
+
+    pub fn make(comptime is_global: bool) LayerLayout {
+        const heads: u32 = 16;
+        const head_dim: u32 = if (is_global) 512 else 256;
+        const kv_heads: u32 = if (is_global) 2 else 8;
+        const q_dim: u32 = heads * head_dim;
+        const kv_dim: u32 = kv_heads * head_dim;
+        const rotary_pairs: u32 = if (is_global) 64 else head_dim / 2;
+        const rope_theta: f32 = if (is_global) 1_000_000.0 else 10_000.0;
+
+        const emb: usize = MoEConfig.embed_dim;
+        const s_mlp: usize = MoEConfig.standard_mlp_dim;
+        const e_mlp: usize = MoEConfig.expert_mlp_dim;
+        const n_exp: usize = MoEConfig.num_experts;
+
+        const wq_n: usize = @as(usize, q_dim) * emb;
+        const wk_n: usize = @as(usize, kv_dim) * emb;
+        const wv_n: usize = if (is_global) 0 else wk_n;
+        const wo_n: usize = emb * q_dim;
+        const wg_n: usize = s_mlp * emb;
+        const wu_n: usize = s_mlp * emb;
+        const wd_n: usize = emb * s_mlp;
+        const wr_n: usize = n_exp * emb;
+        const egu_n: usize = n_exp * (e_mlp * 2) * emb;
+        const ed_n: usize = n_exp * emb * e_mlp;
+
+        const wq_p: usize = 0;
+        const wk_p: usize = wq_p + wq_n / 2;
+        const wv_p: usize = wk_p + wk_n / 2;
+        const wo_p: usize = wv_p + wv_n / 2;
+        const wg_p: usize = wo_p + wo_n / 2;
+        const wu_p: usize = wg_p + wg_n / 2;
+        const wd_p: usize = wu_p + wu_n / 2;
+        const wr_p: usize = wd_p + wd_n / 2;
+        const egu_p: usize = wr_p + wr_n / 2;
+        const ed_p: usize = egu_p + egu_n / 2;
+        const scales_base: usize = ed_p + ed_n / 2;
+
+        const wq_s: usize = scales_base;
+        const wk_s: usize = wq_s + (wq_n / 32) * 4;
+        const wv_s: usize = wk_s + (wk_n / 32) * 4;
+        const wo_s: usize = wv_s + (wv_n / 32) * 4;
+        const wg_s: usize = wo_s + (wo_n / 32) * 4;
+        const wu_s: usize = wg_s + (wg_n / 32) * 4;
+        const wd_s: usize = wu_s + (wu_n / 32) * 4;
+        const wr_s: usize = wd_s + (wd_n / 32) * 4;
+        const egu_s: usize = wr_s + (wr_n / 32) * 4;
+        const ed_s: usize = egu_s + (egu_n / 32) * 4;
+        const unchanged: usize = ed_s + (ed_n / 32) * 4;
+
+        const in_ln = unchanged;
+        const pa_ln = in_ln + emb * 4;
+        const pre_ln = pa_ln + emb * 4;
+        const pre_ln2 = pre_ln + emb * 4;
+        const post_ln = pre_ln2 + emb * 4;
+        const post_ln1 = post_ln + emb * 4;
+        const post_ln2 = post_ln1 + emb * 4;
+        const qn = post_ln2 + emb * 4;
+        const kn = qn + @as(usize, head_dim) * 4;
+        const rs = kn + @as(usize, head_dim) * 4;
+        const rpe = rs + emb * 4;
+        const ls = rpe + n_exp * 4;
+        const raw = ls + 4;
+        const aligned = std.mem.alignForward(usize, raw, 4096);
+
+        return .{
+            .is_global = is_global,
+            .heads = heads,
+            .kv_heads = kv_heads,
+            .head_dim = head_dim,
+            .q_dim = q_dim,
+            .kv_dim = kv_dim,
+            .rotary_pairs = rotary_pairs,
+            .rope_theta = rope_theta,
+            .wq_packed = wq_p,
+            .wk_packed = wk_p,
+            .wv_packed = wv_p,
+            .wo_packed = wo_p,
+            .w_gate_packed = wg_p,
+            .w_up_packed = wu_p,
+            .w_down_packed = wd_p,
+            .w_router_packed = wr_p,
+            .experts_gate_up_packed = egu_p,
+            .experts_down_packed = ed_p,
+            .wq_scales = wq_s,
+            .wk_scales = wk_s,
+            .wv_scales = wv_s,
+            .wo_scales = wo_s,
+            .w_gate_scales = wg_s,
+            .w_up_scales = wu_s,
+            .w_down_scales = wd_s,
+            .w_router_scales = wr_s,
+            .experts_gate_up_scales = egu_s,
+            .experts_down_scales = ed_s,
+            .input_layernorm = in_ln,
+            .post_attention_layernorm = pa_ln,
+            .pre_feedforward_layernorm = pre_ln,
+            .pre_feedforward_layernorm_2 = pre_ln2,
+            .post_feedforward_layernorm = post_ln,
+            .post_feedforward_layernorm_1 = post_ln1,
+            .post_feedforward_layernorm_2 = post_ln2,
+            .q_norm = qn,
+            .k_norm = kn,
+            .router_scale = rs,
+            .router_per_expert_scale = rpe,
+            .layer_scalar = ls,
+            .raw_size = raw,
+            .aligned_size = aligned,
+        };
+    }
+
+    pub const sliding: LayerLayout = make(false);
+    pub const global: LayerLayout = make(true);
+
+    pub inline fn isGlobalLayer(layer_idx: usize) bool {
+        return layer_idx % 6 == 5;
+    }
+
+    pub inline fn forLayer(layer_idx: usize) *const LayerLayout {
+        return if (isGlobalLayer(layer_idx)) &global else &sliding;
+    }
+};
+
+/// Byte sizes inside the flat `gemma4_moe_embed_q4.bin` table.
+pub const EmbedLayout = struct {
+    pub const packed_bytes: usize = @as(usize, MoEConfig.vocab_size) * (MoEConfig.embed_dim / 2);
+    pub const scales_bytes: usize = @as(usize, MoEConfig.vocab_size) * (MoEConfig.embed_dim / 32) * 4;
+    pub const total_bytes: usize = packed_bytes + scales_bytes;
+
+    pub const final_norm_raw_bytes: usize = @as(usize, MoEConfig.embed_dim) * @sizeOf(f32);
+    pub const final_norm_aligned_bytes: usize = std.mem.alignForward(usize, final_norm_raw_bytes, 4096);
+};
+
+// Total packets queued for one full 30-layer token pass + final_norm + LM head:
+// 25 sliding * 25 + 5 global * 24 + 2 = 747 packets (must fit inside `kfd.ring_capacity`).
+const total_packets_per_token: usize = 25 * 25 + 5 * 24 + 2;
+
+comptime {
+    std.debug.assert(LayerLayout.global.aligned_size * 5 + LayerLayout.sliding.aligned_size * 25 == 15_311_790_080);
+    std.debug.assert(EmbedLayout.packed_bytes == 369_098_752);
+    std.debug.assert(EmbedLayout.scales_bytes == 92_274_688);
+    std.debug.assert(EmbedLayout.total_bytes == 461_373_440);
+    std.debug.assert(EmbedLayout.total_bytes % 4096 == 0);
+    std.debug.assert(total_packets_per_token <= kfd.ring_capacity);
+}
+
+// --- Exact push-constant / kernarg structs matching `benchmarks/gpu_kernels_src/gemma4/*.zig` ---
+
+const Gemma4Q4GemvPush = extern struct {
+    packed_ptr: u64,
+    scales_ptr: u64,
+    x_ptr: u64,
+    out_ptr: u64,
+    rows: u32,
+    cols: u32,
+};
+
+const MoeGateUpPush = extern struct {
+    packed_ptr: u64,
+    scales_ptr: u64,
+    x_ptr: u64,
+    top_idx_ptr: u64,
+    top_weights_ptr: u64,
+    act_out_ptr: u64,
+    expert_mlp_dim: u32,
+    embed_dim: u32,
+    top_k: u32,
+    num_experts: u32,
+};
+
+const MoeDownSumPush = extern struct {
+    packed_ptr: u64,
+    scales_ptr: u64,
+    act_ptr: u64,
+    top_idx_ptr: u64,
+    top_weights_ptr: u64,
+    out_ptr: u64,
+    embed_dim: u32,
+    expert_mlp_dim: u32,
+    top_k: u32,
+    num_experts: u32,
+};
+
+const Gemma4RmsNormPush = extern struct {
+    x_ptr: u64,
+    w_ptr: u64,
+    out_ptr: u64,
+    n: u32,
+    eps: f32,
+    has_weight: u32,
+    extra_scale: f32,
+};
+
+const Gemma4RopeQkNormPush = extern struct {
+    q_ptr: u64,
+    k_ptr: u64,
+    v_ptr: u64,
+    q_norm_ptr: u64,
+    k_norm_ptr: u64,
+    k_cache_ptr: u64,
+    v_cache_ptr: u64,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_pairs: u32,
+    pos: u32,
+    eps: f32,
+    inv_theta_log: f32,
+    pad: u32 = 0,
+};
+
+const Gemma4AttnDecodePush = extern struct {
+    q_ptr: u64,
+    k_cache_ptr: u64,
+    v_cache_ptr: u64,
+    out_ptr: u64,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    seq_len: u32,
+    scale: f32,
+    softmax_eps: f32,
+};
+
+const Gemma4GeGluPush = extern struct {
+    gate_ptr: u64,
+    up_ptr: u64,
+    out_ptr: u64,
+    n: u32,
+    pad: u32 = 0,
+};
+
+const Gemma4RouterPush = extern struct {
+    logits_ptr: u64,
+    per_expert_scale_ptr: u64,
+    top_idx_ptr: u64,
+    top_weights_ptr: u64,
+    num_experts: u32,
+    top_k: u32,
+    prune_thresh: f32,
+    softmax_eps: f32,
+};
+
+const Gemma4ResidualScalePush = extern struct {
+    a_ptr: u64,
+    b_ptr: u64,
+    scalar_ptr: u64,
+    out_ptr: u64,
+    n: u32,
+    use_scalar: u32,
+};
+
+/// Pre-read `.hsaco` ELF images kept in an arena so reading and freeing never
+/// trigger `munmap()` while the `/dev/kfd` PASID is active.
+const HsacoBytes = struct {
+    arena: std.heap.ArenaAllocator,
+    blobs: [KfdKernels.names.len][]u8,
+
+    fn readAll(gpa: std.mem.Allocator, dir: []const u8) !HsacoBytes {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+
+        var blobs: [KfdKernels.names.len][]u8 = undefined;
+        var path_buf: [512]u8 = undefined;
+        for (KfdKernels.names, 0..) |name, i| {
+            const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}.hsaco", .{ dir, name }, 0);
+            blobs[i] = try readEntireFileAlloc(aa, path);
+        }
+        return .{ .arena = arena, .blobs = blobs };
+    }
+
+    fn deinit(self: *HsacoBytes) void {
+        self.arena.deinit();
+    }
+};
+
+const KfdKernels = struct {
+    mods: [9]kfd.HsacoModule,
+    q4_gemv: kfd.HsacoKernel,
+    moe_gate_up: kfd.HsacoKernel,
+    moe_down_sum: kfd.HsacoKernel,
+    rmsnorm: kfd.HsacoKernel,
+    rope_qknorm: kfd.HsacoKernel,
+    attn_decode: kfd.HsacoKernel,
+    geglu: kfd.HsacoKernel,
+    router_top8: kfd.HsacoKernel,
+    residual_scale: kfd.HsacoKernel,
+
+    const names = [9][]const u8{
+        "gemma4_q4_gemv",
+        "gemma4_moe_gate_up_geglu",
+        "gemma4_moe_down_sum",
+        "gemma4_rmsnorm",
+        "gemma4_rope_qknorm",
+        "gemma4_attn_decode",
+        "gemma4_geglu",
+        "gemma4_router_top8",
+        "gemma4_residual_scale",
+    };
+
+    fn loadFromBytes(dev: *kfd.KfdDevice, hsaco: *const HsacoBytes) !KfdKernels {
+        var mods: [9]kfd.HsacoModule = undefined;
+        var loaded: usize = 0;
+        errdefer for (0..loaded) |i| mods[i].deinit(dev);
+
+        for (hsaco.blobs, 0..) |bytes, i| {
+            mods[i] = try dev.loadHsaco(bytes);
+            loaded += 1;
+        }
+        return .{
+            .mods = mods,
+            .q4_gemv = try mods[0].getKernel("main"),
+            .moe_gate_up = try mods[1].getKernel("main"),
+            .moe_down_sum = try mods[2].getKernel("main"),
+            .rmsnorm = try mods[3].getKernel("main"),
+            .rope_qknorm = try mods[4].getKernel("main"),
+            .attn_decode = try mods[5].getKernel("main"),
+            .geglu = try mods[6].getKernel("main"),
+            .router_top8 = try mods[7].getKernel("main"),
+            .residual_scale = try mods[8].getKernel("main"),
+        };
+    }
+
+    /// Releases host kernel-descriptor metadata. Must be called AFTER `dev.deinit()`
+    /// if the device allocator may invoke `munmap()`.
+    fn deinitMetadataOnly(self: *KfdKernels) void {
+        for (&self.mods) |*m| {
+            m.gpu_buf = .{};
+            if (m.has_metadata) {
+                m.allocator.free(m.kernels);
+                m.allocator.free(m.name_slab);
+                m.kernels = &.{};
+                m.name_slab = &.{};
+                m.has_metadata = false;
+            }
+        }
+    }
+};
+
+/// Timing breakdown returned by `KfdModel.load`.
+pub const LoadStats = struct {
+    disk_read_ns: u64 = 0,
+    userptr_map_ns: u64 = 0,
+    total_bytes: u64 = 0,
+};
+
+/// Caller-owned anonymous `mmap` backing pages for all 30 Gemma-4 layers, the tied
+/// Q4_0 embedding/LM-head table, and `final_norm`. Kept strictly separate from KFD
+/// handles so `munmapHostPages` runs only AFTER `dev.deinit()` destroys the PASID.
+pub const ModelHostPages = struct {
+    layers: [MoEConfig.num_layers]?[]align(4096) u8 = @splat(null),
+    embed: ?[]align(4096) u8 = null,
+    final_norm: ?[]align(4096) u8 = null,
+
+    pub fn deinit(self: *ModelHostPages) void {
+        if (self.final_norm) |s| {
+            munmapHostPages(s);
+            self.final_norm = null;
+        }
+        if (self.embed) |s| {
+            munmapHostPages(s);
+            self.embed = null;
+        }
+        for (&self.layers) |*slot| {
+            if (slot.*) |s| {
+                munmapHostPages(s);
+                slot.* = null;
+            }
+        }
+    }
+};
+
+/// Registered `KFD USERPTR` views over `ModelHostPages`.
+/// All 32 BOs (30 layers + embed + final_norm) stay live until `dev.deinit()`
+/// tears down the queue and unmaps them in PASID-safe order.
+pub const KfdModel = struct {
+    layers: [MoEConfig.num_layers]kfd.KfdBuffer = @splat(.{}),
+    embed_buf: kfd.KfdBuffer = .{},
+    final_norm_buf: kfd.KfdBuffer = .{},
+    stats: LoadStats = .{},
+
+    pub fn load(
+        dev: *kfd.KfdDevice,
+        host: *ModelHostPages,
+        weights_path: [*:0]const u8,
+        embed_path: [*:0]const u8,
+        final_norm_path: [*:0]const u8,
+        print_progress: bool,
+    ) !KfdModel {
+        var model: KfdModel = .{};
+
+        const w_fd_rc = linux.open(weights_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(w_fd_rc) != .SUCCESS) return error.FileNotFound;
+        const w_fd: linux.fd_t = @intCast(w_fd_rc);
+        defer _ = linux.close(w_fd);
+
+        const e_fd_rc = linux.open(embed_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(e_fd_rc) != .SUCCESS) return error.FileNotFound;
+        const e_fd: linux.fd_t = @intCast(e_fd_rc);
+        defer _ = linux.close(e_fd);
+
+        const fn_fd_rc = linux.open(final_norm_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(fn_fd_rc) != .SUCCESS) return error.FileNotFound;
+        const fn_fd: linux.fd_t = @intCast(fn_fd_rc);
+        defer _ = linux.close(fn_fd);
+
+        var file_off: u64 = 0;
+        for (0..MoEConfig.num_layers) |li| {
+            const layout = LayerLayout.forLayer(li);
+            const pages = try mmapHostPages(layout.aligned_size);
+            host.layers[li] = pages;
+
+            const t0 = nowNs();
+            try preadExact(w_fd, pages, file_off);
+            const t1 = nowNs();
+            model.layers[li] = try dev.registerUserPtr(pages);
+            const t2 = nowNs();
+
+            const read_ns = elapsedNs(t0, t1);
+            const map_ns = elapsedNs(t1, t2);
+            model.stats.disk_read_ns += read_ns;
+            model.stats.userptr_map_ns += map_ns;
+            model.stats.total_bytes += layout.aligned_size;
+            file_off += layout.aligned_size;
+
+            if (print_progress and ((li + 1) % 5 == 0 or li == 0 or li == MoEConfig.num_layers - 1)) {
+                std.debug.print("  loaded layer {d:2}/30 ({s}, {d:.2} GiB total, read={d:.1} ms, map={d:.1} ms)\n", .{
+                    li + 1,
+                    if (layout.is_global) "global " else "sliding",
+                    @as(f64, @floatFromInt(file_off)) / (1024.0 * 1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(read_ns)) / 1_000_000.0,
+                    @as(f64, @floatFromInt(map_ns)) / 1_000_000.0,
+                });
+            }
+        }
+
+        // Tied Q4_0 embedding / LM head (440 MiB, exact 4096-byte multiple).
+        const embed_pages = try mmapHostPages(EmbedLayout.total_bytes);
+        host.embed = embed_pages;
+        {
+            const t0 = nowNs();
+            try preadExact(e_fd, embed_pages, 0);
+            const t1 = nowNs();
+            model.embed_buf = try dev.registerUserPtr(embed_pages);
+            const t2 = nowNs();
+            model.stats.disk_read_ns += elapsedNs(t0, t1);
+            model.stats.userptr_map_ns += elapsedNs(t1, t2);
+            model.stats.total_bytes += EmbedLayout.total_bytes;
+        }
+
+        // Final RMSNorm weights (11,264 B padded to 12,288 B for USERPTR page alignment).
+        const fn_pages = try mmapHostPages(EmbedLayout.final_norm_aligned_bytes);
+        host.final_norm = fn_pages;
+        @memset(fn_pages, 0);
+        {
+            const t0 = nowNs();
+            try preadExact(fn_fd, fn_pages[0..EmbedLayout.final_norm_raw_bytes], 0);
+            const t1 = nowNs();
+            model.final_norm_buf = try dev.registerUserPtr(fn_pages);
+            const t2 = nowNs();
+            model.stats.disk_read_ns += elapsedNs(t0, t1);
+            model.stats.userptr_map_ns += elapsedNs(t1, t2);
+            model.stats.total_bytes += EmbedLayout.final_norm_raw_bytes;
+        }
+
+        return model;
+    }
+
+    /// Reconstructs token `token_id`'s Q4_0 embedding directly from the cached UMA
+    /// table and scales by `sqrt(embed_dim)`, matching `gemma4_moe_run.zig`.
+    pub fn reconstructEmbedding(self: *const KfdModel, host: *const ModelHostPages, token_id: u32, out: []f32) !void {
+        if (token_id >= MoEConfig.vocab_size) return error.InvalidTokenId;
+        if (out.len != MoEConfig.embed_dim) return error.InvalidBufferLength;
+        _ = self;
+        const raw = host.embed orelse return error.ModelNotLoaded;
+
+        const row_packed_bytes = MoEConfig.embed_dim / 2;
+        const row_blocks = MoEConfig.embed_dim / 32;
+        const packed_row = raw[@as(usize, token_id) * row_packed_bytes ..][0..row_packed_bytes];
+        const scales_base: [*]const f32 = @ptrCast(@alignCast(raw[EmbedLayout.packed_bytes..].ptr));
+        const row_scales = scales_base + @as(usize, token_id) * row_blocks;
+
+        const prompt_scale: f32 = @sqrt(@as(f32, @floatFromInt(MoEConfig.embed_dim)));
+        for (0..row_blocks) |b| {
+            const scale: f32 = row_scales[b] * prompt_scale;
+            const p_base = b * 16;
+            const o_base = b * 32;
+            for (0..16) |byte_i| {
+                const byte = packed_row[p_base + byte_i];
+                const lo: f32 = @floatFromInt(@as(i32, byte & 0xf) - 8);
+                const hi: f32 = @floatFromInt(@as(i32, byte >> 4) - 8);
+                out[o_base + byte_i * 2] = lo * scale;
+                out[o_base + byte_i * 2 + 1] = hi * scale;
+            }
+        }
+    }
+};
+
+/// Single page-aligned cached host slab registered via `KFD USERPTR` holding
+/// ping-pong hidden states, scratch buffers, 30-layer KV caches, `final_norm_out`,
+/// and the 262,144-float logit vector.
+pub const KfdActivations = struct {
+    max_seq_len: u32,
+    gpu_buf: kfd.KfdBuffer = .{},
+
+    state_a: []f32,
+    state_b: []f32,
+    norm_x: []f32,
+    q: []f32,
+    k: []f32,
+    v: []f32,
+    attn_out: []f32,
+    proj_attn_out: []f32,
+    local_x: []f32,
+    shared_in: []f32,
+    shared_h1: []f32,
+    shared_h2: []f32,
+    shared_act: []f32,
+    shared_mlp_out: []f32,
+    shared_h1_norm: []f32,
+    router_in: []f32,
+    router_logits: []f32,
+    top_idx: []u32,
+    top_weights: []f32,
+    moe_in: []f32,
+    exp_act: []f32,
+    moe_out: []f32,
+    moe_out_norm: []f32,
+    combined_ffn: []f32,
+    ffn_out: []f32,
+    final_norm_out: []f32,
+    logits: []f32,
+    k_caches: [MoEConfig.num_layers][]f32,
+    v_caches: [MoEConfig.num_layers][]f32,
+
+    /// Allocates host backing pages into `host_slot` (so the caller unmaps them
+    /// strictly after `dev.deinit()`), registers the slab via `USERPTR`, and slices
+    /// all 30 KV caches and scratch arrays with 64-byte cache-line alignment.
+    pub fn init(dev: *kfd.KfdDevice, host_slot: *?[]align(4096) u8, max_seq_len: u32) !KfdActivations {
+        if (max_seq_len == 0 or max_seq_len > MoEConfig.max_seq_len) return error.InvalidMaxSeqLen;
+
+        var kv_total_elems: usize = 0;
+        for (0..MoEConfig.num_layers) |li| {
+            kv_total_elems += @as(usize, max_seq_len) * LayerLayout.forLayer(li).kv_dim;
+        }
+        const raw_bytes: usize =
+            kv_total_elems * 2 * @sizeOf(f32) +
+            @as(usize, MoEConfig.vocab_size) * @sizeOf(f32) +
+            2 * 1024 * 1024;
+        const slab_bytes = std.mem.alignForward(usize, raw_bytes, 4096);
+        const pages = try mmapHostPages(slab_bytes);
+        host_slot.* = pages;
+        @memset(pages, 0);
+
+        const gpu_buf = try dev.registerUserPtr(pages);
+
+        var cursor: usize = 0;
+        const allocF32 = struct {
+            fn f(base: []align(4096) u8, cur: *usize, len: usize) []f32 {
+                cur.* = std.mem.alignForward(usize, cur.*, 64);
+                const ptr: [*]f32 = @ptrCast(@alignCast(base.ptr + cur.*));
+                cur.* += len * @sizeOf(f32);
+                std.debug.assert(cur.* <= base.len);
+                return ptr[0..len];
+            }
+        }.f;
+        const allocU32 = struct {
+            fn f(base: []align(4096) u8, cur: *usize, len: usize) []u32 {
+                cur.* = std.mem.alignForward(usize, cur.*, 64);
+                const ptr: [*]u32 = @ptrCast(@alignCast(base.ptr + cur.*));
+                cur.* += len * @sizeOf(u32);
+                std.debug.assert(cur.* <= base.len);
+                return ptr[0..len];
+            }
+        }.f;
+
+        var k_caches: [MoEConfig.num_layers][]f32 = undefined;
+        var v_caches: [MoEConfig.num_layers][]f32 = undefined;
+        for (0..MoEConfig.num_layers) |li| {
+            const elems = @as(usize, max_seq_len) * LayerLayout.forLayer(li).kv_dim;
+            k_caches[li] = allocF32(pages, &cursor, elems);
+            v_caches[li] = allocF32(pages, &cursor, elems);
+        }
+
+        const max_q_dim: usize = LayerLayout.global.q_dim; // 8192
+        const max_kv_dim: usize = LayerLayout.sliding.kv_dim; // 2048
+
+        return .{
+            .max_seq_len = max_seq_len,
+            .gpu_buf = gpu_buf,
+            .state_a = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .state_b = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .norm_x = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .q = allocF32(pages, &cursor, max_q_dim),
+            .k = allocF32(pages, &cursor, max_kv_dim),
+            .v = allocF32(pages, &cursor, max_kv_dim),
+            .attn_out = allocF32(pages, &cursor, max_q_dim),
+            .proj_attn_out = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .local_x = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .shared_in = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .shared_h1 = allocF32(pages, &cursor, MoEConfig.standard_mlp_dim),
+            .shared_h2 = allocF32(pages, &cursor, MoEConfig.standard_mlp_dim),
+            .shared_act = allocF32(pages, &cursor, MoEConfig.standard_mlp_dim),
+            .shared_mlp_out = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .shared_h1_norm = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .router_in = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .router_logits = allocF32(pages, &cursor, MoEConfig.num_experts),
+            .top_idx = allocU32(pages, &cursor, MoEConfig.top_k_experts),
+            .top_weights = allocF32(pages, &cursor, MoEConfig.top_k_experts),
+            .moe_in = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .exp_act = allocF32(pages, &cursor, @as(usize, MoEConfig.top_k_experts) * MoEConfig.expert_mlp_dim),
+            .moe_out = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .moe_out_norm = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .combined_ffn = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .ffn_out = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .final_norm_out = allocF32(pages, &cursor, MoEConfig.embed_dim),
+            .logits = allocF32(pages, &cursor, MoEConfig.vocab_size),
+            .k_caches = k_caches,
+            .v_caches = v_caches,
+        };
+    }
+
+    pub fn zeroKvCaches(self: *KfdActivations) void {
+        for (0..MoEConfig.num_layers) |li| {
+            @memset(self.k_caches[li], 0.0);
+            @memset(self.v_caches[li], 0.0);
+        }
+    }
+
+    inline fn va(slice: anytype) u64 {
+        return @intFromPtr(slice.ptr);
+    }
+};
+
+fn ceilDiv(a: u32, b: u32) u32 {
+    return (a + b - 1) / b;
+}
+
+inline fn hostStoreFence() void {
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile ("sfence" ::: .{ .memory = true });
+    } else {
+        var dummy: u8 = 0;
+        @atomicStore(u8, &dummy, 1, .seq_cst);
+    }
+}
+
+fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    const rc = linux.clock_gettime(.MONOTONIC, &ts);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    return @as(u64, @intCast(@max(ts.sec, 0))) * 1_000_000_000 + @as(u64, @intCast(@max(ts.nsec, 0)));
+}
+
+/// Saturating elapsed duration so clock failures or non-monotonic readings never panic.
+pub inline fn elapsedNs(start: u64, end: u64) u64 {
+    return end -| start;
+}
+
+/// Decimal GB/s (`bytes / ns`, since `1 B/ns = 1e9 B/s`); returns `0.0` when `ns == 0`.
+pub inline fn bytesPerSecGb(bytes: u64, ns: u64) f64 {
+    if (ns == 0) return 0.0;
+    return @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(ns));
+}
+
+/// Throughput in tokens/s; returns `0.0` when `tokens == 0` or `ms <= 0.0`.
+pub inline fn tokensPerSec(tokens: usize, ms: f64) f64 {
+    if (tokens == 0 or ms <= 0.0) return 0.0;
+    return (@as(f64, @floatFromInt(tokens)) * 1000.0) / ms;
+}
+
+fn mmapHostPages(byte_len: usize) ![]align(4096) u8 {
+    if (byte_len == 0) return error.InvalidSize;
+    const rc = linux.mmap(
+        null,
+        byte_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return error.OutOfMemory;
+    const ptr: [*]align(4096) u8 = @ptrFromInt(rc);
+    return ptr[0..byte_len];
+}
+
+fn munmapHostPages(slice: []align(4096) u8) void {
+    _ = linux.munmap(slice.ptr, slice.len);
+}
+
+fn readEntireFileAlloc(gpa: std.mem.Allocator, path: [*:0]const u8) ![]u8 {
+    const fd_rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.FileNotFound;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    const end_rc = linux.lseek(fd, 0, linux.SEEK.END);
+    if (linux.errno(end_rc) != .SUCCESS) return error.IoError;
+    const size: usize = @intCast(end_rc);
+    const buf = try gpa.alloc(u8, size);
+    errdefer gpa.free(buf);
+    try preadExact(fd, buf, 0);
+    return buf;
+}
+
+fn preadExact(fd: linux.fd_t, dst: []u8, offset: u64) !void {
+    var done: usize = 0;
+    while (done < dst.len) {
+        const want = @min(dst.len - done, 64 * 1024 * 1024);
+        const rc = linux.pread(fd, dst.ptr + done, want, @intCast(offset + done));
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return error.UnexpectedEof;
+        done += rc;
+    }
+}
+
+/// Enqueues all 24 (global) or 25 (sliding) AQL dispatches for one Gemma-4 MoE
+/// layer without ringing the doorbell or waiting. Sets `barrier = true` on the
+/// first dispatch so chained multi-layer execution strictly observes `x_in`
+/// written by the preceding layer (or host embedding write on Layer 0).
+fn enqueueKfdLayer(
+    dev: *kfd.KfdDevice,
+    k: *const KfdKernels,
+    weights_va: u64,
+    layout: *const LayerLayout,
+    a: *const KfdActivations,
+    layer_idx: usize,
+    x_in: []const f32,
+    x_out: []f32,
+    pos: u32,
+    final_sig: ?kfd.KfdSignal,
+) !void {
+    const wg: [3]u32 = .{ 64, 1, 1 };
+    const inv_theta_log: f32 = -@log(layout.rope_theta) / @as(f32, @floatFromInt(layout.head_dim / 2));
+    const r_scale_factor: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(MoEConfig.embed_dim)));
+
+    // 1. Attention input RMSNorm (barrier waits for prior layer's output / host embed).
+    const pc_in_norm: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(x_in),
+        .w_ptr = weights_va + layout.input_layernorm,
+        .out_ptr = KfdActivations.va(a.norm_x),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_in_norm), true, null);
+
+    // 2. Q / K / (V) projections (parallel after barrier on Q).
+    const pc_q: Gemma4Q4GemvPush = .{
+        .packed_ptr = weights_va + layout.wq_packed,
+        .scales_ptr = weights_va + layout.wq_scales,
+        .x_ptr = KfdActivations.va(a.norm_x),
+        .out_ptr = KfdActivations.va(a.q),
+        .rows = layout.q_dim,
+        .cols = MoEConfig.embed_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(layout.q_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_q), true, null);
+
+    const pc_k: Gemma4Q4GemvPush = .{
+        .packed_ptr = weights_va + layout.wk_packed,
+        .scales_ptr = weights_va + layout.wk_scales,
+        .x_ptr = KfdActivations.va(a.norm_x),
+        .out_ptr = KfdActivations.va(a.k),
+        .rows = layout.kv_dim,
+        .cols = MoEConfig.embed_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_k), false, null);
+
+    if (!layout.is_global) {
+        const pc_v: Gemma4Q4GemvPush = .{
+            .packed_ptr = weights_va + layout.wv_packed,
+            .scales_ptr = weights_va + layout.wv_scales,
+            .x_ptr = KfdActivations.va(a.norm_x),
+            .out_ptr = KfdActivations.va(a.v),
+            .rows = layout.kv_dim,
+            .cols = MoEConfig.embed_dim,
+        };
+        try dev.enqueue(k.q4_gemv, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_v), false, null);
+    }
+
+    // 3. Per-head Q/K/V RMSNorm + RoPE + KV cache store.
+    const pc_rope: Gemma4RopeQkNormPush = .{
+        .q_ptr = KfdActivations.va(a.q),
+        .k_ptr = KfdActivations.va(a.k),
+        .v_ptr = if (layout.is_global) KfdActivations.va(a.k) else KfdActivations.va(a.v),
+        .q_norm_ptr = weights_va + layout.q_norm,
+        .k_norm_ptr = weights_va + layout.k_norm,
+        .k_cache_ptr = KfdActivations.va(a.k_caches[layer_idx]),
+        .v_cache_ptr = KfdActivations.va(a.v_caches[layer_idx]),
+        .n_q_heads = layout.heads,
+        .n_kv_heads = layout.kv_heads,
+        .head_dim = layout.head_dim,
+        .rotary_pairs = layout.rotary_pairs,
+        .pos = pos,
+        .eps = MoEConfig.rms_norm_eps,
+        .inv_theta_log = inv_theta_log,
+    };
+    try dev.enqueue(k.rope_qknorm, .{ (layout.heads + layout.kv_heads * 2) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_rope), true, null);
+
+    // 4. GQA decode attention.
+    const pc_attn: Gemma4AttnDecodePush = .{
+        .q_ptr = KfdActivations.va(a.q),
+        .k_cache_ptr = KfdActivations.va(a.k_caches[layer_idx]),
+        .v_cache_ptr = KfdActivations.va(a.v_caches[layer_idx]),
+        .out_ptr = KfdActivations.va(a.attn_out),
+        .n_heads = layout.heads,
+        .n_kv_heads = layout.kv_heads,
+        .head_dim = layout.head_dim,
+        .seq_len = pos + 1,
+        .scale = MoEConfig.attn_scale,
+        .softmax_eps = MoEConfig.softmax_eps,
+    };
+    try dev.enqueue(k.attn_decode, .{ layout.heads * 64, 1, 1 }, wg, std.mem.asBytes(&pc_attn), true, null);
+
+    // 5. O projection -> post-attn RMSNorm -> residual add -> `local_x`.
+    const pc_wo: Gemma4Q4GemvPush = .{
+        .packed_ptr = weights_va + layout.wo_packed,
+        .scales_ptr = weights_va + layout.wo_scales,
+        .x_ptr = KfdActivations.va(a.attn_out),
+        .out_ptr = KfdActivations.va(a.proj_attn_out),
+        .rows = MoEConfig.embed_dim,
+        .cols = layout.q_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_wo), true, null);
+
+    const pc_pa_norm: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(a.proj_attn_out),
+        .w_ptr = weights_va + layout.post_attention_layernorm,
+        .out_ptr = KfdActivations.va(a.proj_attn_out),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_pa_norm), true, null);
+
+    const pc_res1: Gemma4ResidualScalePush = .{
+        .a_ptr = KfdActivations.va(x_in),
+        .b_ptr = KfdActivations.va(a.proj_attn_out),
+        .scalar_ptr = weights_va + layout.layer_scalar,
+        .out_ptr = KfdActivations.va(a.local_x),
+        .n = MoEConfig.embed_dim,
+        .use_scalar = 0,
+    };
+    try dev.enqueue(k.residual_scale, .{ ceilDiv(MoEConfig.embed_dim, 64) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_res1), true, null);
+
+    // 6. Parallel FFN input norms (shared MLP, router, MoE).
+    const pc_s_norm: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(a.local_x),
+        .w_ptr = weights_va + layout.pre_feedforward_layernorm,
+        .out_ptr = KfdActivations.va(a.shared_in),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_s_norm), true, null);
+
+    const pc_r_norm: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(a.local_x),
+        .w_ptr = weights_va + layout.router_scale,
+        .out_ptr = KfdActivations.va(a.router_in),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = r_scale_factor,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_r_norm), false, null);
+
+    const pc_m_norm: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(a.local_x),
+        .w_ptr = weights_va + layout.pre_feedforward_layernorm_2,
+        .out_ptr = KfdActivations.va(a.moe_in),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_m_norm), false, null);
+
+    // 7. Parallel Shared Gate/Up + Router logits.
+    const pc_sgate: Gemma4Q4GemvPush = .{
+        .packed_ptr = weights_va + layout.w_gate_packed,
+        .scales_ptr = weights_va + layout.w_gate_scales,
+        .x_ptr = KfdActivations.va(a.shared_in),
+        .out_ptr = KfdActivations.va(a.shared_h1),
+        .rows = MoEConfig.standard_mlp_dim,
+        .cols = MoEConfig.embed_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sgate), true, null);
+
+    const pc_sup: Gemma4Q4GemvPush = .{
+        .packed_ptr = weights_va + layout.w_up_packed,
+        .scales_ptr = weights_va + layout.w_up_scales,
+        .x_ptr = KfdActivations.va(a.shared_in),
+        .out_ptr = KfdActivations.va(a.shared_h2),
+        .rows = MoEConfig.standard_mlp_dim,
+        .cols = MoEConfig.embed_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sup), false, null);
+
+    const pc_rlog: Gemma4Q4GemvPush = .{
+        .packed_ptr = weights_va + layout.w_router_packed,
+        .scales_ptr = weights_va + layout.w_router_scales,
+        .x_ptr = KfdActivations.va(a.router_in),
+        .out_ptr = KfdActivations.va(a.router_logits),
+        .rows = MoEConfig.num_experts,
+        .cols = MoEConfig.embed_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(MoEConfig.num_experts, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_rlog), false, null);
+
+    // 8. Shared GeGLU + Router Top-8.
+    const pc_geglu: Gemma4GeGluPush = .{
+        .gate_ptr = KfdActivations.va(a.shared_h1),
+        .up_ptr = KfdActivations.va(a.shared_h2),
+        .out_ptr = KfdActivations.va(a.shared_act),
+        .n = MoEConfig.standard_mlp_dim,
+    };
+    try dev.enqueue(k.geglu, .{ ceilDiv(MoEConfig.standard_mlp_dim, 64) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_geglu), true, null);
+
+    const pc_router: Gemma4RouterPush = .{
+        .logits_ptr = KfdActivations.va(a.router_logits),
+        .per_expert_scale_ptr = weights_va + layout.router_per_expert_scale,
+        .top_idx_ptr = KfdActivations.va(a.top_idx),
+        .top_weights_ptr = KfdActivations.va(a.top_weights),
+        .num_experts = MoEConfig.num_experts,
+        .top_k = MoEConfig.top_k_experts,
+        .prune_thresh = MoEConfig.router_prune_thresh,
+        .softmax_eps = MoEConfig.softmax_eps,
+    };
+    try dev.enqueue(k.router_top8, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_router), false, null);
+
+    // 9. Shared Down + Top-8 Expert Gate+Up+GeGLU (2D grid: Y = top_k = 8).
+    const pc_sdown: Gemma4Q4GemvPush = .{
+        .packed_ptr = weights_va + layout.w_down_packed,
+        .scales_ptr = weights_va + layout.w_down_scales,
+        .x_ptr = KfdActivations.va(a.shared_act),
+        .out_ptr = KfdActivations.va(a.shared_mlp_out),
+        .rows = MoEConfig.embed_dim,
+        .cols = MoEConfig.standard_mlp_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sdown), true, null);
+
+    const pc_mgu: MoeGateUpPush = .{
+        .packed_ptr = weights_va + layout.experts_gate_up_packed,
+        .scales_ptr = weights_va + layout.experts_gate_up_scales,
+        .x_ptr = KfdActivations.va(a.moe_in),
+        .top_idx_ptr = KfdActivations.va(a.top_idx),
+        .top_weights_ptr = KfdActivations.va(a.top_weights),
+        .act_out_ptr = KfdActivations.va(a.exp_act),
+        .expert_mlp_dim = MoEConfig.expert_mlp_dim,
+        .embed_dim = MoEConfig.embed_dim,
+        .top_k = MoEConfig.top_k_experts,
+        .num_experts = MoEConfig.num_experts,
+    };
+    try dev.enqueue(k.moe_gate_up, .{ ceilDiv(MoEConfig.expert_mlp_dim, 4) * 64, MoEConfig.top_k_experts, 1 }, wg, std.mem.asBytes(&pc_mgu), false, null);
+
+    // 10. Shared post-FFN norm 1 + Top-8 Expert Down + weighted sum.
+    const pc_sn1: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(a.shared_mlp_out),
+        .w_ptr = weights_va + layout.post_feedforward_layernorm_1,
+        .out_ptr = KfdActivations.va(a.shared_h1_norm),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_sn1), true, null);
+
+    const pc_mdown: MoeDownSumPush = .{
+        .packed_ptr = weights_va + layout.experts_down_packed,
+        .scales_ptr = weights_va + layout.experts_down_scales,
+        .act_ptr = KfdActivations.va(a.exp_act),
+        .top_idx_ptr = KfdActivations.va(a.top_idx),
+        .top_weights_ptr = KfdActivations.va(a.top_weights),
+        .out_ptr = KfdActivations.va(a.moe_out),
+        .embed_dim = MoEConfig.embed_dim,
+        .expert_mlp_dim = MoEConfig.expert_mlp_dim,
+        .top_k = MoEConfig.top_k_experts,
+        .num_experts = MoEConfig.num_experts,
+    };
+    try dev.enqueue(k.moe_down_sum, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_mdown), false, null);
+
+    // 11. MoE post-FFN norm 2 -> combine -> post-FFN norm -> residual + layer_scalar.
+    const pc_mn2: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(a.moe_out),
+        .w_ptr = weights_va + layout.post_feedforward_layernorm_2,
+        .out_ptr = KfdActivations.va(a.moe_out_norm),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_mn2), true, null);
+
+    const pc_comb: Gemma4ResidualScalePush = .{
+        .a_ptr = KfdActivations.va(a.shared_h1_norm),
+        .b_ptr = KfdActivations.va(a.moe_out_norm),
+        .scalar_ptr = weights_va + layout.layer_scalar,
+        .out_ptr = KfdActivations.va(a.combined_ffn),
+        .n = MoEConfig.embed_dim,
+        .use_scalar = 0,
+    };
+    try dev.enqueue(k.residual_scale, .{ ceilDiv(MoEConfig.embed_dim, 64) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_comb), true, null);
+
+    const pc_pffn: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(a.combined_ffn),
+        .w_ptr = weights_va + layout.post_feedforward_layernorm,
+        .out_ptr = KfdActivations.va(a.ffn_out),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_pffn), true, null);
+
+    const pc_out: Gemma4ResidualScalePush = .{
+        .a_ptr = KfdActivations.va(a.local_x),
+        .b_ptr = KfdActivations.va(a.ffn_out),
+        .scalar_ptr = weights_va + layout.layer_scalar,
+        .out_ptr = KfdActivations.va(x_out),
+        .n = MoEConfig.embed_dim,
+        .use_scalar = 1,
+    };
+    try dev.enqueue(k.residual_scale, .{ ceilDiv(MoEConfig.embed_dim, 64) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_out), true, final_sig);
+}
+
+/// Runs all 30 Gemma-4 layers (plus optional `final_norm` + tied 262k Q4_0 LM head)
+/// in ONE AQL ring batch, committing with ONE MMIO doorbell write and ONE signal wait.
+fn runForwardAllLayers(
+    dev: *kfd.KfdDevice,
+    k: *const KfdKernels,
+    model: *const KfdModel,
+    a: *const KfdActivations,
+    pos: u32,
+    compute_logits: bool,
+) !void {
+    if (pos >= a.max_seq_len or pos >= MoEConfig.max_seq_len) return error.PosOutOfBounds;
+    hostStoreFence();
+
+    const saved_pkt = dev.packet_idx;
+    const saved_db = dev.doorbell_count;
+    const saved_pending = dev.pending_doorbell;
+    const sig = try dev.allocSignal();
+    // Roll back unpublished packets and release `sig` only if no doorbell was rung,
+    // so a mid-batch enqueue error never leaks a signal slot or leaves stale AQL
+    // packets pending, while a post-doorbell timeout never reuses an in-flight signal.
+    errdefer if (dev.doorbell_count == saved_db) {
+        _ = dev.discardPendingBatch(saved_pkt, saved_db, saved_pending);
+        dev.releaseSignal(sig);
+    };
+
+    for (0..MoEConfig.num_layers) |li| {
+        const x_in = if ((li & 1) == 0) a.state_a else a.state_b;
+        const x_out = if ((li & 1) == 0) a.state_b else a.state_a;
+        const layer_sig: ?kfd.KfdSignal = if (!compute_logits and li + 1 == MoEConfig.num_layers) sig else null;
+        try enqueueKfdLayer(dev, k, model.layers[li].va_addr, LayerLayout.forLayer(li), a, li, x_in, x_out, pos, layer_sig);
+    }
+
+    if (compute_logits) {
+        const final_hidden = if ((MoEConfig.num_layers & 1) == 0) a.state_a else a.state_b;
+        try enqueueLmHead(dev, k, model, a, final_hidden, sig);
+    }
+
+    try dev.submitAndWait(sig);
+}
+
+fn enqueueLmHead(
+    dev: *kfd.KfdDevice,
+    k: *const KfdKernels,
+    model: *const KfdModel,
+    a: *const KfdActivations,
+    hidden_in: []const f32,
+    sig: ?kfd.KfdSignal,
+) !void {
+    const wg: [3]u32 = .{ 64, 1, 1 };
+    const pc_fn: Gemma4RmsNormPush = .{
+        .x_ptr = KfdActivations.va(hidden_in),
+        .w_ptr = model.final_norm_buf.va_addr,
+        .out_ptr = KfdActivations.va(a.final_norm_out),
+        .n = MoEConfig.embed_dim,
+        .eps = MoEConfig.rms_norm_eps,
+        .has_weight = 1,
+        .extra_scale = 1.0,
+    };
+    try dev.enqueue(k.rmsnorm, .{ 64, 1, 1 }, wg, std.mem.asBytes(&pc_fn), true, null);
+
+    const pc_lm: Gemma4Q4GemvPush = .{
+        .packed_ptr = model.embed_buf.va_addr,
+        .scales_ptr = model.embed_buf.va_addr + EmbedLayout.packed_bytes,
+        .x_ptr = KfdActivations.va(a.final_norm_out),
+        .out_ptr = KfdActivations.va(a.logits),
+        .rows = MoEConfig.vocab_size,
+        .cols = MoEConfig.embed_dim,
+    };
+    try dev.enqueue(k.q4_gemv, .{ ceilDiv(MoEConfig.vocab_size, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_lm), true, sig);
+}
+
+/// Pure-Zig vocab decoder loaded straight from `tokenizer.json` (zero Python at runtime).
+pub const VocabDecoder = struct {
+    arena: std.heap.ArenaAllocator,
+    pieces: [][]const u8,
+
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !VocabDecoder {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+
+        const data = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, aa, .limited(64 * 1024 * 1024));
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, aa, data, .{});
+        const root = switch (parsed) {
+            .object => |o| o,
+            else => return error.InvalidTokenizerJson,
+        };
+
+        const pieces = try aa.alloc([]const u8, MoEConfig.vocab_size);
+        @memset(pieces, "");
+
+        if (root.get("model")) |model_val| {
+            if (model_val == .object) {
+                if (model_val.object.get("vocab")) |vocab_val| {
+                    if (vocab_val == .object) {
+                        var it = vocab_val.object.iterator();
+                        while (it.next()) |entry| {
+                            if (entry.value_ptr.* == .integer) {
+                                const id = entry.value_ptr.integer;
+                                if (id >= 0 and id < MoEConfig.vocab_size) {
+                                    pieces[@intCast(id)] = entry.key_ptr.*;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (root.get("added_tokens")) |added_val| {
+            if (added_val == .array) {
+                for (added_val.array.items) |item| {
+                    if (item != .object) continue;
+                    const id_v = item.object.get("id") orelse continue;
+                    const content_v = item.object.get("content") orelse continue;
+                    if (id_v == .integer and content_v == .string) {
+                        if (id_v.integer >= 0 and id_v.integer < MoEConfig.vocab_size) {
+                            pieces[@intCast(id_v.integer)] = content_v.string;
+                        }
+                    }
+                }
+            }
+        }
+
+        return .{ .arena = arena, .pieces = pieces };
+    }
+
+    /// Decodes one SentencePiece-BPE token (`▁` -> `' '`, `<0xHH>` -> raw byte) into `out`.
+    pub fn decodeInto(self: *const VocabDecoder, token_id: u32, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        if (token_id >= self.pieces.len) return;
+        const p = self.pieces[token_id];
+        if (p.len == 6 and p[0] == '<' and p[1] == '0' and p[2] == 'x' and p[5] == '>') {
+            if (std.fmt.parseInt(u8, p[3..5], 16)) |byte| {
+                try out.append(gpa, byte);
+                return;
+            } else |_| {}
+        }
+        var i: usize = 0;
+        while (i < p.len) {
+            if (i + 3 <= p.len and p[i] == 0xe2 and p[i + 1] == 0x96 and p[i + 2] == 0x81) {
+                try out.append(gpa, ' ');
+                i += 3;
+            } else {
+                try out.append(gpa, p[i]);
+                i += 1;
+            }
+        }
+    }
+
+    pub fn deinit(self: *VocabDecoder) void {
+        self.arena.deinit();
+    }
+};
+
+/// Returns the index and value of the maximum element in `logits` (greedy argmax).
+/// Softcap is strictly monotone, so raw logits preserve argmax exactly.
+pub fn argmaxLogits(logits: []const f32) struct { token: u32, val: f32 } {
+    var best_val: f32 = -std.math.inf(f32);
+    var best_idx: u32 = 0;
+    for (logits, 0..) |v, i| {
+        if (v > best_val) {
+            best_val = v;
+            best_idx = @intCast(i);
+        }
+    }
+    return .{ .token = best_idx, .val = best_val };
+}
+
+pub const CliOptions = struct {
+    prompt_text: []const u8 = default_prompt_text,
+    custom_prompt_ids: ?[]u32 = null,
+    max_tokens: usize = default_gen_tokens,
+    max_seq: u32 = default_max_seq_len,
+    hsaco_dir: []const u8 = default_hsaco_dir,
+    weights_path: []const u8 = default_weights_path,
+    embed_path: []const u8 = default_embed_path,
+    final_norm_path: []const u8 = default_final_norm_path,
+    tokenizer_path: []const u8 = default_tokenizer_path,
+
+    pub fn deinit(self: *CliOptions, gpa: std.mem.Allocator) void {
+        if (self.custom_prompt_ids) |ids| {
+            gpa.free(ids);
+            self.custom_prompt_ids = null;
+        }
+    }
+
+    pub fn promptIds(self: *const CliOptions) []const u32 {
+        return self.custom_prompt_ids orelse &default_prompt_ids;
+    }
+};
+
+/// Parses a comma-separated list of token IDs (e.g. `"2,105,2364,107"`).
+pub fn parsePromptIds(gpa: std.mem.Allocator, raw: []const u8) ![]u32 {
+    if (raw.len == 0) return error.InvalidPromptIds;
+    var list: std.ArrayList(u32) = .empty;
+    errdefer list.deinit(gpa);
+
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |tok_str| {
+        const trimmed = std.mem.trim(u8, tok_str, " \t");
+        if (trimmed.len == 0) return error.InvalidPromptIds;
+        const id = std.fmt.parseInt(u32, trimmed, 10) catch return error.InvalidPromptIds;
+        if (id >= MoEConfig.vocab_size) return error.InvalidTokenId;
+        try list.append(gpa, id);
+    }
+    if (list.items.len == 0) return error.InvalidPromptIds;
+    return try list.toOwnedSlice(gpa);
+}
+
+pub fn parseCliArgs(gpa: std.mem.Allocator, args: []const []const u8) !CliOptions {
+    var opts: CliOptions = .{};
+    errdefer opts.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--prompt")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            if (!std.mem.eql(u8, args[i], default_prompt_text)) {
+                return error.UnsupportedCustomPrompt;
+            }
+            opts.prompt_text = args[i];
+        } else if (std.mem.eql(u8, arg, "--prompt-ids")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            // Parse before freeing `old` so a failing second flag never triggers a
+            // double-free during `errdefer opts.deinit(gpa)`.
+            const new_ids = try parsePromptIds(gpa, args[i]);
+            if (opts.custom_prompt_ids) |old| gpa.free(old);
+            opts.custom_prompt_ids = new_ids;
+            opts.prompt_text = "<custom token ids>";
+        } else if (std.mem.eql(u8, arg, "--max-tokens")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            opts.max_tokens = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--max-seq")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            const v = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArgument;
+            if (v == 0 or v > MoEConfig.max_seq_len) return error.InvalidMaxSeqLen;
+            opts.max_seq = v;
+        } else if (std.mem.eql(u8, arg, "--hsaco-dir")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            opts.hsaco_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--weights")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            opts.weights_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--embed")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            opts.embed_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--final-norm")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            opts.final_norm_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--tokenizer")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            opts.tokenizer_path = args[i];
+        } else {
+            return error.InvalidArgument;
+        }
+    }
+
+    if (opts.promptIds().len >= opts.max_seq) return error.PromptExceedsMaxSeq;
+    return opts;
+}
+
+pub fn main(init: std.process.Init) !void {
+    if (builtin.os.tag != .linux) return error.UnsupportedOs;
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var raw_args: std.ArrayList([]const u8) = .empty;
+    defer raw_args.deinit(gpa);
+    var arg_it = init.minimal.args.iterate();
+    _ = arg_it.next();
+    while (arg_it.next()) |a| try raw_args.append(gpa, a);
+
+    var opts = parseCliArgs(gpa, raw_args.items) catch |err| {
+        std.debug.print("CLI error: {s}\n", .{@errorName(err)});
+        std.debug.print(
+            "Usage: gemma4_moe_kfd_run [--prompt \"{s}\"] [--prompt-ids 2,105,...] [--max-tokens N] [--max-seq N] [--hsaco-dir PATH]\n",
+            .{default_prompt_text},
+        );
+        return err;
+    };
+    defer opts.deinit(gpa);
+
+    // Load tokenizer.json and all .hsaco ELF images BEFORE opening /dev/kfd so no
+    // large host allocation is unmapped while the GPU PASID is active.
+    std.debug.print("[Loading tokenizer.json vocab decoder...]\n", .{});
+    var vocab = try VocabDecoder.load(gpa, io, opts.tokenizer_path);
+    defer vocab.deinit();
+
+    var hsaco_bytes = try HsacoBytes.readAll(gpa, opts.hsaco_dir);
+    defer hsaco_bytes.deinit();
+
+    // Separate ALL host allocations from KfdDevice so LIFO defers run `dev.deinit()`
+    // strictly BEFORE any host `free()` / `munmap()`. Backing KfdDevice with an arena
+    // also ensures temporary `loadHsaco()` segment scratch never invokes `munmap()`
+    // while the /dev/kfd PASID is active.
+    var kfd_arena = std.heap.ArenaAllocator.init(gpa);
+    defer kfd_arena.deinit();
+    var model_host: ModelHostPages = .{};
+    defer model_host.deinit();
+    var act_host: ?[]align(4096) u8 = null;
+    defer if (act_host) |s| munmapHostPages(s);
+    var kernels: ?KfdKernels = null;
+    defer if (kernels) |*kk| kk.deinitMetadataOnly();
+    var generated_text: std.ArrayList(u8) = .empty;
+    defer generated_text.deinit(gpa);
+    var step_piece: std.ArrayList(u8) = .empty;
+    defer step_piece.deinit(gpa);
+
+    var dev = try kfd.KfdDevice.init(kfd_arena.allocator());
+    defer dev.deinit();
+
+    var gfx_buf: [16]u8 = undefined;
+    const target_name = dev.topology.gfxTargetName(&gfx_buf);
+    std.debug.print("=========================================================================\n", .{});
+    std.debug.print("  Gemma-4 26B-A4B MoE — Full 30-Layer Bare-Metal /dev/kfd (Zero-LLVM)\n", .{});
+    std.debug.print("  Target: {s} ({d} CUs, gpu_id={d}, hsaco={s})\n", .{
+        target_name,
+        dev.topology.cuCount(),
+        dev.topology.gpu_id,
+        opts.hsaco_dir,
+    });
+    std.debug.print("  Stack : ZestSSA -> AMDGCN (.hsaco) | USERPTR Cached UMA | No Vulkan/ROCm/LLVM\n", .{});
+    std.debug.print("=========================================================================\n", .{});
+
+    kernels = try KfdKernels.loadFromBytes(&dev, &hsaco_bytes);
+    const loaded_kernels = &kernels.?;
+
+    var weights_buf: [1024]u8 = undefined;
+    var embed_buf_path: [1024]u8 = undefined;
+    var final_norm_buf_path: [1024]u8 = undefined;
+    const weights_z = try std.fmt.bufPrintSentinel(&weights_buf, "{s}", .{opts.weights_path}, 0);
+    const embed_z = try std.fmt.bufPrintSentinel(&embed_buf_path, "{s}", .{opts.embed_path}, 0);
+    const final_norm_z = try std.fmt.bufPrintSentinel(&final_norm_buf_path, "{s}", .{opts.final_norm_path}, 0);
+
+    std.debug.print("\n[Loading full 30-layer weights + 440 MiB tied LM head + final norm into KFD USERPTR...]\n", .{});
+    const t_load0 = nowNs();
+    const model = try KfdModel.load(&dev, &model_host, weights_z.ptr, embed_z.ptr, final_norm_z.ptr, true);
+    const load_total_ns = elapsedNs(t_load0, nowNs());
+
+    const disk_read_s = @as(f64, @floatFromInt(model.stats.disk_read_ns)) / 1e9;
+    const map_s = @as(f64, @floatFromInt(model.stats.userptr_map_ns)) / 1e9;
+    const load_total_s = @as(f64, @floatFromInt(load_total_ns)) / 1e9;
+    const total_gib = @as(f64, @floatFromInt(model.stats.total_bytes)) / (1024.0 * 1024.0 * 1024.0);
+    const load_gbs = bytesPerSecGb(model.stats.total_bytes, load_total_ns);
+    std.debug.print("[Loaded {d:.2} GiB: disk_read={d:.2} s + userptr_map={d:.2} s = {d:.2} s ({d:.2} GB/s) vs RADV {d:.2} s]\n", .{
+        total_gib,
+        disk_read_s,
+        map_s,
+        load_total_s,
+        load_gbs,
+        radv_warm_load_s,
+    });
+
+    var act = try KfdActivations.init(&dev, &act_host, opts.max_seq);
+    act.zeroKvCaches();
+
+    const prompt_ids = opts.promptIds();
+    std.debug.print("\n[Prompt] \"{s}\" ({d} tokens, max_seq={d})\n", .{ opts.prompt_text, prompt_ids.len, opts.max_seq });
+
+    const doorbells_before_prefill = dev.doorbell_count;
+    const t_prefill0 = nowNs();
+    for (prompt_ids, 0..) |tok, pos_u| {
+        const pos: u32 = @intCast(pos_u);
+        const is_last = (pos_u + 1 == prompt_ids.len);
+        try model.reconstructEmbedding(&model_host, tok, act.state_a);
+        try runForwardAllLayers(&dev, loaded_kernels, &model, &act, pos, is_last);
+    }
+    const prefill_ns = elapsedNs(t_prefill0, nowNs());
+    const prefill_ms = @as(f64, @floatFromInt(prefill_ns)) / 1_000_000.0;
+    const prefill_ms_tok = if (prompt_ids.len > 0) prefill_ms / @as(f64, @floatFromInt(prompt_ids.len)) else 0.0;
+    const prefill_tps = tokensPerSec(prompt_ids.len, prefill_ms);
+    const prefill_doorbells = dev.doorbell_count -% doorbells_before_prefill;
+
+    var next_tok = argmaxLogits(act.logits).token;
+    var last_tok: u32 = prompt_ids[prompt_ids.len - 1];
+    var decode_count: usize = 0;
+    var decode_ns: u64 = 0;
+    var pos: u32 = @intCast(prompt_ids.len);
+    const doorbells_before_decode = dev.doorbell_count;
+
+    std.debug.print("[Generating up to {d} greedy tokens...]\n", .{opts.max_tokens});
+    std.debug.print("Assistant > ", .{});
+
+    while (decode_count < opts.max_tokens and pos < opts.max_seq) {
+        if (next_tok == eos_token_id or next_tok == turn_end_token_id) {
+            std.debug.print(" [STOP id={d}]", .{next_tok});
+            break;
+        }
+        step_piece.clearRetainingCapacity();
+        try vocab.decodeInto(next_tok, gpa, &step_piece);
+        try generated_text.appendSlice(gpa, step_piece.items);
+        std.debug.print("{s}", .{step_piece.items});
+
+        const t0 = nowNs();
+        last_tok = next_tok;
+        try model.reconstructEmbedding(&model_host, last_tok, act.state_a);
+        try runForwardAllLayers(&dev, loaded_kernels, &model, &act, pos, true);
+        next_tok = argmaxLogits(act.logits).token;
+        decode_ns += elapsedNs(t0, nowNs());
+
+        decode_count += 1;
+        pos += 1;
+    }
+    std.debug.print("\n", .{});
+    const decode_doorbells = dev.doorbell_count -% doorbells_before_decode;
+
+    // Separate timing breakdown at the final position: 30-layer trunk vs final_norm + 262k LM head.
+    var trunk_ms: f64 = 0.0;
+    var lm_head_ms: f64 = 0.0;
+    var lm_head_gbs: f64 = 0.0;
+    if (pos > 0 and pos <= opts.max_seq) {
+        const bd_pos = pos - 1;
+        try model.reconstructEmbedding(&model_host, last_tok, act.state_a);
+        const tl0 = nowNs();
+        try runForwardAllLayers(&dev, loaded_kernels, &model, &act, bd_pos, false);
+        trunk_ms = @as(f64, @floatFromInt(elapsedNs(tl0, nowNs()))) / 1_000_000.0;
+
+        const th0 = nowNs();
+        hostStoreFence();
+        const saved_pkt = dev.packet_idx;
+        const saved_db = dev.doorbell_count;
+        const saved_pending = dev.pending_doorbell;
+        const sig = try dev.allocSignal();
+        errdefer if (dev.doorbell_count == saved_db) {
+            _ = dev.discardPendingBatch(saved_pkt, saved_db, saved_pending);
+            dev.releaseSignal(sig);
+        };
+        try enqueueLmHead(&dev, loaded_kernels, &model, &act, act.state_a, sig);
+        try dev.submitAndWait(sig);
+        const lm_head_ns = elapsedNs(th0, nowNs());
+        lm_head_ms = @as(f64, @floatFromInt(lm_head_ns)) / 1_000_000.0;
+        lm_head_gbs = bytesPerSecGb(EmbedLayout.total_bytes, lm_head_ns);
+    }
+
+    const avg_decode_ms = if (decode_count > 0)
+        (@as(f64, @floatFromInt(decode_ns)) / @as(f64, @floatFromInt(decode_count))) / 1_000_000.0
+    else
+        0.0;
+    const decode_tps = tokensPerSec(1, avg_decode_ms);
+
+    std.debug.print("\n=========================================================================\n", .{});
+    std.debug.print("  Load      : disk_read={d:.2} s | userptr_map={d:.2} s | total={d:.2} s ({d:.2} GB/s)\n", .{
+        disk_read_s,
+        map_s,
+        load_total_s,
+        load_gbs,
+    });
+    std.debug.print("              vs Vulkan RADV warm wc-alloc: {d:.2} s\n", .{radv_warm_load_s});
+    std.debug.print("  Prefill   : {d:.1} ms for {d} toks | {d:.2} ms/tok | {d:.2} tok/s ({d} doorbells)\n", .{
+        prefill_ms,
+        prompt_ids.len,
+        prefill_ms_tok,
+        prefill_tps,
+        prefill_doorbells,
+    });
+    std.debug.print("  Decode    : {d} toks | {d:.2} ms/tok | {d:.2} tok/s ({d} doorbells, vs RADV {d:.2} tok/s)\n", .{
+        decode_count,
+        avg_decode_ms,
+        decode_tps,
+        decode_doorbells,
+        radv_decode_tps,
+    });
+    std.debug.print("  Breakdown : 30-layer trunk={d:.2} ms | 262k LM head={d:.2} ms ({d:.2} GB/s vs RADV {d:.1} GB/s)\n", .{
+        trunk_ms,
+        lm_head_ms,
+        lm_head_gbs,
+        radv_lm_head_gbs,
+    });
+    std.debug.print("  Output    : {s}\n", .{generated_text.items});
+    std.debug.print("=========================================================================\n", .{});
+}
+
+// --- Fast self-contained unit tests (no 15 GiB model load, 0 leaks) ---
+
+test "gemma4 kfd: argmaxLogits selects max finite element and ignores NaN" {
+    const logits = [_]f32{ -10.5, -2.0, std.math.nan(f32), 3.25, 3.25, -0.1 };
+    const best = argmaxLogits(&logits);
+    try testing.expectEqual(@as(u32, 3), best.token);
+    try testing.expectEqual(@as(f32, 3.25), best.val);
+
+    const all_neg = [_]f32{ -100.0, -50.0, -12.5, -99.0 };
+    const best_neg = argmaxLogits(&all_neg);
+    try testing.expectEqual(@as(u32, 2), best_neg.token);
+    try testing.expectEqual(@as(f32, -12.5), best_neg.val);
+}
+
+test "gemma4 kfd: parseCliArgs defaults, valid flags, and error propagation" {
+    const gpa = testing.allocator;
+
+    var defaults = try parseCliArgs(gpa, &.{});
+    defer defaults.deinit(gpa);
+    try testing.expectEqual(@as(usize, default_gen_tokens), defaults.max_tokens);
+    try testing.expectEqual(@as(u32, default_max_seq_len), defaults.max_seq);
+    try testing.expectEqualSlices(u32, &default_prompt_ids, defaults.promptIds());
+
+    var custom = try parseCliArgs(gpa, &.{
+        "--prompt-ids", "2, 105, 2364",
+        "--max-tokens", "16",
+        "--max-seq",    "64",
+        "--hsaco-dir",  "/tmp/hsaco",
+    });
+    defer custom.deinit(gpa);
+    try testing.expectEqualSlices(u32, &[_]u32{ 2, 105, 2364 }, custom.promptIds());
+    try testing.expectEqual(@as(usize, 16), custom.max_tokens);
+    try testing.expectEqual(@as(u32, 64), custom.max_seq);
+    try testing.expectEqualStrings("/tmp/hsaco", custom.hsaco_dir);
+
+    try testing.expectError(error.MissingFlagValue, parseCliArgs(gpa, &.{"--max-tokens"}));
+    try testing.expectError(error.InvalidArgument, parseCliArgs(gpa, &.{"--unknown"}));
+    try testing.expectError(error.InvalidMaxSeqLen, parseCliArgs(gpa, &.{ "--max-seq", "0" }));
+    try testing.expectError(error.InvalidMaxSeqLen, parseCliArgs(gpa, &.{ "--max-seq", "999" }));
+    try testing.expectError(error.UnsupportedCustomPrompt, parseCliArgs(gpa, &.{ "--prompt", "unsupported text" }));
+    try testing.expectError(error.InvalidPromptIds, parseCliArgs(gpa, &.{ "--prompt-ids", "" }));
+    try testing.expectError(error.InvalidTokenId, parseCliArgs(gpa, &.{ "--prompt-ids", "262144" }));
+    try testing.expectError(error.InvalidPromptIds, parseCliArgs(gpa, &.{ "--prompt-ids", "2,105", "--prompt-ids", "" }));
+    try testing.expectError(error.PromptExceedsMaxSeq, parseCliArgs(gpa, &.{ "--max-seq", "5" }));
+}
+
+test "gemma4 kfd: timing and rate helpers saturate and avoid div-by-zero" {
+    try testing.expectEqual(@as(u64, 0), elapsedNs(500, 100));
+    try testing.expectEqual(@as(u64, 0), elapsedNs(100, 100));
+    try testing.expectEqual(@as(u64, 250), elapsedNs(100, 350));
+
+    try testing.expectEqual(@as(f64, 0.0), bytesPerSecGb(1_000_000_000, 0));
+    try testing.expectEqual(@as(f64, 2.0), bytesPerSecGb(2_000_000_000, 1_000_000_000));
+
+    try testing.expectEqual(@as(f64, 0.0), tokensPerSec(19, 0.0));
+    try testing.expectEqual(@as(f64, 0.0), tokensPerSec(19, -5.0));
+    try testing.expectEqual(@as(f64, 0.0), tokensPerSec(0, 100.0));
+    try testing.expectEqual(@as(f64, 10.0), tokensPerSec(10, 1000.0));
+}
+
+test "gemma4 kfd: readEntireFileAlloc and preadExact fail cleanly on missing or truncated files" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    try testing.expectError(error.FileNotFound, readEntireFileAlloc(gpa, "/nonexistent/gemma4_missing_file.hsaco"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const short_bytes = [_]u8{ 1, 2, 3, 4 };
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "short.bin", .data = &short_bytes });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "short.bin", gpa);
+    defer gpa.free(path);
+
+    const fd_rc = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(fd_rc));
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var dst: [64]u8 = undefined;
+    try testing.expectError(error.UnexpectedEof, preadExact(fd, &dst, 0));
+}
+
+test "gemma4 kfd: VocabDecoder decodes SentencePiece space marker and byte fallback" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    var pieces = [_][]const u8{ "\xe2\x96\x81warp", "<0x21>", "!" };
+    const vocab: VocabDecoder = .{ .arena = arena, .pieces = &pieces };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try vocab.decodeInto(0, gpa, &out);
+    try vocab.decodeInto(1, gpa, &out);
+    try vocab.decodeInto(99, gpa, &out); // out-of-range id is a safe no-op
+    try testing.expectEqualStrings(" warp!", out.items);
+}
+
+test "gemma4 kfd: LayerLayout and AQL batch fit invariants" {
+    try testing.expectEqual(@as(usize, 508_891_136), LayerLayout.sliding.aligned_size);
+    try testing.expectEqual(@as(usize, 517_902_336), LayerLayout.global.aligned_size);
+    try testing.expect(LayerLayout.forLayer(0).is_global == false);
+    try testing.expect(LayerLayout.forLayer(5).is_global == true);
+    try testing.expect(LayerLayout.forLayer(29).is_global == true);
+    try testing.expect(total_packets_per_token == 747);
+    try testing.expect(total_packets_per_token <= kfd.ring_capacity);
+}

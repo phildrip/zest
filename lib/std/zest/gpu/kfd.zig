@@ -856,11 +856,46 @@ pub const KfdDevice = struct {
     }
 
     /// Resets an unsubmitted signal slot back to `value = 0` so it can be reused.
-    fn releaseSignal(sig: KfdSignal) void {
+    ///
+    /// Callers must only invoke this when the signal was never committed to the
+    /// hardware queue (e.g., `doorbell_count` has not advanced since allocation).
+    pub fn releaseSignal(self: *KfdDevice, sig: KfdSignal) void {
+        _ = self;
         @atomicStore(i64, &sig.cpu_ptr.value, 0, .release);
         sfence();
         clflush(@intFromPtr(sig.cpu_ptr));
         sfence();
+    }
+
+    /// Rolls back packets enqueued since `(saved_packet_idx, saved_doorbell_count,
+    /// saved_pending)` if and only if no doorbell was rung in between.
+    ///
+    /// Invalidates each unpublished slot header back to `aql_header_invalid` so
+    /// subsequent batches never observe stale packet bodies. Returns `false`
+    /// without mutating ring state if hardware already received any doorbell
+    /// write (for example, from `waitRingSpace()` or `submitAndWait()`).
+    pub fn discardPendingBatch(
+        self: *KfdDevice,
+        saved_packet_idx: u64,
+        saved_doorbell_count: u64,
+        saved_pending: bool,
+    ) bool {
+        if (self.doorbell_count != saved_doorbell_count) return false;
+        const count = self.packet_idx -% saved_packet_idx;
+        if (count > ring_capacity) return false;
+
+        var p = saved_packet_idx;
+        while (p != self.packet_idx) : (p +%= 1) {
+            const slot: usize = @intCast(p & ring_mask);
+            const ring_slot_addr: usize = @as(usize, @intCast(self.ring_buf.cpu_addr)) + slot * @sizeOf(AqlDispatchPacket);
+            const header_ptr: *u16 = @ptrFromInt(ring_slot_addr);
+            @atomicStore(u16, header_ptr, aql_header_invalid, .release);
+            clflush(ring_slot_addr);
+        }
+        if (count > 0) sfence();
+        self.packet_idx = saved_packet_idx;
+        self.pending_doorbell = saved_pending;
+        return true;
     }
 
     /// Writes an `AqlDispatchPacket` into the AQL ring without ringing the doorbell,
@@ -970,7 +1005,7 @@ pub const KfdDevice = struct {
     ) KfdError!KfdSignal {
         try validateDispatchArgs(kernel, grid_xyz, workgroup_xyz, kernargs_bytes);
         const sig = try self.allocSignal();
-        errdefer releaseSignal(sig);
+        errdefer self.releaseSignal(sig);
         try self.enqueue(kernel, grid_xyz, workgroup_xyz, kernargs_bytes, barrier, sig);
         self.ringDoorbell();
         return sig;
