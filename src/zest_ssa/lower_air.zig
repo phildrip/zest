@@ -742,7 +742,11 @@ const LowerCtx = struct {
                 }
             },
             .@"struct" => {
-                if (ty.containerLayout(zcu) == .auto) {
+                // Scalarizing small `.extern` structs on `spirv_kernel` avoids `v128` byte-copy
+                // mismatches so `mem2reg` promotes `GlobalSlice`-style locals to SSA registers
+                // across branches in `-OReleaseSafe` and `-ODebug`.
+                const layout = ty.containerLayout(zcu);
+                if (layout == .auto or (self.is_spirv_kernel and layout == .@"extern")) {
                     const fcount = ty.structFieldCount(zcu);
                     if (fcount > 0 and fcount <= 4) {
                         var all_scalar = true;
@@ -1490,6 +1494,17 @@ const LowerCtx = struct {
                 const slot: ir.SlotId = if (self.shared_nav_slots.get(nav)) |existing|
                     existing
                 else blk: {
+                    // Reject distinct `addrspace(.shared)` extern navs that share the same
+                    // symbol name so differently typed declarations cannot collide across backends.
+                    const nav_name = nav_obj.getExtern(ip).?.name.toSlice(ip);
+                    var prev_it = self.shared_nav_slots.keyIterator();
+                    while (prev_it.next()) |prev_nav| {
+                        if (ip.getNav(prev_nav.*).getExtern(ip)) |prev_ext| {
+                            if (std.mem.eql(u8, prev_ext.name.toSlice(ip), nav_name)) {
+                                return self.fail("shared_name_collision");
+                            }
+                        }
+                    }
                     const id = try self.func.addGpuSharedSlot(self.gpa, .{
                         .elem_ty = elem_sty,
                         .len = @intCast(arr_len),

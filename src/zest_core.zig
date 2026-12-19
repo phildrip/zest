@@ -4429,83 +4429,132 @@ const CoreChecker = struct {
         try self.checkNoForgedHandleIpValue(ip_idx, 0, false);
     }
 
-    fn checkNoForgedHandleIpValue(self: *const CoreChecker, ip_idx: InternPool.Index, depth: usize, under_ptr: bool) Zcu.SemaError!void {
-        if (depth >= 8) return;
+    /// Checks an interned constant value iteratively (cycle-safe, no fixed depth cap)
+    /// to reject forged comptime handle literals or comptime pointers to opaque handles
+    /// (`Uring`, `SlotMap`, `ProvidedPacket`, `Future`, `Arena`, `GlobalSlice`).
+    ///
+    /// Fast-paths scalar constants with zero allocations; allocates a visited set and
+    /// explicit worklist only for compound or pointer-bearing values.
+    fn checkNoForgedHandleIpValue(self: *const CoreChecker, root_ip: InternPool.Index, depth: usize, root_under_ptr: bool) Zcu.SemaError!void {
+        _ = depth;
         const ip = &self.zcu.intern_pool;
-        switch (ip.indexToKey(ip_idx)) {
-            .ptr => |p| {
-                const ptr_ty: Type = .fromInterned(p.ty);
-                if (!ZestCommon.isPoisonOrNone(ptr_ty) and ptr_ty.zigTypeTag(self.zcu) == .pointer) {
-                    const child = ptr_ty.childType(self.zcu);
-                    if (typeCanReachUring(child, self.zcu) or
-                        ZestCommon.isStdZestProvidedPacket(child, self.zcu) or
-                        ZestCommon.isAnyFutureType(child, self.zcu))
-                    {
-                        return self.fail("zest.core.type_wall: comptime pointer to '{f}' is forbidden in Core Zest (runtime handles must live in a local initialized 'var')", .{child.fmt(self.zcu)});
+        switch (ip.indexToKey(root_ip)) {
+            .ptr, .undef, .slice, .opt, .error_union, .un, .aggregate => {},
+            else => return,
+        }
+        const VisitKey = struct { ip_idx: InternPool.Index, under_ptr: bool };
+        const gpa = self.zcu.gpa;
+        var visited: std.AutoHashMapUnmanaged(VisitKey, void) = .empty;
+        defer visited.deinit(gpa);
+        var stack: std.ArrayListUnmanaged(VisitKey) = .empty;
+        defer stack.deinit(gpa);
+        try visited.put(gpa, .{ .ip_idx = root_ip, .under_ptr = root_under_ptr }, {});
+        try stack.append(gpa, .{ .ip_idx = root_ip, .under_ptr = root_under_ptr });
+
+        while (stack.pop()) |cur| {
+            const ip_idx = cur.ip_idx;
+            const under_ptr = cur.under_ptr;
+            switch (ip.indexToKey(ip_idx)) {
+                .ptr => |p| {
+                    const ptr_ty: Type = .fromInterned(p.ty);
+                    if (!ZestCommon.isPoisonOrNone(ptr_ty) and ptr_ty.zigTypeTag(self.zcu) == .pointer) {
+                        const child = ptr_ty.childType(self.zcu);
+                        if (typeCanReachUring(child, self.zcu) or
+                            ZestCommon.isStdZestProvidedPacket(child, self.zcu) or
+                            ZestCommon.isStdZestGpuGlobalSlice(child, self.zcu) or
+                            ZestCommon.isAnyFutureType(child, self.zcu))
+                        {
+                            return self.fail("zest.core.type_wall: comptime pointer to '{f}' is forbidden in Core Zest (runtime handles must live in a local initialized 'var')", .{child.fmt(self.zcu)});
+                        }
                     }
-                }
-                switch (p.base_addr) {
-                    .uav => |uav| try self.checkNoForgedHandleIpValue(uav.val, depth + 1, true),
-                    .comptime_field => |cf| try self.checkNoForgedHandleIpValue(cf, depth + 1, true),
-                    .field => |f| try self.checkNoForgedHandleIpValue(f.base, depth + 1, true),
-                    .arr_elem => |e| try self.checkNoForgedHandleIpValue(e.base, depth + 1, true),
-                    .opt_payload, .eu_payload => |base| try self.checkNoForgedHandleIpValue(base, depth + 1, true),
-                    .nav => |nav| if (ip.getNav(nav).resolved) |res| {
-                        if (res.value != .none) try self.checkNoForgedHandleIpValue(res.value, depth + 1, true);
+                    const next_ip: ?InternPool.Index = switch (p.base_addr) {
+                        .uav => |uav| uav.val,
+                        .comptime_field => |cf| cf,
+                        .field => |f| f.base,
+                        .arr_elem => |e| e.base,
+                        .opt_payload, .eu_payload => |base| base,
+                        .nav => |nav| if (ip.getNav(nav).resolved) |res|
+                            (if (res.value != .none) res.value else null)
+                        else
+                            null,
+                        else => null,
+                    };
+                    if (next_ip) |ni| {
+                        const nk: VisitKey = .{ .ip_idx = ni, .under_ptr = true };
+                        if ((try visited.getOrPut(gpa, nk)).found_existing == false) {
+                            try stack.append(gpa, nk);
+                        }
+                    }
+                },
+                .undef => |undef_ty_ip| {
+                    if (under_ptr) {
+                        const uty: Type = .fromInterned(undef_ty_ip);
+                        if (typeCanReachUring(uty, self.zcu) or
+                            ZestCommon.isStdZestProvidedPacket(uty, self.zcu) or
+                            ZestCommon.isStdZestGpuGlobalSlice(uty, self.zcu) or
+                            ZestCommon.isAnyFutureType(uty, self.zcu))
+                        {
+                            return self.fail("zest.core.type_wall: comptime pointer to undefined '{f}' is forbidden in Core Zest", .{uty.fmt(self.zcu)});
+                        }
+                    }
+                },
+                .slice => |s| {
+                    const nk: VisitKey = .{ .ip_idx = s.ptr, .under_ptr = true };
+                    if (!(try visited.getOrPut(gpa, nk)).found_existing) try stack.append(gpa, nk);
+                },
+                .opt => |o| if (o.val != .none) {
+                    const nk: VisitKey = .{ .ip_idx = o.val, .under_ptr = under_ptr };
+                    if (!(try visited.getOrPut(gpa, nk)).found_existing) try stack.append(gpa, nk);
+                },
+                .error_union => |eu| switch (eu.val) {
+                    .payload => |p| {
+                        const nk: VisitKey = .{ .ip_idx = p, .under_ptr = under_ptr };
+                        if (!(try visited.getOrPut(gpa, nk)).found_existing) try stack.append(gpa, nk);
                     },
                     else => {},
-                }
-            },
-            .undef => |undef_ty_ip| {
-                if (under_ptr) {
-                    const uty: Type = .fromInterned(undef_ty_ip);
-                    if (typeCanReachUring(uty, self.zcu) or
-                        ZestCommon.isStdZestProvidedPacket(uty, self.zcu) or
-                        ZestCommon.isAnyFutureType(uty, self.zcu))
-                    {
-                        return self.fail("zest.core.type_wall: comptime pointer to undefined '{f}' is forbidden in Core Zest", .{uty.fmt(self.zcu)});
-                    }
-                }
-            },
-            .slice => |s| try self.checkNoForgedHandleIpValue(s.ptr, depth + 1, true),
-            .opt => |o| if (o.val != .none) try self.checkNoForgedHandleIpValue(o.val, depth + 1, under_ptr),
-            .error_union => |eu| switch (eu.val) {
-                .payload => |p| try self.checkNoForgedHandleIpValue(p, depth + 1, under_ptr),
-                else => {},
-            },
-            .un => |u| if (u.val != .none) try self.checkNoForgedHandleIpValue(u.val, depth + 1, under_ptr),
-            .aggregate => |agg| {
-                const ty: Type = .fromInterned(agg.ty);
-                if (ZestCommon.isStdZestUring(ty, self.zcu)) {
-                    if (under_ptr or !self.isUninitUringAggregate(ty, agg)) {
-                        return self.fail("zest.core.type_wall: direct struct-literal construction or comptime pointer to std.zest.Uring is forbidden in Core Zest (use 'var rt: std.zest.Uring = .uninit;' and 'try rt.init(...)')", .{});
-                    }
-                    return;
-                }
-                if (ZestCommon.isStdZestSlotMap(ty, self.zcu)) {
-                    if (under_ptr or !self.isEmptySlotMapAggregate(ty, agg, 0)) {
-                        return self.fail("zest.core.type_wall: forged non-empty struct-literal construction of '{f}' is forbidden in Core Zest (use '.empty' or 'init()')", .{ty.fmt(self.zcu)});
-                    }
-                    return;
-                }
-                if (ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
-                    ZestCommon.isAnyFutureType(ty, self.zcu) or
-                    ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
-                    (ZestCommon.isStdZestArena(ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)))
-                {
-                    return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
-                }
-                switch (agg.storage) {
-                    .bytes => {},
-                    .repeated_elem => |el| try self.checkNoForgedHandleIpValue(el, depth + 1, under_ptr),
-                    .elems => |es| {
-                        for (es) |el| {
-                            try self.checkNoForgedHandleIpValue(el, depth + 1, under_ptr);
+                },
+                .un => |u| if (u.val != .none) {
+                    const nk: VisitKey = .{ .ip_idx = u.val, .under_ptr = under_ptr };
+                    if (!(try visited.getOrPut(gpa, nk)).found_existing) try stack.append(gpa, nk);
+                },
+                .aggregate => |agg| {
+                    const ty: Type = .fromInterned(agg.ty);
+                    if (ZestCommon.isStdZestUring(ty, self.zcu)) {
+                        if (under_ptr or !self.isUninitUringAggregate(ty, agg)) {
+                            return self.fail("zest.core.type_wall: direct struct-literal construction or comptime pointer to std.zest.Uring is forbidden in Core Zest (use 'var rt: std.zest.Uring = .uninit;' and 'try rt.init(...)')", .{});
                         }
-                    },
-                }
-            },
-            else => {},
+                        continue;
+                    }
+                    if (ZestCommon.isStdZestSlotMap(ty, self.zcu)) {
+                        if (under_ptr or !self.isEmptySlotMapAggregate(ty, agg, 0)) {
+                            return self.fail("zest.core.type_wall: forged non-empty struct-literal construction of '{f}' is forbidden in Core Zest (use '.empty' or 'init()')", .{ty.fmt(self.zcu)});
+                        }
+                        continue;
+                    }
+                    if (ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
+                        ZestCommon.isStdZestGpuGlobalSlice(ty, self.zcu) or
+                        ZestCommon.isAnyFutureType(ty, self.zcu) or
+                        ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
+                        (ZestCommon.isStdZestArena(ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)))
+                    {
+                        return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
+                    }
+                    switch (agg.storage) {
+                        .bytes => {},
+                        .repeated_elem => |el| {
+                            const nk: VisitKey = .{ .ip_idx = el, .under_ptr = under_ptr };
+                            if (!(try visited.getOrPut(gpa, nk)).found_existing) try stack.append(gpa, nk);
+                        },
+                        .elems => |es| {
+                            for (es) |el| {
+                                const nk: VisitKey = .{ .ip_idx = el, .under_ptr = under_ptr };
+                                if (!(try visited.getOrPut(gpa, nk)).found_existing) try stack.append(gpa, nk);
+                            }
+                        },
+                    }
+                },
+                else => {},
+            }
         }
     }
 
@@ -6857,6 +6906,36 @@ const CoreChecker = struct {
 
                 if (isUringMethod(fqn, callee_name, "spawnDetached")) {
                     return self.fail("zest.core.untrusted_call: std.zest.Uring.spawnDetached is forbidden in Core Zest (use structured spawn, spawnSized, spawnBudgeted, or spawnGroupSized)", .{});
+                }
+
+                // Prevent Core Zest code from forging arbitrary PhysicalStorageBuffer64
+                // pointers or stripping constness via `GlobalSlice.init` / `ConstGlobalSlice.init`.
+                if ((ZestCommon.fqnMatchesPrefix(fqn, "zest.gpu.kernel.GlobalSlice(") or
+                    ZestCommon.fqnMatchesPrefix(fqn, "zest.gpu.kernel.ConstGlobalSlice(") or
+                    ZestCommon.fqnMatchesPrefix(fqn, "zest.gpu.GlobalSlice(") or
+                    ZestCommon.fqnMatchesPrefix(fqn, "zest.gpu.ConstGlobalSlice(")) and
+                    std.mem.eql(u8, callee_name, "init"))
+                {
+                    return self.fail("zest.core.untrusted_call: '{s}' is forbidden in Core Zest (obtain GPU global slices from PushRoot.field)", .{fqn});
+                }
+
+                // Prevent `std.zest.pod.readStruct` / `writeStruct` from synthesizing or
+                // inspecting `GlobalSlice` / `ConstGlobalSlice` bytes inside Core Zest.
+                // Check both unwrapped `ret_ty` and every runtime argument type so comptime
+                // parameter erasure cannot shift indices.
+                if (ZestCommon.fqnMatchesPrefix(fqn, "zest.pod.") and
+                    (std.mem.eql(u8, callee_name, "readStruct") or
+                        std.mem.eql(u8, callee_name, "writeStruct")))
+                {
+                    if (try ZestCommon.typeContainsGpuGlobalSlice(ret_ty, self.zcu)) {
+                        return self.fail("zest.core.untrusted_call: '{s}' cannot construct GPU GlobalSlice capabilities", .{fqn});
+                    }
+                    for (arg_refs) |aref| {
+                        const aty = self.air.typeOf(aref, ip);
+                        if (try ZestCommon.typeContainsGpuGlobalSlice(aty, self.zcu)) {
+                            return self.fail("zest.core.untrusted_call: '{s}' cannot inspect GPU GlobalSlice capabilities", .{fqn});
+                        }
+                    }
                 }
 
                 if (isZestReplaceCall(true, fqn, callee_name) and arg_refs.len >= 2) {
@@ -9462,6 +9541,11 @@ const CoreChecker = struct {
                         if (classifyType(src_ty, self.zcu) != .value or classifyType(dst_ty, self.zcu) != .value) {
                             return self.fail("zest.core.unsafe_cast: @bitCast is only allowed between Value types ('{f}' -> '{f}')", .{ src_ty.fmt(self.zcu), dst_ty.fmt(self.zcu) });
                         }
+                        if ((try ZestCommon.typeContainsGpuGlobalSlice(src_ty, self.zcu)) or
+                            (try ZestCommon.typeContainsGpuGlobalSlice(dst_ty, self.zcu)))
+                        {
+                            return self.fail("zest.core.unsafe_cast: @bitCast cannot construct or inspect GPU GlobalSlice capabilities ('{f}' -> '{f}')", .{ src_ty.fmt(self.zcu), dst_ty.fmt(self.zcu) });
+                        }
                     }
                 },
                 .memcpy, .memmove, .memset, .memset_safe => {
@@ -10408,6 +10492,7 @@ const CoreChecker = struct {
                         _ = try self.checkTypeAllowed(ty, "composite value");
                         if (ZestCommon.isStdZestUring(ty, self.zcu) or
                             ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
+                            ZestCommon.isStdZestGpuGlobalSlice(ty, self.zcu) or
                             ZestCommon.isAnyFutureType(ty, self.zcu) or
                             ((ZestCommon.isStdZestSlotMap(ty, self.zcu) or
                                 ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
@@ -10755,6 +10840,9 @@ const CoreChecker = struct {
                             if (ZestCommon.isStdZestProvidedPacket(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on std.zest.Uring.ProvidedPacket is forbidden in Core Zest (use bytes/len/isEmpty/release)", .{});
                             }
+                            if (ZestCommon.isStdZestGpuGlobalSlice(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use load/store/length/asConst)", .{struct_ty.fmt(self.zcu)});
+                            }
                             if (ZestCommon.isHashMapStruct(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use container methods like count/getPtr/iterator)", .{struct_ty.fmt(self.zcu)});
                             }
@@ -10956,6 +11044,9 @@ const CoreChecker = struct {
                         }
                         if (ZestCommon.isStdZestProvidedPacket(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on std.zest.Uring.ProvidedPacket is forbidden in Core Zest (use bytes/len/isEmpty/release)", .{});
+                        }
+                        if (ZestCommon.isStdZestGpuGlobalSlice(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use load/store/length/asConst)", .{struct_ty.fmt(self.zcu)});
                         }
                         if (ZestCommon.isHashMapStruct(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use container methods like count/getPtr/iterator)", .{struct_ty.fmt(self.zcu)});

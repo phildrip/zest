@@ -311,6 +311,78 @@ pub fn isStdZestArena(ty: Type, zcu: *const Zcu) bool {
         (isStructNamed(ty, zcu, "zest.arena.Arena") or isStructNamed(ty, zcu, "zest.Arena"));
 }
 
+/// Returns true if `ty` is `std.zest.gpu.kernel.GlobalSlice(...)` or `ConstGlobalSlice(...)`.
+///
+/// Why: Those wrappers carry a raw 64-bit GPU virtual address inside an `extern struct`
+/// so host `CmdBuf.dispatch` stays `pod.isPod`. Core Zest must treat them as opaque
+/// capabilities so `.zest` / `-fzest` code cannot forge addresses, strip constness, or
+/// tamper with `.len`.
+pub fn isStdZestGpuGlobalSlice(ty: Type, zcu: *const Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (isPoisonOrNone(u) or u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return false;
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return fqnMatchesPrefix(fqn, "zest.gpu.kernel.GlobalSlice(") or
+        fqnMatchesPrefix(fqn, "zest.gpu.kernel.ConstGlobalSlice(") or
+        fqnMatchesPrefix(fqn, "zest.gpu.GlobalSlice(") or
+        fqnMatchesPrefix(fqn, "zest.gpu.ConstGlobalSlice(");
+}
+
+/// Returns true if `ty` is or recursively embeds a `GlobalSlice` / `ConstGlobalSlice`
+/// (through value structs, tuples, arrays, optionals, error unions, or tagged unions).
+///
+/// Used by Core Zest (`@bitCast`) and `zest_check.checkCallRaw` (`std.mem.bytesToValue`,
+/// `zeroes`, `asBytes`, etc.) to block smuggling or forging GPU addresses via nested aggregates.
+pub fn typeContainsGpuGlobalSlice(ty: Type, zcu: *Zcu) Allocator.Error!bool {
+    const root_ty = unwrapOptAndErr(ty, zcu);
+    if (isPoisonOrNone(root_ty)) return false;
+    switch (root_ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .array, .optional, .error_union => {},
+        else => return false,
+    }
+    const ip = &zcu.intern_pool;
+    const gpa = zcu.gpa;
+    var walker: TypeGraphWalker = .{};
+    defer walker.deinit(gpa);
+    try walker.push(gpa, root_ty.toIntern());
+
+    while (walker.pop()) |cur_ip| {
+        const cur: Type = .fromInterned(cur_ip);
+        if (isPoisonOrNone(cur)) continue;
+        switch (cur.zigTypeTag(zcu)) {
+            .optional => try walker.push(gpa, cur.optionalChild(zcu).toIntern()),
+            .error_union => try walker.push(gpa, cur.errorUnionPayload(zcu).toIntern()),
+            .array => try walker.push(gpa, cur.childType(zcu).toIntern()),
+            .@"struct" => {
+                if (isStdZestGpuGlobalSlice(cur, zcu)) return true;
+                if (cur.isTuple(zcu)) {
+                    for (ip.indexToKey(cur_ip).tuple_type.types.get(ip)) |fty_ip| {
+                        if (fty_ip != .none) try walker.push(gpa, fty_ip);
+                    }
+                    continue;
+                }
+                if (ip.indexToKey(cur_ip) != .struct_type) continue;
+                const st = ip.loadStructType(cur_ip);
+                if (!st.want_layout) continue;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip != .none) try walker.push(gpa, fty_ip);
+                }
+            },
+            .@"union" => {
+                if (ip.indexToKey(cur_ip) != .union_type) continue;
+                const un = ip.loadUnionType(cur_ip);
+                if (!un.want_layout) continue;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip != .none) try walker.push(gpa, fty_ip);
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// Returns true if `ty` is `std.Io.Select(...)`.
 pub fn isIoSelectType(ty: Type, zcu: *Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);

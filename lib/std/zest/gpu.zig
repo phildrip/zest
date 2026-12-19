@@ -21,6 +21,9 @@ pub const layout = @import("gpu/layout.zig");
 /// Thin GPU barrier, subgroup collective, and subgroup built-in intrinsics lowered by ZestSSA.
 pub const intrinsics = @import("gpu/intrinsics.zig");
 
+/// Safe Core Zest (`.zest` / `-fzest`) GPU kernel substrate wrappers.
+pub const kernel = @import("gpu/kernel.zig");
+
 /// Deterministic CPU simulator backend implementing Layer 0 semantics and hazard checks.
 pub const sim_gpu = @import("gpu/sim_gpu.zig");
 

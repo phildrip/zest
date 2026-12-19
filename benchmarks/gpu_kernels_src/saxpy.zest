@@ -1,0 +1,28 @@
+//! 100% Core Zest (`-fzest`-verified) SAXPY compute kernel compiled zero-LLVM
+//! through `-fzest -> AIR -> ZestSSA -> gpu_uniformity -> SPIR-V 1.6`.
+//!
+//! Uses only `std.zest.gpu.kernel` safe wrappers: zero `@ptrFromInt`, zero `[*]T`,
+//! zero `@extern`, and zero `addrspace(...)` annotations in user code.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const SaxpyPush = extern struct {
+    x: gk.ConstGlobalSlice(f32),
+    y: gk.GlobalSlice(f32),
+    a: f32,
+    n: u32,
+};
+
+const pc = gk.PushRoot(SaxpyPush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const idx = gk.Dispatch.globalIdX();
+    const n = pc.field("n");
+    const x = pc.field("x");
+    const y = pc.field("y");
+    // Combine bounds and slice-length guards into one structured exit branch.
+    const bad = (@intFromBool(idx >= n) | @intFromBool(n > x.length()) | @intFromBool(n > y.length())) != 0;
+    if (bad) return;
+    const a = pc.field("a");
+    y.store(idx, a * x.load(idx) + y.load(idx));
+}

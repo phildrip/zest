@@ -1,0 +1,34 @@
+//! 100% Core Zest (`-fzest`-verified) SwiGLU compute kernel compiled zero-LLVM
+//! through `-fzest -> AIR -> ZestSSA -> gpu_uniformity -> SPIR-V 1.6`.
+//!
+//! Uses only `std.zest.gpu.kernel` safe wrappers plus `@exp`: zero `@ptrFromInt`,
+//! zero `[*]T`, zero `@extern`, and zero `addrspace(...)` annotations in user code.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const SwiGluPush = extern struct {
+    gate: gk.ConstGlobalSlice(f32),
+    up: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n: u32,
+    pad: u32 = 0,
+};
+
+const pc = gk.PushRoot(SwiGluPush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const idx = gk.Dispatch.globalIdX();
+    const n = pc.field("n");
+    const gate = pc.field("gate");
+    const up = pc.field("up");
+    const out = pc.field("out");
+    // Combine bounds and slice-length guards into one structured exit branch.
+    const bad = (@intFromBool(idx >= n) |
+        @intFromBool(n > gate.length()) |
+        @intFromBool(n > up.length()) |
+        @intFromBool(n > out.length())) != 0;
+    if (bad) return;
+    const g = gate.load(idx);
+    const silu = g / (1.0 + @exp(-g));
+    out.store(idx, silu * up.load(idx));
+}

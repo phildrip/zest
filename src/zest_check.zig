@@ -575,6 +575,15 @@ pub fn checkCallRaw(
         );
     }
 
+    if (try ZestCommon.typeContainsGpuGlobalSlice(target.ty, zcu)) {
+        return sema.fail(
+            block,
+            call_src,
+            "zest.raw.ptr_cast: {s} cannot construct or inspect GPU GlobalSlice capabilities '{f}' {s}",
+            .{ target.fn_label, target.ty.fmt(zcu), zestContextPhrase(block.getFileScope(zcu)) },
+        );
+    }
+
     switch (try classifyZestPodType(sema, call_src, target.ty, 0)) {
         .ok => {},
         .has_padding => {

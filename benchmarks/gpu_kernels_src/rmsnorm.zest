@@ -1,0 +1,85 @@
+//! 100% Core Zest (`-fzest`-verified) RMSNorm compute kernel compiled zero-LLVM
+//! through `-fzest -> AIR -> ZestSSA -> gpu_uniformity -> SPIR-V 1.6`.
+//!
+//! Exercises `SharedBuf`, `Dispatch.subgroupAdd`, `Dispatch.barrierWorkgroup`,
+//! `ConstGlobalSlice`/`GlobalSlice`, `PushRoot`, and `@sqrt` with zero `@ptrFromInt`,
+//! zero `[*]T`, and zero `@extern` in user code.
+//!
+//! Preconditions enforced by the uniform early-exit guard: `n > 0`, `eps >= 0` (and non-NaN),
+//! `1 <= numSubgroups <= 16` (matching the 16-slot `smem` scratchpad), `w.length() >= n`,
+//! and `(row + 1) * n <= x.length()` & `<= out.length()` in `u64` (cannot overflow `u64`
+//! because both `row` and `n` are `u32`, proving `row * n + n <= maxInt(u32)` without division).
+
+const gk = @import("std").zest.gpu.kernel;
+
+const RmsNormPush = extern struct {
+    x: gk.ConstGlobalSlice(f32),
+    w: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n: u32,
+    eps: f32,
+};
+
+const pc = gk.PushRoot(RmsNormPush, "pc");
+const smem = gk.SharedBuf(f32, 16, "smem");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const row = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+    const n = pc.field("n");
+    const x = pc.field("x");
+    const w = pc.field("w");
+    const out = pc.field("out");
+    const eps = pc.field("eps");
+    // Compute `(row + 1) * n` in `u64`: since both `row` and `n` are `u32`, the max product
+    // is `2^32 * (2^32 - 1) < 2^64`, so this checks `row * n + n <= len` overflow-free with
+    // zero integer division and zero div-by-zero traps in `-OReleaseSafe` / `-ODebug`.
+    const row_end: u64 = (@as(u64, row) +% 1) *% @as(u64, n);
+    const bad = (@intFromBool(n == 0) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(w.length() < n) |
+        @intFromBool(row_end > @as(u64, x.length())) |
+        @intFromBool(row_end > @as(u64, out.length())) |
+        @intFromBool(!(eps >= 0.0))) != 0;
+    if (bad) return;
+
+    // Uniform guard guarantees `n >= 1`, `row * n + n <= maxInt(u32)`, and `n_sg <= 16`,
+    // so wrapping arithmetic below cannot overflow and avoids divergent `@trap()` edges in
+    // `-OReleaseSafe` / `-ODebug` that would break ZestSSA structured CFG and uniformity.
+    const row_base = row *% n;
+
+    var ss: f32 = 0.0;
+    var i: u32 = tid;
+    while (i < n) {
+        const v = x.load(row_base +% i);
+        ss += v * v;
+        if (n -% i <= wg_size) break;
+        i +%= wg_size;
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(ss);
+    if (gk.Dispatch.laneId() == 0) {
+        smem.store(gk.Dispatch.subgroupId(), sg_sum);
+    }
+    gk.Dispatch.barrierWorkgroup();
+
+    // Every invocation sums the compact subgroup partial array to avoid a second barrier.
+    var total: f32 = 0.0;
+    var s: u32 = 0;
+    while (s < n_sg) : (s +%= 1) {
+        total += smem.load(s);
+    }
+    const denom: f32 = total / @as(f32, @floatFromInt(n)) + eps;
+    // Guard zero denominator (all-zero row with eps == 0) so output is 0.0 instead of NaN.
+    const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
+
+    i = tid;
+    while (i < n) {
+        out.store(row_base +% i, x.load(row_base +% i) * inv_rms * w.load(i));
+        if (n -% i <= wg_size) break;
+        i +%= wg_size;
+    }
+}

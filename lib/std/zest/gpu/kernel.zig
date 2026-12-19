@@ -1,0 +1,451 @@
+//! Safe Core Zest (`.zest` / `-fzest`) GPU kernel substrate wrappers.
+//!
+//! Why: `.zest` / `-fzest` forbids raw `@ptrFromInt`, unbounded many-item pointers
+//! (`[*]T`), `@extern`, and direct `addrspace(...)` manipulation in user code.
+//! Just like `std.zest.Uring` and `std.zest.OwnedSlice`, this `.zig` stdlib module
+//! sits at the trusted substrate boundary so user `.zest` compute kernels compile
+//! zero-LLVM through `-fzest -> AIR -> ZestSSA -> gpu_uniformity -> SPIR-V 1.6`
+//! in every optimization mode (`ReleaseFast`, `ReleaseSafe`, `Debug`).
+//!
+//! How:
+//! - Every wrapper method is `inline` and lowers directly to ZestSSA GPU ops
+//!   (`gpu_push_const`, `gpu_shared_ptr`, `int_to_ptr` in `physical_storage_buffer`,
+//!   `gpu_barrier`, `gpu_subgroup`, and `gpu_builtin`).
+//! - `GlobalSlice` and `ConstGlobalSlice` carry an explicit `_pad: u32 = 0` so host
+//!   push-constant root structs satisfy `std.zest.pod.isPod` with zero implicit padding.
+//!   Inside `.zest` / `-fzest`, Core Zest (`zest_core.zig` / `zest_check.zig`) treats
+//!   them as opaque capabilities: `.init`, struct-literal construction, direct field
+//!   access/mutation (`.addr`/`.len`/`._pad`), `@bitCast`, and `std.mem.bytesToValue`
+//!   are all rejected so user code can only obtain slices from `PushRoot.field` and
+//!   read their length via `.length()`.
+//! - Checked builds (`Debug` / `ReleaseSafe`) use predicated, overflow-free structured
+//!   bounds/null/alignment guards instead of `@trap()` (`OpUnreachable` UB). Invalid loads
+//!   deterministically yield zero and invalid stores are dropped, keeping control flow
+//!   diamond-structured so `gpu_uniformity` and ZestSSA SPIR-V emission succeed without
+//!   fallback. `-OReleaseFast` compiles away the guards completely (zero overhead).
+
+const std = @import("../../std.zig");
+const pod = @import("../../zest.zig").pod;
+const intrinsics = @import("intrinsics.zig");
+
+const assert = std.debug.assert;
+const runtime_safety = std.debug.runtime_safety;
+
+/// Returns `true` when `T` is a scalar element type supported by ZestSSA SPIR-V
+/// `PhysicalStorageBuffer64` loads/stores (8/16/32/64-bit ints, `f32`, or `f64`).
+fn isValidGlobalElem(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |info| info.bits == 8 or info.bits == 16 or info.bits == 32 or info.bits == 64,
+        .float => |info| info.bits == 32 or info.bits == 64,
+        else => false,
+    };
+}
+
+/// Validates `isValidGlobalElem(T)` at comptime with a clear diagnostic.
+fn assertValidGlobalElem(comptime T: type) void {
+    comptime {
+        if (!isValidGlobalElem(T)) {
+            @compileError("GlobalSlice element type must be an 8/16/32/64-bit int or f32/f64");
+        }
+    }
+}
+
+/// Returns typed zero for a validated GPU scalar without calling non-inline `std.mem.zeroes`,
+/// which would emit an extra helper definition rejected by standalone `ZEST_SSA_SPIRV=1`.
+inline fn zeroScalar(comptime T: type) T {
+    return switch (@typeInfo(T)) {
+        .int => 0,
+        .float => 0.0,
+        else => comptime unreachable,
+    };
+}
+
+/// Returns `true` iff `T` is an exact `GlobalSlice(E)` or `ConstGlobalSlice(E)` type
+/// created by this module, preventing user structs from spoofing split push-constant loads.
+fn isGlobalSliceType(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (!@hasDecl(T, "_zest_gpu_global_slice") or !@hasDecl(T, "Element")) return false;
+    const Elem = T.Element;
+    if (@TypeOf(Elem) != type or !isValidGlobalElem(Elem)) return false;
+    return T == GlobalSlice(Elem) or T == ConstGlobalSlice(Elem);
+}
+
+/// Overflow-free checked-mode validator for `PhysicalStorageBuffer64` element accesses.
+///
+/// Verifies `addr != 0`, natural alignment for `T`, `idx < len`, and that the full byte
+/// range `[addr + idx * @sizeOf(T), addr + (idx + 1) * @sizeOf(T) - 1]` fits within `u64`
+/// without wraparound or arithmetic overflow panics in `Debug`/`ReleaseSafe`.
+inline fn isValidGlobalAccess(comptime T: type, addr: u64, len: u32, idx: u32) bool {
+    const elem_bytes: u64 = @sizeOf(T);
+    const max_addr: u64 = std.math.maxInt(u64);
+    const avail: u64 = max_addr - addr;
+    const min_span: u64 = elem_bytes - 1;
+    const room_ok: bool = avail >= min_span;
+    const rem: u64 = if (room_ok) avail - min_span else 0;
+    const range_ok: bool = @as(u64, idx) <= rem / elem_bytes;
+    return (@intFromBool(addr != 0) &
+        @intFromBool((addr & (@alignOf(T) - 1)) == 0) &
+        @intFromBool(idx < len) &
+        @intFromBool(room_ok) &
+        @intFromBool(range_ok)) != 0;
+}
+
+/// Mutable, length-tagged 64-bit `PhysicalStorageBuffer64` slice safe for Core `.zest` kernels.
+///
+/// Layout is `extern struct { addr: u64, len: u32, _pad: u32 = 0 }` (16 bytes, 8-byte aligned):
+/// explicit `_pad` removes 4 bytes of implicit trailing padding so host structs containing
+/// `GlobalSlice(T)` satisfy `std.zest.pod.isPod` for `CmdBuf.dispatch`.
+///
+/// In `.zest` / `-fzest`, Core Zest blocks `.init`, literal construction, field access/mutation,
+/// `@bitCast`, and `std.mem.bytesToValue` so slices are unforgeable views from `PushRoot.field`.
+pub fn GlobalSlice(comptime T: type) type {
+    assertValidGlobalElem(T);
+    return extern struct {
+        const Self = @This();
+
+        /// Internal marker read by `PushRoot.field` for split scalar push-constant loading.
+        pub const _zest_gpu_global_slice = true;
+        /// Element type addressed by this slice.
+        pub const Element = T;
+        /// Mutable slices permit both `load` and `store`.
+        pub const is_const: bool = false;
+
+        /// 64-bit GPU virtual address (`PhysicalStorageBuffer64`) of element `0`.
+        addr: u64,
+        /// Number of accessible elements of type `T` starting at `addr`.
+        len: u32,
+        /// Explicit zero padding keeping `@sizeOf == 16` free of implicit padding bytes.
+        _pad: u32 = 0,
+
+        comptime {
+            assert(@sizeOf(Self) == 16);
+            assert(@alignOf(Self) == 8);
+            assert(@offsetOf(Self, "addr") == 0);
+            assert(@offsetOf(Self, "len") == 8);
+            assert(@offsetOf(Self, "_pad") == 12);
+        }
+
+        /// Constructs a mutable global slice for host-side push-constant initialization.
+        /// Forbidden in `.zest` / `-fzest` code by Core Zest (`zest.core.untrusted_call`).
+        pub inline fn init(addr: u64, len: u32) Self {
+            return .{ .addr = addr, .len = len, ._pad = 0 };
+        }
+
+        /// Returns the number of elements covered by this slice.
+        pub inline fn length(self: Self) u32 {
+            return self.len;
+        }
+
+        /// Returns a read-only view over the same GPU address and element count.
+        pub inline fn asConst(self: Self) ConstGlobalSlice(T) {
+            return ConstGlobalSlice(T).init(self.addr, self.len);
+        }
+
+        /// Loads element `idx` from global device memory (`PhysicalStorageBuffer64`).
+        ///
+        /// In `Debug`/`ReleaseSafe`, returns `0` without touching memory when `addr` is null,
+        /// misaligned for `T`, `idx >= len`, or byte offset calculation would overflow `u64`.
+        /// In `ReleaseFast`, compiles directly to an unguarded device load.
+        pub inline fn load(self: Self, idx: u32) T {
+            if (runtime_safety) {
+                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                    // Explicit predicated guard above already proved non-null, aligned,
+                    // in-bounds, and overflow-free; disable Zig's implicit `@ptrFromInt`
+                    // `@trap()` (`OpUnreachable`) so checked GPU builds stay structured
+                    // and uniform on ZestSSA -> SPIR-V 1.6.
+                    @setRuntimeSafety(false);
+                    const base: [*]addrspace(.physical_storage_buffer) const T = @ptrFromInt(self.addr);
+                    return base[idx];
+                }
+                return zeroScalar(T);
+            }
+            const base: [*]addrspace(.physical_storage_buffer) const T = @ptrFromInt(self.addr);
+            return base[idx];
+        }
+
+        /// Stores `val` into element `idx` of global device memory (`PhysicalStorageBuffer64`).
+        ///
+        /// In `Debug`/`ReleaseSafe`, drops the write when `addr` is null, misaligned for `T`,
+        /// `idx >= len`, or byte offset calculation would overflow `u64`.
+        /// In `ReleaseFast`, compiles directly to an unguarded device store.
+        pub inline fn store(self: Self, idx: u32, val: T) void {
+            if (runtime_safety) {
+                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                    @setRuntimeSafety(false);
+                    const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+                    base[idx] = val;
+                }
+                return;
+            }
+            const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+            base[idx] = val;
+        }
+    };
+}
+
+/// Read-only, length-tagged 64-bit `PhysicalStorageBuffer64` slice safe for Core `.zest` kernels.
+///
+/// Shares the exact 16-byte padding-free `extern struct` layout of `GlobalSlice(T)` so host
+/// push-constant structs can pass `ConstGlobalSlice(T)` directly to `CmdBuf.dispatch`.
+///
+/// In `.zest` / `-fzest`, Core Zest blocks `.init`, literal construction, field access
+/// (`.addr`/`.len`/`._pad`), `@bitCast`, and `std.mem.bytesToValue` so callers cannot strip
+/// constness or forge writable aliases over input buffers.
+pub fn ConstGlobalSlice(comptime T: type) type {
+    assertValidGlobalElem(T);
+    return extern struct {
+        const Self = @This();
+
+        /// Internal marker read by `PushRoot.field` for split scalar push-constant loading.
+        pub const _zest_gpu_global_slice = true;
+        /// Element type addressed by this slice.
+        pub const Element = T;
+        /// Read-only slices expose `load` and `length` only.
+        pub const is_const: bool = true;
+
+        /// 64-bit GPU virtual address (`PhysicalStorageBuffer64`) of element `0`.
+        addr: u64,
+        /// Number of accessible elements of type `T` starting at `addr`.
+        len: u32,
+        /// Explicit zero padding keeping `@sizeOf == 16` free of implicit padding bytes.
+        _pad: u32 = 0,
+
+        comptime {
+            assert(@sizeOf(Self) == 16);
+            assert(@alignOf(Self) == 8);
+            assert(@offsetOf(Self, "addr") == 0);
+            assert(@offsetOf(Self, "len") == 8);
+            assert(@offsetOf(Self, "_pad") == 12);
+        }
+
+        /// Constructs a read-only global slice for host-side push-constant initialization.
+        /// Forbidden in `.zest` / `-fzest` code by Core Zest (`zest.core.untrusted_call`).
+        pub inline fn init(addr: u64, len: u32) Self {
+            return .{ .addr = addr, .len = len, ._pad = 0 };
+        }
+
+        /// Returns the number of elements covered by this slice.
+        pub inline fn length(self: Self) u32 {
+            return self.len;
+        }
+
+        /// Loads element `idx` from read-only global device memory (`PhysicalStorageBuffer64`).
+        ///
+        /// In `Debug`/`ReleaseSafe`, returns `0` without touching memory when `addr` is null,
+        /// misaligned for `T`, `idx >= len`, or byte offset calculation would overflow `u64`.
+        /// In `ReleaseFast`, compiles directly to an unguarded device load.
+        pub inline fn load(self: Self, idx: u32) T {
+            if (runtime_safety) {
+                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                    @setRuntimeSafety(false);
+                    const base: [*]addrspace(.physical_storage_buffer) const T = @ptrFromInt(self.addr);
+                    return base[idx];
+                }
+                return zeroScalar(T);
+            }
+            const base: [*]addrspace(.physical_storage_buffer) const T = @ptrFromInt(self.addr);
+            return base[idx];
+        }
+    };
+}
+
+/// Workgroup-shared SRAM array (`addrspace(.shared) [N]T`) safe for Core `.zest` kernels.
+///
+/// Encapsulates `@extern(*addrspace(.shared) [N]T, .{ .name = name })` inside this `.zig`
+/// substrate module so `.zest` code never writes `@extern` or `addrspace(.shared)`.
+///
+/// Note on naming: Zig memoizes `SharedBuf(T, N, name)` by exact `(T, N, name)` tuple, so
+/// two declarations with identical `(T, N, name)` intentionally alias the same `Workgroup`
+/// array; give independent buffers distinct `name` strings. ZestSSA rejects distinct
+/// declarations (different `T` or `N`) sharing the same `name` with `shared_name_collision`.
+pub fn SharedBuf(comptime T: type, comptime N: u32, comptime name: []const u8) type {
+    comptime {
+        if (N == 0) @compileError("SharedBuf length N must be greater than 0");
+        if (!isValidGlobalElem(T)) {
+            @compileError("SharedBuf element type must be an 8/16/32/64-bit int or f32/f64");
+        }
+        if (@as(u64, N) * @as(u64, @sizeOf(T)) > std.math.maxInt(u32)) {
+            @compileError("SharedBuf total byte size must fit within u32");
+        }
+    }
+    return struct {
+        /// Element type stored in workgroup shared memory.
+        pub const Element = T;
+        /// Compile-time element count of the workgroup array.
+        pub const len: u32 = N;
+
+        const buf = @extern(*addrspace(.shared) [N]T, .{ .name = name });
+
+        /// Loads element `idx` from workgroup shared memory.
+        ///
+        /// In `Debug`/`ReleaseSafe`, returns `0` when `idx >= N` without emitting UB `OpUnreachable`.
+        /// In `ReleaseFast`, callers must uphold `idx < N` (prevents `u32` byte-offset wrapping).
+        pub inline fn load(idx: u32) T {
+            if (runtime_safety) {
+                if (idx < N) {
+                    // Explicit `idx < N` guard above already proved in-bounds; suppress
+                    // Zig's redundant index `@trap()` so checked builds avoid `OpUnreachable`.
+                    @setRuntimeSafety(false);
+                    return buf[idx];
+                }
+                return zeroScalar(T);
+            }
+            return buf[idx];
+        }
+
+        /// Stores `val` into element `idx` of workgroup shared memory.
+        ///
+        /// In `Debug`/`ReleaseSafe`, drops the write when `idx >= N`.
+        /// In `ReleaseFast`, callers must uphold `idx < N` (prevents `u32` byte-offset wrapping).
+        pub inline fn store(idx: u32, val: T) void {
+            if (runtime_safety) {
+                if (idx < N) {
+                    @setRuntimeSafety(false);
+                    buf[idx] = val;
+                }
+                return;
+            }
+            buf[idx] = val;
+        }
+    };
+}
+
+/// Validates that a push-constant root struct `T` is padding-free, within the guaranteed
+/// 128-byte Vulkan minimum push-constant limit, and contains only `GlobalSlice`,
+/// `ConstGlobalSlice`, or 32/64-bit scalar fields supported by ZestSSA `gpu_push_const`.
+fn assertValidPushRoot(comptime T: type) void {
+    comptime {
+        const info = @typeInfo(T);
+        if (info != .@"struct" or info.@"struct".layout != .@"extern") {
+            @compileError("PushRoot requires an extern struct push-constant root type");
+        }
+        if (@sizeOf(T) > 128) {
+            @compileError("PushRoot struct exceeds Vulkan guaranteed 128-byte push-constant limit");
+        }
+        var expected_off: usize = 0;
+        for (info.@"struct".field_names, info.@"struct".field_types, info.@"struct".field_attrs) |fname, fty, attr| {
+            if (attr.@"comptime") @compileError("PushRoot fields cannot be comptime");
+            if (@offsetOf(T, fname) != expected_off) {
+                @compileError("PushRoot struct must have no implicit padding bytes");
+            }
+            if (isGlobalSliceType(fty)) {
+                expected_off += @sizeOf(fty);
+                continue;
+            }
+            if (!pod.isPod(fty)) {
+                @compileError("PushRoot field must be GlobalSlice, ConstGlobalSlice, or a POD 32/64-bit scalar");
+            }
+            const field_ok = switch (@typeInfo(fty)) {
+                .int => |ii| ii.bits == 32 or ii.bits == 64,
+                .float => |fi| fi.bits == 32 or fi.bits == 64,
+                else => false,
+            };
+            if (!field_ok) {
+                @compileError("PushRoot scalar fields must be 32-bit or 64-bit ints/floats");
+            }
+            expected_off += @sizeOf(fty);
+        }
+        if (expected_off != @sizeOf(T)) {
+            @compileError("PushRoot struct must have no implicit trailing padding bytes");
+        }
+    }
+}
+
+/// Descriptor-free Vulkan push-constant root wrapper (`addrspace(.push_constant)`) for `.zest` kernels.
+///
+/// Isolates `@extern(*align(4) addrspace(.push_constant) const T, ...)` inside this `.zig`
+/// substrate module without exposing raw `push_constant` pointers. Calling `field("name")`
+/// splits `GlobalSlice`/`ConstGlobalSlice` reads into scalar `.addr` (`u64`) and `.len` (`u32`)
+/// loads so ZestSSA lowers every push-constant access directly to `.gpu_push_const`.
+pub fn PushRoot(comptime T: type, comptime name: []const u8) type {
+    assertValidPushRoot(T);
+    return struct {
+        /// Host-matching `extern struct` push-constant root type.
+        pub const Root = T;
+
+        const root = @extern(*align(4) addrspace(.push_constant) const T, .{ .name = name });
+
+        /// Reads a single field from the push-constant root without exposing `addrspace(.push_constant)`
+        /// pointers to callers. Splits `GlobalSlice`/`ConstGlobalSlice` reads into scalar
+        /// `.addr` and `.len` loads so ZestSSA lowers every read to `.gpu_push_const`.
+        pub inline fn field(comptime field_name: []const u8) @FieldType(T, field_name) {
+            const FieldTy = @FieldType(T, field_name);
+            if (comptime isGlobalSliceType(FieldTy)) {
+                const fp = &@field(root.*, field_name);
+                return FieldTy.init(fp.addr, fp.len);
+            }
+            return @field(root.*, field_name);
+        }
+    };
+}
+
+/// Compute-dispatch built-ins, barriers, and subgroup collectives safe for Core `.zest` kernels.
+///
+/// Wrapping `@workGroupId`/`@workItemId`/`@workGroupSize` and `std.zest.gpu.intrinsics`
+/// inside this `.zig` substrate lets `.zest` kernels stay inside the strict Core Zest
+/// AIR allowlist while still enforcing `gpu_uniformity` statically in ZestSSA.
+pub const Dispatch = struct {
+    /// Returns the 1D global invocation index `groupIdX() * workgroupSizeX() + localIdX()`.
+    ///
+    /// Precondition: `grid_x * workgroup_size_x <= std.math.maxInt(u32)` (wraps in
+    /// `ReleaseFast` or traps in safe modes if the dispatch exceeds 32-bit invocation count).
+    pub inline fn globalIdX() u32 {
+        return @workGroupId(0) *% @workGroupSize(0) +% @workItemId(0);
+    }
+
+    /// Returns the X workgroup index within the dispatch grid.
+    pub inline fn groupIdX() u32 {
+        return @workGroupId(0);
+    }
+
+    /// Returns the X local invocation index within the current workgroup.
+    pub inline fn localIdX() u32 {
+        return @workItemId(0);
+    }
+
+    /// Returns the X dimension of the workgroup (`LocalSize.x`).
+    pub inline fn workgroupSizeX() u32 {
+        return @workGroupSize(0);
+    }
+
+    /// Synchronizes execution and workgroup-shared memory across all invocations in the workgroup.
+    /// Must only be called in group-uniform control flow (enforced by `gpu_uniformity`).
+    pub inline fn barrierWorkgroup() void {
+        intrinsics.barrierWorkgroup();
+    }
+
+    /// Synchronizes execution and subgroup memory across all invocations in the subgroup.
+    pub inline fn barrierSubgroup() void {
+        intrinsics.barrierSubgroup();
+    }
+
+    /// Reduces `x` via floating-point sum across all active lanes in the current subgroup.
+    pub inline fn subgroupAdd(x: f32) f32 {
+        return intrinsics.subgroupAdd(x);
+    }
+
+    /// Reduces `x` via floating-point maximum across all active lanes in the current subgroup.
+    pub inline fn subgroupMax(x: f32) f32 {
+        return intrinsics.subgroupMax(x);
+    }
+
+    /// Returns the caller's lane index (`0..subgroupSize()-1`) within the current subgroup.
+    pub inline fn laneId() u32 {
+        return intrinsics.laneId();
+    }
+
+    /// Returns the caller's subgroup index (`0..numSubgroups()-1`) within the current workgroup.
+    pub inline fn subgroupId() u32 {
+        return intrinsics.subgroupId();
+    }
+
+    /// Returns the number of subgroups in the current workgroup.
+    pub inline fn numSubgroups() u32 {
+        return intrinsics.numSubgroups();
+    }
+
+    /// Returns the hardware subgroup width (e.g. 64 on AMD RADV wave64, 32 on wave32/NVIDIA).
+    pub inline fn subgroupSize() u32 {
+        return intrinsics.subgroupSize();
+    }
+};
