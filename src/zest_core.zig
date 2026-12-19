@@ -2443,6 +2443,14 @@ const CoreChecker = struct {
     blk_alt_places: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Place)) = .empty,
     blk_unknown_origins: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     blk_alloc_origins: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Place)) = .empty,
+    /// Per-block join of local write & `slot_all_static` state across `.br` edges so
+    /// RLS `if`/`switch` blocks that branch into a local slot never drop a non-static
+    /// arm's write state when a sibling arm stores a static/error value.
+    blk_write_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, WriteState) = .empty,
+    /// Per-block join of `ret_ptr` borrow/static provenance across `.br` edges so
+    /// sret `if`/`switch` expressions preserve every branch's origins without letting
+    /// early-return branches leak into sibling paths.
+    blk_ret_ptr_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, RetPtrOriginState) = .empty,
     loop_snapshots: std.ArrayListUnmanaged(LoopEntry) = .empty,
 
     fn deinit(self: *CoreChecker) void {
@@ -2523,6 +2531,12 @@ const CoreChecker = struct {
         var baoit = self.blk_alloc_origins.valueIterator();
         while (baoit.next()) |l| l.deinit(gpa);
         self.blk_alloc_origins.deinit(gpa);
+        var bwit = self.blk_write_joins.valueIterator();
+        while (bwit.next()) |w| w.deinit(gpa);
+        self.blk_write_joins.deinit(gpa);
+        var brpit = self.blk_ret_ptr_joins.valueIterator();
+        while (brpit.next()) |r| r.deinit(gpa);
+        self.blk_ret_ptr_joins.deinit(gpa);
         for (self.loop_snapshots.items) |*e| e.deinit(gpa);
         self.loop_snapshots.deinit(gpa);
     }
@@ -2645,12 +2659,6 @@ const CoreChecker = struct {
             return self.fail("zest.core.type_wall: {s} has forbidden non-Core-Zest type '{f}': {s}", .{ what, ty.fmt(self.zcu), reason });
         }
         return u;
-    }
-
-    fn isStaticByteSlice(self: *const CoreChecker, ref: Air.Inst.Ref) bool {
-        _ = ref.toInterned() orelse return false;
-        const u = ZestCommon.unwrapOptAndErr(self.air.typeOf(ref, &self.zcu.intern_pool), self.zcu);
-        return u.zigTypeTag(self.zcu) == .pointer and u.ptrInfo(self.zcu).flags.is_const;
     }
 
     // --- Liveness pre-scan ---
@@ -3021,7 +3029,7 @@ const CoreChecker = struct {
         const datas = self.air.instructions.items(.data);
         const idx = @backingInt(inst);
         return switch (tags[idx]) {
-            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .ptr_cast, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .optional_payload, .unwrap_errunion_payload, .array_to_slice, .slice_ptr, .wrap_optional, .wrap_errunion_payload => datas[idx].ty_op.operand,
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .ptr_cast, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_err_ptr, .optional_payload, .unwrap_errunion_payload, .array_to_slice, .slice_ptr, .wrap_optional, .wrap_errunion_payload => datas[idx].ty_op.operand,
             .struct_field_ptr => self.air.extraData(Air.StructField, datas[idx].ty_pl.payload).data.struct_operand,
             .slice, .slice_elem_ptr, .ptr_elem_ptr => self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data.lhs,
             else => null,
@@ -3472,7 +3480,7 @@ const CoreChecker = struct {
                     pushRevPlaceStep(&rev_steps, &rev_len, &dropped_leaf, .opt_payload);
                     cur = datas[idx].ty_op.operand.toIndex() orelse return null;
                 },
-                .unwrap_errunion_payload_ptr, .unwrap_errunion_payload => {
+                .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_payload => {
                     pushRevPlaceStep(&rev_steps, &rev_len, &dropped_leaf, .err_payload);
                     cur = datas[idx].ty_op.operand.toIndex() orelse return null;
                 },
@@ -6094,6 +6102,116 @@ const CoreChecker = struct {
         }
     }
 
+    /// Branch-scoped snapshot of sret (`ret_ptr`) borrow and static provenance.
+    ///
+    /// Why: functions returning `Error!StructWithSlice` or `?StructWithSlice` via
+    /// sret (`ret_ptr`) write error/null tags on early-exit branches and struct
+    /// fields on payload branches (or merge both via `.br` into a shared `.block`
+    /// before `ret_load`). Snapshotting across `cond_br`/`switch_br`/`try` prevents
+    /// terminating branches from polluting sibling paths, while joining on `.br`
+    /// merges every incoming path conservatively (union of borrowed places and
+    /// allocator origins, OR of `unknown_origin`, AND of `has_static_store`).
+    const RetPtrOriginState = struct {
+        ref_places: std.ArrayListUnmanaged(Place) = .empty,
+        alloc_origins: std.ArrayListUnmanaged(Place) = .empty,
+        unknown_origin: bool = false,
+        has_static_store: bool = false,
+
+        fn deinit(self: *RetPtrOriginState, gpa: std.mem.Allocator) void {
+            self.ref_places.deinit(gpa);
+            self.alloc_origins.deinit(gpa);
+        }
+    };
+
+    fn cloneRetPtrOriginState(self: *const CoreChecker) !RetPtrOriginState {
+        const gpa = self.zcu.gpa;
+        var refs = try self.ret_ptr_ref_places.clone(gpa);
+        errdefer refs.deinit(gpa);
+        const aos = try self.ret_ptr_alloc_origins.clone(gpa);
+        return .{
+            .ref_places = refs,
+            .alloc_origins = aos,
+            .unknown_origin = self.ret_ptr_unknown_origin,
+            .has_static_store = self.ret_ptr_has_static_store,
+        };
+    }
+
+    fn restoreRetPtrOriginState(self: *CoreChecker, src: *const RetPtrOriginState) !void {
+        const gpa = self.zcu.gpa;
+        var next_refs = try src.ref_places.clone(gpa);
+        errdefer next_refs.deinit(gpa);
+        const next_aos = try src.alloc_origins.clone(gpa);
+        self.ret_ptr_ref_places.deinit(gpa);
+        self.ret_ptr_alloc_origins.deinit(gpa);
+        self.ret_ptr_ref_places = next_refs;
+        self.ret_ptr_alloc_origins = next_aos;
+        self.ret_ptr_unknown_origin = src.unknown_origin;
+        self.ret_ptr_has_static_store = src.has_static_store;
+    }
+
+    fn adoptRetPtrOriginState(self: *CoreChecker, src: RetPtrOriginState) void {
+        const gpa = self.zcu.gpa;
+        self.ret_ptr_ref_places.deinit(gpa);
+        self.ret_ptr_alloc_origins.deinit(gpa);
+        self.ret_ptr_ref_places = src.ref_places;
+        self.ret_ptr_alloc_origins = src.alloc_origins;
+        self.ret_ptr_unknown_origin = src.unknown_origin;
+        self.ret_ptr_has_static_store = src.has_static_store;
+    }
+
+    fn currentRetPtrOriginStateView(self: *const CoreChecker) RetPtrOriginState {
+        return .{
+            .ref_places = self.ret_ptr_ref_places,
+            .alloc_origins = self.ret_ptr_alloc_origins,
+            .unknown_origin = self.ret_ptr_unknown_origin,
+            .has_static_store = self.ret_ptr_has_static_store,
+        };
+    }
+
+    fn joinRetPtrOriginStateInto(
+        gpa: std.mem.Allocator,
+        dst: *RetPtrOriginState,
+        other: *const RetPtrOriginState,
+    ) !void {
+        for (other.ref_places.items) |p| {
+            var dup = false;
+            for (dst.ref_places.items) |ex| {
+                if (Place.eql(ex, p)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) try dst.ref_places.append(gpa, p);
+        }
+        for (other.alloc_origins.items) |ao| {
+            var dup = false;
+            for (dst.alloc_origins.items) |ex| {
+                if (Place.eql(ex, ao)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) try dst.alloc_origins.append(gpa, ao);
+        }
+        dst.unknown_origin = dst.unknown_origin or other.unknown_origin;
+        dst.has_static_store = dst.has_static_store and other.has_static_store;
+    }
+
+    fn joinCurrentRetPtrOriginState(self: *CoreChecker, other: *const RetPtrOriginState) !void {
+        var cur = self.currentRetPtrOriginStateView();
+        joinRetPtrOriginStateInto(self.zcu.gpa, &cur, other) catch |err| {
+            self.ret_ptr_ref_places = cur.ref_places;
+            self.ret_ptr_alloc_origins = cur.alloc_origins;
+            self.ret_ptr_unknown_origin = cur.unknown_origin;
+            self.ret_ptr_has_static_store = cur.has_static_store;
+            return err;
+        };
+        self.ret_ptr_ref_places = cur.ref_places;
+        self.ret_ptr_alloc_origins = cur.alloc_origins;
+        self.ret_ptr_unknown_origin = cur.unknown_origin;
+        self.ret_ptr_has_static_store = cur.has_static_store;
+    }
+
     fn checkAndRecordFieldPlace(
         self: *CoreChecker,
         fw_key: FieldWriteKey,
@@ -6396,9 +6514,117 @@ const CoreChecker = struct {
         }
     }
 
+    /// Returns true iff an interned pointer `base_addr` points strictly to
+    /// immutable static storage (a non-extern `const` global nav, unnamed
+    /// constant `uav`, or `comptime_field`) whose pointed-to value recursively
+    /// contains only valid static const data (never `undefined` pointers,
+    /// mutable globals, or forged `@ptrFromInt` addresses).
+    fn isConstStaticPtrBase(self: *const CoreChecker, base_addr: InternPool.Key.Ptr.BaseAddr, depth: usize) bool {
+        if (depth >= 8) return false;
+        const ip = &self.zcu.intern_pool;
+        return switch (base_addr) {
+            .nav => |nav| if (ip.getNav(nav).resolved) |r|
+                r.@"const" and !r.is_extern_decl and r.value != .none and self.isStaticIpValue(r.value, depth + 1)
+            else
+                false,
+            .uav => |uav| self.isStaticIpValue(uav.val, depth + 1),
+            .comptime_field => |cf| self.isStaticIpValue(cf, depth + 1),
+            .field => |f| switch (ip.indexToKey(f.base)) {
+                .ptr => |bp| self.isConstStaticPtrBase(bp.base_addr, depth + 1),
+                else => false,
+            },
+            .arr_elem => |e| switch (ip.indexToKey(e.base)) {
+                .ptr => |bp| self.isConstStaticPtrBase(bp.base_addr, depth + 1),
+                else => false,
+            },
+            .opt_payload, .eu_payload => |base| switch (ip.indexToKey(base)) {
+                .ptr => |bp| self.isConstStaticPtrBase(bp.base_addr, depth + 1),
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    /// Returns true iff an interned compile-time constant `ip_idx` contains no
+    /// runtime-borrowed or mutable pointers/slices: every contained pointer/slice
+    /// is an immutable static `const` pointer/slice (or a zero-length const slice),
+    /// or the value carries no pointer (`null`, `.error_union` `.err_name`, pure
+    /// `.value` data, or an aggregate/union whose ref/view fields are all static).
+    fn isStaticIpValue(self: *const CoreChecker, ip_idx: InternPool.Index, depth: usize) bool {
+        if (depth >= 8) return false;
+        const ip = &self.zcu.intern_pool;
+        return switch (ip.indexToKey(ip_idx)) {
+            .@"extern" => false,
+            .simple_value => |sv| sv == .null or blk: {
+                const ty: Type = .fromInterned(ip.typeOf(ip_idx));
+                break :blk !ZestCommon.isPoisonOrNone(ty) and classifyType(ty, self.zcu) == .value;
+            },
+            .undef => |undef_ty_ip| blk: {
+                const uty: Type = .fromInterned(undef_ty_ip);
+                break :blk !ZestCommon.isPoisonOrNone(uty) and classifyType(uty, self.zcu) == .value;
+            },
+            .opt => |o| if (o.val == .none) true else self.isStaticIpValue(o.val, depth + 1),
+            .error_union => |eu| switch (eu.val) {
+                .err_name => true,
+                .payload => |p| self.isStaticIpValue(p, depth + 1),
+            },
+            .ptr => |p| blk: {
+                const ty: Type = .fromInterned(p.ty);
+                break :blk !ZestCommon.isPoisonOrNone(ty) and
+                    ty.zigTypeTag(self.zcu) == .pointer and
+                    ty.ptrInfo(self.zcu).flags.is_const and
+                    !ZestCommon.typeCanContainMutablePtrOrSlice(ty, self.zcu) and
+                    self.isConstStaticPtrBase(p.base_addr, depth + 1);
+            },
+            .slice => |s| blk: {
+                const ty: Type = .fromInterned(s.ty);
+                if (ZestCommon.isPoisonOrNone(ty) or
+                    ty.zigTypeTag(self.zcu) != .pointer or
+                    !ty.ptrInfo(self.zcu).flags.is_const or
+                    ZestCommon.typeCanContainMutablePtrOrSlice(ty, self.zcu))
+                {
+                    break :blk false;
+                }
+                if (ty.sentinel(self.zcu) == null and
+                    (s.len == .zero_usize or (constU64(Air.internedToRef(s.len), ip) orelse 1) == 0))
+                {
+                    break :blk true;
+                }
+                break :blk self.isStaticIpValue(s.ptr, depth + 1);
+            },
+            .un => |u| blk: {
+                const ty: Type = .fromInterned(u.ty);
+                if (ZestCommon.isPoisonOrNone(ty) or ZestCommon.typeCanContainMutablePtrOrSlice(ty, self.zcu)) break :blk false;
+                break :blk if (u.val == .none) true else self.isStaticIpValue(u.val, depth + 1);
+            },
+            .aggregate => |agg| blk: {
+                const ty: Type = .fromInterned(agg.ty);
+                if (ZestCommon.isPoisonOrNone(ty)) break :blk false;
+                if (classifyType(ty, self.zcu) == .value) break :blk true;
+                if (ZestCommon.typeCanContainMutablePtrOrSlice(ty, self.zcu)) break :blk false;
+                switch (agg.storage) {
+                    .bytes => break :blk true,
+                    .repeated_elem => |el| break :blk self.isStaticIpValue(el, depth + 1),
+                    .elems => |es| {
+                        for (es) |el| {
+                            if (!self.isStaticIpValue(el, depth + 1)) break :blk false;
+                        }
+                        break :blk true;
+                    },
+                }
+            },
+            else => blk: {
+                const ty: Type = .fromInterned(ip.typeOf(ip_idx));
+                break :blk !ZestCommon.isPoisonOrNone(ty) and classifyType(ty, self.zcu) == .value;
+            },
+        };
+    }
+
+    /// Returns true iff `ref` is proven to contain no runtime-borrowed or mutable
+    /// pointers/slices (only `null`, error tags, or immutable static const data).
     fn isStaticRefValue(self: *const CoreChecker, ref: Air.Inst.Ref, depth: usize) bool {
         if (depth >= 8) return false;
-        if (self.isStaticByteSlice(ref) or self.isNullRef(ref)) return true;
+        if (ref.toInterned()) |ip_idx| return self.isStaticIpValue(ip_idx, depth);
         const inst = ref.toIndex() orelse return false;
         if (self.ssa_static_refs.contains(inst)) return true;
         const ip = &self.zcu.intern_pool;
@@ -6407,14 +6633,18 @@ const CoreChecker = struct {
         const idx = @backingInt(inst);
         return switch (tags[idx]) {
             .wrap_errunion_err, .tag_name, .error_name => true,
-            .wrap_optional, .wrap_errunion_payload, .ptr_cast, .array_to_slice, .slice_ptr => self.isStaticRefValue(datas[idx].ty_op.operand, depth + 1),
-            .slice, .ptr_add => self.isStaticRefValue(self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data.lhs, depth + 1),
+            .wrap_optional, .wrap_errunion_payload => self.isStaticRefValue(datas[idx].ty_op.operand, depth + 1),
+            .ptr_cast, .array_to_slice, .slice_ptr => !ZestCommon.typeCanContainMutablePtrOrSlice(self.air.typeOfIndex(inst, ip), self.zcu) and
+                self.isStaticRefValue(datas[idx].ty_op.operand, depth + 1),
+            .slice, .ptr_add => !ZestCommon.typeCanContainMutablePtrOrSlice(self.air.typeOfIndex(inst, ip), self.zcu) and
+                self.isStaticRefValue(self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data.lhs, depth + 1),
             .select => blk_s: {
                 const b = self.air.extraData(Air.Bin, datas[idx].pl_op.payload).data;
                 break :blk_s self.isStaticRefValue(b.lhs, depth + 1) and self.isStaticRefValue(b.rhs, depth + 1);
             },
             .aggregate_init => {
                 const ty = self.air.typeOfIndex(inst, ip);
+                if (ZestCommon.typeCanContainMutablePtrOrSlice(ty, self.zcu)) return false;
                 const len: usize = @intCast(ty.arrayLen(self.zcu));
                 const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[datas[idx].ty_pl.payload..][0..len]);
                 for (elems) |el| {
@@ -6423,6 +6653,18 @@ const CoreChecker = struct {
                     if (!self.isStaticRefValue(el, depth + 1)) return false;
                 }
                 return true;
+            },
+            .union_init => blk_u: {
+                const ty = self.air.typeOfIndex(inst, ip);
+                if (ZestCommon.typeCanContainMutablePtrOrSlice(ty, self.zcu)) break :blk_u false;
+                const ui = self.air.extraData(Air.UnionInit, datas[idx].ty_pl.payload).data;
+                if (classifyType(self.air.typeOf(ui.init, ip), self.zcu) == .value) break :blk_u true;
+                break :blk_u self.isStaticRefValue(ui.init, depth + 1);
+            },
+            .splat => blk_sp: {
+                const op = datas[idx].ty_op.operand;
+                if (classifyType(self.air.typeOf(op, ip), self.zcu) == .value) break :blk_sp true;
+                break :blk_sp self.isStaticRefValue(op, depth + 1);
             },
             else => false,
         };
@@ -8105,16 +8347,19 @@ const CoreChecker = struct {
                 }
                 try self.checkAccessAgainstAllBorrows(ap, pos, allow_sync_scope);
             }
+            // Passing a mutable pointer (including conditional multi-origin or
+            // struct-wrapped mutable pointers) to a local slot lets the callee
+            // overwrite it with a non-static reference, so invalidate any
+            // `slot_all_static` proof for every local `.alloc` origin.
+            if ((arg_ty.zigTypeTag(self.zcu) == .pointer and arg_ty.ptrIsMutable(self.zcu)) or param_requires_mut) {
+                for (arg_origins.items) |ap_raw| {
+                    if (ap_raw.root == .alloc) {
+                        try self.slot_all_static.put(self.zcu.gpa, ap_raw.root.alloc, false);
+                    }
+                }
+            }
             if (arg_ty.zigTypeTag(self.zcu) == .pointer) {
                 if (self.resolveAllocRoot(arg)) |arg_slot| {
-                    // Passing a mutable pointer to a local slot lets the callee
-                    // overwrite it with a non-static reference, so invalidate any
-                    // prior `slot_all_static` proof for that slot.
-                    if (arg_ty.ptrIsMutable(self.zcu) or param_requires_mut) {
-                        if (self.slot_all_static.getPtr(arg_slot)) |sas| {
-                            sas.* = false;
-                        }
-                    }
                     // A `std.Io.Reader` constructed via `Reader.fixed(slice)` holds a
                     // shared (`is_mut == false`) borrow over its backing slice; methods
                     // taking `*std.Io.Reader` mutate only the cursor state (`seek`/`end`),
@@ -8930,15 +9175,11 @@ const CoreChecker = struct {
                                 }
                                 if (!self.isUndefRef(data.bin_op.rhs)) {
                                     try self.alloc_writes.put(self.zcu.gpa, alloc_inst, prev + 1);
-                                    if (!ZestCommon.typeCanContainMutablePtrOrSlice(alloc_elem, self.zcu)) {
-                                        const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
-                                        if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
-                                            if (!rhs_static) sas.* = false;
-                                        } else {
-                                            try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
-                                        }
+                                    const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
+                                    if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
+                                        if (!rhs_static) sas.* = false;
                                     } else {
-                                        try self.slot_all_static.put(self.zcu.gpa, alloc_inst, false);
+                                        try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
                                     }
                                 }
                                 if (data.bin_op.rhs.toIndex()) |ri| {
@@ -9195,15 +9436,17 @@ const CoreChecker = struct {
                                         }
                                         try self.copyAltPlacesToInst(ri, alloc_inst);
                                     }
-                                    if (!has_dyn_or_trunc and fw_key.len == 0 and !ZestCommon.typeCanContainMutablePtrOrSlice(rhs_ty, self.zcu)) {
-                                        const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
-                                        if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
-                                            if (!rhs_static) sas.* = false;
+                                    if (!self.isUndefRef(data.bin_op.rhs)) {
+                                        if (!has_dyn_or_trunc) {
+                                            const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
+                                            if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
+                                                if (!rhs_static) sas.* = false;
+                                            } else {
+                                                try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
+                                            }
                                         } else {
-                                            try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
+                                            try self.slot_all_static.put(self.zcu.gpa, alloc_inst, false);
                                         }
-                                    } else {
-                                        try self.slot_all_static.put(self.zcu.gpa, alloc_inst, false);
                                     }
                                     if (self.resolvePlace(data.bin_op.rhs)) |src_p| {
                                         if (!has_dyn_or_trunc and fw_key.len > 0 and !self.isUndefRef(data.bin_op.rhs) and !self.isStaticRefValue(data.bin_op.rhs, 0)) {
@@ -9225,7 +9468,7 @@ const CoreChecker = struct {
                                             try self.addAltPlaceForInst(alloc_inst, bp);
                                         }
                                         try self.recordBorrow(alloc_inst, bp);
-                                    } else if (!self.isStaticRefValue(data.bin_op.rhs, 0)) {
+                                    } else if (!self.isUndefRef(data.bin_op.rhs) and !self.isStaticRefValue(data.bin_op.rhs, 0)) {
                                         try self.unknown_origin_insts.put(self.zcu.gpa, alloc_inst, {});
                                     }
                                 }
@@ -9295,14 +9538,19 @@ const CoreChecker = struct {
                                     }
                                 }
                                 if (vu == .ref or vu == .view) {
-                                    if (self.isStaticRefValue(data.bin_op.rhs, 0) and !ZestCommon.typeCanContainMutablePtrOrSlice(val_ty, self.zcu)) {
+                                    const ret_key_opt = self.resolveRetPtrFieldKey(dst_ptr);
+                                    const is_ret_top_level = if (ret_key_opt) |rk| rk.len == 0 else false;
+                                    if (self.isUndefRef(data.bin_op.rhs)) {
+                                        // Placeholder undef write before field stores; uninit reads are caught by UninitChecker.
+                                    } else if (self.isStaticRefValue(data.bin_op.rhs, 0) and
+                                        (is_ret_top_level or !ZestCommon.typeCanContainMutablePtrOrSlice(val_ty, self.zcu)))
+                                    {
                                         self.ret_ptr_has_static_store = true;
-                                    } else if (!self.isStaticRefValue(data.bin_op.rhs, 0)) {
+                                    } else {
                                         var rps: std.ArrayListUnmanaged(Place) = .empty;
                                         defer rps.deinit(self.zcu.gpa);
                                         var has_unk = false;
                                         try self.collectRefOriginPlaces(data.bin_op.rhs, false, &rps, &has_unk);
-                                        const ret_key_opt = self.resolveRetPtrFieldKey(dst_ptr);
                                         for (rps.items) |rp| {
                                             if (ret_key_opt) |rk| {
                                                 if (rk.len > 0) try self.checkAndRecordFieldPlace(rk, rp, val_ty);
@@ -9655,8 +9903,9 @@ const CoreChecker = struct {
                         if (!self.ret_checked) {
                             const u = try self.checkTypeAllowed(ret_ty, "return type");
                             if (u == .ref or u == .view) {
-                                const is_ret_static = self.isStaticRefValue(data.un_op, 0) or
-                                    (self.ret_ptr_has_static_store and !self.ret_ptr_unknown_origin and self.ret_ptr_ref_places.items.len == 0);
+                                const is_ret_static = !ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu) and
+                                    (self.isStaticRefValue(data.un_op, 0) or
+                                        (self.ret_ptr_has_static_store and !self.ret_ptr_unknown_origin and self.ret_ptr_ref_places.items.len == 0));
                                 if (!is_ret_static) {
                                     if (self.borrow_src_param == null) {
                                         return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter (make the borrowed source parameter 0, or return an index/range instead)", .{ret_ty.fmt(self.zcu)});
@@ -9848,6 +10097,12 @@ const CoreChecker = struct {
                         self.consumed_ssa_owners.deinit(self.zcu.gpa);
                         self.consumed_ssa_owners = ckv.value;
                     }
+                    if (self.blk_write_joins.fetchRemove(inst)) |wkv| {
+                        self.adoptWriteState(wkv.value);
+                    }
+                    if (self.blk_ret_ptr_joins.fetchRemove(inst)) |rkv| {
+                        self.adoptRetPtrOriginState(rkv.value);
+                    }
                     if (self.blk_joins.fetchRemove(inst)) |kv| {
                         var joined = kv.value;
                         self.owners.deinit(self.zcu.gpa);
@@ -9907,6 +10162,22 @@ const CoreChecker = struct {
                     } else {
                         try self.blk_consumed_ssa_joins.put(self.zcu.gpa, target_blk, try self.consumed_ssa_owners.clone(self.zcu.gpa));
                     }
+                    if (self.blk_write_joins.getPtr(target_blk)) |wm| {
+                        const cur_w = self.currentWriteStateView();
+                        try joinWriteStateInto(self.zcu.gpa, wm, &cur_w);
+                    } else {
+                        var cloned_w = try self.cloneWriteState();
+                        errdefer cloned_w.deinit(self.zcu.gpa);
+                        try self.blk_write_joins.put(self.zcu.gpa, target_blk, cloned_w);
+                    }
+                    if (self.blk_ret_ptr_joins.getPtr(target_blk)) |rm| {
+                        const cur_r = self.currentRetPtrOriginStateView();
+                        try joinRetPtrOriginStateInto(self.zcu.gpa, rm, &cur_r);
+                    } else {
+                        var cloned_r = try self.cloneRetPtrOriginState();
+                        errdefer cloned_r.deinit(self.zcu.gpa);
+                        try self.blk_ret_ptr_joins.put(self.zcu.gpa, target_blk, cloned_r);
+                    }
                     if (self.cur_is_core) {
                         const br_op = data.br.operand;
                         try self.checkGlobalAccess(br_op);
@@ -9949,11 +10220,10 @@ const CoreChecker = struct {
                         const bu = classifyType(blk_ty, self.zcu);
                         if (bu == .ref or bu == .view) {
                             const br_is_static = self.isStaticRefValue(br_op, 0);
-                            const br_can_be_static = br_is_static and !ZestCommon.typeCanContainMutablePtrOrSlice(blk_ty, self.zcu);
                             if (self.blk_all_static.getPtr(target_blk)) |all_s| {
-                                if (!br_can_be_static) all_s.* = false;
+                                if (!br_is_static) all_s.* = false;
                             } else {
-                                try self.blk_all_static.put(self.zcu.gpa, target_blk, br_can_be_static);
+                                try self.blk_all_static.put(self.zcu.gpa, target_blk, br_is_static);
                             }
                             if (!br_is_static) {
                                 const br_p = self.resolvePlace(br_op);
@@ -10082,6 +10352,12 @@ const CoreChecker = struct {
                         self.consumed_ssa_owners.deinit(self.zcu.gpa);
                         self.consumed_ssa_owners = ckv.value;
                     }
+                    if (self.blk_write_joins.fetchRemove(inst)) |wkv| {
+                        self.adoptWriteState(wkv.value);
+                    }
+                    if (self.blk_ret_ptr_joins.fetchRemove(inst)) |rkv| {
+                        self.adoptRetPtrOriginState(rkv.value);
+                    }
                     if (self.blk_joins.fetchRemove(inst)) |kv| {
                         var joined = kv.value;
                         self.owners.deinit(self.zcu.gpa);
@@ -10098,6 +10374,8 @@ const CoreChecker = struct {
                     defer saved.deinit(self.zcu.gpa);
                     var saved_writes = try self.cloneWriteState();
                     defer saved_writes.deinit(self.zcu.gpa);
+                    var saved_ret_origins = try self.cloneRetPtrOriginState();
+                    defer saved_ret_origins.deinit(self.zcu.gpa);
                     var saved_scope_borrows = try self.cloneScopeBorrows();
                     defer saved_scope_borrows.deinit(self.zcu.gpa);
                     var saved_ssa_owners = try self.cloneSsaOwners();
@@ -10111,6 +10389,7 @@ const CoreChecker = struct {
                     self.owners.deinit(self.zcu.gpa);
                     self.owners = try saved.clone(self.zcu.gpa);
                     try self.restoreWriteState(&saved_writes);
+                    try self.restoreRetPtrOriginState(&saved_ret_origins);
                     try self.restoreScopeBorrows(&saved_scope_borrows);
                     try self.restoreSsaOwners(&saved_ssa_owners);
                     if (self.cur_is_core) {
@@ -10139,6 +10418,8 @@ const CoreChecker = struct {
                     defer saved.deinit(self.zcu.gpa);
                     var saved_writes = try self.cloneWriteState();
                     defer saved_writes.deinit(self.zcu.gpa);
+                    var saved_ret_origins = try self.cloneRetPtrOriginState();
+                    defer saved_ret_origins.deinit(self.zcu.gpa);
                     var saved_scope_borrows = try self.cloneScopeBorrows();
                     defer saved_scope_borrows.deinit(self.zcu.gpa);
                     var saved_ssa_owners = try self.cloneSsaOwners();
@@ -10152,6 +10433,7 @@ const CoreChecker = struct {
                     self.owners.deinit(self.zcu.gpa);
                     self.owners = try saved.clone(self.zcu.gpa);
                     try self.restoreWriteState(&saved_writes);
+                    try self.restoreRetPtrOriginState(&saved_ret_origins);
                     try self.restoreScopeBorrows(&saved_scope_borrows);
                     try self.restoreSsaOwners(&saved_ssa_owners);
                     if (self.cur_is_core) {
@@ -10181,6 +10463,8 @@ const CoreChecker = struct {
                     defer base_err_restored.deinit(gpa);
                     var base_ret_err_restored = try self.ret_ptr_err_restored.clone(gpa);
                     defer base_ret_err_restored.deinit(gpa);
+                    var base_ret_origins = try self.cloneRetPtrOriginState();
+                    defer base_ret_origins.deinit(gpa);
                     const saved_ret_moved = self.ret_ptr_moved.items.len;
 
                     var cond_end: u32 = 0;
@@ -10212,10 +10496,13 @@ const CoreChecker = struct {
                     defer then_err_restored.deinit(gpa);
                     var then_ret_err_restored = try self.ret_ptr_err_restored.clone(gpa);
                     defer then_ret_err_restored.deinit(gpa);
+                    var then_ret_origins = try self.cloneRetPtrOriginState();
+                    defer then_ret_origins.deinit(gpa);
 
                     self.ret_ptr_moved.shrinkRetainingCapacity(saved_ret_moved);
                     self.ret_ptr_err_restored.deinit(gpa);
                     self.ret_ptr_err_restored = try base_ret_err_restored.clone(gpa);
+                    try self.restoreRetPtrOriginState(&base_ret_origins);
                     self.owners.deinit(gpa);
                     self.owners = try base.clone(gpa);
                     try self.restoreWriteState(&base_writes);
@@ -10232,6 +10519,7 @@ const CoreChecker = struct {
                     if (!then_term and !else_term) {
                         try self.joinOwnersInto(&self.owners, &then_owners);
                         try self.joinCurrentWriteState(&then_writes);
+                        try self.joinCurrentRetPtrOriginState(&then_ret_origins);
                         try joinScopeBorrowsInto(gpa, &self.scope_borrows, &then_scope_borrows);
                         try self.joinCurrentSsaOwners(&then_ssa_owners);
                         var eu_it = then_err_uninit.iterator();
@@ -10249,6 +10537,7 @@ const CoreChecker = struct {
                         self.owners.deinit(gpa);
                         self.owners = try then_owners.clone(gpa);
                         try self.restoreWriteState(&then_writes);
+                        try self.restoreRetPtrOriginState(&then_ret_origins);
                         try self.restoreScopeBorrows(&then_scope_borrows);
                         try self.restoreSsaOwners(&then_ssa_owners);
                         self.err_uninit_owners.deinit(gpa);
@@ -10300,6 +10589,8 @@ const CoreChecker = struct {
                     defer base_err_restored.deinit(gpa);
                     var base_ret_err_restored = try self.ret_ptr_err_restored.clone(gpa);
                     defer base_ret_err_restored.deinit(gpa);
+                    var base_ret_origins = try self.cloneRetPtrOriginState();
+                    defer base_ret_origins.deinit(gpa);
                     const saved_ret_moved = self.ret_ptr_moved.items.len;
                     var acc: ?OwnerMap = null;
                     errdefer if (acc) |*a| a.deinit(gpa);
@@ -10315,6 +10606,8 @@ const CoreChecker = struct {
                     defer if (acc_err_restored) |*aer| aer.deinit(gpa);
                     var acc_ret_err_restored: ?std.ArrayListUnmanaged(ErrRestoredOwner) = null;
                     defer if (acc_ret_err_restored) |*arer| arer.deinit(gpa);
+                    var acc_ret_origins: ?RetPtrOriginState = null;
+                    defer if (acc_ret_origins) |*aro| aro.deinit(gpa);
 
                     var sw_end: u32 = 0;
                     {
@@ -10340,6 +10633,7 @@ const CoreChecker = struct {
                         self.ret_ptr_moved.shrinkRetainingCapacity(saved_ret_moved);
                         self.ret_ptr_err_restored.deinit(gpa);
                         self.ret_ptr_err_restored = try base_ret_err_restored.clone(gpa);
+                        try self.restoreRetPtrOriginState(&base_ret_origins);
                         self.owners.deinit(gpa);
                         self.owners = try base.clone(gpa);
                         try self.restoreWriteState(&base_writes);
@@ -10388,6 +10682,12 @@ const CoreChecker = struct {
                             } else {
                                 acc_ret_err_restored = try self.ret_ptr_err_restored.clone(gpa);
                             }
+                            if (acc_ret_origins) |*aro| {
+                                const cur_r = self.currentRetPtrOriginStateView();
+                                try joinRetPtrOriginStateInto(gpa, aro, &cur_r);
+                            } else {
+                                acc_ret_origins = try self.cloneRetPtrOriginState();
+                            }
                         }
                     }
                     const else_body = it.elseBody();
@@ -10395,6 +10695,7 @@ const CoreChecker = struct {
                         self.ret_ptr_moved.shrinkRetainingCapacity(saved_ret_moved);
                         self.ret_ptr_err_restored.deinit(gpa);
                         self.ret_ptr_err_restored = try base_ret_err_restored.clone(gpa);
+                        try self.restoreRetPtrOriginState(&base_ret_origins);
                         self.owners.deinit(gpa);
                         self.owners = try base.clone(gpa);
                         try self.restoreWriteState(&base_writes);
@@ -10443,6 +10744,12 @@ const CoreChecker = struct {
                             } else {
                                 acc_ret_err_restored = try self.ret_ptr_err_restored.clone(gpa);
                             }
+                            if (acc_ret_origins) |*aro| {
+                                const cur_r = self.currentRetPtrOriginStateView();
+                                try joinRetPtrOriginStateInto(gpa, aro, &cur_r);
+                            } else {
+                                acc_ret_origins = try self.cloneRetPtrOriginState();
+                            }
                         }
                     }
                     if (acc) |a| {
@@ -10479,6 +10786,10 @@ const CoreChecker = struct {
                             self.ret_ptr_err_restored.deinit(gpa);
                             self.ret_ptr_err_restored = arer;
                             acc_ret_err_restored = null;
+                        }
+                        if (acc_ret_origins) |aro| {
+                            self.adoptRetPtrOriginState(aro);
+                            acc_ret_origins = null;
                         }
                         return false;
                     }
@@ -11216,9 +11527,7 @@ const CoreChecker = struct {
                         const ret_ty = self.air.typeOfIndex(inst, ip);
                         const ru = classifyType(ret_ty, self.zcu);
                         if (ru == .ref or ru == .view) {
-                            if (!ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu) and
-                                self.isStaticRefValue(b.lhs, 0) and self.isStaticRefValue(b.rhs, 0))
-                            {
+                            if (self.isStaticRefValue(b.lhs, 0) and self.isStaticRefValue(b.rhs, 0)) {
                                 try self.ssa_static_refs.put(self.zcu.gpa, inst, {});
                             }
                             const lp = self.resolvePlace(b.lhs);

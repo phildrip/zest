@@ -741,6 +741,7 @@ fn runInfraSuite(
         .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
         .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
         .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
+        .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
     };
 
     var passed: usize = 0;
@@ -2738,6 +2739,8 @@ fn infraFzestDiagUxUninitCallArgHint(_: mem.Allocator, arena: mem.Allocator, io:
     var saw_hint = false;
     for (d.notes) |n| {
         if (mem.indexOf(u8, n.message, "uninitialized buffer passed to call that is not proven write-only") != null and
+            mem.indexOf(u8, n.message, "@splat(0)") != null and
+            mem.indexOf(u8, n.message, "**") == null and
             mem.indexOf(u8, n.message, "std.zest.OutSlice") != null and
             mem.indexOf(u8, n.message, "std.Io.Writer.fixed") != null)
         {
@@ -3656,6 +3659,173 @@ fn infraFzestStackBudgetAndDstChaos(_: mem.Allocator, arena: mem.Allocator, io: 
     if (dst_run.term != .exited or dst_run.term.exited != 0) {
         std.debug.print("dst_chaos_fzest run stderr:\n{s}\n", .{dst_run.stderr});
         return error.RunFailed;
+    }
+}
+
+fn infraFzestNeonR1StaticPtrBaseForged(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const helper_path = try Dir.path.join(arena, &.{ dir, "forged_const_helper.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = helper_path,
+        .data =
+        \\pub const Packet = struct {
+        \\    payload: []const u8,
+        \\};
+        \\pub const FORGED_SLICE: []const u8 = @as([*]const u8, @ptrFromInt(0x1000))[0..4];
+        \\pub const FORGED_SENTINEL_SLICE: [:0]const u8 = @as([*:0]const u8, @ptrFromInt(0x1000))[0..0 :0];
+        \\pub const BAD_NAV: Packet = .{ .payload = FORGED_SLICE };
+        \\pub const GOOD_NAV: Packet = .{ .payload = "ok" };
+        \\pub const GOOD_EMPTY_SENTINEL: [:0]const u8 = "";
+        \\pub extern const EXT_PKT: Packet;
+        \\
+        ,
+    });
+
+    // 1. UAV containing a forged @ptrFromInt slice must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_uav_forged.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() *const h.Packet {
+            \\    return &.{ .payload = h.FORGED_SLICE };
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_uav_forged] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 2. Const NAV containing a forged @ptrFromInt slice must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_nav_forged.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() *const h.Packet {
+            \\    return &h.BAD_NAV;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_nav_forged] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 3. Extern const NAV must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_extern_nav.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() *const h.Packet {
+            \\    return &h.EXT_PKT;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_extern_nav] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 4. Forged zero-length sentinel-terminated slice ([:0]const u8) still has a
+    // dereferenceable sentinel byte at slice[0] and must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_forged_sentinel_slice.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() [:0]const u8 {
+            \\    return h.FORGED_SENTINEL_SLICE;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad().len);
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_forged_sentinel_slice] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 5. Positive control: const NAV with valid static string slice and empty sentinel literal compile cleanly.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "good_nav_static.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn good() *const h.Packet {
+            \\    return &h.GOOD_NAV;
+            \\}
+            \\fn goodEmptySentinel() [:0]const u8 {
+            \\    return "";
+            \\}
+            \\fn goodEmptySentinelNav() [:0]const u8 {
+            \\    return h.GOOD_EMPTY_SENTINEL;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(good());
+            \\    std.mem.doNotOptimizeAway(goodEmptySentinel().len);
+            \\    std.mem.doNotOptimizeAway(goodEmptySentinelNav().len);
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("[good_nav_static] expected pass, got:\n{s}\n", .{res.stderr});
+            return error.BuildFailed;
+        }
     }
 }
 

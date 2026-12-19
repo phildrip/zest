@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/core_neg_fundamentals (47 cases)
+// DESC: Compacted 07_core_zest/core_neg_fundamentals (66 cases)
 
 const std = @import("std");
 const case_core_hashmap_ref_value_unresolved_kv = struct {
@@ -821,6 +821,441 @@ const case_core_neg_const_mal_swap_interior_mut = struct {
     }
 };
 
+const case_core_neg_return_errunion_struct_local_slice = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8) Error!ParsedPacket {
+        if (raw.len < 8) return error.TooShort;
+        var local: [8]u8 = @splat(0);
+        return .{ //~ ERROR: zest.core.dangling_return
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = &local,
+        };
+    }
+
+    pub fn zest_entry() void {
+        var buf: [16]u8 = @splat(0);
+        if (bad(&buf)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_errunion_struct_param1 = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, other: []const u8) Error!ParsedPacket {
+        if (raw.len < 8) return error.TooShort;
+        return .{ //~ ERROR: zest.core.return_borrow
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = other[0..4],
+        };
+    }
+
+    pub fn zest_entry() void {
+        var a: [16]u8 = @splat(0);
+        var b: [16]u8 = @splat(1);
+        if (bad(&a, &b)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_errunion_struct_mixed_params = struct {
+    const Error = error{TooShort};
+    const TwoSlices = struct {
+        header: []const u8,
+        payload: []const u8,
+    };
+
+    fn bad(a: []const u8, b: []const u8) Error!TwoSlices {
+        if (a.len < 4 or b.len < 4) return error.TooShort;
+        return .{ //~ ERROR: zest.core.return_borrow
+            .header = a[0..4],
+            .payload = b[0..4],
+        };
+    }
+
+    pub fn zest_entry() void {
+        var a: [16]u8 = @splat(0);
+        var b: [16]u8 = @splat(1);
+        if (bad(&a, &b)) |t| std.mem.doNotOptimizeAway(t.header.len + t.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_errunion_if_expr_local_then_err = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, cond: bool) Error!ParsedPacket {
+        var local: [8]u8 = @splat(0);
+        return if (cond) .{ //~ ERROR: zest.core.dangling_return
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = &local,
+        } else error.TooShort;
+    }
+
+    pub fn zest_entry() void {
+        var buf: [16]u8 = @splat(0);
+        if (bad(&buf, true)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_errunion_if_expr_param1_then_err = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, other: []const u8, cond: bool) Error!ParsedPacket {
+        return if (cond) .{ //~ ERROR: zest.core.return_borrow
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = other[0..4],
+        } else error.TooShort;
+    }
+
+    pub fn zest_entry() void {
+        var a: [16]u8 = @splat(0);
+        var b: [16]u8 = @splat(1);
+        if (bad(&a, &b, true)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_opt_struct_local_slice = struct {
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8) ?ParsedPacket {
+        if (raw.len < 8) return null;
+        var local: [8]u8 = @splat(0);
+        return .{ //~ ERROR: zest.core.dangling_return
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = &local,
+        };
+    }
+
+    pub fn zest_entry() void {
+        var buf: [16]u8 = @splat(0);
+        if (bad(&buf)) |p| std.mem.doNotOptimizeAway(p.payload.len);
+    }
+};
+
+const case_core_neg_return_opt_struct_param1 = struct {
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, other: []const u8) ?ParsedPacket {
+        if (raw.len < 8) return null;
+        return .{ //~ ERROR: zest.core.return_borrow
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = other[0..4],
+        };
+    }
+
+    pub fn zest_entry() void {
+        var a: [16]u8 = @splat(0);
+        var b: [16]u8 = @splat(1);
+        if (bad(&a, &b)) |p| std.mem.doNotOptimizeAway(p.payload.len);
+    }
+};
+
+const case_core_neg_return_local_errunion_rls_param1 = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, other: []const u8) Error!ParsedPacket {
+        const res: Error!ParsedPacket = if (raw.len < 8) error.TooShort else .{
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = other[0..4],
+        };
+        return res; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        var a: [16]u8 = @splat(0);
+        var b: [16]u8 = @splat(1);
+        if (bad(&a, &b)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_local_errunion_rls_local_buf = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8) Error!ParsedPacket {
+        var local: [8]u8 = @splat(0);
+        const res: Error!ParsedPacket = if (raw.len < 8) error.TooShort else .{
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = &local,
+        };
+        return res; //~ ERROR: zest.core.dangling_return
+    }
+
+    pub fn zest_entry() void {
+        var buf: [16]u8 = @splat(0);
+        if (bad(&buf)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_errunion_mut_slice_param1 = struct {
+    const Error = error{TooShort};
+    const MutSliceStruct = struct {
+        tag: u8,
+        buf: []u8,
+    };
+
+    fn bad(a: []u8, b: []u8) Error!MutSliceStruct {
+        if (a.len < 4 or b.len < 4) return error.TooShort;
+        return .{ //~ ERROR: zest.core.return_borrow
+            .tag = a[0],
+            .buf = b[0..4],
+        };
+    }
+
+    pub fn zest_entry() void {
+        var a: [16]u8 = @splat(0);
+        var b: [16]u8 = @splat(1);
+        if (bad(&a, &b)) |m| std.mem.doNotOptimizeAway(m.buf.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_local_rls_if_local_before_err = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, cond: bool) Error!ParsedPacket {
+        var local: [8]u8 = @splat(0);
+        const res: Error!ParsedPacket = if (cond) .{
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = &local,
+        } else error.TooShort;
+        return res; //~ ERROR: zest.core.dangling_return
+    }
+
+    pub fn zest_entry() void {
+        var buf: [16]u8 = @splat(0);
+        if (bad(&buf, true)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_local_rls_if_local_before_err_noparam = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(cond: bool) Error!ParsedPacket {
+        var local: [8]u8 = @splat(0);
+        const res: Error!ParsedPacket = if (cond) .{
+            .version = 1,
+            .mac = @splat(0),
+            .payload = &local,
+        } else error.TooShort;
+        return res; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        if (bad(true)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_local_rls_if_param1_before_err = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, other: []const u8, cond: bool) Error!ParsedPacket {
+        const res: Error!ParsedPacket = if (cond) .{
+            .version = 1,
+            .mac = raw[0..6].*,
+            .payload = other[0..4],
+        } else error.TooShort;
+        return res; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        var a: [16]u8 = @splat(0);
+        var b: [16]u8 = @splat(1);
+        if (bad(&a, &b, true)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_return_local_rls_switch_local_before_err = struct {
+    const Error = error{TooShort};
+    const ParsedPacket = struct {
+        version: u32,
+        mac: [6]u8,
+        payload: []const u8,
+    };
+
+    fn bad(raw: []const u8, tag: u8) Error!ParsedPacket {
+        var local: [8]u8 = @splat(0);
+        const res: Error!ParsedPacket = switch (tag) {
+            0 => .{
+                .version = 1,
+                .mac = raw[0..6].*,
+                .payload = &local,
+            },
+            else => error.TooShort,
+        };
+        return res; //~ ERROR: zest.core.dangling_return
+    }
+
+    pub fn zest_entry() void {
+        var buf: [16]u8 = @splat(0);
+        if (bad(&buf, 0)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
+const case_core_neg_static_ptr_uav_undef_payload = struct {
+    const ParsedPacket = struct {
+        payload: []const u8,
+    };
+
+    fn bad() *const ParsedPacket {
+        return &.{ .payload = undefined }; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_core_neg_static_ptr_nav_undef_payload = struct {
+    const ParsedPacket = struct {
+        payload: []const u8,
+    };
+
+    const BAD: ParsedPacket = .{ .payload = undefined };
+
+    fn bad() *const ParsedPacket {
+        return &BAD; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_core_neg_mut_callee_then_static_field_return = struct {
+    const Holder = struct {
+        tag: u32,
+        payload: []const u8,
+    };
+
+    fn touchTag(t: *u32) void {
+        t.* = 1;
+    }
+
+    fn bad() Holder {
+        var h: Holder = undefined;
+        h.tag = 0;
+        touchTag(&h.tag);
+        h.payload = "static";
+        return h; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad().payload.len);
+    }
+};
+
+const case_core_neg_mut_cond_ptr_then_static_field_return = struct {
+    const Holder = struct {
+        tag: u32,
+        payload: []const u8,
+    };
+
+    fn touchTag(t: *u32) void {
+        t.* = 1;
+    }
+
+    fn bad(cond: bool) Holder {
+        var h1: Holder = undefined;
+        var h2: Holder = undefined;
+        h1.tag = 0;
+        h2.tag = 0;
+        const p: *u32 = if (cond) &h1.tag else &h2.tag;
+        touchTag(p);
+        h2.payload = "static";
+        return h2; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad(false).payload.len);
+    }
+};
+
+const case_core_neg_mut_wrapped_ptr_then_static_field_return = struct {
+    const Holder = struct {
+        tag: u32,
+        payload: []const u8,
+    };
+    const MutBox = struct {
+        ptr: *u32,
+    };
+
+    fn touchBox(b: MutBox) void {
+        b.ptr.* = 1;
+    }
+
+    fn bad() Holder {
+        var h: Holder = undefined;
+        h.tag = 0;
+        touchBox(.{ .ptr = &h.tag });
+        h.payload = "static";
+        return h; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad().payload.len);
+    }
+};
+
 pub fn main() void {
     case_core_hashmap_ref_value_unresolved_kv.zest_entry();
     case_core_hashmap_unmanaged_ref_value.zest_entry() catch {};
@@ -869,4 +1304,23 @@ pub fn main() void {
     case_core_neg_getentry_field_extract_uaf.zest_entry();
     case_core_neg_opt_record_payload_extract_uaf.zest_entry();
     case_core_neg_const_mal_swap_interior_mut.zest_entry();
+    case_core_neg_return_errunion_struct_local_slice.zest_entry();
+    case_core_neg_return_errunion_struct_param1.zest_entry();
+    case_core_neg_return_errunion_struct_mixed_params.zest_entry();
+    case_core_neg_return_errunion_if_expr_local_then_err.zest_entry();
+    case_core_neg_return_errunion_if_expr_param1_then_err.zest_entry();
+    case_core_neg_return_opt_struct_local_slice.zest_entry();
+    case_core_neg_return_opt_struct_param1.zest_entry();
+    case_core_neg_return_local_errunion_rls_param1.zest_entry();
+    case_core_neg_return_local_errunion_rls_local_buf.zest_entry();
+    case_core_neg_return_errunion_mut_slice_param1.zest_entry();
+    case_core_neg_return_local_rls_if_local_before_err.zest_entry();
+    case_core_neg_return_local_rls_if_local_before_err_noparam.zest_entry();
+    case_core_neg_return_local_rls_if_param1_before_err.zest_entry();
+    case_core_neg_return_local_rls_switch_local_before_err.zest_entry();
+    case_core_neg_static_ptr_uav_undef_payload.zest_entry();
+    case_core_neg_static_ptr_nav_undef_payload.zest_entry();
+    case_core_neg_mut_callee_then_static_field_return.zest_entry();
+    case_core_neg_mut_cond_ptr_then_static_field_return.zest_entry();
+    case_core_neg_mut_wrapped_ptr_then_static_field_return.zest_entry();
 }

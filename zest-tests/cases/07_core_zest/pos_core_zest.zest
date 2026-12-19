@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 15
+// CHECKS: 16
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/pos_core_zest (15 cases)
+// DESC: Compacted 07_core_zest/pos_core_zest (16 cases)
 
 const std = @import("std");
 const case_core_loop_elem_init_then_read = struct {
@@ -514,6 +514,154 @@ const case_core_pos_mut_slice_to_const_param_shared_view = struct {
     }
 };
 
+const case_core_pos_return_borrow_errunion_struct_with_slice = struct {
+    const Error = error{
+        TooShort,
+        InvalidMagic,
+    };
+
+    const ParsedPacket = struct {
+        version: u32,
+        flags: u16,
+        mac: [6]u8,
+        iv: [16]u8,
+        payload: []const u8,
+    };
+
+    const TwoSlices = struct {
+        header: []const u8,
+        payload: []const u8,
+    };
+
+    const NestedSlice = struct {
+        meta: u32,
+        inner: struct {
+            data: []const u8,
+            opt: ?[]const u8,
+        },
+    };
+
+    const MutSliceStruct = struct {
+        tag: u8,
+        buf: []u8,
+    };
+
+    const STATIC_PKT: ParsedPacket = .{
+        .version = 0,
+        .flags = 0,
+        .mac = @splat(0),
+        .iv = @splat(0),
+        .payload = "static",
+    };
+
+    fn parsePacket(raw: []const u8) Error!ParsedPacket {
+        if (raw.len < 40) return error.TooShort;
+        if (!std.mem.eql(u8, raw[0..4], "TNBU")) return error.InvalidMagic;
+        return .{
+            .version = 1,
+            .flags = 0,
+            .mac = raw[8..14].*,
+            .iv = raw[14..30].*,
+            .payload = raw[30..],
+        };
+    }
+
+    fn parseTwoSlices(raw: []const u8) Error!TwoSlices {
+        if (raw.len < 8) return error.TooShort;
+        return .{
+            .header = raw[0..4],
+            .payload = raw[4..],
+        };
+    }
+
+    fn parseOptPacket(raw: []const u8) ?ParsedPacket {
+        if (raw.len < 40) return null;
+        return .{
+            .version = 1,
+            .flags = 0,
+            .mac = raw[8..14].*,
+            .iv = raw[14..30].*,
+            .payload = raw[30..],
+        };
+    }
+
+    fn parseIfExpr(raw: []const u8) Error!ParsedPacket {
+        return if (raw.len < 40) error.TooShort else .{
+            .version = 1,
+            .flags = 0,
+            .mac = raw[8..14].*,
+            .iv = raw[14..30].*,
+            .payload = raw[30..],
+        };
+    }
+
+    fn parseSwitchExpr(raw: []const u8, tag: u8) Error!ParsedPacket {
+        return switch (tag) {
+            0 => error.TooShort,
+            1 => error.InvalidMagic,
+            else => .{
+                .version = 1,
+                .flags = 0,
+                .mac = raw[8..14].*,
+                .iv = raw[14..30].*,
+                .payload = raw[30..],
+            },
+        };
+    }
+
+    fn parseLocalErrUnion(raw: []const u8) Error!ParsedPacket {
+        const res: Error!ParsedPacket = if (raw.len < 40) error.TooShort else .{
+            .version = 1,
+            .flags = 0,
+            .mac = raw[8..14].*,
+            .iv = raw[14..30].*,
+            .payload = raw[30..],
+        };
+        return res;
+    }
+
+    fn parseNestedOptSlice(raw: []const u8) Error!NestedSlice {
+        if (raw.len < 8) return error.TooShort;
+        return .{
+            .meta = 1,
+            .inner = .{
+                .data = raw[0..4],
+                .opt = if (raw.len > 8) raw[4..8] else null,
+            },
+        };
+    }
+
+    fn parseMutSliceStruct(raw: []u8) Error!MutSliceStruct {
+        if (raw.len < 4) return error.TooShort;
+        return .{ .tag = raw[0], .buf = raw[1..] };
+    }
+
+    fn parseOptMutSliceStruct(raw: []u8) ?MutSliceStruct {
+        if (raw.len < 4) return null;
+        return .{ .tag = raw[0], .buf = raw[1..] };
+    }
+
+    fn retStaticConstPacket(flag: bool) Error!ParsedPacket {
+        if (!flag) return error.TooShort;
+        return STATIC_PKT;
+    }
+
+    pub fn zest_entry() void {
+        var buf: [64]u8 = @splat(0);
+        @memcpy(buf[0..4], "TNBU");
+        if (parsePacket(&buf)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+        if (parseTwoSlices(&buf)) |t| std.mem.doNotOptimizeAway(t.header.len + t.payload.len) else |_| {}
+        if (parseOptPacket(&buf)) |p| std.mem.doNotOptimizeAway(p.payload.len);
+        if (parseIfExpr(&buf)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+        if (parseSwitchExpr(&buf, 2)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+        if (parseLocalErrUnion(&buf)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+        if (parseNestedOptSlice(&buf)) |n| std.mem.doNotOptimizeAway(n.inner.data.len) else |_| {}
+        if (parseMutSliceStruct(&buf)) |m| std.mem.doNotOptimizeAway(m.buf.len) else |_| {}
+        if (parseOptMutSliceStruct(&buf)) |m| std.mem.doNotOptimizeAway(m.buf.len);
+        if (retStaticConstPacket(true)) |p| std.mem.doNotOptimizeAway(p.payload.len) else |_| {}
+    }
+};
+
 pub fn main() void {
     case_core_loop_elem_init_then_read.zest_entry();
     case_core_loop_full_for_init_then_read_array.zest_entry() catch {};
@@ -530,4 +678,5 @@ pub fn main() void {
     case_core_pos_const_borrow_readonly_container_methods.zest_entry();
     case_core_pos_mut_borrow_container_getptr.zest_entry();
     case_core_pos_mut_slice_to_const_param_shared_view.zest_entry();
+    case_core_pos_return_borrow_errunion_struct_with_slice.zest_entry();
 }
