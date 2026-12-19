@@ -59,7 +59,7 @@
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3 (fast content hash) incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster kernels and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code>, Windows <code>x86_64</code>, and macOS <code>aarch64</code>. WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
+                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3 (fast content hash) incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster kernels and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
@@ -67,7 +67,7 @@
               </tr>
               <tr>
                 <td><strong>Standard Library</strong></td>
-                <td>Adds <code>std.zest</code>: <code>Arena</code>, <code>Box</code>, <code>OwnedSlice</code>, <code>OutSlice</code>, <code>SlotMap</code>, <code>Mutex</code>, <code>Scope</code>, <code>TaskGroup</code>, <code>Channel</code>, <code>Future</code>, native async I/O on <code>io_uring</code>, <code>IOCP</code>, and <code>kqueue</code>, deterministic <code>SimIo</code>, and Linux <code>pprof</code>.</td>
+                <td>Adds <code>std.zest</code>: <code>Arena</code>, <code>Box</code>, <code>OwnedSlice</code>, <code>OutSlice</code>, <code>SlotMap</code>, <code>Mutex</code>, <code>Scope</code>, <code>TaskGroup</code>, <code>Channel</code>, <code>Future</code>, native async I/O on <code>io_uring</code>, <code>IOCP</code>, and <code>kqueue</code>, deterministic <code>SimIo</code>, Linux <code>pprof</code>, and experimental <code>std.zest.gpu</code> + <code>std.zest.gpu.trace</code>.</td>
               </tr>
               <tr>
                 <td><strong>Formal Proofs</strong></td>
@@ -89,11 +89,12 @@
 
     <h2>What Is Still Rough</h2>
     <ul>
-      <li><strong><code>aarch64</code> NEON SIMD (ARM vector instructions) and <code>sret</code> (returning large structs by value):</strong> 9/9 scalar kernels pass bit-exact on Cortex-A76. NEON auto-vectorization and large by-value struct returns are in progress.</li>
+      <li><strong><code>aarch64</code> <code>sret</code> (returning large structs by value):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
+      <li><strong>Standalone <code>.c</code> files without LLVM:</strong> <code>-Duse-llvm=false</code> builds compile <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) requires an LLVM-enabled compiler or external C compiler (<code>aro</code> does not yet emit C object files).</li>
       <li><strong>Code size (<code>.text</code>, compiled machine-code size on disk):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
       <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>, source-text lexing):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
       <li><strong>Interfaces:</strong> Go-style <code>interface</code> dynamic dispatch for <code>View</code> and <code>Box</code> is designed, not yet landed.</li>
-      <li><strong>GPU compute:</strong> <code>std.zest.gpu</code> via SPIR-V (portable GPU shader format) and AMD KFD is planned for <code>v0.3.0</code>.</li>
+      <li><strong>GPU backends:</strong> Experimental <code>std.zest.gpu</code> (SPIR-V 1.6, bare-metal AMD <code>/dev/kfd</code> <code>gfx90c</code>, <code>SimGpu</code>, and <code>std.zest.gpu.trace</code>) ships as a <code>v0.1.0</code> preview; NVIDIA PTX and Apple Metal backends are planned.</li>
     </ul>
 
     <h2>Roadmap</h2>
@@ -101,23 +102,23 @@
     <h3><code>v0.1.0</code> &mdash; Public Alpha <span class="badge badge-wip">Pre-release</span></h3>
     <ul>
       <li>Compile-time memory safety in <code>.zest</code> files with a strict <code>.zest</code> / <code>.zig</code> boundary.</li>
-      <li>Native <code>ZestSSA</code> backend on Linux <code>x86_64</code>/<code>aarch64</code>, Windows <code>x86_64</code>, and macOS <code>aarch64</code>.</li>
-      <li><code>std.zest</code> standard library: <code>Arena</code>, <code>SlotMap</code>, <code>io_uring</code>/<code>IOCP</code>/<code>kqueue</code>, <code>SimIo</code>, and <code>pprof</code>.</li>
+      <li>Native <code>ZestSSA</code> backend on Linux <code>x86_64</code>/<code>aarch64</code> (AVX2 &amp; NEON auto-vectorization), Windows <code>x86_64</code>, and macOS <code>aarch64</code>.</li>
+      <li><code>std.zest</code> standard library: <code>Arena</code>, <code>SlotMap</code>, <code>io_uring</code>/<code>IOCP</code>/<code>kqueue</code>, <code>SimIo</code>, <code>pprof</code>, and experimental <code>std.zest.gpu</code> + <code>std.zest.gpu.trace</code> preview.</li>
       <li>50 Lean 4 theorems with 0 <code>sorry</code> placeholders and 233/233 differential backend tests.</li>
     </ul>
 
     <h3><code>v0.2.0</code> &mdash; Codegen Polish, Interfaces &amp; Fast Linker <span class="badge badge-wip">Next</span></h3>
     <ul>
-      <li>Finish <code>aarch64</code> NEON auto-vectorization and large struct returns (<code>sret</code>).</li>
+      <li>Finish <code>aarch64</code> large struct returns (<code>sret</code>).</li>
       <li>Shrink <code>.text</code> code size toward LLVM parity and close the <code>Tokenizer.next</code> gap.</li>
       <li>Land Go-style <code>interface</code> support for <code>View</code> and <code>Box</code> in <code>.zest</code>.</li>
       <li>Add a parallel cold linker plus fast incremental relinking.</li>
     </ul>
 
-    <h3><code>v0.3.0</code> &mdash; Pure-Zest Static <code>libc</code> &amp; GPU Compute <span class="badge badge-wip">Planned</span></h3>
+    <h3><code>v0.3.0</code> &mdash; Pure-Zest Static <code>libc</code> &amp; Expanded GPU Backends <span class="badge badge-wip">Planned</span></h3>
     <ul>
       <li>Expand standalone static <code>libc</code> without <code>-lc</code> to full <code>libm</code>, <code>string</code>, <code>stdlib</code>, and <code>stdio</code> verified against <code>libc-test</code>.</li>
-      <li>Ship <code>std.zest.gpu</code> for SPIR-V (portable GPU shader format) and AMD KFD, plus a CPU simulator.</li>
+      <li>Expand <code>std.zest.gpu</code> beyond SPIR-V and AMD <code>/dev/kfd</code> to NVIDIA PTX and Apple Metal.</li>
     </ul>
 
     <h3><code>v1.0</code> &mdash; Self-Hosted Verified Toolchain <span class="badge badge-wip">Target</span></h3>

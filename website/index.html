@@ -135,8 +135,8 @@ pub fn main() !void {
             </tr>
             <tr>
               <td>Async task fanout (50k tasks)</td>
-              <td class="num"><strong>12.2 ms</strong></td>
-              <td class="num">7.31 ms</td>
+              <td class="num">12.2 ms</td>
+              <td class="num"><strong>7.31 ms</strong></td>
               <td class="num">18.2 ms</td>
             </tr>
             <tr>
@@ -175,11 +175,11 @@ pub fn main() !void {
         <li class="platform-row">
           <span class="platform-target">macOS Apple Silicon</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">native async I/O (<code>kqueue</code>); ARM SIMD vectorization in progress</span>
+          <span class="platform-detail">native async I/O (<code>kqueue</code>), NEON SIMD auto-vectorization; large struct returns (<code>sret</code>) in progress</span>
         </li>
       </ul>
       <p class="muted">
-        Compile-time safety (<code>-fzest</code>) works on every Zig target. WebAssembly (<code>wasm32</code>) and other architectures compile via Zig's built-in non-LLVM backends.
+        Compile-time safety (<code>-fzest</code>) works on every Zig target. WebAssembly (<code>wasm32</code>) and other architectures compile via Zig's built-in non-LLVM backends. Experimental zero-LLVM GPU compute (<code>std.zest.gpu</code> &amp; <code>std.zest.gpu.trace</code>) ships as a <code>v0.1.0</code> preview for <code>SimGpu</code> (CPU), Vulkan 1.2+, and bare-metal AMD <code>/dev/kfd</code> (<code>gfx90c</code>), with NVIDIA PTX and Apple Metal planned.
       </p>
     </section>
 

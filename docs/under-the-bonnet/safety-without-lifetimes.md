@@ -14,8 +14,8 @@ Every type in Core Zest is classified into exactly one of three universes:
 
 ```mermaid
 flowchart TD
-    V["Universe 1: Value<br/>u32, f64, POD structs, enums,<br/>Handle(T), BoundedArray(Value, N)<br/>Freely copyable"]
-    O["Universe 2: Owner<br/>Box(T), OwnedSlice(T), SlotMap(T),<br/>ArrayList, HashMap, Future, TaskGroup,<br/>Scope, SimIo, Uring<br/>Affine (move-only, must consume)"]
+    V["Universe 1: Value<br/>u32, f64, POD structs, enums,<br/>Handle(T)<br/>Freely copyable"]
+    O["Universe 2: Owner<br/>Box(T), OwnedSlice(T), SlotMap(T),<br/>BoundedArray(T, N) (non-heap, no deinit),<br/>ArrayList, HashMap, Future, TaskGroup,<br/>Scope, SimIo, Uring<br/>Affine (move-only; heap owners must consume)"]
     R["Universe 3: View (Ref)<br/>*T, *const T, []T, []const T,<br/>OutSlice(T), Channel(T)<br/>Second-class lexical borrow"]
     O -->|"borrows"| R
     V -->|"borrows"| R

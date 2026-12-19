@@ -1,10 +1,22 @@
 # `std.zest` Standard Library Reference
 
-`std.zest` (`lib/std/zest.zig` and `lib/std/zest/`) provides zero-overhead, libc-free safe containers, generational arenas, byte views, structured concurrency, deterministic simulation, and native Linux `io_uring` async networking.
+`std.zest` (`lib/std/zest.zig` and `lib/std/zest/`) provides zero-overhead, libc-free safe containers, arenas, generational handle maps, byte views, structured concurrency, deterministic simulation, native async I/O (`Uring`, `Kqueue`, `Iocp`), zero-privilege `pprof` profiling, and experimental GPU compute & tracing.
 
 ---
 
 ## Heap Owners (`Owner` Universe)
+
+All types in this section are **affine owners** in Core `.zest` (move-only; must be released via `deinit` or moved on every control-flow path) and are **single-threaded / externally synchronized** unless wrapped in `Mutex(T)` or `AsyncMutex(T)`.
+
+### `Arena` (`lib/std/zest/arena.zig` + `arena_math.zest`)
+Chunked bump allocator for plain `Value` types with compile-time scope-bound borrow enforcement in Core `.zest` (each allocation is modeled as a disjoint borrow tied to `self`, so multiple allocations coexist and mutate independently while any use across `reset()`, `deinit()`, or scope escape is a compile error). Rejects `Owner` element types at comptime (`!typeRequiresOwnedDeinit(T)`).
+
+- `init(backing: Allocator) Arena` — zero allocations until first request.
+- `initWithCapacity(backing: Allocator, initial_bytes: usize) !Arena` — pre-allocates first chunk.
+- `create(T, value: T) !*T`, `alloc(T, n) ![]T`, `dupe(T, src) ![]T`, `dupeZ(T, src) ![:0]T`, `allocBytes(n) ![]u8`.
+- `reset(*Arena) void` — O(1) cursor rewind in single-chunk steady state (frees overflow chunks, retains first chunk); invalidates all prior arena borrows at compile time.
+- `deinit(*Arena) void` — frees all chunks back to `backing`.
+- `bytesUsed()`, `capacity()`, `chunkCount()`, `stats() ArenaStats`, `allocator() std.mem.Allocator`.
 
 ### `Box(T)`
 Single-item affine heap owner (`ptr: ?*T`, null-pointer optimized to 1 word). Supports recursive `Owner` types (e.g. `?Box(Node)`).
@@ -39,11 +51,11 @@ Affine owned heap slice supporting both `Value` and `Owner` elements.
 ## Generational Arenas & Graphs
 
 ### `SlotMap(T)` & `Handle(T)`
-Data-oriented growable SoA arena (`lib/std/zest/slot_map.zest` + `slot_map_arena.zig`).
+Data-oriented growable SoA arena (`lib/std/zest/slot_map.zest` + `slot_map_arena.zig`). `SlotMap(T)` is an affine `Owner`; `Handle(T)` is a copyable 4-byte `Value`.
 
 - **`Handle(T)`:** `packed struct(u32)` with `index: u20`, `gen: u12` (`gen == 0` is `.invalid`; `eql(a, b) bool`; `Tag == T`).
 - **`SlotMap(T)`:** `.empty` / `init()`, `insert(alloc, val) !Handle(T)`, `remove(h) ?T`, `contains(h) bool`, `count() usize`, `get(h) ?*const T`, `getMut(h) ?*T`, `getTwoMut(a, b) ?TwoMut`, `swap(a, b) bool`, `nextHandle(cursor: *usize) ?Handle(T)`, `clearRetainingCapacity(alloc)`, `deinit(alloc)`.
-- Permanent slot retirement at `gen == 4095` (`maxInt(u12)`) guarantees zero ABA wraparound.
+- Permanent slot retirement at `gen == 4095` (`maxInt(u12)`) guarantees zero ABA wraparound (formally proved in `proofs/lean4/ZestProofs/SlotMap.lean`).
 
 ### `Pool(T, capacity)` & `PoolHandle(T, capacity)`
 Fixed-capacity, zero-heap-allocation generational pool (`index: u32`, `generation: u32`, retires at `maxInt(u32)`).
@@ -60,9 +72,9 @@ Bounded initialized-prefix writer over a caller-owned `[]T` (`View` universe).
 - `init(buf: []T) OutSlice(T)`, `append(item) !void`, `appendSlice(items) !void`, `written() []const T`, `writtenMut() []T`, `remaining() usize`, `reset() void`.
 
 ### `BoundedArray(T, capacity)`
-Fixed-capacity stack-allocated growable list (`Value` universe when `T` is `Value`).
+Fixed-capacity stack-allocated growable list (**non-heap `Owner`** — requires `Value` elements, needs no `deinit`, and is rejected in strict `Value`-only wrappers like `Mutex(T)` or `Channel(T)`).
 
-- `init()`, `slice() []T`, `constSlice() []const T`, `get(i) T`, `set(i, item)`, `append(item) !void`, `appendAssumeCapacity(item)`, `appendSlice(items) !void`, `pop() ?T`, `orderedRemove(i) T`.
+- `init()`, `slice() []T`, `constSlice() []const T`, `get(i) T`, `set(i, item)`, `append(item) !void`, `appendAssumeCapacity(item)`, `appendSlice(items) !void`, `pop() ?T`, `orderedRemove(i) T`, `swapRemove(i) T`, `clear()`.
 
 ### `splitAt` / `splitAtConst`
 Bounds-checked disjoint slice splitting verified by the borrow checker:
@@ -71,69 +83,93 @@ Bounds-checked disjoint slice splitting verified by the borrow checker:
 
 ### `pod`
 Alignment-safe, bounds-checked, comptime POD-verified byte reinterpretation (replaces `@ptrCast`/`@alignCast`):
-- `pod.readStruct(comptime T: type, bytes: []const u8, offset: usize) !T` and related typed POD helpers.
+- `pod.isPod(comptime T: type) bool`
+- `pod.readInt(T, bytes, offset, endian) !T` / `pod.writeInt(T, bytes, offset, value, endian) !void`
+- `pod.readStruct(T, bytes, offset) !T` / `pod.writeStruct(T, bytes, offset, value) !void`
 
 ---
 
 ## Structured Threading & Async (`std.Io`)
 
 ### Thread-Level Primitives
-- **`Mutex(T)`:** Data-owning spinlock (`init(value)`, `withLock(comptime func, ctx)`). Direct `.value` access is a compile error (`zest.core.mutex_bypass`).
-- **`Scope` / `scope(body, ctx)`:** Structured OS thread scope (`max_tasks = 16`, `init()`, `spawn(func, args)`, `waitAll()`, `deinit()`).
+- **`Mutex(T)`:** Thread-safe data-owning spinlock (`init(value)`, `withLock(comptime func, ctx)`). Direct `.value` access is a compile error (`zest.core.mutex_bypass`).
+- **`Scope` / `scope(body, ctx)`:** Affine structured OS thread scope (`max_tasks = 16`, `init()`, `spawn(func, args)`, `waitAll()`, `deinit()`).
 
 ### Colorless Structured Async Primitives
-All built on Zig 0.17's `std.Io` capability — run identically on `Uring`, `Threaded`, or `SimIo`:
+All built on Zig `0.17`'s `std.Io` capability — run identically on `Uring`, `Threaded`, or `SimIo`:
 
 - **`Future(T)`:** Affine future returned by `std.zest.async(io, func, args)` (opportunistic) or `std.zest.concurrent(io, func, args)` (guaranteed concurrent). Must be consumed via `.await(io)` or `.cancel(io)`.
 - **`TaskGroup`:** Affine structured fan-out (`init()`, `async(io, func, args)`, `concurrent(io, func, args)`, `await(io)`, `cancel(io)`). Allows tasks to borrow caller stack locals without `Arc` or heap allocation.
-- **`Channel(T)`:** Send-safe bounded MPMC queue wrapping `std.Io.Queue(T)` over a caller-owned `[]T` (`init(buffer)`, `putOne(io, item)`, `getOne(io)`, `close(io)`, `capacity()`). Requires non-zero-sized `Send`-safe `Value` `T`.
+- **`Channel(T)`:** Thread-safe / Send-safe bounded MPMC queue wrapping `std.Io.Queue(T)` over a caller-owned `[]T` (`init(buffer)`, `putOne(io, item)`, `getOne(io)`, `close(io)`, `capacity()`). Requires non-zero-sized `Send`-safe `Value` `T`.
 - **`AsyncMutex(T)`:** Fiber-yielding data-owning lock (`init(value)`, `withLock(io, func, ctx)`, `withLockUncancelable(io, func, ctx)`).
 - **`selectFirst(io, tasks)`:** Structured race over `.{ .branch = .{ func, args }, ... }`; returns the winning tagged union variant and **cancels and joins all losing branches** before returning.
 
 ---
 
-## Runtimes
+## Async Runtimes & Reactors
 
 ### `SimIo` (`lib/std/zest/sim_io.zig`)
-Single-threaded deterministic cooperative-fiber `std.Io` simulator.
+Single-threaded deterministic cooperative-fiber `std.Io` simulator (affine `Owner`).
 
 - `init(gpa, options: SimIo.Options) SimIo`, `deinit(*SimIo)`, `io(*SimIo) std.Io`
 - `nowNs(*const SimIo) i96`, `traceHash(*const SimIo) u64`, `stats(*const SimIo) SimIo.Stats`
 - Key options: `seed`, `schedule_strategy` (`.random` / `.fifo` / `.lifo`), `initial_time_ns`, `fiber_stack_size`, `max_context_switches`, `guard_pages`, `measure_stack_watermark`, `timer_jitter_ns`.
 
 ### `Uring` (`lib/std/zest/uring.zig`)
-Native Linux M:N `io_uring` runtime with Core `.zest` scheduler (`uring_sched.zest`), out-of-band `FiberSlab`, and `PBUF_RING`.
+Native Linux M:N `io_uring` runtime with Core `.zest` scheduler (`uring_sched.zest`), out-of-band `FiberSlab`, multishot receives, and `PBUF_RING`. **Pinned affine owner** — initialize in place (`var rt: std.zest.Uring = .uninit; try rt.init(alloc, opts); defer rt.deinit();`) and never move while live.
 
-- Lifecycle: `var rt: std.zest.Uring = .uninit; try rt.init(alloc, opts); defer rt.deinit();`
 - Interop & telemetry: `io(*Uring) std.Io`, `stats(*const Uring) Uring.Stats`
-- Spawning: `spawn(func, args)`, `spawnSized(stack_class, func, args)`, `spawnBudgeted(budget_bytes, func, args)`, `spawnGroupSized(group, stack_class, func, args)`, `spawnDetached(stack_class, func, args)` → returns `TaskHandle(T)` (`await()`, `cancel()`).
+- Spawning:
+  - `spawn(func, args)`, `spawnSized(stack_class, func, args)`, `spawnBudgeted(budget_bytes, func, args)` → `!TaskHandle(T)` (`await()`, `cancel()`).
+  - `spawnGroupSized(group, stack_class, func, args)` → `!void` (joins via `*std.Io.Group`).
+  - `spawnDetached(stack_class, func, args)` → `!void` (**unchecked `.zig` only** — forbidden in Core `.zest` / `-fzest` via `zest.core.untrusted_call`).
 - Scheduling & sync: `yield()`, `sleep(timeout)`, `now(clock)`, `checkCancel()`, `futexWait(ptr, expected, timeout)`, `futexWaitUncancelable(ptr, expected)`, `futexWake(ptr, max_waiters)`.
 - Networking: `netListenIp(&addr, opts)`, `netAccept(fd)`, `netConnectIp(&addr, opts)`, `netRecvProvided(fd) !ProvidedPacket`, `netSend(fd, bytes)`, `netSendAll(fd, bytes)`, `netRead(fd, buf)`, `netWrite(fd, bytes)`, `netShutdown(fd, how)`, `netClose(fd)`.
 - **`ProvidedPacket`:** Linear leased `PBUF_RING` packet (`bytes()`, `len()`, `isEmpty()`, `isIncremental()`, `hasMore()`, `isReleased()`, `release()` / `deinit()`).
+
+### `Kqueue` (`lib/std/zest/kqueue.zig`)
+Native macOS / Darwin `kqueue` async reactor sharing `Completion` and `Stats` layouts with `Iocp` and `StackClass` helpers with `Uring`. `post()` is cross-thread safe (wakes `kevent` via `EVFILT_USER`); all other methods are single-owner / externally synchronized.
+
+- `init(gpa, InitOptions) !Kqueue`, `deinit(*Kqueue)`, `stats(*const Kqueue) Stats`, `stackClassForBudget(budget_bytes) StackClass`
+- `submitRead(fd, key, user_data) !OpId`, `submitWrite(fd, key, user_data) !OpId`, `cancelOp(op_id) bool`
+- `post(key, user_data, bytes_transferred) !void`, `scheduleTimer(delay_ns, user_data) !TimerId`, `cancelTimer(id) bool`, `poll(out: []Completion, timeout_ms: ?u32) !usize`
+
+### `Iocp` (`lib/std/zest/iocp.zig`)
+Native Windows I/O Completion Port reactor (`kernel32.dll` / `ws2_32.dll`, zero libc) sharing `Completion` and `Stats` layouts with `Kqueue`. `post()` is cross-thread safe; all other methods are single-owner / externally synchronized.
+
+- `init(gpa, InitOptions) !Iocp`, `deinit(*Iocp)`, `stats(*const Iocp) Stats`, `stackClassForBudget(budget_bytes) StackClass`
+- `associateHandle(handle, key)`, `submitReadFile(...)`, `submitWriteFile(...)`, `submitWsaRecv(...)`, `submitWsaSend(...)`, `cancelOp(handle, op_id) bool`
+- `post(key, user_data, bytes_transferred) !void`, `scheduleTimer(delay_ns, user_data) !TimerId`, `cancelTimer(id) bool`, `poll(out: []Completion, timeout_ms: ?u32) !usize`
 
 ---
 
 ## Profiling (`std.zest.pprof`)
 
-Zero-privilege, libc-free Go-style CPU and heap/allocator profiler (`lib/std/zest/pprof.zig`) emitting standard Google `perftools.profiles.Profile` protobuf (`.pb`), RFC 1952 gzip-compressed protobuf (`.pb.gz`, directly consumable by `go tool pprof`), and built-in `pprof -top` text tables. Works under `perf_event_paranoid=4` and inside unprivileged containers.
+Zero-privilege, libc-free Go-style CPU and heap/allocator profiler (`lib/std/zest/pprof.zig`) emitting standard Google `perftools.profiles.Profile` protobuf (`.pb`), gzip-compressed `.pb.gz` (directly consumable by `go tool pprof`), and built-in `pprof -top` text tables. Works under `perf_event_paranoid=4` and inside unprivileged containers. See [Profiling CPU & Heap Memory with `std.zest.pprof`](../guides/profile-with-pprof.md).
 
 ### `CpuProfile`
-Async-signal-safe Linux CPU sampler using `SIGPROF` + `ITIMER_PROF` with a lock-free static BSS ring buffer and safe monotonic frame-pointer unwinding (`x86`, `x86_64`, `aarch64`).
+Async-signal-safe Linux CPU sampler (`SIGPROF` + `ITIMER_PROF`) using a lock-free static BSS ring buffer and frame-pointer unwinding (`x86`, `x86_64`, `aarch64`). **Process-wide singleton** while running (`error.AlreadyRunning` on concurrent `start`, cleanly restartable after `stop()`).
 
-- `CpuProfile.start(gpa, .{ .hz = 250, .symbolize = true }) !CpuProfile` — installs the `SIGPROF` handler and arms `ITIMER_PROF` (`1..4000` Hz).
-- `stop(*CpuProfile) !Profile` — disarms the timer, drains the ring buffer, resolves `/proc/self/maps` + `/proc/self/exe` ELF64 `.symtab`/`.strtab` symbols (graceful hex fallback when stripped), and returns an owned `Profile`.
+- `CpuProfile.start(gpa, .{ .hz = 250, .symbolize = true }) !CpuProfile` (`hz` in `1..4000`, Linux only).
+- `stop(*CpuProfile) !Profile` — disarms `ITIMER_PROF`, waits for in-flight signal handlers, resolves `/proc/self/maps` + `/proc/self/exe` ELF64 `.symtab`/`.strtab` symbols, and returns an owned `Profile`.
 
 ### `AllocProfiler`
-Thread-safe `std.mem.Allocator` wrapper tracking `alloc_objects`, `alloc_space`, `inuse_objects`, and `inuse_space` per call stack.
+Thread-safe, cross-platform `std.mem.Allocator` wrapper tracking `alloc_objects`, `alloc_space`, `inuse_objects`, and `inuse_space` per call stack.
 
-- `AllocProfiler.init(backing, .{ .sample_rate = 0, .symbolize = true }) AllocProfiler` — `sample_rate == 0` records 100% exact allocations; `> 0` enables Go-style integer Poisson byte-interval sampling.
-- `allocator(*AllocProfiler) std.mem.Allocator` — returns the instrumented allocator interface.
-- `stats(*AllocProfiler) AllocProfiler.Totals` — aggregate allocation/in-use counters.
-- `snapshot(*AllocProfiler, gpa) !Profile` — captures a point-in-time heap `Profile`.
-- `deinit(*AllocProfiler) void` — releases internal tracking tables.
+- `AllocProfiler.init(backing, .{ .sample_rate = 0, .seed = ..., .max_stack_depth = 32, .symbolize = true }) AllocProfiler` — `sample_rate == 0` is 100% exact; `> 0` enables deterministic Poisson byte-interval sampling.
+- `allocator(*AllocProfiler) std.mem.Allocator`, `stats(*AllocProfiler) AllocProfiler.Totals`, `snapshot(*AllocProfiler, gpa) !Profile`, `deinit(*AllocProfiler) void`.
 
 ### `Profile` Output
 - `writePb(w)` / `writePbGz(w)` — stream uncompressed `.pb` or gzip-compressed `.pb.gz`.
-- `writeFile(io, path)` — always writes a gzip-compressed `.pb.gz` profile directly to `path`.
-- `formatTop(w, max_entries)` — render a `pprof -top` summary table.
-- `deinit(*Profile)` — free profile buffers.
+- `writeFile(io, path)` — writes a gzip-compressed `.pb.gz` profile directly to `path`.
+- `formatTop(w, max_entries)` — renders a `pprof -top` summary table.
+- `deinit(*Profile)` — frees profile buffers.
+
+---
+
+## GPU Compute & Zero-Sync Tracing (`std.zest.gpu`, `std.zest.gpu.trace`)
+
+Experimental `v0.1.0` preview for descriptor-free compute kernels written in Core `.zest`:
+
+- **`std.zest.gpu` & `std.zest.gpu.kernel`:** `GlobalSlice`, `ConstGlobalSlice`, `SharedBuf`, `PushRoot`, `Dispatch`, `Device` (`SimGpu` / Vulkan 1.2+), `DevicePtr`, `GpuBuffer`, `GpuArena`, bare-metal AMD `kfd.KfdDevice`, and `layout.Layout`/`Swizzle`. Full contracts in [GPU Kernel & Runtime API Reference](gpu-kernel-api.md).
+- **`std.zest.gpu.trace`:** Zero-sync Wave64 hardware execution tracer (`TraceSession`, `DispatchMeta`, `HostSpan`, `WaveRecord`, `KernargTrailer`, `ClockCalib`, `TraceSummary`, `PerfettoOptions`, `writeSummaryTable`, `writeSummaryJson`, `writePerfettoJson`). Full contracts in [GPU Trace Reference](gpu-trace.md).

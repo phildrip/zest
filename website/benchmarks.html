@@ -222,8 +222,8 @@
               </tr>
               <tr>
                 <td><code>fanout_fanin</code> (50k tasks)</td>
-                <td class="num"><strong>12.23 ms</strong></td>
-                <td class="num">7.31 ms</td>
+                <td class="num">12.23 ms</td>
+                <td class="num"><strong>7.31 ms</strong></td>
                 <td class="num">18.23 ms</td>
               </tr>
               <tr>
@@ -268,8 +268,12 @@
                 <td>COFF / Win64 ABI. 1,485 functions compiled in <code>kernels.exe</code>. 10/10 kernels bit-exact.</td>
               </tr>
               <tr>
-                <td class="mono">aarch64-macos</td>
-                <td>Mach-O and ELF / AAPCS64. 9/9 scalar kernels bit-exact on Cortex-A76 Linux hardware, with platform register <code>x18</code> reserved for macOS ABI.</td>
+                <td class="mono">aarch64-linux / macos</td>
+                <td>ELF and Mach-O / AAPCS64. NEON <code>v128</code> auto-vectorization beats LLVM on Cortex-A76 Linux hardware (<strong>338.6 ms</strong> vs 354.3 ms), with platform register <code>x18</code> reserved for macOS ABI.</td>
+              </tr>
+              <tr>
+                <td class="mono">GPU (SPIR-V 1.6 / AMDGCN)</td>
+                <td>Experimental zero-LLVM compute backend. Bare-metal AMD <code>/dev/kfd</code> (<code>gfx90c</code>) runs 30-layer Gemma-4 26B-A4B MoE decode at <strong>14.19 tok/s</strong> (<code>42.66 GB/s</code> LM head, <code>cos = 1.0</code>) vs 13.68 tok/s under Mesa RADV + LLVM.</td>
               </tr>
             </tbody>
           </table>
@@ -283,7 +287,7 @@
         <ul>
           <li><strong>Code size (<code>.text</code>, compiled machine-code size on disk):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.2.0</code>.</li>
           <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>, source-text lexing):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
-          <li><strong><code>aarch64</code> NEON SIMD (ARM vector instructions that process multiple numbers per CPU cycle) and <code>sret</code> (returning large structs by value):</strong> 9/9 scalar kernels are bit-exact on Cortex-A76. NEON auto-vectorization and large by-value struct returns are in progress.</li>
+          <li><strong><code>aarch64</code> <code>sret</code> (returning large structs by value):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
         </ul>
       </div>
     </details>
