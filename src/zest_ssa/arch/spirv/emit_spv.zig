@@ -28,6 +28,7 @@ const Allocator = std.mem.Allocator;
 
 const ir = @import("../../ir.zig");
 const cfg_mod = @import("../../cfg.zig");
+const gpu_uniformity = @import("../../gpu_uniformity.zig");
 
 const Func = ir.Func;
 const Inst = ir.Inst;
@@ -47,7 +48,7 @@ const LoopId = cfg_mod.LoopId;
 pub const EmitError = error{
     Unsupported,
     InvalidPushConstantOffset,
-} || Allocator.Error;
+} || gpu_uniformity.UniformityError;
 
 /// Compute pipeline metadata governing the emitted SPIR-V 1.6 entry point.
 pub const EmitOptions = struct {
@@ -57,6 +58,8 @@ pub const EmitOptions = struct {
     push_const_size: u32,
     /// UTF-8 entry point name emitted in `OpEntryPoint`.
     entry_name: []const u8 = "main",
+    /// Enables static 3-point uniformity checking before emitting SPIR-V.
+    check_uniformity: bool = true,
 };
 
 // SPIR-V 1.6 binary constants (cross-checked against `src/codegen/spirv/spec.zig`).
@@ -234,6 +237,7 @@ const MemAccess = struct {
 
 const GlslOp = struct {
     const f_abs: u32 = 4;
+    const exp: u32 = 27;
     const sqrt: u32 = 31;
     const f_min: u32 = 37;
     const f_max: u32 = 40;
@@ -1121,11 +1125,15 @@ const Emitter = struct {
                 const ty_id = try self.getScalarType(inst.ty);
                 try self.emitOp(&self.body, .f_negate, &.{ ty_id, dst_id, self.val_ids[inst.data.un.a.index()] });
             },
-            .fabs, .fsqrt, .fmin, .fmax, .fma => {
+            .fabs, .fsqrt, .fexp, .fmin, .fmax, .fma => {
                 const ext_id = self.ensureGlslExt();
                 const ty_id = try self.getScalarType(inst.ty);
                 switch (inst.op) {
                     .fabs => try self.emitOp(&self.body, .ext_inst, &.{ ty_id, dst_id, ext_id, GlslOp.f_abs, self.val_ids[inst.data.un.a.index()] }),
+                    .fexp => {
+                        if (inst.ty != .f32) return error.Unsupported;
+                        try self.emitOp(&self.body, .ext_inst, &.{ ty_id, dst_id, ext_id, GlslOp.exp, self.val_ids[inst.data.un.a.index()] });
+                    },
                     .fsqrt => try self.emitOp(&self.body, .ext_inst, &.{ ty_id, dst_id, ext_id, GlslOp.sqrt, self.val_ids[inst.data.un.a.index()] }),
                     .fmin => try self.emitOp(&self.body, .ext_inst, &.{ ty_id, dst_id, ext_id, GlslOp.f_min, self.val_ids[inst.data.bin.a.index()], self.val_ids[inst.data.bin.b.index()] }),
                     .fmax => try self.emitOp(&self.body, .ext_inst, &.{ ty_id, dst_id, ext_id, GlslOp.f_max, self.val_ids[inst.data.bin.a.index()], self.val_ids[inst.data.bin.b.index()] }),
@@ -1400,163 +1408,6 @@ const Emitter = struct {
     }
 };
 
-/// Computes immediate post-dominators over reachable blocks plus virtual exit `v_exit = n`.
-fn computePostDom(gpa: Allocator, func: *const Func, cfg: *const Cfg) EmitError![]u32 {
-    const n: u32 = @intCast(func.blocks.items.len);
-    const v_exit: u32 = n;
-    const total: usize = @as(usize, n) + 1;
-
-    // Build reverse-CFG adjacency list (successors of `b` in forward CFG are predecessors in reverse CFG).
-    var rev_counts = try gpa.alloc(u32, total);
-    defer gpa.free(rev_counts);
-    @memset(rev_counts, 0);
-
-    for (cfg.rpo) |bb| {
-        const bi = bb.index();
-        const term = func.instConst(func.blockConst(bb).terminator().?);
-        switch (term.op) {
-            .ret, .trap, .unreach => rev_counts[bi] += 1,
-            else => {
-                var cnt: u32 = 0;
-                const Ctx = struct { cnt: *u32 };
-                var c: Ctx = .{ .cnt = &cnt };
-                try func.forEachSuccEdge(term, &c, error{}, struct {
-                    fn cb(ctx: *Ctx, _: BlockId, _: ir.ExtraRange) error{}!void {
-                        ctx.cnt.* += 1;
-                    }
-                }.cb);
-                rev_counts[bi] = cnt;
-            },
-        }
-    }
-
-    const rev_off = try gpa.alloc(u32, total + 1);
-    defer gpa.free(rev_off);
-    var sum: u32 = 0;
-    for (0..total) |i| {
-        rev_off[i] = sum;
-        sum += rev_counts[i];
-    }
-    rev_off[total] = sum;
-
-    const rev_buf = try gpa.alloc(u32, sum);
-    defer gpa.free(rev_buf);
-    const cursor = try gpa.alloc(u32, total);
-    defer gpa.free(cursor);
-    @memcpy(cursor, rev_off[0..total]);
-
-    for (cfg.rpo) |bb| {
-        const bi = bb.index();
-        const term = func.instConst(func.blockConst(bb).terminator().?);
-        switch (term.op) {
-            .ret, .trap, .unreach => {
-                rev_buf[cursor[bi]] = v_exit;
-                cursor[bi] += 1;
-            },
-            else => {
-                const FillCtx = struct { buf: []u32, cur: *u32 };
-                var fc: FillCtx = .{ .buf = rev_buf, .cur = &cursor[bi] };
-                try func.forEachSuccEdge(term, &fc, error{}, struct {
-                    fn cb(ctx: *FillCtx, target: BlockId, _: ir.ExtraRange) error{}!void {
-                        ctx.buf[ctx.cur.*] = target.index();
-                        ctx.cur.* += 1;
-                    }
-                }.cb);
-            },
-        }
-    }
-
-    // Reverse postorder over reverse CFG starting at `v_exit` (using `cfg.preds`).
-    const rpo_rev_idx = try gpa.alloc(u32, total);
-    defer gpa.free(rpo_rev_idx);
-    @memset(rpo_rev_idx, std.math.maxInt(u32));
-
-    var post_rev: std.ArrayListUnmanaged(u32) = .empty;
-    defer post_rev.deinit(gpa);
-    const state = try gpa.alloc(u8, total);
-    defer gpa.free(state);
-    @memset(state, 0);
-
-    // Collect forward-exit blocks as successors of `v_exit` in reverse CFG.
-    var exit_blocks: std.ArrayListUnmanaged(u32) = .empty;
-    defer exit_blocks.deinit(gpa);
-    for (cfg.rpo) |bb| {
-        const term = func.instConst(func.blockConst(bb).terminator().?);
-        switch (term.op) {
-            .ret, .trap, .unreach => try exit_blocks.append(gpa, bb.index()),
-            else => {},
-        }
-    }
-
-    const Frame = struct { node: u32, next_i: usize };
-    var stack: std.ArrayListUnmanaged(Frame) = .empty;
-    defer stack.deinit(gpa);
-    state[v_exit] = 1;
-    try stack.append(gpa, .{ .node = v_exit, .next_i = 0 });
-    while (stack.items.len > 0) {
-        const top = &stack.items[stack.items.len - 1];
-        const succs_len: usize = if (top.node == v_exit) exit_blocks.items.len else cfg.preds(BlockId.fromIndex(top.node)).len;
-        if (top.next_i < succs_len) {
-            const nxt = if (top.node == v_exit)
-                exit_blocks.items[top.next_i]
-            else
-                cfg.preds(BlockId.fromIndex(top.node))[top.next_i].index();
-            top.next_i += 1;
-            if (state[nxt] == 0) {
-                state[nxt] = 1;
-                try stack.append(gpa, .{ .node = nxt, .next_i = 0 });
-            }
-        } else {
-            state[top.node] = 2;
-            try post_rev.append(gpa, top.node);
-            _ = stack.pop();
-        }
-    }
-
-    const rpo_rev = try gpa.alloc(u32, post_rev.items.len);
-    defer gpa.free(rpo_rev);
-    for (0..post_rev.items.len) |i| {
-        const node = post_rev.items[post_rev.items.len - 1 - i];
-        rpo_rev[i] = node;
-        rpo_rev_idx[node] = @intCast(i);
-    }
-
-    const ipdom = try gpa.alloc(u32, total);
-    errdefer gpa.free(ipdom);
-    @memset(ipdom, std.math.maxInt(u32));
-    ipdom[v_exit] = v_exit;
-
-    var changed = true;
-    var iter: u64 = 0;
-    const max_iters: u64 = @max(@as(u64, total) * 4 + 8, 16);
-    while (changed) : (iter += 1) {
-        assert(iter < max_iters);
-        changed = false;
-        for (rpo_rev[1..]) |node| {
-            var new_d: u32 = std.math.maxInt(u32);
-            for (rev_buf[rev_off[node]..rev_off[node + 1]]) |succ_in_fwd| {
-                if (ipdom[succ_in_fwd] == std.math.maxInt(u32)) continue;
-                if (new_d == std.math.maxInt(u32)) {
-                    new_d = succ_in_fwd;
-                } else {
-                    var f1 = succ_in_fwd;
-                    var f2 = new_d;
-                    while (f1 != f2) {
-                        while (rpo_rev_idx[f1] > rpo_rev_idx[f2]) f1 = ipdom[f1];
-                        while (rpo_rev_idx[f2] > rpo_rev_idx[f1]) f2 = ipdom[f2];
-                    }
-                    new_d = f1;
-                }
-            }
-            if (new_d != std.math.maxInt(u32) and ipdom[node] != new_d) {
-                ipdom[node] = new_d;
-                changed = true;
-            }
-        }
-    }
-    return ipdom;
-}
-
 /// Computes block emission order where selection arms precede their merge block and loop
 /// blocks sit contiguously between header and loop merge.
 fn computeEmitOrder(
@@ -1673,6 +1524,11 @@ pub fn emit(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError![]u3
         .opts = opts,
     };
     defer em.deinit();
+    // Compute post-dominators once and hand ownership to `em` so `em.deinit()` frees it on all paths.
+    em.ipdom = try cfg_mod.computePostDom(gpa, func, &cfg);
+    if (opts.check_uniformity) {
+        try gpu_uniformity.verifyWithPostDom(gpa, func, &cfg, em.ipdom);
+    }
 
     const num_blocks = func.blocks.items.len;
     const num_insts = func.insts.items.len;
@@ -1687,7 +1543,6 @@ pub fn emit(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError![]u3
     em.block_labels = try gpa.alloc(u32, num_blocks);
     for (0..num_blocks) |bi| em.block_labels[bi] = em.allocId();
 
-    em.ipdom = try computePostDom(gpa, func, &cfg);
     em.claimed_merge_blocks = try gpa.alloc(bool, num_blocks);
     @memset(em.claimed_merge_blocks, false);
 
@@ -1971,7 +1826,7 @@ pub fn emit(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError![]u3
     if (em.need_gnu_arith) try em.emitOp(&out, .capability, &.{Cap.group_non_uniform_arithmetic});
     if (em.need_gnu_ballot) try em.emitOp(&out, .capability, &.{Cap.group_non_uniform_ballot});
 
-    // 3. ExtInstImport (only when `fabs`/`fsqrt`/`fmin`/`fmax`/`fma` was emitted).
+    // 3. ExtInstImport (only when `fabs`/`fexp`/`fsqrt`/`fmin`/`fmax`/`fma` was emitted).
     if (em.glsl_ext_id != 0) {
         try em.emitOpStr(&out, .ext_inst_import, &.{em.glsl_ext_id}, "GLSL.std.450", &.{});
     }

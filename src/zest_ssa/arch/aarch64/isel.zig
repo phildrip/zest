@@ -1556,6 +1556,7 @@ const Ctx = struct {
             .gpu_barrier,
             .gpu_subgroup,
             .gpu_atomic,
+            .fexp,
             => return error.Unsupported,
         }
     }
@@ -1590,7 +1591,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },
-        .clz, .ctz, .popcnt, .bswap, .neg, .bit_not, .fneg, .fabs, .fsqrt, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+        .clz, .ctz, .popcnt, .bswap, .neg, .bit_not, .fneg, .fabs, .fsqrt, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
             counts[inst.data.un.a.index()] += 1;
         },
         .fma => {

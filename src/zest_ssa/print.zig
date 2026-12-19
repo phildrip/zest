@@ -289,6 +289,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .fneg,
         .fabs,
         .fsqrt,
+        .fexp,
         .zext,
         .sext,
         .trunc,

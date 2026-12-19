@@ -25,12 +25,14 @@ const frame_layout = @import("arch/x86_64/frame_layout.zig");
 const a64_target = @import("arch/aarch64/target.zig");
 const a64_frame_layout = @import("arch/aarch64/frame_layout.zig");
 const a64_isel = @import("arch/aarch64/isel.zig");
+const gpu_uniformity = @import("gpu_uniformity.zig");
 
 test {
     testing.refAllDecls(stack_budget);
     testing.refAllDecls(func_cache);
     testing.refAllDecls(eval_mod);
     testing.refAllDecls(export_lean);
+    testing.refAllDecls(gpu_uniformity);
 }
 
 const Func = ir.Func;
@@ -13612,5 +13614,372 @@ test "GPU middle-end: LICM must not unswitch gpu_barrier loops; GVN preserves ad
         } else {
             try testing.expectEqual(@as(?ir.AddrSpace, null), folded_as);
         }
+    }
+}
+
+test "GPU uniformity: 3-point lattice allows uniform/merge/group_uniform and rejects divergent barriers & subgroups" {
+    const gpa = testing.allocator;
+    const gpu_t: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Lattice join order.
+    try testing.expectEqual(gpu_uniformity.Uniformity.grid_uniform, gpu_uniformity.Uniformity.grid_uniform.join(.grid_uniform));
+    try testing.expectEqual(gpu_uniformity.Uniformity.group_uniform, gpu_uniformity.Uniformity.grid_uniform.join(.group_uniform));
+    try testing.expectEqual(gpu_uniformity.Uniformity.divergent, gpu_uniformity.Uniformity.group_uniform.join(.divergent));
+
+    // 1. Uniform if (push_const > 0) gpu_barrier(.workgroup) -> PASS.
+    {
+        var f = Func.init("uniform_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const pc = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 0 });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .sgt, .a = pc, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try gpu_uniformity.verify(gpa, &f, &cfg);
+    }
+
+    // 2. Group-uniform if (group_id_x == 0) gpu_barrier(.workgroup) -> PASS.
+    {
+        var f = Func.init("group_uniform_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const gid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .group_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = gid, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try gpu_uniformity.analyze(gpa, &f, &cfg);
+        defer res.deinit(gpa);
+        try testing.expectEqual(gpu_uniformity.Uniformity.group_uniform, res.ctrl_uni[bb_then.index()]);
+        try res.check(&f, &cfg);
+    }
+
+    // 3. Uniform reduction loop with divergent inner if; gpu_barrier at post-dominator merge -> PASS.
+    {
+        var f = Func.init("uniform_loop_merge_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_active = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        _ = try f.addJmp(gpa, bb0, bb_loop, &.{c32});
+        const stride = try f.addBlockParam(gpa, bb_loop, .i32);
+        const active = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = stride } });
+        _ = try f.addBrIf(gpa, bb_loop, active, bb_active, &.{}, bb_latch, &.{});
+        _ = try f.addJmp(gpa, bb_active, bb_latch, &.{});
+        _ = try f.appendInst(gpa, bb_latch, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        const next_stride = try f.appendInst(gpa, bb_latch, .shr_u, .i32, .{ .bin = .{ .a = stride, .b = c1 } });
+        const more = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = next_stride, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_latch, more, bb_loop, &.{next_stride}, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try gpu_uniformity.analyze(gpa, &f, &cfg);
+        defer res.deinit(gpa);
+        try testing.expectEqual(gpu_uniformity.Uniformity.divergent, res.ctrl_uni[bb_active.index()]);
+        try testing.expectEqual(gpu_uniformity.Uniformity.grid_uniform, res.ctrl_uni[bb_latch.index()]);
+        try res.check(&f, &cfg);
+    }
+
+    // 4. Divergent if (local_id_x < 32) { gpu_barrier(.workgroup); } -> DivergentWorkgroupBarrier.
+    {
+        var f = Func.init("div_wg_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 5. Divergent if (local_id_x < 32) { _ = gpu_subgroup(.fadd, x); } -> DivergentSubgroupOp.
+    {
+        var f = Func.init("div_subgroup_op", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const x = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 1.0))));
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fadd, .a = x } });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentSubgroupOp, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 6. Divergent gpu_barrier(.subgroup) -> DivergentSubgroupOp.
+    {
+        var f = Func.init("div_sg_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_lane_id });
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c16 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .subgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentSubgroupOp, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 7. Divergent-trip-count loop while (i < local_id_x) { gpu_barrier(.workgroup); i += 1; } -> DivergentWorkgroupBarrier.
+    {
+        var f = Func.init("div_trip_loop_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+        const i = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = tid } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_body, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{next_i});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 8. Value derived from divergent if via merge block_param used to guard a second if with gpu_barrier -> DivergentWorkgroupBarrier.
+    {
+        var f = Func.init("div_phi_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_else = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const bb_bar = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const cond1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb0, cond1, bb_then, &.{}, bb_else, &.{});
+        _ = try f.addJmp(gpa, bb_then, bb_merge, &.{c1});
+        _ = try f.addJmp(gpa, bb_else, bb_merge, &.{c0});
+        const flag = try f.addBlockParam(gpa, bb_merge, .i32);
+        const cond2 = try f.appendInst(gpa, bb_merge, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = flag, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_merge, cond2, bb_bar, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_bar, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_bar, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 9. Divergent early return before gpu_barrier(.workgroup) -> DivergentWorkgroupBarrier.
+    {
+        var f = Func.init("div_early_ret_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_ret = try f.addBlock(gpa);
+        const bb_cont = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_ret, &.{}, bb_cont, &.{});
+        _ = try f.addRet(gpa, bb_ret, &.{});
+        _ = try f.appendInst(gpa, bb_cont, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addRet(gpa, bb_cont, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 10. Divergent branch nested with a uniform loop containing a barrier -> DivergentWorkgroupBarrier.
+    {
+        var f = Func.init("div_if_uniform_loop_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const div_cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb0, div_cond, bb_hdr, &.{c0}, bb_exit, &.{});
+        const i = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const uni_cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_hdr, uni_cond, bb_body, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_body, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{next_i});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 11. Global load value makes branch divergent -> DivergentWorkgroupBarrier.
+    {
+        var f = Func.init("load_div_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        var flags = MemFlags.fromAlign(4);
+        flags.addr_space = .global;
+        const v = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = flags } });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = v, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // Round 1 finding #1a: divergent branch where one arm loops forever and the other hits barrier -> DivergentWorkgroupBarrier.
+    {
+        var f = Func.init("div_inf_loop_arm", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_inf = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_inf, &.{}, bb_b, &.{});
+        _ = try f.addJmp(gpa, bb_inf, bb_inf, &.{});
+        _ = try f.appendInst(gpa, bb_b, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addRet(gpa, bb_b, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // Round 1 finding #1b: nested infinite loop inside divergent branch arm -> merge barrier rejected.
+    {
+        var f = Func.init("div_nested_inf_loop_arm", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_inf = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const pc = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 0 });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const dcond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        const ucond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = pc, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, dcond, bb_a, &.{}, bb_b, &.{});
+        _ = try f.addBrIf(gpa, bb_a, ucond, bb_inf, &.{}, bb_merge, &.{});
+        _ = try f.addJmp(gpa, bb_b, bb_merge, &.{});
+        _ = try f.addJmp(gpa, bb_inf, bb_inf, &.{});
+        _ = try f.appendInst(gpa, bb_merge, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // Round 1 finding #2: br_if with then_bb == else_bb and differing block-param args taints the phi.
+    {
+        var f = Func.init("div_same_tgt_diff_phi", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const bb_bar = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+        const dcond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb0, dcond, bb_merge, &.{c1}, bb_merge, &.{c0});
+        const flag = try f.addBlockParam(gpa, bb_merge, .i32);
+        const cond2 = try f.appendInst(gpa, bb_merge, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = flag, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_merge, cond2, bb_bar, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_bar, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_bar, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // Round 1 finding #3: gpu_subgroup result is divergent on the 3-point lattice even with a uniform operand.
+    {
+        var f = Func.init("sg_result_div_barrier", gpu_t);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_bar = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const one = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 1.0))));
+        const c64 = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 64.0))));
+        const s = try f.appendInst(gpa, bb0, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fadd, .a = one } });
+        const cond = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .oeq, .a = s, .b = c64 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_bar, &.{}, bb_exit, &.{});
+        _ = try f.appendInst(gpa, bb_bar, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_bar, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
     }
 }

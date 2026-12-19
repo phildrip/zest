@@ -383,6 +383,7 @@ pub fn computeKey(
             .fneg,
             .fabs,
             .fsqrt,
+            .fexp,
             .zext,
             .sext,
             .trunc,

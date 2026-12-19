@@ -435,6 +435,7 @@ pub const Opcode = enum(u8) {
     fneg,
     fabs,
     fsqrt,
+    fexp,
     fmin,
     fmax,
 
@@ -1013,6 +1014,7 @@ pub const Func = struct {
             .fneg,
             .fabs,
             .fsqrt,
+            .fexp,
             .zext,
             .sext,
             .trunc,

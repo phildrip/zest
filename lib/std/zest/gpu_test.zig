@@ -1152,3 +1152,169 @@ test "gpu: Round 1 hardening guards (double-submit, owner, timeline, align, usag
     try testing.expectEqual(@as(usize, 0), @intFromPtr(aligned_buf.mappedSlice().ptr) % 32);
     try testing.expectEqual(@as(u64, 0), aligned_buf.devicePtr().addr % 32);
 }
+
+test "gpu.layout: Swizzle, rowMajor/colMajor, size/cosize, bounds/overflow, divide, partition, and bank conflicts" {
+    const Layout = gpu.layout.Layout;
+    const Swizzle = gpu.layout.Swizzle;
+
+    // 1. Identity and involution property of XOR swizzle.
+    try testing.expectEqual(@as(u32, 0x123), Swizzle.none.apply(0x123));
+    const swz_505 = comptime Swizzle.init(5, 0, 5);
+    const swz_323 = comptime Swizzle.init(3, 2, 3);
+    const swz_333 = comptime Swizzle.init(3, 3, 3);
+    for (0..1024) |raw| {
+        const x: u32 = @intCast(raw);
+        try testing.expectEqual(x, swz_505.apply(swz_505.apply(x)));
+        try testing.expectEqual(x, swz_323.apply(swz_323.apply(x)));
+        try testing.expectEqual(x, swz_333.apply(swz_333.apply(x)));
+    }
+
+    // 2. rowMajor / colMajor strides, size, cosize, offset.
+    const rm = comptime Layout(2).rowMajor(.{ 4, 8 });
+    try testing.expectEqualSlices(u32, &.{ 8, 1 }, &rm.stride);
+    try testing.expectEqual(@as(u32, 32), rm.size());
+    try testing.expectEqual(@as(u32, 32), rm.cosize());
+    try testing.expectEqual(@as(u32, 19), rm.offset(.{ 2, 3 }));
+
+    const cm = comptime Layout(2).colMajor(.{ 4, 8 });
+    try testing.expectEqualSlices(u32, &.{ 1, 4 }, &cm.stride);
+    try testing.expectEqual(@as(u32, 32), cm.size());
+    try testing.expectEqual(@as(u32, 32), cm.cosize());
+    try testing.expectEqual(@as(u32, 14), cm.offset(.{ 2, 3 }));
+
+    // Empty layout edge case.
+    const empty = comptime Layout(2).rowMajor(.{ 0, 8 });
+    try testing.expectEqual(@as(u32, 0), empty.size());
+    try testing.expectEqual(@as(u32, 0), empty.cosize());
+
+    // 3. Explicit checkedOffset bounds and overflow guards.
+    try testing.expectEqual(@as(u32, 19), try rm.checkedOffset(.{ 2, 3 }));
+    try testing.expectError(error.OutOfBounds, rm.checkedOffset(.{ 4, 0 }));
+    try testing.expectError(error.OutOfBounds, rm.checkedOffset(.{ 0, 8 }));
+    const huge: Layout(2) = .{ .shape = .{ 4, 4 }, .stride = .{ std.math.maxInt(u32), 1 } };
+    try testing.expectError(error.Overflow, huge.checkedOffset(.{ 2, 0 }));
+
+    // 4. logicalDivide2D splits (M, N) into (tile_m, tile_n, grid_m, grid_n) preserving offsets.
+    const big = comptime Layout(2).rowMajor(.{ 32, 32 });
+    const divided = comptime big.logicalDivide2D(.{ 8, 4 });
+    try testing.expectEqualSlices(u32, &.{ 8, 4, 4, 8 }, &divided.shape);
+    try testing.expectEqualSlices(u32, &.{ 32, 1, 256, 4 }, &divided.stride);
+    try testing.expectEqual(@as(u32, 1024), divided.size());
+    try testing.expectEqual(@as(u32, 1024), divided.cosize());
+    for (0..4) |gm| {
+        for (0..8) |gn| {
+            for (0..8) |tm| {
+                for (0..4) |tn| {
+                    const got = divided.offset(.{ @intCast(tm), @intCast(tn), @intCast(gm), @intCast(gn) });
+                    const exp = big.offset(.{ @intCast(gm * 8 + tm), @intCast(gn * 4 + tn) });
+                    try testing.expectEqual(exp, got);
+                }
+            }
+        }
+    }
+
+    // Swizzled logicalDivide2D preserves identical swizzled mapping.
+    const big_swz = comptime big.withSwizzle(swz_505);
+    const div_swz = comptime big_swz.logicalDivide2D(.{ 8, 4 });
+    for (0..4) |gm| {
+        for (0..8) |gn| {
+            const got = div_swz.offset(.{ 3, 2, @intCast(gm), @intCast(gn) });
+            const exp = big_swz.offset(.{ @intCast(gm * 8 + 3), @intCast(gn * 4 + 2) });
+            try testing.expectEqual(exp, got);
+        }
+    }
+
+    // 5. localPartition2D assigns every element of a 16x16 tile to exactly one thread.
+    const tile16 = comptime Layout(2).rowMajor(.{ 16, 16 });
+    var seen: [256]u32 = @splat(0);
+    for (0..16) |tid_usize| {
+        const tid: u32 = @intCast(tid_usize);
+        const part = tile16.localPartition2D(.{ 4, 4 }, tid);
+        try testing.expectEqual(@as(u32, tid / 4), part.base_coords[0]);
+        try testing.expectEqual(@as(u32, tid % 4), part.base_coords[1]);
+        try testing.expectEqualSlices(u32, &.{ 4, 4 }, &part.sub_layout.shape);
+        try testing.expectEqualSlices(u32, &.{ 64, 4 }, &part.sub_layout.stride);
+        for (0..4) |lm| {
+            for (0..4) |ln| {
+                const idx = part.base_offset + part.sub_layout.offset(.{ @intCast(lm), @intCast(ln) });
+                try testing.expect(idx < 256);
+                seen[idx] += 1;
+            }
+        }
+    }
+    for (seen) |cnt| try testing.expectEqual(@as(u32, 1), cnt);
+
+    // 6. Compile-time shared-memory bank-conflict analyzer on 32x32 f32 tile (32 banks x 4B).
+    const colAccess = struct {
+        fn at(lane: u32) [2]u32 {
+            return .{ lane, 0 };
+        }
+    }.at;
+    const rowAccess = struct {
+        fn at(lane: u32) [2]u32 {
+            return .{ 0, lane };
+        }
+    }.at;
+    const bcastAccess = struct {
+        fn at(_: u32) [2]u32 {
+            return .{ 0, 0 };
+        }
+    }.at;
+    const colTile = comptime Layout(2).rowMajor(.{ 32, 32 });
+    const cf_row = comptime colTile.bankConflictFactor(4, 32, 4, rowAccess);
+    const cf_bcast = comptime colTile.bankConflictFactor(4, 32, 4, bcastAccess);
+    const cf_col_raw = comptime colTile.bankConflictFactor(4, 32, 4, colAccess);
+    const cf_col_8_raw = comptime colTile.bankConflictFactorForLanes(8, 4, 32, 4, colAccess);
+    const cf_col_swz505 = comptime colTile.withSwizzle(swz_505).bankConflictFactor(4, 32, 4, colAccess);
+    const cf_col_8_swz323 = comptime colTile.withSwizzle(swz_323).bankConflictFactorForLanes(8, 4, 32, 4, colAccess);
+    const cf_col_32_swz333 = comptime colTile.withSwizzle(swz_333).bankConflictFactor(4, 32, 4, colAccess);
+    const cf_col_8_swz333 = comptime colTile.withSwizzle(swz_333).bankConflictFactorForLanes(8, 4, 32, 4, colAccess);
+
+    try testing.expectEqual(@as(u32, 1), cf_row);
+    try testing.expectEqual(@as(u32, 1), cf_bcast);
+    try testing.expectEqual(@as(u32, 32), cf_col_raw);
+    try testing.expectEqual(@as(u32, 8), cf_col_8_raw);
+    try testing.expectEqual(@as(u32, 1), cf_col_swz505);
+    try testing.expectEqual(@as(u32, 1), cf_col_8_swz323);
+    // Exact CuTe formula: Swizzle(3,3,3) leaves bit 5 untouched modulo 32 banks of 4B,
+    // cutting 32-way -> 8-way (32 lanes) and 8-way -> 2-way (8 lanes).
+    try testing.expectEqual(@as(u32, 8), cf_col_32_swz333);
+    try testing.expectEqual(@as(u32, 2), cf_col_8_swz333);
+
+    // On 8-bank 8-byte chunks with stride 64 (8x64 row-major), Swizzle(3,3,3) is 1-way conflict-free!
+    const chunkTile = comptime Layout(2).rowMajor(.{ 8, 64 }).withSwizzle(swz_333);
+    const cf_chunk_swz333 = comptime chunkTile.bankConflictFactorForLanes(8, 1, 8, 8, colAccess);
+    const cf_chunk_raw = comptime Layout(2).rowMajor(.{ 8, 64 }).bankConflictFactorForLanes(8, 1, 8, 8, colAccess);
+    try testing.expectEqual(@as(u32, 8), cf_chunk_raw);
+    try testing.expectEqual(@as(u32, 1), cf_chunk_swz333);
+
+    // Round 1 finding #4: swizzled non-power-of-two cosize must bound every valid swizzled offset.
+    const swz_152 = comptime Swizzle.init(1, 5, 2);
+    const non_pow2 = comptime Layout(2).rowMajor(.{ 5, 33 }).withSwizzle(swz_152);
+    const got_np2 = non_pow2.offset(.{ 4, 27 });
+    try testing.expectEqual(@as(u32, 191), got_np2);
+    try testing.expect(got_np2 < non_pow2.cosize());
+
+    // Round 1 finding #6: localPartition2D leaves sub_layout unswizzled so base_offset + sub_layout.offset is safe.
+    const swz_tile16 = comptime tile16.withSwizzle(Swizzle.init(4, 0, 4));
+    const swz_part = swz_tile16.localPartition2D(.{ 4, 4 }, 5);
+    try testing.expectEqual(Swizzle.none, swz_part.sub_layout.swizzle);
+
+    // Round 1 finding #8: multi-word bank conflicts (12B elements spanning 4B banks:
+    // lane 0 at byte 0 hits banks {0,1,2}, lane 1 at byte 120 hits banks {30,31,0} —
+    // distinct starting banks 0 vs 30, colliding on bank 0 in the last word!).
+    const multiWordAccess = struct {
+        fn at(lane: u32) [1]u32 {
+            return if (lane == 0) .{0} else .{10};
+        }
+    }.at;
+    const elemLine = comptime Layout(1).rowMajor(.{32});
+    try testing.expectEqual(
+        @as(u32, 2),
+        comptime elemLine.bankConflictFactorForLanes(2, 12, 32, 4, multiWordAccess),
+    );
+
+    // Round 1 finding #8: Layout.size() checks zero dims before multiplying to avoid spurious overflow.
+    const zero_after_big: Layout(3) = .{ .shape = .{ 65536, 65536, 0 }, .stride = .{ 0, 0, 1 } };
+    try testing.expectEqual(@as(u32, 0), zero_after_big.size());
+}

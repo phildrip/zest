@@ -296,6 +296,7 @@ fn memKind(inst: *const ir.Inst) MemKind {
         .fneg,
         .fabs,
         .fsqrt,
+        .fexp,
         .icmp,
         .fcmp,
         .select,
@@ -322,14 +323,14 @@ fn memKind(inst: *const ir.Inst) MemKind {
 
 fn isHighLatencyOp(op: Opcode) bool {
     return switch (op) {
-        .fdiv, .fsqrt, .div_s, .div_u, .rem_s, .rem_u => true,
+        .fdiv, .fsqrt, .fexp, .div_s, .div_u, .rem_s, .rem_u => true,
         else => false,
     };
 }
 
 fn opLatency(op: Opcode) u16 {
     return switch (op) {
-        .fdiv, .fsqrt, .div_s, .div_u, .rem_s, .rem_u => 14,
+        .fdiv, .fsqrt, .fexp, .div_s, .div_u, .rem_s, .rem_u => 14,
         .fmul, .fma, .mul, .load => 4,
         .fadd, .fsub, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast => 3,
         .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr => 0,

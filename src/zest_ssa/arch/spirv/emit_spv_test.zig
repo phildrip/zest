@@ -1324,4 +1324,19 @@ test "spirv: Round 1 regression suite (nested loops, caps, bounds, bool/shared/v
             try testing.expectEqual(@as(u32, 1), out_buf.mappedSlice()[0]);
         }
     }
+
+    // Round 1 finding #5: `.fexp` on `.f64` must be rejected (GLSL.std.450 Exp only supports 16/32-bit float).
+    {
+        var f = Func.init("fexp_f64_reject", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addFconst(gpa, bb0, .f64, @as(u64, @bitCast(@as(f64, 1.0))));
+        _ = try f.appendInst(gpa, bb0, .fexp, .f64, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+        try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
 }

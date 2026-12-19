@@ -559,3 +559,166 @@ fn intersectDom(idom: []const BlockId, rpo_index: []const u32, b1_in: BlockId, b
     }
     return f1;
 }
+
+/// Computes immediate post-dominators over reachable blocks plus virtual exit `v_exit = n`.
+///
+/// Why: Shared between `gpu_uniformity` (control-dependence divergence propagation) and
+/// `arch/spirv/emit_spv` (structured `OpSelectionMerge` placement) so reverse-CFG post-dominance
+/// logic lives in a single authoritative place.
+///
+/// How: Builds a CSR reverse-CFG adjacency table rooted at `v_exit` (`n`), runs iterative
+/// DFS to compute reverse-CFG RPO over blocks that can reach an exit (`ret`/`trap`/`unreach`),
+/// and runs Cooper-Harvey-Kennedy intersection. Blocks that only reach infinite loops retain
+/// `std.math.maxInt(u32)`. Caller owns the returned slice of length `n + 1`.
+pub fn computePostDom(gpa: Allocator, func: *const Func, cfg: *const Cfg) Allocator.Error![]u32 {
+    const n: u32 = @intCast(func.blocks.items.len);
+    const v_exit: u32 = n;
+    const total: usize = @as(usize, n) + 1;
+
+    var rev_counts = try gpa.alloc(u32, total);
+    defer gpa.free(rev_counts);
+    @memset(rev_counts, 0);
+
+    for (cfg.rpo) |bb| {
+        const bi = bb.index();
+        const term = func.instConst(func.blockConst(bb).terminator().?);
+        switch (term.op) {
+            .ret, .trap, .unreach => rev_counts[bi] += 1,
+            else => {
+                var cnt: u32 = 0;
+                const Ctx = struct { cnt: *u32 };
+                var c: Ctx = .{ .cnt = &cnt };
+                try func.forEachSuccEdge(term, &c, error{}, struct {
+                    fn cb(ctx: *Ctx, _: BlockId, _: ExtraRange) error{}!void {
+                        ctx.cnt.* += 1;
+                    }
+                }.cb);
+                rev_counts[bi] = cnt;
+            },
+        }
+    }
+
+    const rev_off = try gpa.alloc(u32, total + 1);
+    defer gpa.free(rev_off);
+    var sum: u32 = 0;
+    for (0..total) |i| {
+        rev_off[i] = sum;
+        sum += rev_counts[i];
+    }
+    rev_off[total] = sum;
+
+    const rev_buf = try gpa.alloc(u32, sum);
+    defer gpa.free(rev_buf);
+    const cursor = try gpa.alloc(u32, total);
+    defer gpa.free(cursor);
+    @memcpy(cursor, rev_off[0..total]);
+
+    for (cfg.rpo) |bb| {
+        const bi = bb.index();
+        const term = func.instConst(func.blockConst(bb).terminator().?);
+        switch (term.op) {
+            .ret, .trap, .unreach => {
+                rev_buf[cursor[bi]] = v_exit;
+                cursor[bi] += 1;
+            },
+            else => {
+                const FillCtx = struct { buf: []u32, cur: *u32 };
+                var fc: FillCtx = .{ .buf = rev_buf, .cur = &cursor[bi] };
+                try func.forEachSuccEdge(term, &fc, error{}, struct {
+                    fn cb(ctx: *FillCtx, target: BlockId, _: ExtraRange) error{}!void {
+                        ctx.buf[ctx.cur.*] = target.index();
+                        ctx.cur.* += 1;
+                    }
+                }.cb);
+            },
+        }
+    }
+
+    const rpo_rev_idx = try gpa.alloc(u32, total);
+    defer gpa.free(rpo_rev_idx);
+    @memset(rpo_rev_idx, std.math.maxInt(u32));
+
+    var post_rev: std.ArrayListUnmanaged(u32) = .empty;
+    defer post_rev.deinit(gpa);
+    const state = try gpa.alloc(u8, total);
+    defer gpa.free(state);
+    @memset(state, 0);
+
+    var exit_blocks: std.ArrayListUnmanaged(u32) = .empty;
+    defer exit_blocks.deinit(gpa);
+    for (cfg.rpo) |bb| {
+        const term = func.instConst(func.blockConst(bb).terminator().?);
+        switch (term.op) {
+            .ret, .trap, .unreach => try exit_blocks.append(gpa, bb.index()),
+            else => {},
+        }
+    }
+
+    const Frame = struct { node: u32, next_i: usize };
+    var stack: std.ArrayListUnmanaged(Frame) = .empty;
+    defer stack.deinit(gpa);
+    state[v_exit] = 1;
+    try stack.append(gpa, .{ .node = v_exit, .next_i = 0 });
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const succs_len: usize = if (top.node == v_exit) exit_blocks.items.len else cfg.preds(BlockId.fromIndex(top.node)).len;
+        if (top.next_i < succs_len) {
+            const nxt = if (top.node == v_exit)
+                exit_blocks.items[top.next_i]
+            else
+                cfg.preds(BlockId.fromIndex(top.node))[top.next_i].index();
+            top.next_i += 1;
+            if (state[nxt] == 0) {
+                state[nxt] = 1;
+                try stack.append(gpa, .{ .node = nxt, .next_i = 0 });
+            }
+        } else {
+            state[top.node] = 2;
+            try post_rev.append(gpa, top.node);
+            _ = stack.pop();
+        }
+    }
+
+    const rpo_rev = try gpa.alloc(u32, post_rev.items.len);
+    defer gpa.free(rpo_rev);
+    for (0..post_rev.items.len) |i| {
+        const node = post_rev.items[post_rev.items.len - 1 - i];
+        rpo_rev[i] = node;
+        rpo_rev_idx[node] = @intCast(i);
+    }
+
+    const ipdom = try gpa.alloc(u32, total);
+    errdefer gpa.free(ipdom);
+    @memset(ipdom, std.math.maxInt(u32));
+    ipdom[v_exit] = v_exit;
+
+    var changed = true;
+    var iter: u64 = 0;
+    const max_iters: u64 = @max(@as(u64, total) * 4 + 8, 16);
+    while (changed) : (iter += 1) {
+        assert(iter < max_iters);
+        changed = false;
+        for (rpo_rev[1..]) |node| {
+            var new_d: u32 = std.math.maxInt(u32);
+            for (rev_buf[rev_off[node]..rev_off[node + 1]]) |succ_in_fwd| {
+                if (ipdom[succ_in_fwd] == std.math.maxInt(u32)) continue;
+                if (new_d == std.math.maxInt(u32)) {
+                    new_d = succ_in_fwd;
+                } else {
+                    var f1 = succ_in_fwd;
+                    var f2 = new_d;
+                    while (f1 != f2) {
+                        while (rpo_rev_idx[f1] > rpo_rev_idx[f2]) f1 = ipdom[f1];
+                        while (rpo_rev_idx[f2] > rpo_rev_idx[f1]) f2 = ipdom[f2];
+                    }
+                    new_d = f1;
+                }
+            }
+            if (new_d != std.math.maxInt(u32) and ipdom[node] != new_d) {
+                ipdom[node] = new_d;
+                changed = true;
+            }
+        }
+    }
+    return ipdom;
+}

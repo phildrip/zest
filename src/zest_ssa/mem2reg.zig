@@ -1038,6 +1038,7 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .fneg,
         .fabs,
         .fsqrt,
+        .fexp,
         .zext,
         .sext,
         .trunc,
