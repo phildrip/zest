@@ -145,6 +145,7 @@ pub fn updateFunc(
         .nav_refs = &.{},
         .externs = &.{},
         .entry_points = &.{},
+        .raw_spv = null,
     };
 }
 
@@ -214,6 +215,55 @@ pub fn flush(
     const sub_node = prog_node.start("Flush Module", 1);
     defer sub_node.end();
 
+    if (linker.exports.count() == 1 and linker.objects.items.len == 0) {
+        const only_nav = linker.exports.keys()[0];
+        const exp_name = linker.exports.values()[0];
+        if (linker.mirs.getPtr(only_nav)) |kernel_mir| {
+            if (kernel_mir.raw_spv) |words| {
+                const zcu = comp.zcu.?;
+                const ip = &zcu.intern_pool;
+                const nav = ip.getNav(only_nav);
+                if (!std.mem.eql(u8, exp_name.toSlice(ip), nav.name.toSlice(ip))) {
+                    return diags.fail(
+                        "ZEST_SSA_SPIRV=1 export name '{s}' does not match kernel name '{s}'",
+                        .{ exp_name.toSlice(ip), nav.name.toSlice(ip) },
+                    );
+                }
+                var push_const_navs: usize = 0;
+                for (linker.mirs.keys(), linker.mirs.values()) |nav_idx, *m| {
+                    if (nav_idx == only_nav) continue;
+                    const other_nav = ip.getNav(nav_idx);
+                    const other_res = other_nav.resolved orelse {
+                        return diags.fail("ZEST_SSA_SPIRV=1 cannot mix standalone kernel with unresolved nav", .{});
+                    };
+                    if (m.raw_spv != null or other_nav.getExtern(ip) == null or other_res.@"addrspace" != .push_constant) {
+                        return diags.fail(
+                            "ZEST_SSA_SPIRV=1 cannot mix standalone kernel with extra definition '{f}'",
+                            .{other_nav.fqn.fmt(ip)},
+                        );
+                    }
+                    push_const_navs += 1;
+                    if (push_const_navs > 1) {
+                        return diags.fail(
+                            "ZEST_SSA_SPIRV=1 does not support multiple push_constant externs ('{f}')",
+                            .{other_nav.fqn.fmt(ip)},
+                        );
+                    }
+                }
+                sub_node.completeOne();
+                return writeWords(linker, words);
+            }
+        }
+    }
+    for (linker.mirs.values()) |*m| {
+        if (m.raw_spv != null) {
+            return diags.fail(
+                "ZEST_SSA_SPIRV=1 only supports single-entry compute modules without extra object inputs",
+                .{},
+            );
+        }
+    }
+
     var f: Flush = .{
         .linker = linker,
         .arena = arena,
@@ -242,8 +292,15 @@ pub fn flush(
     try f.emitModule(&out);
     sub_node.completeOne();
 
+    return writeWords(linker, out.instructions.items);
+}
+
+/// Writes little-endian SPIR-V binary words directly to the linker output file.
+fn writeWords(linker: *Linker, words: []const Word) link.Error!void {
+    const comp = linker.base.comp;
+    const diags = &comp.link_diags;
     var writer = linker.base.file.?.writer(comp.io, &.{});
-    writer.interface.writeSliceEndian(Word, out.instructions.items, .little) catch {
+    writer.interface.writeSliceEndian(Word, words, .little) catch {
         return diags.fail("failed to write {f}: {t}", .{ linker.base.emit, writer.err.? });
     };
     writer.end() catch |err| {

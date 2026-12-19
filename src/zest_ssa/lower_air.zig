@@ -50,6 +50,10 @@ pub const LowerError = error{
 pub const LowerOptions = struct {
     any_error_tracing: bool = false,
     has_avx2: bool = false,
+    /// When true, lowers a `spirv64-vulkan` `callconv(.spirv_kernel)` entry point:
+    /// permits `.global`/`.physical_storage_buffer` pointers, tracks `.push_constant`
+    /// struct byte offsets as `gpu_push_const`, and lowers GPU work-item builtins and `.exp`.
+    is_spirv_kernel: bool = false,
     why_out: ?*?[]const u8 = null,
 };
 
@@ -71,6 +75,10 @@ const LoweredVal = union(enum) {
         len: u32,
         inverted: bool,
     },
+    /// Pointer into the SPIR-V `push_constant` root block at a statically known byte offset.
+    /// Materialized directly as `gpu_push_const(byte_off)` on `.load` so no dummy pointer SSA
+    /// value enters ZestSSA (preserving `.grid_uniform` provenance and clean GVN/LICM).
+    push_const_ptr: u32,
 };
 
 const BlockTarget = struct {
@@ -110,6 +118,11 @@ const LowerCtx = struct {
     target: TargetConfig,
     any_error_tracing: bool,
     has_avx2: bool,
+    /// True iff lowering a `spirv64-vulkan` compute kernel (`callconv(.spirv_kernel)`).
+    is_spirv_kernel: bool = false,
+    /// Single `addrspace(.push_constant)` extern nav permitted per SPIR-V kernel; any second
+    /// distinct nav is rejected so two push-constant blocks can never alias to byte offset 0.
+    push_const_nav: ?InternPool.Nav.Index = null,
     /// True iff the current function uses `.aarch64_aapcs_darwin` C calling convention.
     is_darwin_aapcs64: bool = false,
     why_out: ?*?[]const u8,
@@ -187,14 +200,40 @@ const LowerCtx = struct {
         };
     }
 
-    fn isSupportedScalarPtr(self: *const LowerCtx, ty: Type) bool {
+    /// Returns true iff `ty` is a non-slice, non-packed pointer in the `push_constant` address space.
+    fn isPushConstPtr(self: *const LowerCtx, ty: Type) bool {
         const zcu = self.zcu;
         if (ty.zigTypeTag(zcu) != .pointer) return false;
         const info = ty.ptrInfo(zcu);
         return info.flags.size != .slice and
             info.packed_offset.host_size == 0 and
             info.flags.vector_index == .none and
-            info.flags.address_space == .generic;
+            info.flags.address_space == .push_constant;
+    }
+
+    /// Returns true iff `ty` is a GPU global-memory pointer (`.global` or `.physical_storage_buffer`)
+    /// valid when lowering a `spirv64-vulkan` compute kernel.
+    fn isGlobalGpuPtr(self: *const LowerCtx, ty: Type) bool {
+        if (!self.is_spirv_kernel) return false;
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .pointer) return false;
+        const info = ty.ptrInfo(zcu);
+        return info.flags.size != .slice and
+            info.packed_offset.host_size == 0 and
+            info.flags.vector_index == .none and
+            (info.flags.address_space == .global or info.flags.address_space == .physical_storage_buffer);
+    }
+
+    fn isSupportedScalarPtr(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .pointer) return false;
+        const info = ty.ptrInfo(zcu);
+        const as_ok = info.flags.address_space == .generic or
+            (self.is_spirv_kernel and (info.flags.address_space == .global or info.flags.address_space == .physical_storage_buffer));
+        return info.flags.size != .slice and
+            info.packed_offset.host_size == 0 and
+            info.flags.vector_index == .none and
+            as_ok;
     }
 
     fn isSupportedPackedPtr(self: *const LowerCtx, ty: Type) bool {
@@ -525,6 +564,7 @@ const LowerCtx = struct {
         }
         var flags = MemFlags.fromAlign(@intCast(align_bytes));
         flags.is_volatile = ptr_ty.isVolatilePtr(zcu);
+        if (self.isGlobalGpuPtr(ptr_ty)) flags.addr_space = .global;
         return flags;
     }
 
@@ -541,7 +581,9 @@ const LowerCtx = struct {
             base.alignment()
         else
             @min(@as(u64, base.alignment()), @as(u64, 1) << @intCast(@ctz(off)));
-        return memFlagsForAlign(eff_align, base.is_volatile);
+        var flags = memFlagsForAlign(eff_align, base.is_volatile);
+        flags.addr_space = base.addr_space;
+        return flags;
     }
 
     fn sliceLenMemFlags(self: *const LowerCtx, base_flags: MemFlags) MemFlags {
@@ -874,6 +916,7 @@ const LowerCtx = struct {
                 try self.emitCopyTyped(dst_ptr, m.ptr, ty, flags, memFlagsForAlign(src_align, false));
             },
             .vec_mask => return self.fail("store_vec_mask"),
+            .push_const_ptr => return self.fail("store_push_const_ptr"),
             .none => return self.fail("store_none"),
         }
     }
@@ -1180,6 +1223,11 @@ const LowerCtx = struct {
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
 
+        // Push-constant pointers are tracked statically as byte offsets rather than SSA scalars.
+        if (self.is_spirv_kernel and self.isPushConstPtr(ty)) {
+            return self.lowerPushConstPtr(val_ip, 0);
+        }
+
         if (self.mapScalarType(ty)) |sty| {
             if (sty == .void) return .void;
 
@@ -1294,6 +1342,55 @@ const LowerCtx = struct {
         }
 
         return self.fail("interned_const_ty");
+    }
+
+    /// Resolves a compile-time `push_constant` pointer derivation (`.nav`, `.field`, `.arr_elem`)
+    /// into a flat byte offset inside the SPIR-V push-constant root block.
+    fn lowerPushConstPtr(self: *LowerCtx, ptr_ip: InternPool.Index, extra_offset: u64) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const key = ip.indexToKey(ptr_ip);
+        if (key != .ptr) return self.fail("push_const_ptr_key");
+        const p = key.ptr;
+        if (!self.isPushConstPtr(.fromInterned(p.ty))) return self.fail("push_const_ptr_ty");
+        const total_off = std.math.add(u64, p.byte_offset, extra_offset) catch return self.fail("push_const_off_ovf");
+        switch (p.base_addr) {
+            .nav => |nav| {
+                const nav_obj = ip.getNav(nav);
+                if (nav_obj.getExtern(ip) == null) return self.fail("push_const_non_extern");
+                const resolved = nav_obj.resolved orelse return self.fail("push_const_unresolved");
+                if (resolved.@"addrspace" != .push_constant) return self.fail("push_const_bad_as");
+                if (self.push_const_nav) |prev| {
+                    if (prev != nav) return self.fail("multiple_push_const_navs");
+                } else {
+                    self.push_const_nav = nav;
+                }
+                if (total_off > std.math.maxInt(u32)) return self.fail("push_const_off_u32");
+                return .{ .push_const_ptr = @intCast(total_off) };
+            },
+            .field => |field| {
+                const base_ty = Value.fromInterned(field.base).typeOf(zcu).childType(zcu);
+                const field_off: u64 = switch (base_ty.zigTypeTag(zcu)) {
+                    .@"struct" => if (base_ty.containerLayout(zcu) != .@"packed") blk: {
+                        if (base_ty.structFieldIsComptime(@intCast(field.index), zcu)) return self.fail("push_const_comptime_field");
+                        break :blk base_ty.structFieldOffset(@intCast(field.index), zcu);
+                    } else return self.fail("push_const_packed_field"),
+                    .@"union" => if (base_ty.containerLayout(zcu) != .@"packed")
+                        base_ty.unionGetLayout(zcu).payloadOffset()
+                    else
+                        return self.fail("push_const_packed_union"),
+                    else => return self.fail("push_const_field_base"),
+                };
+                return self.lowerPushConstPtr(field.base, std.math.add(u64, total_off, field_off) catch return self.fail("push_const_off_ovf"));
+            },
+            .arr_elem => |arr_elem| {
+                const base_ty = Value.fromInterned(arr_elem.base).typeOf(zcu).childType(zcu);
+                const elem_size = base_ty.childType(zcu).abiSize(zcu);
+                const elem_off = std.math.mul(u64, arr_elem.index, elem_size) catch return self.fail("push_const_arr_ovf");
+                return self.lowerPushConstPtr(arr_elem.base, std.math.add(u64, total_off, elem_off) catch return self.fail("push_const_off_ovf"));
+            },
+            else => return self.fail("push_const_ptr_base"),
+        }
     }
 
     fn lowerConstPtr(self: *LowerCtx, ptr_ip: InternPool.Index, extra_offset: u64) LowerError!LoweredVal {
@@ -1604,6 +1701,25 @@ const LowerCtx = struct {
                         self.vals[bi] = try self.lowerPackedLoad(ty_op.operand, ptr_ty, val_ty);
                         continue;
                     }
+                    if (self.isPushConstPtr(ptr_ty)) {
+                        if (!self.is_spirv_kernel) return self.fail("push_const_non_kernel");
+                        const sty = self.mapScalarType(val_ty) orelse return self.fail("push_const_load_ty");
+                        // Restrict frontend push-constant loads to 32/64-bit scalars and pointers;
+                        // sub-word types (bool/i8/i16) risk adjacent-byte bleed or unmasked ABI layout.
+                        switch (sty) {
+                            .i32, .i64, .f32, .f64, .ptr => {},
+                            else => return self.fail("push_const_load_ty"),
+                        }
+                        const byte_off = switch (try self.lowerRef(ty_op.operand)) {
+                            .push_const_ptr => |off| off,
+                            else => return self.fail("push_const_load_origin"),
+                        };
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_push_const, sty, .{
+                            .gpu_push_const = byte_off,
+                        });
+                        self.vals[bi] = .{ .scalar = id };
+                        continue;
+                    }
                     if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("load_ptr_ty");
                     const flags = try self.memFlagsForPtr(ptr_ty);
                     const ptr_id = try self.lowerScalarRef(ty_op.operand);
@@ -1892,6 +2008,46 @@ const LowerCtx = struct {
                     if (!sty.isFloat()) return self.fail("sqrt_nonfloat");
                     const a = try self.lowerScalarRef(un_op);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .fsqrt, sty, .{ .un = .{ .a = a } });
+                    self.vals[bi] = .{ .scalar = id };
+                },
+                .exp => {
+                    // Only SPIR-V lowers `.fexp` (GLSL.std.450 Exp on f32); CPU ISels fall back.
+                    if (!self.is_spirv_kernel) return self.fail("exp_non_kernel");
+                    const un_op = datas[bi].un_op;
+                    const ty = self.air.typeOf(un_op, ip);
+                    const sty = self.mapScalarType(ty) orelse return self.fail("exp_ty");
+                    if (sty != .f32) return self.fail("exp_non_f32");
+                    const a = try self.lowerScalarRef(un_op);
+                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .fexp, .f32, .{ .un = .{ .a = a } });
+                    self.vals[bi] = .{ .scalar = id };
+                },
+                .work_item_id, .work_group_size, .work_group_id => {
+                    if (!self.is_spirv_kernel) return self.fail("gpu_builtin_non_kernel");
+                    const dim = datas[bi].pl_op.payload;
+                    const builtin_kind: ir.GpuBuiltin = switch (tag) {
+                        .work_item_id => switch (dim) {
+                            0 => .local_id_x,
+                            1 => .local_id_y,
+                            2 => .local_id_z,
+                            else => return self.fail("gpu_builtin_dim"),
+                        },
+                        .work_group_size => switch (dim) {
+                            0 => .workgroup_size_x,
+                            1 => .workgroup_size_y,
+                            2 => .workgroup_size_z,
+                            else => return self.fail("gpu_builtin_dim"),
+                        },
+                        .work_group_id => switch (dim) {
+                            0 => .group_id_x,
+                            1 => .group_id_y,
+                            2 => .group_id_z,
+                            else => return self.fail("gpu_builtin_dim"),
+                        },
+                        else => unreachable,
+                    };
+                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_builtin, .i32, .{
+                        .gpu_builtin = builtin_kind,
+                    });
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .mul_add => {
@@ -2460,7 +2616,12 @@ const LowerCtx = struct {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
                     const dst_ty = ty_op.ty;
-                    if (self.isSliceRep(src_ty) and self.isSliceRep(dst_ty)) {
+                    if (self.is_spirv_kernel and self.isPushConstPtr(src_ty) and self.isPushConstPtr(dst_ty)) {
+                        self.vals[bi] = switch (try self.lowerRef(ty_op.operand)) {
+                            .push_const_ptr => |off| .{ .push_const_ptr = off },
+                            else => return self.fail("push_const_cast_origin"),
+                        };
+                    } else if (self.isSliceRep(src_ty) and self.isSliceRep(dst_ty)) {
                         self.vals[bi] = try self.lowerRef(ty_op.operand);
                     } else if ((self.isScalarPtrLike(src_ty) or self.isSupportedPackedPtr(src_ty)) and
                         (self.isScalarPtrLike(dst_ty) or self.isSupportedPackedPtr(dst_ty)))
@@ -2539,6 +2700,28 @@ const LowerCtx = struct {
                     };
                     const base_ptr_ty = self.air.typeOf(base_ref, ip);
                     const res_ptr_ty = self.air.typeOfIndex(inst, ip);
+                    if (self.is_spirv_kernel and self.isPushConstPtr(base_ptr_ty) and self.isPushConstPtr(res_ptr_ty)) {
+                        const agg_ty = base_ptr_ty.childType(zcu);
+                        const off: u64 = switch (agg_ty.zigTypeTag(zcu)) {
+                            .@"struct" => if (agg_ty.containerLayout(zcu) != .@"packed") blk: {
+                                if (agg_ty.structFieldIsComptime(field_idx, zcu)) return self.fail("sfp_comptime_field");
+                                break :blk agg_ty.structFieldOffset(field_idx, zcu);
+                            } else return self.fail("push_const_packed_field"),
+                            .@"union" => if (agg_ty.containerLayout(zcu) != .@"packed")
+                                agg_ty.unionGetLayout(zcu).payloadOffset()
+                            else
+                                return self.fail("push_const_packed_union"),
+                            else => return self.fail("sfp_agg_ty"),
+                        };
+                        const base_off = switch (try self.lowerRef(base_ref)) {
+                            .push_const_ptr => |bo| bo,
+                            else => return self.fail("push_const_sfp_origin"),
+                        };
+                        const total = std.math.add(u64, base_off, off) catch return self.fail("push_const_off_ovf");
+                        if (total > std.math.maxInt(u32)) return self.fail("push_const_off_u32");
+                        self.vals[bi] = .{ .push_const_ptr = @intCast(total) };
+                        continue;
+                    }
                     const base_ok = self.isSupportedScalarPtr(base_ptr_ty) or self.isSupportedPackedPtr(base_ptr_ty);
                     const res_ok = self.isSupportedScalarPtr(res_ptr_ty) or self.isSupportedPackedPtr(res_ptr_ty);
                     if (!base_ok or !res_ok) {
@@ -2668,9 +2851,33 @@ const LowerCtx = struct {
                 },
                 .ptr_add, .ptr_sub => {
                     const ty_pl = datas[bi].ty_pl;
-                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return self.fail("ptr_add_ty");
                     const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
-                    if (!self.isSupportedScalarPtr(self.air.typeOf(extra.lhs, ip))) return self.fail("ptr_add_lhs");
+                    const base_ty = self.air.typeOf(extra.lhs, ip);
+                    if (self.is_spirv_kernel and self.isPushConstPtr(ty_pl.ty) and self.isPushConstPtr(base_ty)) {
+                        const base_off = switch (try self.lowerRef(extra.lhs)) {
+                            .push_const_ptr => |bo| bo,
+                            else => return self.fail("push_const_ptr_add_origin"),
+                        };
+                        const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
+                        if (elem_size == 0) {
+                            self.vals[bi] = .{ .push_const_ptr = base_off };
+                            continue;
+                        }
+                        const rhs_ip = extra.rhs.toInterned() orelse return self.fail("push_const_ptr_add_rt");
+                        const rhs_val = Value.fromInterned(rhs_ip);
+                        if (rhs_val.isUndef(zcu)) return self.fail("push_const_ptr_add_undef");
+                        const n_elems = rhs_val.getUnsignedInt(zcu) orelse return self.fail("push_const_ptr_add_rhs");
+                        const delta = std.math.mul(u64, n_elems, elem_size) catch return self.fail("push_const_off_ovf");
+                        const total: u64 = if (tag == .ptr_add)
+                            std.math.add(u64, base_off, delta) catch return self.fail("push_const_off_ovf")
+                        else
+                            std.math.sub(u64, base_off, delta) catch return self.fail("push_const_off_ovf");
+                        if (total > std.math.maxInt(u32)) return self.fail("push_const_off_u32");
+                        self.vals[bi] = .{ .push_const_ptr = @intCast(total) };
+                        continue;
+                    }
+                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return self.fail("ptr_add_ty");
+                    if (!self.isSupportedScalarPtr(base_ty)) return self.fail("ptr_add_lhs");
                     const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
                     const base_id = try self.lowerScalarRef(extra.lhs);
                     if (elem_size == 0) {
@@ -2680,7 +2887,7 @@ const LowerCtx = struct {
                     if (extra.rhs.toInterned()) |rhs_ip| {
                         const rhs_val = Value.fromInterned(rhs_ip);
                         if (!rhs_val.isUndef(zcu)) {
-                            const n_elems = rhs_val.toUnsignedInt(zcu);
+                            const n_elems = rhs_val.getUnsignedInt(zcu) orelse return self.fail("ptr_add_rhs");
                             const byte_off = std.math.mul(u64, n_elems, elem_size) catch return self.fail("ptr_add_ovf");
                             const res = if (tag == .ptr_add)
                                 try self.emitPtrAddConst(base_id, byte_off)
@@ -2741,6 +2948,7 @@ const LowerCtx = struct {
                     const stride_align: u64 = if (elem_size > 0) @as(u64, 1) << @intCast(@ctz(elem_size)) else 1;
                     var flags = MemFlags.fromAlign(@intCast(@min(base_flags.alignment(), stride_align)));
                     flags.is_volatile = base_flags.is_volatile;
+                    flags.addr_space = base_flags.addr_space;
                     const base_id: InstId = if (tag == .ptr_elem_val)
                         try self.lowerScalarRef(bin.lhs)
                     else switch (try self.lowerRef(bin.lhs)) {
@@ -3146,6 +3354,7 @@ const LowerCtx = struct {
     fn lowerArg(self: *LowerCtx, arg_ty: Type) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (!arg_ty.hasRuntimeBits(zcu)) return .void;
+        if (self.is_spirv_kernel) return self.fail("spirv_kernel_arg");
         if (arg_ty.isVector(zcu)) return self.fail("arg_vec");
 
         // Under System V AMD64 C ABI, only support scalar GP/FP parameters that fit in registers
@@ -4701,15 +4910,28 @@ pub fn lowerAirToSsa(
     const func_info = zcu.funcInfo(func_index);
     const fn_ty: Type = .fromInterned(func_info.ty);
     const fn_info = zcu.typeToFunc(fn_ty) orelse return error.Unsupported;
+    const is_spirv_kernel = opts.is_spirv_kernel;
     const is_aarch64 = zcu.getTarget().cpu.arch == .aarch64;
+    if (is_spirv_kernel) {
+        const tgt = zcu.getTarget();
+        if (opts.any_error_tracing or
+            fn_info.is_var_args or
+            fn_info.cc != .spirv_kernel or
+            tgt.cpu.arch != .spirv64 or
+            tgt.os.tag != .vulkan)
+        {
+            if (opts.why_out) |w| w.* = "spirv_kernel_cfg";
+            return error.Unsupported;
+        }
+    }
     if (is_aarch64 and opts.any_error_tracing) {
         if (opts.why_out) |w| w.* = "a64_err_trace";
         return error.Unsupported;
     }
-    const is_sysv_cc = fn_info.cc == .x86_64_sysv and !opts.any_error_tracing and !is_aarch64;
-    const is_win64_cc = fn_info.cc == .x86_64_win and !opts.any_error_tracing and !is_aarch64;
-    const is_aapcs64_cc = (fn_info.cc == .aarch64_aapcs or fn_info.cc == .aarch64_aapcs_darwin) and !opts.any_error_tracing and is_aarch64;
-    if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_cc and !is_win64_cc and !is_aapcs64_cc)) {
+    const is_sysv_cc = fn_info.cc == .x86_64_sysv and !opts.any_error_tracing and !is_aarch64 and !is_spirv_kernel;
+    const is_win64_cc = fn_info.cc == .x86_64_win and !opts.any_error_tracing and !is_aarch64 and !is_spirv_kernel;
+    const is_aapcs64_cc = (fn_info.cc == .aarch64_aapcs or fn_info.cc == .aarch64_aapcs_darwin) and !opts.any_error_tracing and is_aarch64 and !is_spirv_kernel;
+    if (fn_info.is_var_args or (!is_spirv_kernel and fn_info.cc != .auto and !is_sysv_cc and !is_win64_cc and !is_aapcs64_cc)) {
         if (opts.why_out) |w| w.* = "fn_cc";
         return error.Unsupported;
     }
@@ -4743,6 +4965,7 @@ pub fn lowerAirToSsa(
         .target = target,
         .any_error_tracing = opts.any_error_tracing,
         .has_avx2 = opts.has_avx2,
+        .is_spirv_kernel = is_spirv_kernel,
         .is_darwin_aapcs64 = fn_info.cc == .aarch64_aapcs_darwin,
         .why_out = opts.why_out,
         .vals = vals,
@@ -4757,6 +4980,7 @@ pub fn lowerAirToSsa(
     defer ctx.deinit();
 
     const ret_abi = ctx.classifyRetAbi(ret_ty) orelse return ctx.fail("fn_ret_abi");
+    if (is_spirv_kernel and ret_abi != .none) return ctx.fail("spirv_kernel_ret");
     if ((is_sysv_cc or is_win64_cc or is_aapcs64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
     if (ctx.is_darwin_aapcs64 and ret_abi == .scalar and ctx.isSub32IntScalar(ret_ty)) {
         return ctx.fail("aapcs64_darwin_sub32");

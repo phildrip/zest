@@ -876,10 +876,16 @@ const Emitter = struct {
                         }
                     },
                     .i1 => {
+                        // Mask to the low byte so adjacent push-constant fields sharing the 32-bit
+                        // word can never flip a false `.i1` load to true.
                         const raw = try self.loadPushConstU32(w0);
+                        const u32_ty = try self.getIntType(32);
+                        const mask_ff = try self.getConstU32(0xFF);
+                        const low_byte = self.allocId();
+                        try self.emitOp(&self.body, .bitwise_and, &.{ u32_ty, low_byte, raw, mask_ff });
                         const bool_ty = try self.getBoolType();
                         const c0 = try self.getConstU32(0);
-                        try self.emitOp(&self.body, .i_not_equal, &.{ bool_ty, dst_id, raw, c0 });
+                        try self.emitOp(&self.body, .i_not_equal, &.{ bool_ty, dst_id, low_byte, c0 });
                     },
                     .i8, .i16 => {
                         const raw = try self.loadPushConstU32(w0);
@@ -1409,7 +1415,7 @@ const Emitter = struct {
         if (merge_bb_opt == null) {
             const ip = self.ipdom[cur_bb.index()];
             const v_exit = self.func.blocks.items.len;
-            if (ip == v_exit or ip == std.math.maxInt(u32)) return null;
+            if (ip == v_exit or ip == std.math.maxInt(u32)) return error.Unsupported;
             merge_bb_opt = BlockId.fromIndex(ip);
         }
         const merge_bb = merge_bb_opt.?;
@@ -1514,18 +1520,77 @@ fn computeEmitOrder(
     return order;
 }
 
+/// Clones `func` when it has multiple `.ret` blocks, redirecting every `.ret` to a single
+/// synthetic exit block so early-return branches acquire a valid `OpSelectionMerge` target.
+///
+/// Why: SPIR-V requires every non-loop `OpBranchConditional` to be preceded by
+/// `OpSelectionMerge`; without a unified exit block, `if (idx >= n) return; ...; return;`
+/// post-dominates at virtual `v_exit` and triggers driver crashes (e.g. RADV ACO).
+/// Returns `null` when `func` already has `<= 1` `.ret` blocks (zero allocation).
+fn cloneWithSingleExit(gpa: Allocator, func: *const Func) Allocator.Error!?Func {
+    var ret_count: usize = 0;
+    for (func.blocks.items) |*blk| {
+        const tid = blk.terminator() orelse continue;
+        if (func.instConst(tid).op == .ret) ret_count += 1;
+    }
+    if (ret_count <= 1) return null;
+
+    var cloned = Func.init(func.name, func.target);
+    errdefer cloned.deinit(gpa);
+    cloned.abi_cc = func.abi_cc;
+    cloned.zest_verified = func.zest_verified;
+    cloned.param_const_ro_mask = func.param_const_ro_mask;
+    cloned.param_mut_noalias_mask = func.param_mut_noalias_mask;
+    cloned.param_deref = func.param_deref;
+    cloned.param_slice_len = func.param_slice_len;
+    cloned.call_stack_bytes = func.call_stack_bytes;
+    cloned.call_stack_align = func.call_stack_align;
+
+    try cloned.ret_types.appendSlice(gpa, func.ret_types.items);
+    try cloned.slots.appendSlice(gpa, func.slots.items);
+    try cloned.gpu_shared_slots.appendSlice(gpa, func.gpu_shared_slots.items);
+    try cloned.uavs.appendSlice(gpa, func.uavs.items);
+    try cloned.insts.appendSlice(gpa, func.insts.items);
+    try cloned.extra.appendSlice(gpa, func.extra.items);
+
+    try cloned.blocks.ensureTotalCapacity(gpa, func.blocks.items.len + 1);
+    for (func.blocks.items) |*blk| {
+        var b: ir.Block = .{};
+        errdefer b.deinit(gpa);
+        try b.params.appendSlice(gpa, blk.params.items);
+        try b.insts.appendSlice(gpa, blk.insts.items);
+        cloned.blocks.appendAssumeCapacity(b);
+    }
+
+    const exit_bb = try cloned.addBlock(gpa);
+    _ = try cloned.addRet(gpa, exit_bb, &.{});
+    for (cloned.blocks.items[0..func.blocks.items.len]) |*blk| {
+        const tid = blk.terminator() orelse continue;
+        const inst = cloned.instPtr(tid);
+        if (inst.op == .ret) {
+            inst.op = .jmp;
+            inst.data = .{ .jmp = .{ .target = exit_bb, .args = .empty } };
+        }
+    }
+    return cloned;
+}
+
 /// Lowers a verified ZestSSA compute kernel into a self-contained SPIR-V 1.6 word slice.
 ///
 /// Caller owns the returned slice and must free it with `gpa.free(words)`.
 /// Rejects irreducible CFGs, non-void return types, non-64-bit little-endian targets,
 /// unmodeled opcodes/types, and `.shared` pointers carried across block parameters.
-pub fn emit(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError![]u32 {
-    if (func.target.ptr_bits != 64 or func.target.endian != .little) return error.Unsupported;
-    if (func.blocks.items.len == 0 or func.ret_types.items.len != 0) return error.Unsupported;
-    if (func.blocks.items[0].params.items.len != 0) return error.Unsupported;
+pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![]u32 {
+    if (func_in.target.ptr_bits != 64 or func_in.target.endian != .little) return error.Unsupported;
+    if (func_in.blocks.items.len == 0 or func_in.ret_types.items.len != 0) return error.Unsupported;
+    if (func_in.blocks.items[0].params.items.len != 0) return error.Unsupported;
     if (opts.workgroup_size[0] == 0 or opts.workgroup_size[1] == 0 or opts.workgroup_size[2] == 0) {
         return error.Unsupported;
     }
+
+    var normalized_opt = try cloneWithSingleExit(gpa, func_in);
+    defer if (normalized_opt) |*nf| nf.deinit(gpa);
+    const func: *const Func = if (normalized_opt) |*nf| nf else func_in;
 
     var cfg = try Cfg.compute(gpa, func);
     defer cfg.deinit(gpa);

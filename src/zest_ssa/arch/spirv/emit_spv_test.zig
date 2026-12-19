@@ -123,6 +123,19 @@ fn spirvHasCapability(words: []const u32, want_cap: u32) bool {
     return false;
 }
 
+fn spirvHasOpcode(words: []const u32, want_op: u16) bool {
+    var i: usize = 5;
+    while (i < words.len) {
+        const header = words[i];
+        const wc: usize = header >> 16;
+        const op: u16 = @truncate(header);
+        if (wc == 0 or i + wc > words.len) break;
+        if (op == want_op) return true;
+        i += wc;
+    }
+    return false;
+}
+
 /// Inspects a SPIR-V module to verify:
 /// - No two `OpSelectionMerge` / `OpLoopMerge` instructions claim the same merge block ID.
 /// - No `OpSelectionMerge` targets any `OpLoopMerge` continue target ID.
@@ -1338,5 +1351,72 @@ test "spirv: Round 1 regression suite (nested loops, caps, bounds, bool/shared/v
             .workgroup_size = .{ 64, 1, 1 },
             .push_const_size = 0,
         }));
+    }
+
+    // Spike 5 Round 1 finding #3: `.i1` push-constant loads must mask to low byte (`raw & 0xFF != 0`).
+    {
+        const BoolPush = extern struct {
+            out_ptr: DevicePtr(u32),
+            flag: u8,
+            pad0: u8,
+            pad1: u8,
+            pad2: u8,
+            pad_tail: u32 = 0,
+        };
+        comptime std.debug.assert(@sizeOf(BoolPush) == 16);
+
+        var f = Func.init("push_const_i1_mask", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const out_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const flag_b = try f.appendInst(gpa, bb0, .gpu_push_const, .i1, .{ .gpu_push_const = 8 });
+        const flag_u32 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = flag_b } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_p, .val = flag_u32, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        const spv = try emit_spv.emit(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = @sizeOf(BoolPush),
+        });
+        defer gpa.free(spv);
+        try testing.expect(spirvHasOpcode(spv, 199)); // OpBitwiseAnd
+
+        if (builtin.os.tag == .linux) {
+            var dev = try Device.initVulkan(gpa, .{});
+            defer dev.deinit();
+            var out_buf = try dev.allocBuffer(u32, 1, .{});
+            defer dev.freeBuffer(u32, &out_buf);
+            var pipe = try dev.createComputePipeline(.{
+                .spirv = .{ .words = spv, .entry_point = "main", .push_const_size = @sizeOf(BoolPush) },
+            });
+            defer dev.destroyPipeline(&pipe);
+
+            // Adjacent non-zero padding bytes must NOT bleed into a false `.i1` load.
+            out_buf.mappedSlice()[0] = 99;
+            var cmd0 = try dev.beginCmd();
+            try cmd0.dispatch(pipe, DispatchDims.linear(1), BoolPush{
+                .out_ptr = out_buf.devicePtr(),
+                .flag = 0x00,
+                .pad0 = 0xAA,
+                .pad1 = 0xBB,
+                .pad2 = 0xCC,
+            });
+            try dev.endCmd(&cmd0);
+            try dev.awaitTimeline(try dev.submit(&cmd0));
+            try testing.expectEqual(@as(u32, 0), out_buf.mappedSlice()[0]);
+
+            var cmd1 = try dev.beginCmd();
+            try cmd1.dispatch(pipe, DispatchDims.linear(1), BoolPush{
+                .out_ptr = out_buf.devicePtr(),
+                .flag = 0x01,
+                .pad0 = 0x00,
+                .pad1 = 0x00,
+                .pad2 = 0x00,
+            });
+            try dev.endCmd(&cmd1);
+            try dev.awaitTimeline(try dev.submit(&cmd1));
+            try testing.expectEqual(@as(u32, 1), out_buf.mappedSlice()[0]);
+        }
     }
 }

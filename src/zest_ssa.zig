@@ -31,6 +31,7 @@ pub const mach_licm = @import("zest_ssa/mach_licm.zig");
 pub const regalloc = @import("zest_ssa/regalloc.zig");
 pub const stack_budget = @import("zest_ssa/stack_budget.zig");
 pub const func_cache = @import("zest_ssa/func_cache.zig");
+pub const gpu_uniformity = @import("zest_ssa/gpu_uniformity.zig");
 pub const x86_64 = struct {
     pub const target = @import("zest_ssa/arch/x86_64/target.zig");
     pub const isel = @import("zest_ssa/arch/x86_64/isel.zig");
@@ -43,10 +44,14 @@ pub const aarch64 = struct {
     pub const frame_layout = @import("zest_ssa/arch/aarch64/frame_layout.zig");
     pub const emit_mir = @import("zest_ssa/arch/aarch64/emit_mir.zig");
 };
+pub const spirv = struct {
+    pub const emit_spv = @import("zest_ssa/arch/spirv/emit_spv.zig");
+};
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 const X86Bits = @import("codegen/x86_64/bits.zig");
 const AArch64Mir = @import("codegen/aarch64/Mir.zig");
+const SpirvMir = @import("codegen/spirv/Mir.zig");
 
 /// Returns true iff ZestSSA will be attempted for `nav_index` on x86_64 or aarch64.
 /// Used by `codegen.legalizeFeatures` (on x86_64) and `tryGenerateX86_64`/`tryGenerateAarch64`.
@@ -780,6 +785,237 @@ pub fn tryGenerateAarch64(
     }
 
     return emit_res.mir;
+}
+
+/// Attempts to compile a `spirv64-vulkan` `callconv(.spirv_kernel)` function directly
+/// through `lower_air -> verify -> mem2reg -> simplify_cfg -> gvn -> range -> licm ->
+/// gpu_uniformity.verify -> emit_spv.emit` into standalone SPIR-V 1.6 words stored on
+/// `SpirvMir.raw_spv`.
+///
+/// Gated by `ZEST_SSA_SPIRV=1` so existing `stage2_spirv` compilations stay untouched by
+/// default. Returns `null` on unsupported constructs, invalid push-constant layout, or
+/// uniformity rejections so `codegen.zig` falls back cleanly to `stage2_spirv`.
+pub fn tryGenerateSpirv(
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
+    air: *const Air,
+) Allocator.Error!?SpirvMir {
+    _ = lf;
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const enabled = if (comp.environ_map.get("ZEST_SSA_SPIRV")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+    if (!enabled) return null;
+
+    const func_info = zcu.funcInfo(func_index);
+    const mod = zcu.navFileScope(func_info.owner_nav).mod orelse return null;
+    const target_res = &mod.resolved_target.result;
+    if (target_res.cpu.arch != .spirv64 or target_res.os.tag != .vulkan) return null;
+
+    const fn_ty: @import("Type.zig") = .fromInterned(func_info.ty);
+    const fn_info = zcu.typeToFunc(fn_ty) orelse return null;
+    if (fn_info.is_var_args or fn_info.cc != .spirv_kernel) return null;
+    const wg = fn_info.cc.spirv_kernel;
+
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+    const owner_nav = ip.getNav(func_info.owner_nav);
+    const fqn = owner_nav.fqn.toSlice(ip);
+    const entry_name = owner_nav.name.toSlice(ip);
+
+    if (comp.environ_map.get("ZEST_SSA_ONLY_FN")) |only_pat| {
+        if (only_pat.len > 0 and std.mem.indexOf(u8, fqn, only_pat) == null) return null;
+    }
+
+    const trace_matched = if (comp.environ_map.get("ZEST_SSA_TRACE_FN")) |pat|
+        pat.len > 0 and std.mem.indexOf(u8, fqn, pat) != null
+    else
+        false;
+    const print_stats = if (comp.environ_map.get("ZEST_SSA_STATS")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+
+    const ssa_target: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    var lower_why: ?[]const u8 = null;
+    var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
+        .any_error_tracing = comp.config.any_error_tracing,
+        .has_avx2 = false,
+        .is_spirv_kernel = true,
+        .why_out = if (trace_matched or print_stats) &lower_why else null,
+    }) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (spirv lower_air: {s}): {s}\n", .{ lower_why orelse "unknown", fqn });
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer ssa_func.deinit(gpa);
+
+    verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            logVerifyFailure(zcu, fqn, &ssa_func, err);
+            @panic("ZestSSA verify failed on lowered AIR (spirv)");
+        },
+    };
+
+    var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    defer ssa_cfg.deinit(gpa);
+
+    _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+    const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg1.changedAny()) {
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+    }
+    const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+    if (gvn_stats.dce_removed > 0 and ssa_func.slots.items.len > 0) {
+        _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+    }
+    const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg2.changedAny()) {
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+    }
+    const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
+    if (range1.changedAny()) {
+        const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg_r1.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        const gvn_r1 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_r1.changedAny()) {
+            const scfg_g1 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_g1.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+    }
+    var licm_round: usize = 0;
+    while (licm_round < 3) : (licm_round += 1) {
+        const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (!licm_stats.changedAny()) break;
+        const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg3.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn2.changedAny()) {
+            const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg4.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+        const range2 = try range.run(gpa, &ssa_func, &ssa_cfg);
+        if (range2.changedAny()) {
+            const scfg_r2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_r2.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+            const gvn_r2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_r2.changedAny()) {
+                const scfg_g2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_g2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+        }
+        if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
+    }
+
+    verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            logVerifyFailure(zcu, fqn, &ssa_func, err);
+            @panic("ZestSSA verify failed after middle-end passes (spirv)");
+        },
+    };
+
+    gpu_uniformity.verify(gpa, &ssa_func, &ssa_cfg) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.DivergentWorkgroupBarrier, error.DivergentSubgroupOp => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (spirv uniformity: {s}): {s}\n", .{ @errorName(err), fqn });
+            }
+            return null;
+        },
+    };
+
+    if (trace_matched) {
+        dumpTraceSsa(zcu, fqn, &ssa_func, &ssa_cfg);
+    }
+
+    // Compute the tightest push-constant root block span across reachable blocks in `u64`
+    // so `alignForward` cannot overflow `u32` on near-max offsets.
+    var push_const_end: u64 = 0;
+    for (ssa_cfg.rpo) |bb| {
+        for (ssa_func.blockConst(bb).insts.items) |iid| {
+            const inst = ssa_func.instConst(iid);
+            if (inst.op != .gpu_push_const) continue;
+            const end = std.math.add(u64, inst.data.gpu_push_const, inst.ty.byteSize(ssa_target)) catch {
+                if (trace_matched or print_stats) {
+                    logLine(zcu, "ZEST_SSA fallback (spirv push_const overflow): {s}\n", .{fqn});
+                }
+                return null;
+            };
+            if (end > push_const_end) push_const_end = end;
+        }
+    }
+    const push_const_aligned = std.mem.alignForward(u64, push_const_end, 4);
+    if (push_const_aligned > std.math.maxInt(u32)) {
+        if (trace_matched or print_stats) {
+            logLine(zcu, "ZEST_SSA fallback (spirv push_const overflow): {s}\n", .{fqn});
+        }
+        return null;
+    }
+    const push_const_size: u32 = @intCast(push_const_aligned);
+
+    // Uniformity was already verified directly above on the post-optimization CFG.
+    const spv_words = spirv.emit_spv.emit(gpa, &ssa_func, .{
+        .workgroup_size = .{ wg.x, wg.y, wg.z },
+        .push_const_size = push_const_size,
+        .entry_name = entry_name,
+        .check_uniformity = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unsupported,
+        error.InvalidPushConstantOffset,
+        error.DivergentWorkgroupBarrier,
+        error.DivergentSubgroupOp,
+        => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (emit_spv: {s}): {s}\n", .{ @errorName(err), fqn });
+            }
+            return null;
+        },
+    };
+
+    if (print_stats or trace_matched) {
+        logLine(zcu, "ZEST_SSA compiled (spirv): {s} (blocks={d}, insts={d}, loops={d}, words={d}, push={d}, wg={d}x{d}x{d})\n", .{
+            fqn,
+            ssa_func.blocks.items.len,
+            ssa_func.insts.items.len,
+            ssa_cfg.loops.len,
+            spv_words.len,
+            push_const_size,
+            wg.x,
+            wg.y,
+            wg.z,
+        });
+    }
+
+    return .{
+        .id_bound = 1,
+        .module = .empty,
+        .nav_refs = &.{},
+        .externs = &.{},
+        .entry_points = &.{},
+        .raw_spv = spv_words,
+    };
 }
 
 const StackBudgetMode = enum {
