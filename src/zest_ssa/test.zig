@@ -14703,3 +14703,430 @@ test "aarch64: f16/f128 v128 call return unpacking and ret packing" {
         try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0xBFFF }, got));
     }
 }
+
+test "aarch64 i96/u96 canonicalization and safe add/sub overflow" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64 };
+
+    // Signed i96 hi canonicalization (trunc i32 + sext i64) matches 32-bit sign extension.
+    {
+        var f = Func.init("a64_i96_canon_hi", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const hi = try f.addBlockParam(gpa, bb, .i64);
+        const h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = hi } });
+        const canon = try f.appendInst(gpa, bb, .sext, .i64, .{ .un = .{ .a = h32 } });
+        _ = try f.addRet(gpa, bb, &.{canon});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @bitCast(@as(i64, -1)) }, eval_mod.evalSsaFunc(&f, &.{0x0000_0000_FFFF_FFFF})));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0x7FFF_FFFF }, eval_mod.evalSsaFunc(&f, &.{0xDEAD_BEEF_7FFF_FFFF})));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    }
+
+    // Unsigned u96 hi canonicalization (trunc i32 + zext i64) zeroes upper 32 bits.
+    {
+        var f = Func.init("a64_u96_canon_hi", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const hi = try f.addBlockParam(gpa, bb, .i64);
+        const h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = hi } });
+        const canon = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = h32 } });
+        _ = try f.addRet(gpa, bb, &.{canon});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0xFFFF_FFFF }, eval_mod.evalSsaFunc(&f, &.{0xFFFF_FFFF_FFFF_FFFF})));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0x1234_5678 }, eval_mod.evalSsaFunc(&f, &.{0xABCD_EF01_1234_5678})));
+    }
+
+    // Signed i96 add_safe overflow check: raw_hi != sext32(raw_hi) traps on overflow.
+    {
+        var f = Func.init("a64_i96_add_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const lo = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+        const c1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = lo, .b = a_lo } });
+        const carry = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = c1 } });
+        const hi0 = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry } });
+        const h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = raw_hi } });
+        const canon_hi = try f.appendInst(gpa, bb, .sext, .i64, .{ .un = .{ .a = h32 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = raw_hi, .b = canon_hi } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{ lo, canon_hi });
+        try verify_mod.verify(gpa, &f);
+
+        // No overflow: (MAX_U64, 0) + (1, 0) = (0, 1)
+        const ok_res = eval_mod.evalSsaFunc(&f, &.{ 0xFFFF_FFFF_FFFF_FFFF, 0, 1, 0 });
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, ok_res));
+        // Overflow: (0, 0x7FFF_FFFF) + (0, 1) traps!
+        const ovf_res = eval_mod.evalSsaFunc(&f, &.{ 0, 0x7FFF_FFFF, 0, 1 });
+        try testing.expect(ovf_res == .trapped);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    }
+
+    // Signed i96 sub_safe overflow check: raw_hi != sext32(raw_hi) traps on underflow.
+    {
+        var f = Func.init("a64_i96_sub_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+        const borrow = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = b1 } });
+        const lo = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+        const hi0 = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow } });
+        const h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = raw_hi } });
+        const canon_hi = try f.appendInst(gpa, bb, .sext, .i64, .{ .un = .{ .a = h32 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = raw_hi, .b = canon_hi } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{ lo, canon_hi });
+        try verify_mod.verify(gpa, &f);
+
+        // No underflow: (0, 0) - (1, 0) = (MAX_U64, -1)
+        const ok_res = eval_mod.evalSsaFunc(&f, &.{ 0, 0, 1, 0 });
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0xFFFF_FFFF_FFFF_FFFF }, ok_res));
+        // Underflow: (0, -0x8000_0000) - (1, 0) traps!
+        const min_hi: u64 = @bitCast(@as(i64, -0x8000_0000));
+        const ovf_res = eval_mod.evalSsaFunc(&f, &.{ 0, min_hi, 1, 0 });
+        try testing.expect(ovf_res == .trapped);
+    }
+
+    // u96 `.not` canonicalization: ~0 keeps hi == 0xFFFF_FFFF so subsequent add_safe + 0 does not trap.
+    {
+        var f = Func.init("a64_u96_not_add_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const raw_not = try f.appendInst(gpa, bb, .bit_not, .i64, .{ .un = .{ .a = a_hi } });
+        const h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = raw_not } });
+        const canon_hi = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = h32 } });
+        const zero = try f.addIconst(gpa, bb, .i64, 0);
+        const sum_hi = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = canon_hi, .b = zero } });
+        const sum_h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = sum_hi } });
+        const sum_canon = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = sum_h32 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sum_hi, .b = sum_canon } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{sum_canon});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0xFFFF_FFFF }, eval_mod.evalSsaFunc(&f, &.{0})));
+    }
+
+    // Unsigned u96 add_safe overflow and sub_safe underflow.
+    {
+        var f = Func.init("a64_u96_add_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const lo = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+        const c1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = lo, .b = a_lo } });
+        const carry = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = c1 } });
+        const hi0 = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry } });
+        const h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = raw_hi } });
+        const canon_hi = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = h32 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = raw_hi, .b = canon_hi } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{canon_hi});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0xFFFF_FFFF }, eval_mod.evalSsaFunc(&f, &.{ 0xFFFF_FFFF_FFFF_FFFE, 0xFFFF_FFFF, 1, 0 })));
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF, 1, 0 }) == .trapped);
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 0, 0xFFFF_FFFF, 0, 1 }) == .trapped);
+    }
+    {
+        var f = Func.init("a64_u96_sub_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+        const borrow = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = b1 } });
+        const hi0 = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow } });
+        const h32 = try f.appendInst(gpa, bb, .trunc, .i32, .{ .un = .{ .a = raw_hi } });
+        const canon_hi = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = h32 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = raw_hi, .b = canon_hi } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{canon_hi});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 0, 1, 1, 0 })));
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 0, 0, 1, 0 }) == .trapped);
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 5, 0, 6, 0 }) == .trapped);
+    }
+
+    // Signed i128 and unsigned u128 add_safe/sub_safe with carry/borrow into hi.
+    {
+        var f = Func.init("a64_i128_add_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const lo = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+        const c1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = lo, .b = a_lo } });
+        const carry = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = c1 } });
+        const hi0 = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry } });
+        const zero = try f.addIconst(gpa, bb, .i64, 0);
+        const x1 = try f.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = raw_hi, .b = a_hi } });
+        const x2 = try f.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = raw_hi, .b = b_hi } });
+        const both = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = x1, .b = x2 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{raw_hi});
+        try verify_mod.verify(gpa, &f);
+
+        const max_i64: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+        const max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+        // a.hi = max_i64, b.hi = 0, carry = 1 -> signed i128 overflow!
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ max_u64, max_i64, 1, 0 }) == .trapped);
+        // a.hi = max_i64, b.hi = 0, carry = 0 -> OK.
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_i64 }, eval_mod.evalSsaFunc(&f, &.{ max_u64 - 1, max_i64, 1, 0 })));
+        // a.hi = max_i64, b.hi = -1, carry = 1 -> raw_hi = max_i64, no overflow!
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_i64 }, eval_mod.evalSsaFunc(&f, &.{ max_u64, max_i64, 1, max_u64 })));
+    }
+    {
+        var f = Func.init("a64_u128_add_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const lo = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+        const c1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = lo, .b = a_lo } });
+        const carry = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = c1 } });
+        const hi0 = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry } });
+        const hi_lt = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = raw_hi, .b = a_hi } });
+        const hi_eq = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = raw_hi, .b = a_hi } });
+        const lo_lt = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = lo, .b = a_lo } });
+        const eq_and_lo = try f.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = hi_eq, .b = lo_lt } });
+        const ovf = try f.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = hi_lt, .b = eq_and_lo } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{raw_hi});
+        try verify_mod.verify(gpa, &f);
+
+        const max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ max_u64, max_u64, 1, 0 }) == .trapped);
+        // hi_eq && lo_lt edge case: b.hi = max_u64, carry = 1 -> raw_hi == a.hi with wrap!
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ max_u64, 0, 1, max_u64 }) == .trapped);
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 1 }, eval_mod.evalSsaFunc(&f, &.{ max_u64, 0, 1, 0 })));
+    }
+    {
+        var f = Func.init("a64_u128_sub_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+        const borrow = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = b1 } });
+        const hi0 = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow } });
+        const hi_lt = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_hi, .b = b_hi } });
+        const hi_eq = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_hi, .b = b_hi } });
+        const lo_lt = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+        const eq_and_lo = try f.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = hi_eq, .b = lo_lt } });
+        const ovf = try f.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = hi_lt, .b = eq_and_lo } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{raw_hi});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 0, 5, 1, 5 }) == .trapped);
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 0, 5, 1, 4 })));
+    }
+    {
+        var f = Func.init("a64_i128_sub_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb, .i64);
+        const b1 = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+        const borrow = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = b1 } });
+        const hi0 = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const raw_hi = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow } });
+        const zero = try f.addIconst(gpa, bb, .i64, 0);
+        const x1 = try f.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+        const x2 = try f.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = a_hi, .b = raw_hi } });
+        const both = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = x1, .b = x2 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{raw_hi});
+        try verify_mod.verify(gpa, &f);
+
+        const min_i64: u64 = 0x8000_0000_0000_0000;
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 0, min_i64, 1, 0 }) == .trapped);
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = min_i64 }, eval_mod.evalSsaFunc(&f, &.{ 1, min_i64, 1, 0 })));
+    }
+
+    // Scalar signed/unsigned add_safe/sub_safe across i8/i16/i32/i64 and u8/u16/u32/u64.
+    inline for ([_]ir.ScalarType{ .i8, .i16, .i32, .i64 }) |sty| {
+        const bits = sty.bitSize(t64);
+        const max_signed: u64 = (@as(u64, 1) << @intCast(bits - 1)) - 1;
+        const min_signed: u64 = @as(u64, 1) << @intCast(bits - 1);
+        const max_unsigned: u64 = if (bits == 64) 0xFFFF_FFFF_FFFF_FFFF else (@as(u64, 1) << @intCast(bits)) - 1;
+
+        // signed add_safe
+        {
+            var f = Func.init("a64_scalar_sadd_safe", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sty);
+            const bb = try f.addBlock(gpa);
+            const a = try f.addBlockParam(gpa, bb, sty);
+            const b = try f.addBlockParam(gpa, bb, sty);
+            const s = try f.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = a, .b = b } });
+            const xa = try f.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = s, .b = a } });
+            const xb = try f.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = s, .b = b } });
+            const both = try f.appendInst(gpa, bb, .bit_and, sty, .{ .bin = .{ .a = xa, .b = xb } });
+            const zero = try f.addIconst(gpa, bb, sty, 0);
+            const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{s});
+            try verify_mod.verify(gpa, &f);
+
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_signed }, eval_mod.evalSsaFunc(&f, &.{ max_signed - 1, 1 })));
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ max_signed, 1 }) == .trapped);
+        }
+        // signed sub_safe
+        {
+            var f = Func.init("a64_scalar_ssub_safe", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sty);
+            const bb = try f.addBlock(gpa);
+            const a = try f.addBlockParam(gpa, bb, sty);
+            const b = try f.addBlockParam(gpa, bb, sty);
+            const s = try f.appendInst(gpa, bb, .sub, sty, .{ .bin = .{ .a = a, .b = b } });
+            const xab = try f.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+            const xas = try f.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = s } });
+            const both = try f.appendInst(gpa, bb, .bit_and, sty, .{ .bin = .{ .a = xab, .b = xas } });
+            const zero = try f.addIconst(gpa, bb, sty, 0);
+            const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{s});
+            try verify_mod.verify(gpa, &f);
+
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = min_signed }, eval_mod.evalSsaFunc(&f, &.{ min_signed + 1, 1 })));
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ min_signed, 1 }) == .trapped);
+        }
+        // unsigned add_safe
+        {
+            var f = Func.init("a64_scalar_uadd_safe", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sty);
+            const bb = try f.addBlock(gpa);
+            const a = try f.addBlockParam(gpa, bb, sty);
+            const b = try f.addBlockParam(gpa, bb, sty);
+            const s = try f.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = a, .b = b } });
+            const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s, .b = a } });
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{s});
+            try verify_mod.verify(gpa, &f);
+
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_unsigned }, eval_mod.evalSsaFunc(&f, &.{ max_unsigned - 1, 1 })));
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ max_unsigned, 1 }) == .trapped);
+        }
+        // unsigned sub_safe
+        {
+            var f = Func.init("a64_scalar_usub_safe", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sty);
+            const bb = try f.addBlock(gpa);
+            const a = try f.addBlockParam(gpa, bb, sty);
+            const b = try f.addBlockParam(gpa, bb, sty);
+            const s = try f.appendInst(gpa, bb, .sub, sty, .{ .bin = .{ .a = a, .b = b } });
+            const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{s});
+            try verify_mod.verify(gpa, &f);
+
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 1, 1 })));
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 0, 1 }) == .trapped);
+        }
+    }
+}
