@@ -573,6 +573,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(at.val).ty != inst.ty) return error.TypeMismatch;
             switch (inst.ty) {
                 .i8, .i16, .i32, .i64 => {},
+                .ptr => if (at.op != .xchg) return error.TypeMismatch,
                 else => return error.TypeMismatch,
             }
             if (!at.flags.is_atomic) return error.TypeMismatch;
@@ -584,7 +585,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(cx.expected).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(cx.new_val).ty != inst.ty) return error.TypeMismatch;
             switch (inst.ty) {
-                .i8, .i16, .i32, .i64 => {},
+                .i8, .i16, .i32, .i64, .ptr => {},
                 else => return error.TypeMismatch,
             }
             if (!cx.flags.is_atomic) return error.TypeMismatch;

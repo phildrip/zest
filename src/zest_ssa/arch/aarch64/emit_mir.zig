@@ -3837,3 +3837,119 @@ test "AArch64 emitMir: ret_addr frameless emits mov x0, x30 and framed emits ldr
         try testing.expect(saw_ldr);
     }
 }
+
+test "AArch64 emitMir: ptr atomic_rmw(.xchg), atomic_cmpxchg, and atomic load/store" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    var flags = ir.MemFlags.fromAlign(8);
+    flags.is_atomic = true;
+    const expect_ldaxr_x: u32 = (3 << 30) | 0x085f_fc00;
+    const expect_stlxr_x: u32 = (3 << 30) | 0x0800_fc00;
+    const expect_ldar_x: u32 = (3 << 30) | 0x08df_fc00;
+    const expect_stlr_x: u32 = (3 << 30) | 0x089f_fc00;
+
+    // 1. `.ptr` `atomic_rmw(.xchg)` emits 64-bit `ldaxr x0, [x1]` / `stlxr w16, x2, [x1]`.
+    {
+        var f = ir.Func.init("t_a64_atomic_rmw_ptr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const val = try f.addBlockParam(gpa, bb0, .ptr);
+        const old = try f.appendInst(gpa, bb0, .atomic_rmw, .ptr, .{
+            .atomic_rmw = .{ .op = .xchg, .flags = flags, .ptr = ptr, .val = val },
+        });
+        _ = try f.addRet(gpa, bb0, &.{old});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        var saw_ldaxr = false;
+        var saw_stlxr = false;
+        for (e.mir.body) |inst| {
+            const w = instWord(inst);
+            if (w == (expect_ldaxr_x | (1 << 5) | 0)) saw_ldaxr = true;
+            if (w == (expect_stlxr_x | (16 << 16) | (1 << 5) | 2)) saw_stlxr = true;
+        }
+        try testing.expect(saw_ldaxr);
+        try testing.expect(saw_stlxr);
+    }
+
+    // 2. `.ptr` `atomic_cmpxchg` emits 64-bit `ldaxr x0, [x1]` / `stlxr w16, x3, [x1]` / `clrex`.
+    {
+        var f = ir.Func.init("t_a64_atomic_cmpxchg_ptr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const exp = try f.addBlockParam(gpa, bb0, .ptr);
+        const new_val = try f.addBlockParam(gpa, bb0, .ptr);
+        const old = try f.appendInst(gpa, bb0, .atomic_cmpxchg, .ptr, .{
+            .atomic_cmpxchg = .{
+                .is_weak = false,
+                .flags = flags,
+                .ptr = ptr,
+                .expected = exp,
+                .new_val = new_val,
+            },
+        });
+        _ = try f.addRet(gpa, bb0, &.{old});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const clrex_word = instWord(.clrex(0b1111));
+        var saw_ldaxr = false;
+        var saw_stlxr = false;
+        var saw_clrex = false;
+        for (e.mir.body) |inst| {
+            const w = instWord(inst);
+            if (w == (expect_ldaxr_x | (1 << 5) | 0)) saw_ldaxr = true;
+            if (w == (expect_stlxr_x | (16 << 16) | (1 << 5) | 3)) saw_stlxr = true;
+            if (w == clrex_word) saw_clrex = true;
+        }
+        try testing.expect(saw_ldaxr);
+        try testing.expect(saw_stlxr);
+        try testing.expect(saw_clrex);
+    }
+
+    // 3. `.ptr` atomic `load` / `store` emit 64-bit `ldar` / `stlr`.
+    {
+        var f = ir.Func.init("t_a64_atomic_ldst_ptr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const val = try f.addBlockParam(gpa, bb0, .ptr);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = ptr, .val = val, .off = 0, .flags = flags },
+        });
+        const loaded = try f.appendInst(gpa, bb0, .load, .ptr, .{
+            .load = .{ .ptr = ptr, .off = 0, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb0, &.{loaded});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        var saw_ldar = false;
+        var saw_stlr = false;
+        for (e.mir.body) |inst| {
+            const w = instWord(inst);
+            if ((w & 0xffff_fc00) == expect_ldar_x) saw_ldar = true;
+            if ((w & 0xffff_fc00) == expect_stlr_x) saw_stlr = true;
+        }
+        try testing.expect(saw_ldar);
+        try testing.expect(saw_stlr);
+    }
+}

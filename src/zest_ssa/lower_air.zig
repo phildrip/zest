@@ -2337,6 +2337,7 @@ const LowerCtx = struct {
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_rmw_ty");
                     switch (sty) {
                         .i8, .i16, .i32, .i64 => {},
+                        .ptr => if (extra.op() != .Xchg) return self.fail("atomic_rmw_ptr_op"),
                         else => return self.fail("atomic_rmw_sty"),
                     }
                     var flags = try self.memFlagsForPtr(ptr_ty);
@@ -2388,7 +2389,7 @@ const LowerCtx = struct {
                     if (self.oddUnsignedBits(val_ty) != null) return self.fail("cmpxchg_odd");
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("cmpxchg_ty");
                     switch (sty) {
-                        .i8, .i16, .i32, .i64 => {},
+                        .i8, .i16, .i32, .i64, .ptr => {},
                         else => return self.fail("cmpxchg_sty"),
                     }
                     var flags = try self.memFlagsForPtr(ptr_ty);
@@ -2410,7 +2411,10 @@ const LowerCtx = struct {
                         const ok = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
                             .icmp = .{ .cond = .eq, .a = old, .b = exp_id },
                         });
-                        const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                        const zero = if (sty == .ptr) blk: {
+                            const zero_int = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+                            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero_int } });
+                        } else try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
                         const res = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{
                             .select = .{ .cond = ok, .t = zero, .f = old },
                         });

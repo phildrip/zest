@@ -15727,3 +15727,146 @@ test "Phase 10: ret_addr verifies, passes optimizer passes, and selects on AArch
     _ = try bad.addRet(gpa, b0, &.{bad_ra});
     try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
 }
+
+test "phase 11: aarch64 ptr atomic_rmw, atomic_cmpxchg, and atomic load/store" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `.ptr` `atomic_rmw` with `.xchg` verifies and selects cleanly.
+    {
+        var f = Func.init("p11_atomic_rmw_ptr_xchg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const val = try f.addBlockParam(gpa, bb, .ptr);
+        var flags = ir.MemFlags.fromAlign(8);
+        flags.is_atomic = true;
+        const old = try f.appendInst(gpa, bb, .atomic_rmw, .ptr, .{
+            .atomic_rmw = .{ .op = .xchg, .flags = flags, .ptr = ptr, .val = val },
+        });
+        _ = try f.addRet(gpa, bb, &.{old});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Non-`.xchg` `atomic_rmw` ops on `.ptr` must be rejected by both `verify` and `a64_isel`.
+    const non_xchg_ops = [_]ir.AtomicRmwOp{
+        .add, .sub, .bit_and, .bit_nand, .bit_or, .bit_xor, .max_s, .min_s, .max_u, .min_u,
+    };
+    for (non_xchg_ops) |op| {
+        var f = Func.init("p11_atomic_rmw_ptr_bad_op", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const val = try f.addBlockParam(gpa, bb, .ptr);
+        var flags = ir.MemFlags.fromAlign(8);
+        flags.is_atomic = true;
+        const old = try f.appendInst(gpa, bb, .atomic_rmw, .ptr, .{
+            .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr, .val = val },
+        });
+        _ = try f.addRet(gpa, bb, &.{old});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+
+    // 3. `.ptr` `atomic_cmpxchg` (strong and weak) verifies and selects cleanly.
+    for ([_]bool{ false, true }) |is_weak| {
+        var f = Func.init("p11_atomic_cmpxchg_ptr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const exp = try f.addBlockParam(gpa, bb, .ptr);
+        const new_val = try f.addBlockParam(gpa, bb, .ptr);
+        var flags = ir.MemFlags.fromAlign(8);
+        flags.is_atomic = true;
+        const old = try f.appendInst(gpa, bb, .atomic_cmpxchg, .ptr, .{
+            .atomic_cmpxchg = .{
+                .is_weak = is_weak,
+                .flags = flags,
+                .ptr = ptr,
+                .expected = exp,
+                .new_val = new_val,
+            },
+        });
+        _ = try f.addRet(gpa, bb, &.{old});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 4. `.ptr` atomic `load` and `store` (8B-aligned) verify and select cleanly; under-aligned fails isel.
+    {
+        var f = Func.init("p11_atomic_ldst_ptr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const val = try f.addBlockParam(gpa, bb, .ptr);
+        var flags = ir.MemFlags.fromAlign(8);
+        flags.is_atomic = true;
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = ptr, .val = val, .off = 0, .flags = flags },
+        });
+        const loaded = try f.appendInst(gpa, bb, .load, .ptr, .{
+            .load = .{ .ptr = ptr, .off = 0, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb, &.{loaded});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+    {
+        var f = Func.init("p11_atomic_load_ptr_unaligned", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        var flags = ir.MemFlags.fromAlign(4);
+        flags.is_atomic = true;
+        const loaded = try f.appendInst(gpa, bb, .load, .ptr, .{
+            .load = .{ .ptr = ptr, .off = 0, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb, &.{loaded});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+    {
+        var f = Func.init("p11_atomic_store_ptr_unaligned", t64);
+        defer f.deinit(gpa);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const val = try f.addBlockParam(gpa, bb, .ptr);
+        var flags = ir.MemFlags.fromAlign(4);
+        flags.is_atomic = true;
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = ptr, .val = val, .off = 0, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+}

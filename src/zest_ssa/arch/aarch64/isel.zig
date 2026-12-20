@@ -718,7 +718,7 @@ const Ctx = struct {
 
             .load => {
                 if (inst.data.load.flags.is_atomic) {
-                    if (!inst.ty.isInt() or inst.ty == .i1 or inst.ty == .i128) return error.Unsupported;
+                    if ((!inst.ty.isInt() and inst.ty != .ptr) or inst.ty == .i1 or inst.ty == .i128) return error.Unsupported;
                     if (inst.data.load.flags.alignment() < inst.ty.byteSize(self.func.target)) return error.Unsupported;
                 }
                 if (scalarRegClass(inst.ty) == null) return error.Unsupported;
@@ -740,7 +740,7 @@ const Ctx = struct {
             .store => {
                 const val_ty = self.func.instConst(inst.data.store.val).ty;
                 if (inst.data.store.flags.is_atomic) {
-                    if (!val_ty.isInt() or val_ty == .i1 or val_ty == .i128) return error.Unsupported;
+                    if ((!val_ty.isInt() and val_ty != .ptr) or val_ty == .i1 or val_ty == .i128) return error.Unsupported;
                     if (inst.data.store.flags.alignment() < val_ty.byteSize(self.func.target)) return error.Unsupported;
                 }
                 if (scalarRegClass(val_ty) == null) return error.Unsupported;
@@ -786,6 +786,7 @@ const Ctx = struct {
                 const at = inst.data.atomic_rmw;
                 switch (inst.ty) {
                     .i8, .i16, .i32, .i64 => {},
+                    .ptr => if (at.op != .xchg) return error.Unsupported,
                     else => return error.Unsupported,
                 }
                 if (!at.flags.is_atomic) return error.Unsupported;
@@ -811,7 +812,7 @@ const Ctx = struct {
             .atomic_cmpxchg => {
                 const cx = inst.data.atomic_cmpxchg;
                 switch (inst.ty) {
-                    .i8, .i16, .i32, .i64 => {},
+                    .i8, .i16, .i32, .i64, .ptr => {},
                     else => return error.Unsupported,
                 }
                 if (!cx.flags.is_atomic) return error.Unsupported;
