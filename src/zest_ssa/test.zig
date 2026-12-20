@@ -22474,3 +22474,128 @@ test "phase 61: AArch64 .auto mixed leading-non-float HFA/HVA callee and caller 
         defer alloc.deinit(gpa);
     }
 }
+
+test "phase 62: aarch64 float rem (fmod) for f16/f32/f64/f80/f128" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. f32 / f64 `@rem`: direct extern libcall to `fmodf` / `fmod`, plus
+    //    `fdiv` + `ftrunc`/`ffloor`/`fceil` for float `div_trunc`/`div_floor`/`div_ceil`.
+    inline for (.{
+        .{ .sty = ir.ScalarType.f32, .sym = "fmodf", .name = "p62_f32_rem" },
+        .{ .sty = ir.ScalarType.f64, .sym = "fmod", .name = "p62_f64_rem" },
+    }) |case| {
+        var f = Func.init(case.name, t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, case.sty);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, case.sty);
+        const b = try f.addBlockParam(gpa, bb0, case.sty);
+        const sym_id = try f.addExternSym(gpa, case.sym);
+        const rem = try f.addCall(gpa, bb0, case.sty, .extern_sym, sym_id, 0, &.{ a, b });
+        const q = try f.appendInst(gpa, bb0, .fdiv, case.sty, .{ .bin = .{ .a = a, .b = b } });
+        const qt = try f.appendInst(gpa, bb0, .ftrunc, case.sty, .{ .un = .{ .a = q } });
+        const qf = try f.appendInst(gpa, bb0, .ffloor, case.sty, .{ .un = .{ .a = q } });
+        const qc = try f.appendInst(gpa, bb0, .fceil, case.sty, .{ .un = .{ .a = q } });
+        const s1 = try f.appendInst(gpa, bb0, .fadd, case.sty, .{ .bin = .{ .a = rem, .b = qt } });
+        const s2 = try f.appendInst(gpa, bb0, .fadd, case.sty, .{ .bin = .{ .a = qf, .b = qc } });
+        const out = try f.appendInst(gpa, bb0, .fadd, case.sty, .{ .bin = .{ .a = s1, .b = s2 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. f16 `@rem`: widen f16 (`vextract` lane 0 -> `f32` via `__gnu_h2f_ieee` / `fmodf` / `__gnu_f2h_ieee`).
+    {
+        var f = Func.init("p62_f16_rem", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const va = try f.addBlockParam(gpa, bb0, .v128);
+        const vb = try f.addBlockParam(gpa, bb0, .v128);
+        const ha = try f.appendInst(gpa, bb0, .vextract, .i16, .{ .vextract = .{ .a = va, .elem = .i16, .lane = 0 } });
+        const hb = try f.appendInst(gpa, bb0, .vextract, .i16, .{ .vextract = .{ .a = vb, .elem = .i16, .lane = 0 } });
+        const ha_u32 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = ha } });
+        const hb_u32 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = hb } });
+        const h2f_sym = try f.addExternSym(gpa, "__gnu_h2f_ieee");
+        const fmodf_sym = try f.addExternSym(gpa, "fmodf");
+        const f2h_sym = try f.addExternSym(gpa, "__gnu_f2h_ieee");
+        const fa = try f.addCall(gpa, bb0, .f32, .extern_sym, h2f_sym, 0, &.{ha_u32});
+        const fb = try f.addCall(gpa, bb0, .f32, .extern_sym, h2f_sym, 0, &.{hb_u32});
+        const rem_f32 = try f.addCall(gpa, bb0, .f32, .extern_sym, fmodf_sym, 0, &.{ fa, fb });
+        const res_h32 = try f.addCall(gpa, bb0, .i32, .extern_sym, f2h_sym, 0, &.{rem_f32});
+        const res_h16 = try f.appendInst(gpa, bb0, .trunc, .i16, .{ .un = .{ .a = res_h32 } });
+        const z = try f.addIconst(gpa, bb0, .i64, 0);
+        const vz = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .a = z, .elem = .i64 } });
+        const vret = try f.appendInst(gpa, bb0, .vinsert, .v128, .{ .vinsert = .{ .vec = vz, .val = res_h16, .elem = .i16, .lane = 0 } });
+        _ = try f.addRet(gpa, bb0, &.{vret});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. f80 soft-ABI `@rem` (`__fmodx`: `x0:x1`, `x2:x3` -> `x0:x1`, masking upper 48 bits of hi).
+    {
+        var f = Func.init("p62_f80_rem", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const a_hi_raw = try f.addBlockParam(gpa, bb0, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const b_hi_raw = try f.addBlockParam(gpa, bb0, .i64);
+        const mask16 = try f.addIconst(gpa, bb0, .i64, 0xFFFF);
+        const a_hi = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = a_hi_raw, .b = mask16 } });
+        const b_hi = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = b_hi_raw, .b = mask16 } });
+        const sym_id = try f.addExternSym(gpa, "__fmodx");
+        const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a_lo, a_hi, b_lo, b_hi });
+        const r1_raw = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        const r1 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = r1_raw, .b = mask16 } });
+        _ = try f.addRet(gpa, bb0, &.{ r0, r1 });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 4. f128 hard-ABI `@rem` (`fmodf128`: `q0`, `q1` -> `q0`) + soft-float `div_trunc` (`__divtf3` + `truncf128`).
+    {
+        var f = Func.init("p62_f128_rem_and_div_trunc", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const va = try f.addBlockParam(gpa, bb0, .v128);
+        const vb = try f.addBlockParam(gpa, bb0, .v128);
+        const fmod_sym = try f.addExternSym(gpa, "fmodf128");
+        const div_sym = try f.addExternSym(gpa, "__divtf3");
+        const trunc_sym = try f.addExternSym(gpa, "truncf128");
+        const rem_v = try f.addCall(gpa, bb0, .v128, .extern_sym, fmod_sym, 0, &.{ va, vb });
+        const q_v = try f.addCall(gpa, bb0, .v128, .extern_sym, div_sym, 0, &.{ rem_v, vb });
+        const out_v = try f.addCall(gpa, bb0, .v128, .extern_sym, trunc_sym, 0, &.{q_v});
+        _ = try f.addRet(gpa, bb0, &.{out_v});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

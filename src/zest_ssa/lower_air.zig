@@ -7351,11 +7351,15 @@ const LowerCtx = struct {
         }
     }
 
-    /// Lowers integer `div_trunc`/`div_exact`/`rem`/`div_floor`/`div_ceil`/`mod` (plus
-    /// float `div_exact`). Scalar ints delegate to `ir.Func.emitScalarDivMod`; 96/128-bit
-    /// integer pairs with a positive `u32` constant divisor delegate to
-    /// `ir.Func.emitPairDivModConstU32` (handling `Io.Threaded.timestampToPosix` /
-    /// `sleepNanosleep` division by `std.time.ns_per_s` with zero libcalls).
+    /// Lowers division and remainder AIR ops (`div_trunc`, `div_exact`, `div_floor`,
+    /// `div_ceil`, `rem`, `mod`, plus their `*_optimized` variants) for scalar ints,
+    /// 96/128-bit integer pairs, and AArch64 floats (`f16`/`f32`/`f64`/`f80`/`f128`).
+    /// Scalar ints delegate to `ir.Func.emitScalarDivMod`; 96/128-bit integer pairs with
+    /// a positive `u32` constant divisor delegate to `ir.Func.emitPairDivModConstU32`
+    /// (handling `Io.Threaded.timestampToPosix` / `sleepNanosleep` division by
+    /// `std.time.ns_per_s` with zero libcalls); AArch64 `f16` widens through `f32`
+    /// (exact for `fmodf` and matching `Select.zig` on non-FP16 targets), while
+    /// `f80`/`f128` lower to `compiler_rt` soft/hard-ABI libcalls.
     fn lowerDivMod(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
         const ty = self.air.typeOf(lhs_ref, self.ip);
         const kind: ir.DivModKind = switch (tag) {
@@ -7423,35 +7427,67 @@ const LowerCtx = struct {
             }
             return self.fail(fail_reason);
         }
-        if (self.isAarch64() and (tag == .mod or tag == .mod_optimized)) {
+        if (self.isAarch64()) {
             if (self.isA64F16(ty)) {
                 const a_f32 = try self.emitF16ToF32(try self.lowerScalarRef(lhs_ref));
                 const b_f32 = try self.emitF16ToF32(try self.lowerScalarRef(rhs_ref));
-                const res_f32 = try self.emitA64FloatMod(.f32, a_f32, b_f32);
+                const res_f32 = try self.emitA64FloatDivMod(tag, .f32, a_f32, b_f32);
                 return .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
             }
             if (self.isA64F80(ty) or self.isA64F128(ty)) {
                 const is_f80 = self.isA64F80(ty);
                 const a_val = try self.lowerRef(lhs_ref);
                 const b_val = try self.lowerRef(rhs_ref);
-                if (a_val != .pair128 or b_val != .pair128) return self.fail("mod");
-                return try self.emitA64SoftFloatMod(is_f80, a_val.pair128, b_val.pair128);
+                if (a_val != .pair128 or b_val != .pair128) return self.fail(fail_reason);
+                return switch (tag) {
+                    .div_exact, .div_exact_optimized => self.emitA64SoftFloatBinLibcall(
+                        if (is_f80) "__divxf3" else "__divtf3",
+                        is_f80,
+                        a_val.pair128,
+                        b_val.pair128,
+                    ),
+                    .div_trunc, .div_trunc_optimized, .div_floor, .div_floor_optimized, .div_ceil, .div_ceil_optimized => blk: {
+                        const q = try self.emitA64SoftFloatBinLibcall(
+                            if (is_f80) "__divxf3" else "__divtf3",
+                            is_f80,
+                            a_val.pair128,
+                            b_val.pair128,
+                        );
+                        const round_sym: [:0]const u8 = switch (tag) {
+                            .div_trunc, .div_trunc_optimized => if (is_f80) "__truncx" else "truncf128",
+                            .div_floor, .div_floor_optimized => if (is_f80) "__floorx" else "floorf128",
+                            .div_ceil, .div_ceil_optimized => if (is_f80) "__ceilx" else "ceilf128",
+                            else => unreachable,
+                        };
+                        break :blk try self.emitA64SoftFloatUnLibcall(round_sym, is_f80, q.pair128);
+                    },
+                    .rem, .rem_optimized => self.emitA64SoftFloatBinLibcall(
+                        if (is_f80) "__fmodx" else "fmodf128",
+                        is_f80,
+                        a_val.pair128,
+                        b_val.pair128,
+                    ),
+                    .mod, .mod_optimized => self.emitA64SoftFloatMod(is_f80, a_val.pair128, b_val.pair128),
+                    else => unreachable,
+                };
             }
         }
         const sty = self.mapScalarType(ty) orelse return self.fail(fail_reason);
         if (sty.isFloat()) {
             const a = try self.lowerScalarRef(lhs_ref);
             const b = try self.lowerScalarRef(rhs_ref);
-            return switch (tag) {
-                .div_exact, .div_exact_optimized => .{
+            if (tag == .div_exact or tag == .div_exact_optimized) {
+                return .{
                     .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .fdiv, sty, .{ .bin = .{ .a = a, .b = b } }),
-                },
+                };
+            }
+            if (self.isAarch64() and (sty == .f32 or sty == .f64)) {
+                return .{ .scalar = try self.emitA64FloatDivMod(tag, sty, a, b) };
+            }
+            return switch (tag) {
                 .div_floor, .div_floor_optimized => self.fail("div_floor"),
                 .div_ceil, .div_ceil_optimized => self.fail("div_ceil"),
-                .mod, .mod_optimized => blk: {
-                    if (!self.isAarch64() or (sty != .f32 and sty != .f64)) return self.fail("mod");
-                    break :blk .{ .scalar = try self.emitA64FloatMod(sty, a, b) };
-                },
+                .mod, .mod_optimized => self.fail("mod"),
                 else => self.fail("div_float_trunc"),
             };
         }
@@ -8014,13 +8050,42 @@ const LowerCtx = struct {
         return self.emitA64SoftFloatPairRet(sym_name, is_f80, &.{va});
     }
 
-    /// Computes IEEE-754 `@mod(a, b)` for `f32`/`f64` on AArch64 via `fmodf`/`fmod` plus
-    /// an ordered-comparison sign fixup that leaves NaN and `±0.0` untouched.
-    fn emitA64FloatMod(self: *LowerCtx, sty: ScalarType, a: InstId, b: InstId) LowerError!InstId {
+    /// Computes IEEE-754 `@rem(a, b)` for `f32`/`f64` on AArch64 via `fmodf`/`fmod`.
+    fn emitA64FloatRem(self: *LowerCtx, sty: ScalarType, a: InstId, b: InstId) LowerError!InstId {
         std.debug.assert(sty == .f32 or sty == .f64);
         const sym_name: [:0]const u8 = if (sty == .f32) "fmodf" else "fmod";
         const sym_id = try self.func.addExternSym(self.gpa, sym_name);
-        const rem = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{ a, b });
+        return self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{ a, b });
+    }
+
+    /// Lowers float division/remainder AIR ops (`div_exact`, `div_trunc`, `div_floor`,
+    /// `div_ceil`, `rem`, `mod`, plus `*_optimized` variants) for `f32`/`f64` on AArch64.
+    /// Rounding divisions emit `fdiv` followed by the corresponding `frint{z,m,p}` op;
+    /// `rem` calls `fmodf`/`fmod` directly; `mod` adds the ordered-comparison sign fixup.
+    fn emitA64FloatDivMod(self: *LowerCtx, tag: Air.Inst.Tag, sty: ScalarType, a: InstId, b: InstId) LowerError!InstId {
+        std.debug.assert(sty == .f32 or sty == .f64);
+        return switch (tag) {
+            .div_exact, .div_exact_optimized => self.func.appendInst(self.gpa, self.cur_bb, .fdiv, sty, .{ .bin = .{ .a = a, .b = b } }),
+            .div_trunc, .div_trunc_optimized, .div_floor, .div_floor_optimized, .div_ceil, .div_ceil_optimized => blk: {
+                const q = try self.func.appendInst(self.gpa, self.cur_bb, .fdiv, sty, .{ .bin = .{ .a = a, .b = b } });
+                const round_op: ir.Opcode = switch (tag) {
+                    .div_trunc, .div_trunc_optimized => .ftrunc,
+                    .div_floor, .div_floor_optimized => .ffloor,
+                    .div_ceil, .div_ceil_optimized => .fceil,
+                    else => unreachable,
+                };
+                break :blk self.func.appendInst(self.gpa, self.cur_bb, round_op, sty, .{ .un = .{ .a = q } });
+            },
+            .rem, .rem_optimized => self.emitA64FloatRem(sty, a, b),
+            .mod, .mod_optimized => self.emitA64FloatMod(sty, a, b),
+            else => unreachable,
+        };
+    }
+
+    /// Computes IEEE-754 `@mod(a, b)` for `f32`/`f64` on AArch64 via `fmodf`/`fmod` plus
+    /// an ordered-comparison sign fixup that leaves NaN and `±0.0` untouched.
+    fn emitA64FloatMod(self: *LowerCtx, sty: ScalarType, a: InstId, b: InstId) LowerError!InstId {
+        const rem = try self.emitA64FloatRem(sty, a, b);
         // Ordered comparisons keep NaN and ±0.0 untouched: adjust only when
         // `rem` and `b` are strictly nonzero with opposite signs.
         const zero = try self.func.addFconst(self.gpa, self.cur_bb, sty, 0);
