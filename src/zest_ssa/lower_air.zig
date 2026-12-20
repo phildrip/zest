@@ -2499,6 +2499,19 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .scalar = id };
                         continue;
                     }
+                    if (self.isA64F16(ty)) {
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(bin.lhs));
+                        const b = try self.emitF16ToF32(try self.lowerScalarRef(bin.rhs));
+                        const op: ir.Opcode = switch (tag) {
+                            .add, .add_wrap, .add_optimized => .fadd,
+                            .sub, .sub_wrap, .sub_optimized => .fsub,
+                            .mul, .mul_wrap, .mul_optimized => .fmul,
+                            else => unreachable,
+                        };
+                        const res_f32 = try self.func.appendInst(self.gpa, self.cur_bb, op, .f32, .{ .bin = .{ .a = a, .b = b } });
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty) orelse return self.fail("arith_ty");
                     const a = try self.lowerScalarRef(bin.lhs);
                     const b = try self.lowerScalarRef(bin.rhs);
@@ -2656,6 +2669,13 @@ const LowerCtx = struct {
                 .div_float, .div_float_optimized => {
                     const bin = datas[bi].bin_op;
                     const ty = self.air.typeOf(bin.lhs, ip);
+                    if (self.isA64F16(ty)) {
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(bin.lhs));
+                        const b = try self.emitF16ToF32(try self.lowerScalarRef(bin.rhs));
+                        const res_f32 = try self.func.appendInst(self.gpa, self.cur_bb, .fdiv, .f32, .{ .bin = .{ .a = a, .b = b } });
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty) orelse return self.fail("div_float_ty");
                     if (!sty.isFloat()) return self.fail("div_float_nonfloat");
                     const a = try self.lowerScalarRef(bin.lhs);
@@ -2895,6 +2915,12 @@ const LowerCtx = struct {
                 .sqrt => {
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
+                    if (self.isA64F16(ty)) {
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(un_op));
+                        const res_f32 = try self.func.appendInst(self.gpa, self.cur_bb, .fsqrt, .f32, .{ .un = .{ .a = a } });
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty) orelse return self.fail("sqrt_ty");
                     if (!sty.isFloat()) return self.fail("sqrt_nonfloat");
                     const a = try self.lowerScalarRef(un_op);
@@ -3847,6 +3873,31 @@ const LowerCtx = struct {
                 },
                 .fpext, .fptrunc => {
                     const ty_op = datas[bi].ty_op;
+                    const src_ty = self.air.typeOf(ty_op.operand, ip);
+                    const src_is_f16 = self.isA64F16(src_ty);
+                    const dst_is_f16 = self.isA64F16(ty_op.ty);
+                    if (src_is_f16 and dst_is_f16) {
+                        self.vals[bi] = .{ .scalar = try self.lowerScalarRef(ty_op.operand) };
+                        continue;
+                    }
+                    if (src_is_f16) {
+                        const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("fpcast_dst");
+                        if (dst_sty != .f32 and dst_sty != .f64) return self.fail("fpcast_nonfloat");
+                        const h = try self.lowerScalarRef(ty_op.operand);
+                        const f = try self.emitF16ToF32(h);
+                        self.vals[bi] = .{ .scalar = if (dst_sty == .f32)
+                            f
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .float_cast, .f64, .{ .un = .{ .a = f } }) };
+                        continue;
+                    }
+                    if (dst_is_f16) {
+                        const src_sty = self.mapScalarType(src_ty) orelse return self.fail("fpcast_src");
+                        if (src_sty != .f32 and src_sty != .f64) return self.fail("fpcast_nonfloat");
+                        const f = try self.lowerScalarRef(ty_op.operand);
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(f, src_sty) };
+                        continue;
+                    }
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("fpcast_dst");
                     if (!dst_sty.isFloat()) return self.fail("fpcast_nonfloat");
                     const a = try self.lowerScalarRef(ty_op.operand);
@@ -6819,6 +6870,166 @@ const LowerCtx = struct {
         const mag_lt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_abs, .b = b_abs } });
         const mag_gt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = a_abs, .b = b_abs } });
         return self.emitSoftFloatCmp(tag, a_nan, b_nan, a_zero, b_zero, a_sign, b_sign, mag_eq, mag_lt, mag_gt);
+    }
+
+    /// Converts an IEEE-754 binary16 bit pattern (`.i16`) to `.f32` using pure branchless
+    /// integer operations (zero libcalls, zero `FEAT_FP16` instructions). Exact for all
+    /// 65,536 `f16` values; sNaN inputs are quieted by setting bit 22 (`0x0040_0000`).
+    fn emitF16ToF32(self: *LowerCtx, h: InstId) LowerError!InstId {
+        const w = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i32, .{ .un = .{ .a = h } });
+        const c0 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 0);
+        const c10 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 10);
+        const c13 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 13);
+        const c16 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 16);
+        const c21 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 21);
+        const c23 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 23);
+        const c112 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 112);
+        const c113 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 113);
+        const m_sign = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 0x8000);
+        const m_exp = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 0x1F);
+        const m_mant = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 0x03FF);
+        const c_inf = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 0x7F80_0000);
+        const c_qnan = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 0x7FC0_0000);
+
+        const sign_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i32, .{ .bin = .{ .a = w, .b = m_sign } });
+        const sign = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = sign_lo, .b = c16 } });
+        const exp_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i32, .{ .bin = .{ .a = w, .b = c10 } });
+        const exp = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i32, .{ .bin = .{ .a = exp_sh, .b = m_exp } });
+        const mant = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i32, .{ .bin = .{ .a = w, .b = m_mant } });
+        const mant_sh13 = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = mant, .b = c13 } });
+
+        // Normal case: rebias exponent from 15 to 127 (+112) and shift mantissa left by 13.
+        const norm_exp_val = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i32, .{ .bin = .{ .a = exp, .b = c112 } });
+        const norm_exp = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = norm_exp_val, .b = c23 } });
+        const norm = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i32, .{ .bin = .{ .a = norm_exp, .b = mant_sh13 } });
+
+        // Subnormal case: `mant` is in 1..1023 so `clz32(mant)` is in 22..31 and `shift` is in 1..10.
+        // (`mant == 0` yields `shift == 11`, harmless because it is masked out by `mant_is_zero`.)
+        const lz = try self.func.appendInst(self.gpa, self.cur_bb, .clz, .i32, .{ .un = .{ .a = mant } });
+        const shift = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i32, .{ .bin = .{ .a = lz, .b = c21 } });
+        const sub_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = mant, .b = shift } });
+        const sub_masked = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i32, .{ .bin = .{ .a = sub_sh, .b = m_mant } });
+        const sub_mant = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = sub_masked, .b = c13 } });
+        const sub_exp_val = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i32, .{ .bin = .{ .a = c113, .b = shift } });
+        const sub_exp = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = sub_exp_val, .b = c23 } });
+        const sub = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i32, .{ .bin = .{ .a = sub_exp, .b = sub_mant } });
+
+        const mant_is_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mant, .b = c0 } });
+        const exp_is_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = c0 } });
+        const exp_is_max = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = m_exp } });
+        const nan_bits = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i32, .{ .bin = .{ .a = c_qnan, .b = mant_sh13 } });
+        const inf_or_nan = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i32, .{ .select = .{ .cond = mant_is_zero, .t = c_inf, .f = nan_bits } });
+        const zero_or_sub = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i32, .{ .select = .{ .cond = mant_is_zero, .t = c0, .f = sub } });
+        const finite = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i32, .{ .select = .{ .cond = exp_is_zero, .t = zero_or_sub, .f = norm } });
+        const mag = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i32, .{ .select = .{ .cond = exp_is_max, .t = inf_or_nan, .f = finite } });
+        const bits = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i32, .{ .bin = .{ .a = sign, .b = mag } });
+        return self.func.appendInst(self.gpa, self.cur_bb, .bitcast, .f32, .{ .un = .{ .a = bits } });
+    }
+
+    /// Converts `.f32` or `.f64` directly to an IEEE-754 binary16 bit pattern (`.i16`) with
+    /// exact round-to-nearest-even semantics using pure branchless integer operations. Converting
+    /// `.f64` directly avoids `f64 -> f32 -> f16` double rounding.
+    fn emitFloatToF16(self: *LowerCtx, f: InstId, src_sty: ScalarType) LowerError!InstId {
+        const is_f64 = src_sty == .f64;
+        const inty: ScalarType = if (is_f64) .i64 else .i32;
+        const exp_shift: u64 = if (is_f64) 52 else 23;
+        const exp_mask: u64 = if (is_f64) 0x7FF else 0xFF;
+        const exp_bias: u64 = exp_mask >> 1;
+        const sign_shift: u64 = if (is_f64) 48 else 16;
+        const mant_mask: u64 = (@as(u64, 1) << @intCast(exp_shift)) - 1;
+        const implicit_bit: u64 = @as(u64, 1) << @intCast(exp_shift);
+        const bias_diff: u64 = exp_bias - 15;
+        const min_norm_exp: u64 = exp_bias - 14;
+        const max_norm_exp: u64 = exp_bias + 15;
+        const min_sub_exp: u64 = exp_bias - 25;
+        const mant_drop: u64 = exp_shift - 10;
+        const drop_mask: u64 = (@as(u64, 1) << @intCast(mant_drop)) - 1;
+        const drop_half: u64 = @as(u64, 1) << @intCast(mant_drop - 1);
+        const sub_rsh_base: u64 = min_norm_exp + mant_drop;
+        const rsh_lo: u64 = mant_drop + 1;
+        const rsh_hi: u64 = exp_shift + 1;
+
+        const bits = try self.func.appendInst(self.gpa, self.cur_bb, .bitcast, inty, .{ .un = .{ .a = f } });
+        const c0 = try self.func.addIconst(self.gpa, self.cur_bb, inty, 0);
+        const c1 = try self.func.addIconst(self.gpa, self.cur_bb, inty, 1);
+        const c10 = try self.func.addIconst(self.gpa, self.cur_bb, inty, 10);
+        const c_sign_sh = try self.func.addIconst(self.gpa, self.cur_bb, inty, sign_shift);
+        const c_sign_mask = try self.func.addIconst(self.gpa, self.cur_bb, inty, 0x8000);
+        const c_exp_sh = try self.func.addIconst(self.gpa, self.cur_bb, inty, exp_shift);
+        const c_exp_mask = try self.func.addIconst(self.gpa, self.cur_bb, inty, exp_mask);
+        const c_mant_mask = try self.func.addIconst(self.gpa, self.cur_bb, inty, mant_mask);
+        const c_implicit = try self.func.addIconst(self.gpa, self.cur_bb, inty, implicit_bit);
+        const c_bias_diff = try self.func.addIconst(self.gpa, self.cur_bb, inty, bias_diff);
+        const c_min_norm = try self.func.addIconst(self.gpa, self.cur_bb, inty, min_norm_exp);
+        const c_max_norm = try self.func.addIconst(self.gpa, self.cur_bb, inty, max_norm_exp);
+        const c_min_sub = try self.func.addIconst(self.gpa, self.cur_bb, inty, min_sub_exp);
+        const c_mant_drop = try self.func.addIconst(self.gpa, self.cur_bb, inty, mant_drop);
+        const c_drop_mask = try self.func.addIconst(self.gpa, self.cur_bb, inty, drop_mask);
+        const c_drop_half = try self.func.addIconst(self.gpa, self.cur_bb, inty, drop_half);
+        const c_rsh_base = try self.func.addIconst(self.gpa, self.cur_bb, inty, sub_rsh_base);
+        const c_rsh_lo = try self.func.addIconst(self.gpa, self.cur_bb, inty, rsh_lo);
+        const c_rsh_hi = try self.func.addIconst(self.gpa, self.cur_bb, inty, rsh_hi);
+        const c_h_mant_mask = try self.func.addIconst(self.gpa, self.cur_bb, inty, 0x03FF);
+        const c_h_inf = try self.func.addIconst(self.gpa, self.cur_bb, inty, 0x7C00);
+        const c_h_qnan = try self.func.addIconst(self.gpa, self.cur_bb, inty, 0x7E00);
+
+        const sign_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, inty, .{ .bin = .{ .a = bits, .b = c_sign_sh } });
+        const sign = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = sign_sh, .b = c_sign_mask } });
+        const exp_sh_v = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, inty, .{ .bin = .{ .a = bits, .b = c_exp_sh } });
+        const exp = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = exp_sh_v, .b = c_exp_mask } });
+        const mant = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = bits, .b = c_mant_mask } });
+        const mant_kept = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, inty, .{ .bin = .{ .a = mant, .b = c_mant_drop } });
+
+        // Normal range: round-to-nearest-even; mantissa carry naturally increments exponent
+        // and overflows `exp == max_norm_exp, mant == 0x3FF` straight into `0x7C00` (inf).
+        const h_exp_val = try self.func.appendInst(self.gpa, self.cur_bb, .sub, inty, .{ .bin = .{ .a = exp, .b = c_bias_diff } });
+        const h_exp = try self.func.appendInst(self.gpa, self.cur_bb, .shl, inty, .{ .bin = .{ .a = h_exp_val, .b = c10 } });
+        const n_rem = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = mant, .b = c_drop_mask } });
+        const n_gt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = n_rem, .b = c_drop_half } });
+        const n_eq = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = n_rem, .b = c_drop_half } });
+        const n_lsb = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = mant_kept, .b = c1 } });
+        const n_odd = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = n_lsb, .b = c0 } });
+        const n_tie = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = n_eq, .b = n_odd } });
+        const n_rnd = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = n_gt, .b = n_tie } });
+        const n_rnd_i = try self.func.appendInst(self.gpa, self.cur_bb, .zext, inty, .{ .un = .{ .a = n_rnd } });
+        const norm_base = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, inty, .{ .bin = .{ .a = h_exp, .b = mant_kept } });
+        const norm = try self.func.appendInst(self.gpa, self.cur_bb, .add, inty, .{ .bin = .{ .a = norm_base, .b = n_rnd_i } });
+
+        // Subnormal range (`min_sub_exp <= exp < min_norm_exp`): clamp `rsh` into `[rsh_lo, rsh_hi]`
+        // so out-of-range inputs never invoke modulo-width shift behavior.
+        const full_mant = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, inty, .{ .bin = .{ .a = mant, .b = c_implicit } });
+        const rsh_raw = try self.func.appendInst(self.gpa, self.cur_bb, .sub, inty, .{ .bin = .{ .a = c_rsh_base, .b = exp } });
+        const is_below_sub = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = exp, .b = c_min_sub } });
+        const is_ge_norm = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = exp, .b = c_min_norm } });
+        const rsh_c1 = try self.func.appendInst(self.gpa, self.cur_bb, .select, inty, .{ .select = .{ .cond = is_below_sub, .t = c_rsh_hi, .f = rsh_raw } });
+        const rsh = try self.func.appendInst(self.gpa, self.cur_bb, .select, inty, .{ .select = .{ .cond = is_ge_norm, .t = c_rsh_lo, .f = rsh_c1 } });
+        const s_kept = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, inty, .{ .bin = .{ .a = full_mant, .b = rsh } });
+        const s_pow = try self.func.appendInst(self.gpa, self.cur_bb, .shl, inty, .{ .bin = .{ .a = c1, .b = rsh } });
+        const s_mask = try self.func.appendInst(self.gpa, self.cur_bb, .sub, inty, .{ .bin = .{ .a = s_pow, .b = c1 } });
+        const rsh_m1 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, inty, .{ .bin = .{ .a = rsh, .b = c1 } });
+        const s_half = try self.func.appendInst(self.gpa, self.cur_bb, .shl, inty, .{ .bin = .{ .a = c1, .b = rsh_m1 } });
+        const s_rem = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = full_mant, .b = s_mask } });
+        const s_gt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s_rem, .b = s_half } });
+        const s_eq = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = s_rem, .b = s_half } });
+        const s_lsb = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = s_kept, .b = c1 } });
+        const s_odd = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = s_lsb, .b = c0 } });
+        const s_tie = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = s_eq, .b = s_odd } });
+        const s_rnd = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = s_gt, .b = s_tie } });
+        const s_rnd_i = try self.func.appendInst(self.gpa, self.cur_bb, .zext, inty, .{ .un = .{ .a = s_rnd } });
+        const sub = try self.func.appendInst(self.gpa, self.cur_bb, .add, inty, .{ .bin = .{ .a = s_kept, .b = s_rnd_i } });
+
+        const mant_is_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mant, .b = c0 } });
+        const is_inf_nan = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = c_exp_mask } });
+        const is_ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = exp, .b = c_max_norm } });
+        const nan_payload = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, inty, .{ .bin = .{ .a = mant_kept, .b = c_h_mant_mask } });
+        const nan_bits = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, inty, .{ .bin = .{ .a = c_h_qnan, .b = nan_payload } });
+        const inf_or_nan = try self.func.appendInst(self.gpa, self.cur_bb, .select, inty, .{ .select = .{ .cond = mant_is_zero, .t = c_h_inf, .f = nan_bits } });
+        const sub_or_zero = try self.func.appendInst(self.gpa, self.cur_bb, .select, inty, .{ .select = .{ .cond = is_below_sub, .t = c0, .f = sub } });
+        const fin_low = try self.func.appendInst(self.gpa, self.cur_bb, .select, inty, .{ .select = .{ .cond = is_ge_norm, .t = norm, .f = sub_or_zero } });
+        const finite = try self.func.appendInst(self.gpa, self.cur_bb, .select, inty, .{ .select = .{ .cond = is_ovf, .t = c_h_inf, .f = fin_low } });
+        const mag = try self.func.appendInst(self.gpa, self.cur_bb, .select, inty, .{ .select = .{ .cond = is_inf_nan, .t = inf_or_nan, .f = finite } });
+        const res = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, inty, .{ .bin = .{ .a = sign, .b = mag } });
+        return self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = res } });
     }
 
     fn lowerWithOverflow(self: *LowerCtx, tag: Air.Inst.Tag, res_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {

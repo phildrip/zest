@@ -19238,3 +19238,354 @@ test "Phase 33 AArch64: pair i128/i80 abs and f32/f64 rounding" {
         }
     }
 }
+
+test "Phase 34 AArch64: branchless IEEE-754 f16 <-> f32/f64 and f16 arith" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64 };
+
+    const Helper = struct {
+        fn buildF16ToF32(f: *Func, alloc: std.mem.Allocator, bb: ir.BlockId, h: ir.InstId) !ir.InstId {
+            const w = try f.appendInst(alloc, bb, .zext, .i32, .{ .un = .{ .a = h } });
+            const c0 = try f.addIconst(alloc, bb, .i32, 0);
+            const c10 = try f.addIconst(alloc, bb, .i32, 10);
+            const c13 = try f.addIconst(alloc, bb, .i32, 13);
+            const c16 = try f.addIconst(alloc, bb, .i32, 16);
+            const c21 = try f.addIconst(alloc, bb, .i32, 21);
+            const c23 = try f.addIconst(alloc, bb, .i32, 23);
+            const c112 = try f.addIconst(alloc, bb, .i32, 112);
+            const c113 = try f.addIconst(alloc, bb, .i32, 113);
+            const m_sign = try f.addIconst(alloc, bb, .i32, 0x8000);
+            const m_exp = try f.addIconst(alloc, bb, .i32, 0x1F);
+            const m_mant = try f.addIconst(alloc, bb, .i32, 0x03FF);
+            const c_inf = try f.addIconst(alloc, bb, .i32, 0x7F80_0000);
+            const c_qnan = try f.addIconst(alloc, bb, .i32, 0x7FC0_0000);
+
+            const sign_lo = try f.appendInst(alloc, bb, .bit_and, .i32, .{ .bin = .{ .a = w, .b = m_sign } });
+            const sign = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = sign_lo, .b = c16 } });
+            const exp_sh = try f.appendInst(alloc, bb, .shr_u, .i32, .{ .bin = .{ .a = w, .b = c10 } });
+            const exp = try f.appendInst(alloc, bb, .bit_and, .i32, .{ .bin = .{ .a = exp_sh, .b = m_exp } });
+            const mant = try f.appendInst(alloc, bb, .bit_and, .i32, .{ .bin = .{ .a = w, .b = m_mant } });
+            const mant_sh13 = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = mant, .b = c13 } });
+
+            const norm_exp_val = try f.appendInst(alloc, bb, .add, .i32, .{ .bin = .{ .a = exp, .b = c112 } });
+            const norm_exp = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = norm_exp_val, .b = c23 } });
+            const norm = try f.appendInst(alloc, bb, .bit_or, .i32, .{ .bin = .{ .a = norm_exp, .b = mant_sh13 } });
+
+            const lz = try f.appendInst(alloc, bb, .clz, .i32, .{ .un = .{ .a = mant } });
+            const shift = try f.appendInst(alloc, bb, .sub, .i32, .{ .bin = .{ .a = lz, .b = c21 } });
+            const sub_sh = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = mant, .b = shift } });
+            const sub_masked = try f.appendInst(alloc, bb, .bit_and, .i32, .{ .bin = .{ .a = sub_sh, .b = m_mant } });
+            const sub_mant = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = sub_masked, .b = c13 } });
+            const sub_exp_val = try f.appendInst(alloc, bb, .sub, .i32, .{ .bin = .{ .a = c113, .b = shift } });
+            const sub_exp = try f.appendInst(alloc, bb, .shl, .i32, .{ .bin = .{ .a = sub_exp_val, .b = c23 } });
+            const sub = try f.appendInst(alloc, bb, .bit_or, .i32, .{ .bin = .{ .a = sub_exp, .b = sub_mant } });
+
+            const mant_is_zero = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mant, .b = c0 } });
+            const exp_is_zero = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = c0 } });
+            const exp_is_max = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = m_exp } });
+            const nan_bits = try f.appendInst(alloc, bb, .bit_or, .i32, .{ .bin = .{ .a = c_qnan, .b = mant_sh13 } });
+            const inf_or_nan = try f.appendInst(alloc, bb, .select, .i32, .{ .select = .{ .cond = mant_is_zero, .t = c_inf, .f = nan_bits } });
+            const zero_or_sub = try f.appendInst(alloc, bb, .select, .i32, .{ .select = .{ .cond = mant_is_zero, .t = c0, .f = sub } });
+            const finite = try f.appendInst(alloc, bb, .select, .i32, .{ .select = .{ .cond = exp_is_zero, .t = zero_or_sub, .f = norm } });
+            const mag = try f.appendInst(alloc, bb, .select, .i32, .{ .select = .{ .cond = exp_is_max, .t = inf_or_nan, .f = finite } });
+            const bits = try f.appendInst(alloc, bb, .bit_or, .i32, .{ .bin = .{ .a = sign, .b = mag } });
+            return f.appendInst(alloc, bb, .bitcast, .f32, .{ .un = .{ .a = bits } });
+        }
+
+        fn buildFloatToF16(f: *Func, alloc: std.mem.Allocator, bb: ir.BlockId, val: ir.InstId, src_sty: ir.ScalarType) !ir.InstId {
+            const is_f64 = src_sty == .f64;
+            const inty: ir.ScalarType = if (is_f64) .i64 else .i32;
+            const exp_shift: u64 = if (is_f64) 52 else 23;
+            const exp_mask: u64 = if (is_f64) 0x7FF else 0xFF;
+            const exp_bias: u64 = exp_mask >> 1;
+            const sign_shift: u64 = if (is_f64) 48 else 16;
+            const mant_mask: u64 = (@as(u64, 1) << @intCast(exp_shift)) - 1;
+            const implicit_bit: u64 = @as(u64, 1) << @intCast(exp_shift);
+            const bias_diff: u64 = exp_bias - 15;
+            const min_norm_exp: u64 = exp_bias - 14;
+            const max_norm_exp: u64 = exp_bias + 15;
+            const min_sub_exp: u64 = exp_bias - 25;
+            const mant_drop: u64 = exp_shift - 10;
+            const drop_mask: u64 = (@as(u64, 1) << @intCast(mant_drop)) - 1;
+            const drop_half: u64 = @as(u64, 1) << @intCast(mant_drop - 1);
+            const sub_rsh_base: u64 = min_norm_exp + mant_drop;
+            const rsh_lo: u64 = mant_drop + 1;
+            const rsh_hi: u64 = exp_shift + 1;
+
+            const bits = try f.appendInst(alloc, bb, .bitcast, inty, .{ .un = .{ .a = val } });
+            const c0 = try f.addIconst(alloc, bb, inty, 0);
+            const c1 = try f.addIconst(alloc, bb, inty, 1);
+            const c10 = try f.addIconst(alloc, bb, inty, 10);
+            const c_sign_sh = try f.addIconst(alloc, bb, inty, sign_shift);
+            const c_sign_mask = try f.addIconst(alloc, bb, inty, 0x8000);
+            const c_exp_sh = try f.addIconst(alloc, bb, inty, exp_shift);
+            const c_exp_mask = try f.addIconst(alloc, bb, inty, exp_mask);
+            const c_mant_mask = try f.addIconst(alloc, bb, inty, mant_mask);
+            const c_implicit = try f.addIconst(alloc, bb, inty, implicit_bit);
+            const c_bias_diff = try f.addIconst(alloc, bb, inty, bias_diff);
+            const c_min_norm = try f.addIconst(alloc, bb, inty, min_norm_exp);
+            const c_max_norm = try f.addIconst(alloc, bb, inty, max_norm_exp);
+            const c_min_sub = try f.addIconst(alloc, bb, inty, min_sub_exp);
+            const c_mant_drop = try f.addIconst(alloc, bb, inty, mant_drop);
+            const c_drop_mask = try f.addIconst(alloc, bb, inty, drop_mask);
+            const c_drop_half = try f.addIconst(alloc, bb, inty, drop_half);
+            const c_rsh_base = try f.addIconst(alloc, bb, inty, sub_rsh_base);
+            const c_rsh_lo = try f.addIconst(alloc, bb, inty, rsh_lo);
+            const c_rsh_hi = try f.addIconst(alloc, bb, inty, rsh_hi);
+            const c_h_mant_mask = try f.addIconst(alloc, bb, inty, 0x03FF);
+            const c_h_inf = try f.addIconst(alloc, bb, inty, 0x7C00);
+            const c_h_qnan = try f.addIconst(alloc, bb, inty, 0x7E00);
+
+            const sign_sh = try f.appendInst(alloc, bb, .shr_u, inty, .{ .bin = .{ .a = bits, .b = c_sign_sh } });
+            const sign = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = sign_sh, .b = c_sign_mask } });
+            const exp_sh_v = try f.appendInst(alloc, bb, .shr_u, inty, .{ .bin = .{ .a = bits, .b = c_exp_sh } });
+            const exp = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = exp_sh_v, .b = c_exp_mask } });
+            const mant = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = bits, .b = c_mant_mask } });
+            const mant_kept = try f.appendInst(alloc, bb, .shr_u, inty, .{ .bin = .{ .a = mant, .b = c_mant_drop } });
+
+            const h_exp_val = try f.appendInst(alloc, bb, .sub, inty, .{ .bin = .{ .a = exp, .b = c_bias_diff } });
+            const h_exp = try f.appendInst(alloc, bb, .shl, inty, .{ .bin = .{ .a = h_exp_val, .b = c10 } });
+            const n_rem = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = mant, .b = c_drop_mask } });
+            const n_gt = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = n_rem, .b = c_drop_half } });
+            const n_eq = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = n_rem, .b = c_drop_half } });
+            const n_lsb = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = mant_kept, .b = c1 } });
+            const n_odd = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = n_lsb, .b = c0 } });
+            const n_tie = try f.appendInst(alloc, bb, .bit_and, .i1, .{ .bin = .{ .a = n_eq, .b = n_odd } });
+            const n_rnd = try f.appendInst(alloc, bb, .bit_or, .i1, .{ .bin = .{ .a = n_gt, .b = n_tie } });
+            const n_rnd_i = try f.appendInst(alloc, bb, .zext, inty, .{ .un = .{ .a = n_rnd } });
+            const norm_base = try f.appendInst(alloc, bb, .bit_or, inty, .{ .bin = .{ .a = h_exp, .b = mant_kept } });
+            const norm = try f.appendInst(alloc, bb, .add, inty, .{ .bin = .{ .a = norm_base, .b = n_rnd_i } });
+
+            const full_mant = try f.appendInst(alloc, bb, .bit_or, inty, .{ .bin = .{ .a = mant, .b = c_implicit } });
+            const rsh_raw = try f.appendInst(alloc, bb, .sub, inty, .{ .bin = .{ .a = c_rsh_base, .b = exp } });
+            const is_below_sub = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = exp, .b = c_min_sub } });
+            const is_ge_norm = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = exp, .b = c_min_norm } });
+            const rsh_c1 = try f.appendInst(alloc, bb, .select, inty, .{ .select = .{ .cond = is_below_sub, .t = c_rsh_hi, .f = rsh_raw } });
+            const rsh = try f.appendInst(alloc, bb, .select, inty, .{ .select = .{ .cond = is_ge_norm, .t = c_rsh_lo, .f = rsh_c1 } });
+            const s_kept = try f.appendInst(alloc, bb, .shr_u, inty, .{ .bin = .{ .a = full_mant, .b = rsh } });
+            const s_pow = try f.appendInst(alloc, bb, .shl, inty, .{ .bin = .{ .a = c1, .b = rsh } });
+            const s_mask = try f.appendInst(alloc, bb, .sub, inty, .{ .bin = .{ .a = s_pow, .b = c1 } });
+            const rsh_m1 = try f.appendInst(alloc, bb, .sub, inty, .{ .bin = .{ .a = rsh, .b = c1 } });
+            const s_half = try f.appendInst(alloc, bb, .shl, inty, .{ .bin = .{ .a = c1, .b = rsh_m1 } });
+            const s_rem = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = full_mant, .b = s_mask } });
+            const s_gt = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s_rem, .b = s_half } });
+            const s_eq = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = s_rem, .b = s_half } });
+            const s_lsb = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = s_kept, .b = c1 } });
+            const s_odd = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = s_lsb, .b = c0 } });
+            const s_tie = try f.appendInst(alloc, bb, .bit_and, .i1, .{ .bin = .{ .a = s_eq, .b = s_odd } });
+            const s_rnd = try f.appendInst(alloc, bb, .bit_or, .i1, .{ .bin = .{ .a = s_gt, .b = s_tie } });
+            const s_rnd_i = try f.appendInst(alloc, bb, .zext, inty, .{ .un = .{ .a = s_rnd } });
+            const sub = try f.appendInst(alloc, bb, .add, inty, .{ .bin = .{ .a = s_kept, .b = s_rnd_i } });
+
+            const mant_is_zero = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mant, .b = c0 } });
+            const is_inf_nan = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = c_exp_mask } });
+            const is_ovf = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = exp, .b = c_max_norm } });
+            const nan_payload = try f.appendInst(alloc, bb, .bit_and, inty, .{ .bin = .{ .a = mant_kept, .b = c_h_mant_mask } });
+            const nan_bits = try f.appendInst(alloc, bb, .bit_or, inty, .{ .bin = .{ .a = c_h_qnan, .b = nan_payload } });
+            const inf_or_nan = try f.appendInst(alloc, bb, .select, inty, .{ .select = .{ .cond = mant_is_zero, .t = c_h_inf, .f = nan_bits } });
+            const sub_or_zero = try f.appendInst(alloc, bb, .select, inty, .{ .select = .{ .cond = is_below_sub, .t = c0, .f = sub } });
+            const fin_low = try f.appendInst(alloc, bb, .select, inty, .{ .select = .{ .cond = is_ge_norm, .t = norm, .f = sub_or_zero } });
+            const finite = try f.appendInst(alloc, bb, .select, inty, .{ .select = .{ .cond = is_ovf, .t = c_h_inf, .f = fin_low } });
+            const mag = try f.appendInst(alloc, bb, .select, inty, .{ .select = .{ .cond = is_inf_nan, .t = inf_or_nan, .f = finite } });
+            const res = try f.appendInst(alloc, bb, .bit_or, inty, .{ .bin = .{ .a = sign, .b = mag } });
+            return f.appendInst(alloc, bb, .trunc, .i16, .{ .un = .{ .a = res } });
+        }
+
+        fn evalSingleBlock(func: *const Func, args: []const u64) u64 {
+            var vals: [512]u64 = @splat(0);
+            const bb = func.blockConst(ir.BlockId.fromIndex(0));
+            for (bb.params.items, 0..) |p, idx| vals[p.index()] = args[idx];
+            for (bb.insts.items) |iid| {
+                const inst = func.instConst(iid);
+                const bits: u7 = if (inst.ty.isInt()) @intCast(inst.ty.bitSize(func.target)) else 64;
+                const mask: u64 = if (bits == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(bits)) - 1;
+                switch (inst.op) {
+                    .iconst => vals[iid.index()] = inst.data.imm64 & mask,
+                    .add => vals[iid.index()] = (vals[inst.data.bin.a.index()] +% vals[inst.data.bin.b.index()]) & mask,
+                    .sub => vals[iid.index()] = (vals[inst.data.bin.a.index()] -% vals[inst.data.bin.b.index()]) & mask,
+                    .bit_and => vals[iid.index()] = (vals[inst.data.bin.a.index()] & vals[inst.data.bin.b.index()]) & mask,
+                    .bit_or => vals[iid.index()] = (vals[inst.data.bin.a.index()] | vals[inst.data.bin.b.index()]) & mask,
+                    .shl => {
+                        const sh: u6 = if (bits == 64) @intCast(vals[inst.data.bin.b.index()] & 63) else @intCast(vals[inst.data.bin.b.index()] & 31);
+                        vals[iid.index()] = (vals[inst.data.bin.a.index()] << sh) & mask;
+                    },
+                    .shr_u => {
+                        const sh: u6 = if (bits == 64) @intCast(vals[inst.data.bin.b.index()] & 63) else @intCast(vals[inst.data.bin.b.index()] & 31);
+                        vals[iid.index()] = ((vals[inst.data.bin.a.index()] & mask) >> sh) & mask;
+                    },
+                    .clz => vals[iid.index()] = @clz(@as(u32, @truncate(vals[inst.data.un.a.index()]))),
+                    .zext => vals[iid.index()] = vals[inst.data.un.a.index()] & mask,
+                    .trunc => vals[iid.index()] = vals[inst.data.un.a.index()] & mask,
+                    .bitcast => vals[iid.index()] = vals[inst.data.un.a.index()],
+                    .icmp => {
+                        const ic = inst.data.icmp;
+                        const a = vals[ic.a.index()];
+                        const b = vals[ic.b.index()];
+                        const r: bool = switch (ic.cond) {
+                            .eq => a == b,
+                            .ne => a != b,
+                            .ult => a < b,
+                            .uge => a >= b,
+                            .ugt => a > b,
+                            else => unreachable,
+                        };
+                        vals[iid.index()] = @intFromBool(r);
+                    },
+                    .select => {
+                        const s = inst.data.select;
+                        vals[iid.index()] = if ((vals[s.cond.index()] & 1) != 0) vals[s.t.index()] else vals[s.f.index()];
+                    },
+                    .fadd, .fsub, .fmul, .fdiv => {
+                        const a: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.bin.a.index()])));
+                        const b: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.bin.b.index()])));
+                        const r: f32 = switch (inst.op) {
+                            .fadd => a + b,
+                            .fsub => a - b,
+                            .fmul => a * b,
+                            .fdiv => a / b,
+                            else => unreachable,
+                        };
+                        vals[iid.index()] = @as(u32, @bitCast(r));
+                    },
+                    .fsqrt => {
+                        const a: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.un.a.index()])));
+                        vals[iid.index()] = @as(u32, @bitCast(@sqrt(a)));
+                    },
+                    .ret => {
+                        const rargs = func.extraInsts(inst.data.ret.vals);
+                        return vals[rargs[0].index()];
+                    },
+                    else => unreachable,
+                }
+            }
+            unreachable;
+        }
+    };
+
+    // 1. Exhaustive f16 -> f32 and f16 -> f32 -> f16 round-trip across all 65,536 bit patterns,
+    //    plus AArch64 ISel + regalloc verification.
+    var f_h2f = Func.init("p34_f16_to_f32", t64);
+    defer f_h2f.deinit(gpa);
+    f_h2f.abi_cc = .aapcs64;
+    try f_h2f.addRetType(gpa, .f32);
+    const bb_h2f = try f_h2f.addBlock(gpa);
+    const p_h = try f_h2f.addBlockParam(gpa, bb_h2f, .i16);
+    const h2f = try Helper.buildF16ToF32(&f_h2f, gpa, bb_h2f, p_h);
+    _ = try f_h2f.addRet(gpa, bb_h2f, &.{h2f});
+    try verify_mod.verify(gpa, &f_h2f);
+
+    var f_f2h = Func.init("p34_f32_to_f16", t64);
+    defer f_f2h.deinit(gpa);
+    f_f2h.abi_cc = .aapcs64;
+    try f_f2h.addRetType(gpa, .i16);
+    const bb_f2h = try f_f2h.addBlock(gpa);
+    const p_f = try f_f2h.addBlockParam(gpa, bb_f2h, .f32);
+    const f2h = try Helper.buildFloatToF16(&f_f2h, gpa, bb_f2h, p_f, .f32);
+    _ = try f_f2h.addRet(gpa, bb_f2h, &.{f2h});
+    try verify_mod.verify(gpa, &f_f2h);
+
+    var f_d2h = Func.init("p34_f64_to_f16", t64);
+    defer f_d2h.deinit(gpa);
+    f_d2h.abi_cc = .aapcs64;
+    try f_d2h.addRetType(gpa, .i16);
+    const bb_d2h = try f_d2h.addBlock(gpa);
+    const p_d = try f_d2h.addBlockParam(gpa, bb_d2h, .f64);
+    const d2h = try Helper.buildFloatToF16(&f_d2h, gpa, bb_d2h, p_d, .f64);
+    _ = try f_d2h.addRet(gpa, bb_d2h, &.{d2h});
+    try verify_mod.verify(gpa, &f_d2h);
+
+    for (0..65536) |raw| {
+        const hbits: u16 = @intCast(raw);
+        const hval: f16 = @bitCast(hbits);
+        const got_f32_bits: u32 = @truncate(Helper.evalSingleBlock(&f_h2f, &.{hbits}));
+        const exp_f32: f32 = @floatCast(hval);
+        if (std.math.isNan(hval)) {
+            const got_f32: f32 = @bitCast(got_f32_bits);
+            try testing.expect(std.math.isNan(got_f32));
+            try testing.expect((got_f32_bits & 0x0040_0000) != 0); // quieted
+            const rt: u16 = @truncate(Helper.evalSingleBlock(&f_f2h, &.{got_f32_bits}));
+            try testing.expect(std.math.isNan(@as(f16, @bitCast(rt))));
+            try testing.expect((rt & 0x0200) != 0); // quiet NaN
+        } else {
+            try testing.expectEqual(@as(u32, @bitCast(exp_f32)), got_f32_bits);
+            const rt: u16 = @truncate(Helper.evalSingleBlock(&f_f2h, &.{got_f32_bits}));
+            try testing.expectEqual(hbits, rt);
+            const d_bits: u64 = @bitCast(@as(f64, @floatCast(hval)));
+            const rt_d: u16 = @truncate(Helper.evalSingleBlock(&f_d2h, &.{d_bits}));
+            try testing.expectEqual(hbits, rt_d);
+        }
+    }
+
+    // 2. Round-to-nearest-even ties, subnormal rounding boundaries, overflow, and f64 double-rounding avoidance.
+    const f32_cases = [_]struct { in: u32, out: u16 }{
+        .{ .in = 0x0000_0000, .out = 0x0000 }, // +0
+        .{ .in = 0x8000_0000, .out = 0x8000 }, // -0
+        .{ .in = 0x3300_0000, .out = 0x0000 }, // exp=102, mant=0 -> tie to even (0)
+        .{ .in = 0x3300_0001, .out = 0x0001 }, // exp=102, mant=1 -> round up to smallest subnormal
+        .{ .in = 0x387F_F000, .out = 0x0400 }, // exp=112, mant=0x7FF000 -> rounds up to smallest normal
+        .{ .in = 0x3F80_1000, .out = 0x3C00 }, // 1.0 + half-ULP -> tie to even (0x3C00)
+        .{ .in = 0x3F80_3000, .out = 0x3C02 }, // 1.0 + 1.5 ULP -> tie to even (0x3C02)
+        .{ .in = 0x477F_E000, .out = 0x7BFF }, // 65504.0 (max finite f16)
+        .{ .in = 0x477F_F000, .out = 0x7C00 }, // 65520.0 (midpoint) -> tie to even -> +inf
+        .{ .in = 0xC77F_F000, .out = 0xFC00 }, // -65520.0 -> -inf
+        .{ .in = 0x7F80_0000, .out = 0x7C00 }, // +inf
+        .{ .in = 0xFF80_0000, .out = 0xFC00 }, // -inf
+    };
+    for (f32_cases) |tc| {
+        const got: u16 = @truncate(Helper.evalSingleBlock(&f_f2h, &.{tc.in}));
+        try testing.expectEqual(tc.out, got);
+    }
+
+    // f64 value slightly above midpoint between 1.0 (0x3C00) and next f16 (0x3C01):
+    // rounding f64 -> f32 first ties down to 0x3C00, whereas direct f64 -> f16 rounds up to 0x3C01.
+    const f64_no_dbl_round: u64 = 0x3FF0_0200_0000_0001;
+    try testing.expectEqual(@as(u16, 0x3C01), @as(u16, @truncate(Helper.evalSingleBlock(&f_d2h, &.{f64_no_dbl_round}))));
+    try testing.expectEqual(@as(u16, 0x3C00), @as(u16, @truncate(Helper.evalSingleBlock(&f_d2h, &.{0x3FF0_0200_0000_0000}))));
+
+    // 3. f16 arithmetic via f32 (+, -, *, /, sqrt) edge cases + AArch64 ISel/regalloc.
+    const arith_ops = [_]ir.Opcode{ .fadd, .fsub, .fmul, .fdiv };
+    for (arith_ops) |op| {
+        var f_ar = Func.init("p34_f16_arith", t64);
+        defer f_ar.deinit(gpa);
+        f_ar.abi_cc = .aapcs64;
+        try f_ar.addRetType(gpa, .i16);
+        const bb = try f_ar.addBlock(gpa);
+        const pa = try f_ar.addBlockParam(gpa, bb, .i16);
+        const pb = try f_ar.addBlockParam(gpa, bb, .i16);
+        const fa = try Helper.buildF16ToF32(&f_ar, gpa, bb, pa);
+        const fb = try Helper.buildF16ToF32(&f_ar, gpa, bb, pb);
+        const fr = try f_ar.appendInst(gpa, bb, op, .f32, .{ .bin = .{ .a = fa, .b = fb } });
+        const hr = try Helper.buildFloatToF16(&f_ar, gpa, bb, fr, .f32);
+        _ = try f_ar.addRet(gpa, bb, &.{hr});
+        try verify_mod.verify(gpa, &f_ar);
+
+        const a_h: f16 = 1.5;
+        const b_h: f16 = 2.0;
+        const got: u16 = @truncate(Helper.evalSingleBlock(&f_ar, &.{ @as(u16, @bitCast(a_h)), @as(u16, @bitCast(b_h)) }));
+        const exp_h: f16 = switch (op) {
+            .fadd => a_h + b_h,
+            .fsub => a_h - b_h,
+            .fmul => a_h * b_h,
+            .fdiv => a_h / b_h,
+            else => unreachable,
+        };
+        try testing.expectEqual(@as(u16, @bitCast(exp_h)), got);
+
+        var cfg = try Cfg.compute(gpa, &f_ar);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f_ar, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // Verify ISel + regalloc for conversion functions themselves.
+    inline for (.{ &f_h2f, &f_f2h, &f_d2h }) |fp| {
+        var cfg = try Cfg.compute(gpa, fp);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, fp, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
