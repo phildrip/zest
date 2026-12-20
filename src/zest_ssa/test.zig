@@ -22756,3 +22756,153 @@ test "phase 63: bool cmpxchg, seq_cst atomic store, pair128 ovf/minmax/mod" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "phase 64: packed 5/6/7-byte LE RMW, odd signed div, v128 poison/shift, odd u-shl overflow" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Packed 5-byte LE load/store RMW (matches `bit_set.Integer(37)`, `host_size = 5`).
+    {
+        var f = Func.init("p64_packed_5byte_rmw", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const val = try f.addBlockParam(gpa, bb0, .i64);
+        var flags: ir.MemFlags = .{};
+        flags.align_log2 = 0;
+
+        // Strict 4+1 byte load into i64 (never reads byte +5).
+        const lo32 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = ptr, .off = 0, .flags = flags } });
+        const lo64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = lo32 } });
+        const hi8 = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 4, .flags = flags } });
+        const hi64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = hi8 } });
+        const sh32 = try f.addIconst(gpa, bb0, .i64, 32);
+        const hi_sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = hi64, .b = sh32 } });
+        const old = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = lo64, .b = hi_sh } });
+
+        // Mask & preserve bits 37..39 of byte 4 (clear_mask = 0xe0_0000_0000).
+        const fmask = try f.addIconst(gpa, bb0, .i64, 0x1f_ffff_ffff);
+        const cmask = try f.addIconst(gpa, bb0, .i64, 0xe0_0000_0000);
+        const kept = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = old, .b = cmask } });
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = val, .b = fmask } });
+        const new_host = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = kept, .b = masked } });
+
+        // Strict 4+1 byte store (never writes byte +5).
+        const out_lo = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = new_host } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = ptr, .val = out_lo, .off = 0, .flags = flags } });
+        const out_hi_sh = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = new_host, .b = sh32 } });
+        const out_hi = try f.appendInst(gpa, bb0, .trunc, .i8, .{ .un = .{ .a = out_hi_sh } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = ptr, .val = out_hi, .off = 4, .flags = flags } });
+        _ = try f.addRet(gpa, bb0, &.{new_host});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Odd-width signed division (i11 inside i16: sext -> sdiv -> re-sext).
+    {
+        var f = Func.init("p64_odd_signed_div_i11", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i16);
+        const bb0 = try f.addBlock(gpa);
+        const a_raw = try f.addBlockParam(gpa, bb0, .i16);
+        const b_raw = try f.addBlockParam(gpa, bb0, .i16);
+        const sh = try f.addIconst(gpa, bb0, .i16, 5);
+        const a_up = try f.appendInst(gpa, bb0, .shl, .i16, .{ .bin = .{ .a = a_raw, .b = sh } });
+        const a = try f.appendInst(gpa, bb0, .shr_s, .i16, .{ .bin = .{ .a = a_up, .b = sh } });
+        const b_up = try f.appendInst(gpa, bb0, .shl, .i16, .{ .bin = .{ .a = b_raw, .b = sh } });
+        const b = try f.appendInst(gpa, bb0, .shr_s, .i16, .{ .bin = .{ .a = b_up, .b = sh } });
+        const q_raw = try f.emitScalarDivMod(gpa, bb0, .i16, true, .trunc, a, b);
+        const q_up = try f.appendInst(gpa, bb0, .shl, .i16, .{ .bin = .{ .a = q_raw, .b = sh } });
+        const q = try f.appendInst(gpa, bb0, .shr_s, .i16, .{ .bin = .{ .a = q_up, .b = sh } });
+        _ = try f.addRet(gpa, bb0, &.{q});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. v128 safety poison (`iconst .i64 0xaaaa...` + `vsplat .v128 .i64`).
+    {
+        var f = Func.init("p64_v128_safety_poison", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const c = try f.addIconst(gpa, bb0, .i64, 0xaaaa_aaaa_aaaa_aaaa);
+        const v = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .elem = .i64, .a = c } });
+        _ = try f.addRet(gpa, bb0, &.{v});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 4. v128 lane-by-lane shift (matches `math.rotr(@Vector(4, u32), x, 16)` in `crypto.blake3`).
+    {
+        var f = Func.init("p64_v128_shift_lanes", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const a_vec = try f.addBlockParam(gpa, bb0, .v128);
+        const sh16 = try f.addIconst(gpa, bb0, .i32, 16);
+        var res = a_vec;
+        for (0..4) |idx| {
+            const a_i = try f.appendInst(gpa, bb0, .vextract, .i32, .{
+                .vextract = .{ .elem = .i32, .lane = @intCast(idx), .a = a_vec },
+            });
+            const r_i = try f.appendInst(gpa, bb0, .shr_u, .i32, .{ .bin = .{ .a = a_i, .b = sh16 } });
+            res = try f.appendInst(gpa, bb0, .vinsert, .v128, .{
+                .vinsert = .{ .elem = .i32, .lane = @intCast(idx), .vec = res, .val = r_i },
+            });
+        }
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 5. Odd-width unsigned `shl_with_overflow` (u5 inside i8: mask -> shl -> mask -> shr_u -> ne).
+    {
+        var f = Func.init("p64_odd_u_shl_ovf", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i8);
+        const sh = try f.addBlockParam(gpa, bb0, .i8);
+        const max_c = try f.addIconst(gpa, bb0, .i8, 0x1f);
+        const am = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = a, .b = max_c } });
+        const raw_r = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = am, .b = sh } });
+        const r = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = raw_r, .b = max_c } });
+        const back = try f.appendInst(gpa, bb0, .shr_u, .i8, .{ .bin = .{ .a = r, .b = sh } });
+        const ovf = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = back, .b = am } });
+        _ = try f.addRet(gpa, bb0, &.{ r, ovf });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

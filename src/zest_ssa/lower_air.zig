@@ -292,7 +292,7 @@ const LowerCtx = struct {
         }
         return switch (info.packed_offset.host_size) {
             1, 2, 4, 8 => true,
-            3, 10, 16 => self.zcu.getTarget().cpu.arch.endian() == .little and !ty.isVolatilePtr(zcu),
+            3, 5, 6, 7, 9...16 => self.zcu.getTarget().cpu.arch.endian() == .little and !ty.isVolatilePtr(zcu),
             else => false,
         };
     }
@@ -1069,6 +1069,12 @@ const LowerCtx = struct {
                 const bits: u64 = if (self.target.ptr_bits == 32) 0xaaaa_aaaa else 0xaaaa_aaaa_aaaa_aaaa;
                 const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), bits);
                 break :blk self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
+            },
+            .v128, .v256 => blk: {
+                const c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0xaaaa_aaaa_aaaa_aaaa);
+                break :blk self.func.appendInst(self.gpa, self.cur_bb, .vsplat, sty, .{
+                    .vsplat = .{ .elem = .i64, .a = c },
+                });
             },
             else => self.fail("safety_poison_ty"),
         };
@@ -3031,6 +3037,10 @@ const LowerCtx = struct {
                     const lhs_ty = self.air.typeOf(bin.lhs, ip);
                     if (self.is128Int(lhs_ty)) {
                         self.vals[bi] = try self.lowerShift128(tag, lhs_ty, bin.lhs, bin.rhs);
+                        continue;
+                    }
+                    if (self.mapVectorType(lhs_ty) != null) {
+                        self.vals[bi] = try self.lowerVecShift(tag, lhs_ty, bin.lhs, bin.rhs);
                         continue;
                     }
                     const sty = self.mapScalarType(lhs_ty) orelse return self.fail("shift_ty");
@@ -5546,9 +5556,9 @@ const LowerCtx = struct {
         }
     }
 
-    /// Loads a packed host integer of 1, 2, 3, 4, or 8 bytes from `ptr_id`.
-    /// For 3-byte hosts (e.g. `packed struct(u24)`), performs a strict 2-byte + 1-byte
-    /// little-endian load into `.i32` (bits 24..31 zero) so byte +3 is never read.
+    /// Loads a packed host integer of 1..8 bytes from `ptr_id`.
+    /// For non-power-of-two hosts (3, 5, 6, 7), performs strict little-endian sub-loads
+    /// so bytes at or beyond `host_bytes` are never read.
     fn emitLoadHostInt(self: *LowerCtx, ptr_id: InstId, host_bytes: u64, flags: MemFlags) LowerError!InstId {
         if (host_bytes == 3) {
             if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("packed_load_be");
@@ -5565,14 +5575,48 @@ const LowerCtx = struct {
             const hi_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = hi32, .b = sh16 } });
             return self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i32, .{ .bin = .{ .a = lo32, .b = hi_sh } });
         }
+        if (host_bytes == 5 or host_bytes == 6 or host_bytes == 7) {
+            if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("packed_load_be");
+            if (flags.is_volatile) return self.fail("packed_load_volatile_odd");
+            const lo32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
+                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+            });
+            var acc = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = lo32 } });
+            const sh32 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 32);
+            if (host_bytes == 5) {
+                const hi8 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+                    .load = .{ .ptr = ptr_id, .off = 4, .flags = subFlags(flags, 4) },
+                });
+                const hi64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = hi8 } });
+                const hi_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = hi64, .b = sh32 } });
+                acc = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc, .b = hi_sh } });
+            } else {
+                const mid16 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                    .load = .{ .ptr = ptr_id, .off = 4, .flags = subFlags(flags, 4) },
+                });
+                const mid64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = mid16 } });
+                const mid_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = mid64, .b = sh32 } });
+                acc = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc, .b = mid_sh } });
+                if (host_bytes == 7) {
+                    const hi8 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+                        .load = .{ .ptr = ptr_id, .off = 6, .flags = subFlags(flags, 6) },
+                    });
+                    const hi64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = hi8 } });
+                    const sh48 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 48);
+                    const hi_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = hi64, .b = sh48 } });
+                    acc = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc, .b = hi_sh } });
+                }
+            }
+            return acc;
+        }
         const host_sty = exactIntTyForBytes(host_bytes) orelse return self.fail("packed_load_host");
         return self.func.appendInst(self.gpa, self.cur_bb, .load, host_sty, .{
             .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
         });
     }
 
-    /// Stores a packed host integer of 1, 2, 3, 4, or 8 bytes to `ptr_id`.
-    /// For 3-byte hosts, stores strictly bytes [0..2] + [2..3] on little-endian.
+    /// Stores a packed host integer of 1..8 bytes to `ptr_id`.
+    /// For non-power-of-two hosts (3, 5, 6, 7), stores strictly bytes `[0..host_bytes)` on little-endian.
     fn emitStoreHostInt(self: *LowerCtx, ptr_id: InstId, host_bytes: u64, val: InstId, flags: MemFlags) LowerError!void {
         if (host_bytes == 3) {
             if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("packed_store_be");
@@ -5587,6 +5631,36 @@ const LowerCtx = struct {
             _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                 .store = .{ .ptr = ptr_id, .val = hi8, .off = 2, .flags = subFlags(flags, 2) },
             });
+            return;
+        }
+        if (host_bytes == 5 or host_bytes == 6 or host_bytes == 7) {
+            if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("packed_store_be");
+            if (flags.is_volatile) return self.fail("packed_store_volatile_odd");
+            const lo32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = val } });
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                .store = .{ .ptr = ptr_id, .val = lo32, .off = 0, .flags = flags },
+            });
+            const sh32 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 32);
+            const hi_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = val, .b = sh32 } });
+            if (host_bytes == 5) {
+                const hi8 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i8, .{ .un = .{ .a = hi_sh } });
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = ptr_id, .val = hi8, .off = 4, .flags = subFlags(flags, 4) },
+                });
+            } else {
+                const mid16 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi_sh } });
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = ptr_id, .val = mid16, .off = 4, .flags = subFlags(flags, 4) },
+                });
+                if (host_bytes == 7) {
+                    const sh48 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 48);
+                    const top_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = val, .b = sh48 } });
+                    const hi8 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i8, .{ .un = .{ .a = top_sh } });
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = ptr_id, .val = hi8, .off = 6, .flags = subFlags(flags, 6) },
+                    });
+                }
+            }
             return;
         }
         _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
@@ -5617,8 +5691,18 @@ const LowerCtx = struct {
     ) ?PackedWindow {
         if (fbits == 0) return null;
         if (host_bytes <= 8) {
-            const host_sty: ScalarType = if (host_bytes == 3) .i32 else exactIntTyForBytes(host_bytes) orelse return null;
-            const host_bits: u16 = if (host_bytes == 3) 24 else host_sty.bitSize(self.target);
+            const host_sty: ScalarType = switch (host_bytes) {
+                3 => .i32,
+                5, 6, 7 => .i64,
+                else => exactIntTyForBytes(host_bytes) orelse return null,
+            };
+            const host_bits: u16 = switch (host_bytes) {
+                3, 5, 6, 7 => @intCast(host_bytes * 8),
+                else => host_sty.bitSize(self.target),
+            };
+            if (host_bytes == 5 or host_bytes == 6 or host_bytes == 7) {
+                if (self.zcu.getTarget().cpu.arch.endian() != .little or is_volatile) return null;
+            }
             if (fbits > host_bits or bit_off > host_bits - fbits) return null;
             return .{
                 .byte_off = 0,
@@ -5628,7 +5712,7 @@ const LowerCtx = struct {
                 .host_bits = host_bits,
             };
         }
-        if (host_bytes != 10 and host_bytes != 16) return null;
+        if (host_bytes < 9 or host_bytes > 16) return null;
         if (self.zcu.getTarget().cpu.arch.endian() != .little or is_volatile) return null;
         const total_bits: u64 = host_bytes * 8;
         if (fbits > total_bits or bit_off > total_bits - fbits) return null;
@@ -7586,16 +7670,18 @@ const LowerCtx = struct {
             };
         }
         if (!sty.isInt()) return self.fail("div_op");
-        if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_div");
-        const is_odd_u = self.oddUnsignedBits(ty) != null;
+        const is_odd_s = self.oddSignedBits(ty) != null;
+        const is_odd = self.oddUnsignedBits(ty) != null or is_odd_s;
         const a_raw = try self.lowerScalarRef(lhs_ref);
         const b_raw = try self.lowerScalarRef(rhs_ref);
-        // Unsigned div/rem/floor/ceil/mod over [0, 2^k) yield identical results when zero-extended
-        // to the container integer width; results never exceed max(a, b) < 2^k.
-        const a = if (is_odd_u) try self.canonOddIfNeeded(a_raw, ty, sty) else a_raw;
-        const b = if (is_odd_u) try self.canonOddIfNeeded(b_raw, ty, sty) else b_raw;
+        // Canonicalize odd-width operands into the container integer width:
+        // unsigned [0, 2^k) zero-extended and signed [-2^(k-1), 2^(k-1)) sign-extended.
+        // Container div/rem/floor/ceil/mod then compute exact results without wrapping.
+        const a = if (is_odd) try self.canonOddIfNeeded(a_raw, ty, sty) else a_raw;
+        const b = if (is_odd) try self.canonOddIfNeeded(b_raw, ty, sty) else b_raw;
         const signed = self.isSignedIntType(ty);
-        const res = try self.func.emitScalarDivMod(self.gpa, self.cur_bb, sty, signed, kind, a, b);
+        const raw_res = try self.func.emitScalarDivMod(self.gpa, self.cur_bb, sty, signed, kind, a, b);
+        const res = if (is_odd_s) try self.canonOddIfNeeded(raw_res, ty, sty) else raw_res;
         return .{ .scalar = res };
     }
 
@@ -7866,6 +7952,79 @@ const LowerCtx = struct {
         _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
         self.cur_bb = ok_bb;
         return .{ .scalar = p };
+    }
+
+    /// Lowers `.shl`/`.shl_exact`/`.shr`/`.shr_exact` on a 128-bit integer `@Vector`
+    /// (e.g. `math.rotr(@Vector(4, u32), x, r)` in `crypto.blake3.roundFnVec`) lane-by-lane
+    /// via `vextract` + scalar shift + `vinsert`. Supports interned constant shift vectors
+    /// (including `@splat(c)` of narrower `Log2Int(Elem)` type) and matching `.v128` shift
+    /// vectors; leaves dynamic mismatched-width or `.v256` vector shifts fail-closed.
+    fn lowerVecShift(
+        self: *LowerCtx,
+        tag: Air.Inst.Tag,
+        lhs_ty: Type,
+        lhs_ref: Air.Inst.Ref,
+        rhs_ref: Air.Inst.Ref,
+    ) LowerError!LoweredVal {
+        const vt = self.mapVectorType(lhs_ty) orelse return self.fail("shift_nonint");
+        if (vt.sty != .v128) return self.fail("shift_nonint");
+        const zcu = self.zcu;
+        const elem_ty = lhs_ty.childType(zcu);
+        const elem_sty = vt.elem.scalarType();
+        const len: usize = 16 / vt.elem.byteSize();
+        const op: ir.Opcode = switch (tag) {
+            .shl, .shl_exact => .shl,
+            .shr, .shr_exact => if (self.isSignedIntType(elem_ty)) .shr_s else .shr_u,
+            else => unreachable,
+        };
+        const rhs_ty = self.air.typeOf(rhs_ref, self.ip);
+        const rhs_elem_ty = rhs_ty.childType(zcu);
+        const a_vec = try self.lowerScalarRef(lhs_ref);
+        var res = a_vec;
+        if (rhs_ref.toInterned()) |rip| {
+            const key = self.ip.indexToKey(rip);
+            if (key != .aggregate) return self.fail("shift_nonint");
+            const rhs_elem_sty = self.mapScalarType(rhs_elem_ty) orelse return self.fail("shift_nonint");
+            for (0..len) |idx| {
+                const shift_amt: u64 = switch (key.aggregate.storage) {
+                    .elems => |elems| try self.intConstBits(Value.fromInterned(elems[idx]), rhs_elem_ty, rhs_elem_sty),
+                    .repeated_elem => |elem| try self.intConstBits(Value.fromInterned(elem), rhs_elem_ty, rhs_elem_sty),
+                    .bytes => |bytes| if (rhs_elem_ty.bitSize(zcu) <= 8 and idx < len) bytes.toSlice(len, self.ip)[idx] else return self.fail("shift_nonint"),
+                };
+                const a_i = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, elem_sty, .{
+                    .vextract = .{ .elem = vt.elem, .lane = @intCast(idx), .a = a_vec },
+                });
+                const b_i = try self.func.addIconst(self.gpa, self.cur_bb, elem_sty, shift_amt);
+                const r_i = try self.func.appendInst(self.gpa, self.cur_bb, op, elem_sty, .{
+                    .bin = .{ .a = a_i, .b = b_i },
+                });
+                res = try self.func.appendInst(self.gpa, self.cur_bb, .vinsert, .v128, .{
+                    .vinsert = .{ .elem = vt.elem, .lane = @intCast(idx), .vec = res, .val = r_i },
+                });
+            }
+            return .{ .scalar = res };
+        }
+        if (self.mapVectorType(rhs_ty)) |rvt| {
+            if (rvt.sty == .v128 and rvt.elem == vt.elem) {
+                const b_vec = try self.lowerScalarRef(rhs_ref);
+                for (0..len) |idx| {
+                    const a_i = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, elem_sty, .{
+                        .vextract = .{ .elem = vt.elem, .lane = @intCast(idx), .a = a_vec },
+                    });
+                    const b_i = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, elem_sty, .{
+                        .vextract = .{ .elem = vt.elem, .lane = @intCast(idx), .a = b_vec },
+                    });
+                    const r_i = try self.func.appendInst(self.gpa, self.cur_bb, op, elem_sty, .{
+                        .bin = .{ .a = a_i, .b = b_i },
+                    });
+                    res = try self.func.appendInst(self.gpa, self.cur_bb, .vinsert, .v128, .{
+                        .vinsert = .{ .elem = vt.elem, .lane = @intCast(idx), .vec = res, .val = r_i },
+                    });
+                }
+                return .{ .scalar = res };
+            }
+        }
+        return self.fail("shift_nonint");
     }
 
     fn lowerShift128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
@@ -9386,6 +9545,15 @@ const LowerCtx = struct {
                     const m = try self.emitOddUnsignedMulOvf(sty, ob, am, bm);
                     const r = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = m.lo, .b = max_c } });
                     break :blk .{ r, m.ovf };
+                },
+                .shl_with_overflow => blk: {
+                    const am = try self.maskOddIfNeeded(a, lhs_ty, sty);
+                    const sh = try self.lowerShiftAmount(rhs_ref, sty);
+                    const raw_r = try self.func.appendInst(self.gpa, self.cur_bb, .shl, sty, .{ .bin = .{ .a = am, .b = sh } });
+                    const r = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = raw_r, .b = max_c } });
+                    const back = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, sty, .{ .bin = .{ .a = r, .b = sh } });
+                    const o = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = back, .b = am } });
+                    break :blk .{ r, o };
                 },
                 else => return self.fail("ovf_odd"),
             };
