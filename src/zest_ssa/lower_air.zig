@@ -4654,7 +4654,62 @@ const LowerCtx = struct {
                 const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
                 return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
             }
-            const sty = self.mapScalarType(arg_ty) orelse return self.fail("aapcs64_arg");
+            const sty = self.mapScalarType(arg_ty) orelse {
+                // AAPCS64 B.4 / C.7 / C.8 / C.9: non-HFA composite parameters.
+                // HFAs/HVAs (and mixed-float unions/arrays) stay fail-closed here.
+                if (self.isSupportedMemType(arg_ty)) {
+                    switch (arg_ty.zigTypeTag(zcu)) {
+                        .@"struct", .@"union", .array => {},
+                        else => return self.fail("aapcs64_arg"),
+                    }
+                    if (self.isAarch64Hfa(arg_ty)) return self.fail("aapcs64_arg_hfa");
+                    const abi_size = arg_ty.abiSize(zcu);
+                    if (abi_size == 0) return .void;
+                    if (abi_size > self.target.ptrBytes() * 2) {
+                        // AAPCS64 B.4: >16B non-HFA composite passed by indirect pointer.
+                        if (self.arg_gp_left >= 1) {
+                            self.arg_gp_left -= 1;
+                            const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .ptr);
+                            return .{ .mem = .{ .ptr = p, .ty = arg_ty } };
+                        }
+                        const off = try self.allocIncomingStackArg(Type.usize);
+                        const addr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                        const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
+                            .load = .{ .ptr = addr_id, .off = 0, .flags = memFlagsForAlign(self.target.ptrBytes(), false) },
+                        });
+                        return .{ .mem = .{ .ptr = p, .ty = arg_ty } };
+                    }
+                    if (abi_size > self.target.ptrBytes()) {
+                        // AAPCS64 C.8 / C.9: 9..16B non-HFA composite in GP pair (even-aligned
+                        // if naturally 16B-aligned), or stack if no pair fits. Fail closed when
+                        // only 1 GP register remains (Select.zig diverges from C.9 on split).
+                        const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        if (nat_align == 16) try self.alignA64GpPair();
+                        if (self.arg_gp_left >= 2) {
+                            self.arg_gp_left -= 2;
+                            const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                            const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                            return self.unpackGpPairToMem(lo, hi, arg_ty);
+                        }
+                        if (self.arg_gp_left == 1) return self.fail("aapcs64_arg_pair_split");
+                        const off = try self.allocIncomingStackArg(arg_ty);
+                        const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                        return .{ .mem = .{ .ptr = ptr_id, .ty = arg_ty } };
+                    }
+                    // <= 8B non-HFA composite: 1 GP reg if available, else stack (fail closed on Darwin <8B stack).
+                    if (self.arg_gp_left >= 1) {
+                        self.arg_gp_left -= 1;
+                        const reg_sty = intTyForBytes(abi_size) orelse return self.fail("arg_gp_agg_sz");
+                        const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), reg_sty);
+                        return self.unpackGpRegToMem(p, arg_ty);
+                    }
+                    if (self.is_darwin_aapcs64 and abi_size < 8) return self.fail("aapcs64_darwin_stack");
+                    const off = try self.allocIncomingStackArg(arg_ty);
+                    const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                    return .{ .mem = .{ .ptr = ptr_id, .ty = arg_ty } };
+                }
+                return self.fail("aapcs64_arg");
+            };
             if (sty.isFloat() or sty.isVector()) return self.fail("aapcs64_arg");
             if (self.arg_gp_left >= 1) {
                 self.arg_gp_left -= 1;

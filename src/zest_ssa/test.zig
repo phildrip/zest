@@ -18051,3 +18051,114 @@ test "Phase 27 AArch64: C.8 odd-ngrn padding param aligns GP pair to even regist
         try testing.expect(saw_arg_addr);
     }
 }
+
+test "Phase 28 AArch64: aapcs64 non-HFA 16B aggregate params (f80.Abi / f128.Abi)" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const A64Op = a64_isel.A64Op;
+
+    // Two 16B 8B-aligned non-HFA aapcs64 params (a: f128.Abi, b: f80.Abi) unpacked
+    // from (x0, x1) and (x2, x3) into stack slots, then fields loaded and combined.
+    {
+        var f = Func.init("p28_aapcs64_f128_f80_abi", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb0, .i64);
+
+        const flags8 = ir.MemFlags.fromAlign(8);
+        const slot_a = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+        const ptr_a = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot_a, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = ptr_a, .val = a_lo, .off = 0, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = ptr_a, .val = a_hi, .off = 8, .flags = flags8 } });
+
+        // f80.Abi: extern struct { mantissa: u64, exponent: u16 } (16B, align 8)
+        const slot_b = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+        const ptr_b = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot_b, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = ptr_b, .val = b_lo, .off = 0, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = ptr_b, .val = b_hi, .off = 8, .flags = flags8 } });
+
+        const a0 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = ptr_a, .off = 0, .flags = flags8 } });
+        const a1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = ptr_a, .off = 8, .flags = flags8 } });
+        const b0 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = ptr_b, .off = 0, .flags = flags8 } });
+        const b_exp16 = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = ptr_b, .off = 8, .flags = ir.MemFlags.fromAlign(2) } });
+        const b_exp = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = b_exp16 } });
+
+        const s0 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a0, .b = a1 } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = b0, .b = b_exp } });
+        const s2 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = s0, .b = s1 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var saw_entry_args = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .entry_args) {
+                saw_entry_args = true;
+                try testing.expectEqual(@as(usize, 4), mi.operands.len);
+                const expected = [_]mach.PhysReg{
+                    a64_target.gp.x0,
+                    a64_target.gp.x1,
+                    a64_target.gp.x2,
+                    a64_target.gp.x3,
+                };
+                for (expected, 0..) |exp_reg, idx| {
+                    const vop = isel_res.vfunc.operands.items[mi.operands.start + idx];
+                    try testing.expect(vop.constraint == .fixed and vop.constraint.fixed == exp_reg);
+                    try testing.expectEqual(exp_reg, alloc.operand_regs[mi.operands.start + idx]);
+                }
+            }
+        }
+        try testing.expect(saw_entry_args);
+    }
+
+    // >16B non-HFA aapcs64 composite passed by indirect pointer in x0 (AAPCS64 B.4).
+    {
+        var f = Func.init("p28_aapcs64_indirect_agg", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v0 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const v2 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(8) } });
+        const s = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = v0, .b = v2 } });
+        _ = try f.addRet(gpa, bb0, &.{s});
+
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var saw_entry_args = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .entry_args) {
+                saw_entry_args = true;
+                try testing.expectEqual(@as(usize, 1), mi.operands.len);
+                const vop = isel_res.vfunc.operands.items[mi.operands.start];
+                try testing.expect(vop.constraint == .fixed and vop.constraint.fixed == a64_target.gp.x0);
+                try testing.expectEqual(a64_target.gp.x0, alloc.operand_regs[mi.operands.start]);
+            }
+        }
+        try testing.expect(saw_entry_args);
+    }
+}
