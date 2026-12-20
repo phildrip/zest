@@ -1083,6 +1083,83 @@ const LowerCtx = struct {
         });
     }
 
+    /// Loads `byte_count` (1..8) contiguous little-endian bytes starting at `ptr_id + base_off`
+    /// into an `.i64` with upper unused bytes zeroed, without over-reading past `base_off + byte_count`.
+    /// Decomposes greedily into power-of-2 chunks (8, 4, 2, 1) and adjusts alignment via `subFlags`.
+    fn emitLoadBytesToU64(self: *LowerCtx, ptr_id: InstId, base_off: i32, byte_count: u64, base_flags: MemFlags) LowerError!InstId {
+        if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("load_pair_odd_be");
+        if (byte_count == 0 or byte_count > 8) return self.fail("load_pair_odd_bytes");
+        if (base_flags.is_volatile and byte_count != 1 and byte_count != 2 and byte_count != 4 and byte_count != 8) {
+            return self.fail("load_pair_odd_volatile");
+        }
+        var off: u64 = 0;
+        var acc: ?InstId = null;
+        while (off < byte_count) {
+            const rem = byte_count - off;
+            const chunk: u64, const sty: ScalarType = if (rem >= 8)
+                .{ 8, .i64 }
+            else if (rem >= 4)
+                .{ 4, .i32 }
+            else if (rem >= 2)
+                .{ 2, .i16 }
+            else
+                .{ 1, .i8 };
+            const cur_off = std.math.add(i32, base_off, @intCast(off)) catch return self.fail("load_off_ovf");
+            const raw = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                .load = .{ .ptr = ptr_id, .off = cur_off, .flags = subFlags(base_flags, off) },
+            });
+            const ext = if (sty == .i64)
+                raw
+            else
+                try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = raw } });
+            const part = if (off == 0) ext else blk: {
+                const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, off * 8);
+                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = ext, .b = sh_c } });
+            };
+            acc = if (acc) |prev|
+                try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = prev, .b = part } })
+            else
+                part;
+            off += chunk;
+        }
+        return acc.?;
+    }
+
+    /// Stores the low `byte_count` (1..8) little-endian bytes of `.i64` `val` to `ptr_id + base_off`
+    /// without over-writing past `base_off + byte_count`. Decomposes greedily into power-of-2 chunks.
+    fn emitStoreU64Bytes(self: *LowerCtx, ptr_id: InstId, base_off: i32, val: InstId, byte_count: u64, base_flags: MemFlags) LowerError!void {
+        if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("store_pair_odd_be");
+        if (byte_count == 0 or byte_count > 8) return self.fail("store_pair_odd_bytes");
+        if (base_flags.is_volatile and byte_count != 1 and byte_count != 2 and byte_count != 4 and byte_count != 8) {
+            return self.fail("store_pair_odd_volatile");
+        }
+        var off: u64 = 0;
+        while (off < byte_count) {
+            const rem = byte_count - off;
+            const chunk: u64, const sty: ScalarType = if (rem >= 8)
+                .{ 8, .i64 }
+            else if (rem >= 4)
+                .{ 4, .i32 }
+            else if (rem >= 2)
+                .{ 2, .i16 }
+            else
+                .{ 1, .i8 };
+            const shifted = if (off == 0) val else blk: {
+                const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, off * 8);
+                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = val, .b = sh_c } });
+            };
+            const part = if (sty == .i64)
+                shifted
+            else
+                try self.func.appendInst(self.gpa, self.cur_bb, .trunc, sty, .{ .un = .{ .a = shifted } });
+            const cur_off = std.math.add(i32, base_off, @intCast(off)) catch return self.fail("store_off_ovf");
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                .store = .{ .ptr = ptr_id, .val = part, .off = cur_off, .flags = subFlags(base_flags, off) },
+            });
+            off += chunk;
+        }
+    }
+
     /// Loads a value of type `ty` from `ptr_id + base_off`.
     fn emitLoadVal(self: *LowerCtx, ptr_id: InstId, base_off: i32, ty: Type, flags: MemFlags) LowerError!LoweredVal {
         const zcu = self.zcu;
@@ -1105,29 +1182,26 @@ const LowerCtx = struct {
                 .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
             });
             const hi_off = std.math.add(i32, base_off, 8) catch return self.fail("load_off_ovf");
+            const hi_flags = subFlags(flags, 8);
             const hi = if (self.pairIntBits(ty)) |bits| blk: {
+                if (bits == 128) {
+                    break :blk try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                        .load = .{ .ptr = ptr_id, .off = hi_off, .flags = hi_flags },
+                    });
+                }
                 if (bits == 96) {
                     // Load only the 4 defined bytes [8..12] so uninitialized padding [12..16] is never read.
                     const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
-                        .load = .{ .ptr = ptr_id, .off = hi_off, .flags = subFlags(flags, 8) },
+                        .load = .{ .ptr = ptr_id, .off = hi_off, .flags = hi_flags },
                     });
                     const ext_op: ir.Opcode = if (self.isSignedIntType(ty)) .sext else .zext;
                     break :blk try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = hi32 } });
                 }
-                if (bits != 128) return self.fail("load_pair_odd");
-                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
-                    .load = .{
-                        .ptr = ptr_id,
-                        .off = hi_off,
-                        .flags = subFlags(flags, 8),
-                    },
-                });
+                const hi_bytes: u64 = (@as(u64, bits - 64) + 7) / 8;
+                const raw_hi = try self.emitLoadBytesToU64(ptr_id, hi_off, hi_bytes, hi_flags);
+                break :blk try self.canonPairHi(raw_hi, bits, self.isSignedIntType(ty));
             } else try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
-                .load = .{
-                    .ptr = ptr_id,
-                    .off = hi_off,
-                    .flags = subFlags(flags, 8),
-                },
+                .load = .{ .ptr = ptr_id, .off = hi_off, .flags = hi_flags },
             });
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
@@ -1205,21 +1279,33 @@ const LowerCtx = struct {
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                     .store = .{ .ptr = ptr_id, .val = lo, .off = base_off, .flags = flags },
                 });
-                const hi_store_val = if (self.isA64F80(ty))
-                    try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi } })
-                else if (self.pairIntBits(ty)) |bits| blk: {
-                    if (bits == 96) break :blk try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
-                    if (bits != 128) return self.fail("store_pair_odd");
-                    break :blk hi;
-                } else hi;
-                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                    .store = .{
-                        .ptr = ptr_id,
-                        .val = hi_store_val,
-                        .off = std.math.add(i32, base_off, 8) catch return self.fail("store_off_ovf"),
-                        .flags = subFlags(flags, 8),
-                    },
-                });
+                const hi_off = std.math.add(i32, base_off, 8) catch return self.fail("store_off_ovf");
+                const hi_flags = subFlags(flags, 8);
+                if (self.isA64F80(ty)) {
+                    const hi16 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi } });
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = ptr_id, .val = hi16, .off = hi_off, .flags = hi_flags },
+                    });
+                } else if (self.pairIntBits(ty)) |bits| {
+                    if (bits == 128) {
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = ptr_id, .val = hi, .off = hi_off, .flags = hi_flags },
+                        });
+                    } else if (bits == 96) {
+                        const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = ptr_id, .val = hi32, .off = hi_off, .flags = hi_flags },
+                        });
+                    } else {
+                        const hi_bytes: u64 = (@as(u64, bits - 64) + 7) / 8;
+                        const hi_canon = try self.canonPairHi(hi, bits, self.isSignedIntType(ty));
+                        try self.emitStoreU64Bytes(ptr_id, hi_off, hi_canon, hi_bytes, hi_flags);
+                    }
+                } else {
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = ptr_id, .val = hi, .off = hi_off, .flags = hi_flags },
+                    });
+                }
             },
             .mem => |m| {
                 const dst_ptr = if (base_off == 0)
@@ -2827,6 +2913,29 @@ const LowerCtx = struct {
                 .byte_swap => {
                     const ty_op = datas[bi].ty_op;
                     const ty = ty_op.ty;
+                    if (self.pairIntBits(ty)) |bits| {
+                        // Only unsigned byte-multiple widths (`u72`..`u128`) are valid `@byteSwap` targets.
+                        // Swapping the two lanes and right-shifting by `128 - bits` drops swapped upper junk bits.
+                        if (self.isSignedIntType(ty)) return self.fail("odd_signed_bswap");
+                        if (bits % 8 != 0) return self.fail("bswap_odd");
+                        const p = try self.lowerPair128Ref(ty_op.operand);
+                        const new_lo_full = try self.func.appendInst(self.gpa, self.cur_bb, .bswap, .i64, .{ .un = .{ .a = p.hi } });
+                        const new_hi_full = try self.func.appendInst(self.gpa, self.cur_bb, .bswap, .i64, .{ .un = .{ .a = p.lo } });
+                        if (bits == 128) {
+                            self.vals[bi] = .{ .pair128 = .{ .lo = new_lo_full, .hi = new_hi_full } };
+                        } else {
+                            const shift: u64 = 128 - @as(u64, bits);
+                            const inv_shift: u64 = 64 - shift;
+                            const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, shift);
+                            const inv_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, inv_shift);
+                            const lo_part = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = new_lo_full, .b = sh_c } });
+                            const carry = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = new_hi_full, .b = inv_c } });
+                            const lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = lo_part, .b = carry } });
+                            const hi = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = new_hi_full, .b = sh_c } });
+                            self.vals[bi] = .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                        }
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty) orelse return self.fail("bswap_ty");
                     if (!sty.isInt()) return self.fail("bswap_nonint");
                     const a = try self.lowerScalarRef(ty_op.operand);

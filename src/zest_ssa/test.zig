@@ -17688,3 +17688,248 @@ test "Phase 25 Round 2: verify rejects out-of-bounds lazy_sym and i7 canon equal
         try testing.expect(EvalResult.eql(.{ .ok = (0 << 8) | 63 }, evalSsaFunc(&f, &.{ 0xBF, 0x7F })));
     }
 }
+
+test "Phase 26 AArch64: odd-width pair load/store and byte_swap (u72, u80, u120, u128)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    const emitLoadBytesToU64 = struct {
+        fn call(
+            f: *Func,
+            a: std.mem.Allocator,
+            bb: ir.BlockId,
+            ptr_id: ir.InstId,
+            base_off: i32,
+            byte_count: u64,
+        ) !ir.InstId {
+            var off: u64 = 0;
+            var acc: ?ir.InstId = null;
+            while (off < byte_count) {
+                const rem = byte_count - off;
+                const chunk: u64, const sty: ir.ScalarType = if (rem >= 8)
+                    .{ 8, .i64 }
+                else if (rem >= 4)
+                    .{ 4, .i32 }
+                else if (rem >= 2)
+                    .{ 2, .i16 }
+                else
+                    .{ 1, .i8 };
+                const raw = try f.appendInst(a, bb, .load, sty, .{
+                    .load = .{ .ptr = ptr_id, .off = base_off + @as(i32, @intCast(off)), .flags = ir.MemFlags.fromAlign(1) },
+                });
+                const ext = if (sty == .i64)
+                    raw
+                else
+                    try f.appendInst(a, bb, .zext, .i64, .{ .un = .{ .a = raw } });
+                const part = if (off == 0) ext else blk: {
+                    const sh_c = try f.addIconst(a, bb, .i64, off * 8);
+                    break :blk try f.appendInst(a, bb, .shl, .i64, .{ .bin = .{ .a = ext, .b = sh_c } });
+                };
+                acc = if (acc) |prev|
+                    try f.appendInst(a, bb, .bit_or, .i64, .{ .bin = .{ .a = prev, .b = part } })
+                else
+                    part;
+                off += chunk;
+            }
+            return acc.?;
+        }
+    }.call;
+
+    const emitStoreU64Bytes = struct {
+        fn call(
+            f: *Func,
+            a: std.mem.Allocator,
+            bb: ir.BlockId,
+            ptr_id: ir.InstId,
+            base_off: i32,
+            val: ir.InstId,
+            byte_count: u64,
+        ) !void {
+            var off: u64 = 0;
+            while (off < byte_count) {
+                const rem = byte_count - off;
+                const chunk: u64, const sty: ir.ScalarType = if (rem >= 8)
+                    .{ 8, .i64 }
+                else if (rem >= 4)
+                    .{ 4, .i32 }
+                else if (rem >= 2)
+                    .{ 2, .i16 }
+                else
+                    .{ 1, .i8 };
+                const shifted = if (off == 0) val else blk: {
+                    const sh_c = try f.addIconst(a, bb, .i64, off * 8);
+                    break :blk try f.appendInst(a, bb, .shr_u, .i64, .{ .bin = .{ .a = val, .b = sh_c } });
+                };
+                const part = if (sty == .i64)
+                    shifted
+                else
+                    try f.appendInst(a, bb, .trunc, sty, .{ .un = .{ .a = shifted } });
+                _ = try f.appendInst(a, bb, .store, .void, .{
+                    .store = .{ .ptr = ptr_id, .val = part, .off = base_off + @as(i32, @intCast(off)), .flags = ir.MemFlags.fromAlign(1) },
+                });
+                off += chunk;
+            }
+        }
+    }.call;
+
+    const emitCanonHi = struct {
+        fn call(f: *Func, a: std.mem.Allocator, bb: ir.BlockId, hi: ir.InstId, bits: u16, signed: bool) !ir.InstId {
+            if (bits == 128) return hi;
+            const hi_bits: u6 = @intCast(bits - 64);
+            if (!signed) {
+                const mask: u64 = (@as(u64, 1) << hi_bits) - 1;
+                const m_c = try f.addIconst(a, bb, .i64, mask);
+                return f.appendInst(a, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = m_c } });
+            }
+            const sh: u64 = 64 - @as(u64, hi_bits);
+            const sh_c = try f.addIconst(a, bb, .i64, sh);
+            const tmp = try f.appendInst(a, bb, .shl, .i64, .{ .bin = .{ .a = hi, .b = sh_c } });
+            return f.appendInst(a, bb, .shr_s, .i64, .{ .bin = .{ .a = tmp, .b = sh_c } });
+        }
+    }.call;
+
+    // 1. Odd-width pair store + load with sentinel guard bytes after defined width.
+    const rw_specs = [_]struct {
+        name: []const u8,
+        bits: u16,
+        signed: bool,
+        in_hi: u64,
+        expect_hi: u64,
+    }{
+        .{ .name = "p26_rw_u72", .bits = 72, .signed = false, .in_hi = 0xDEAD_BEEF_CAFE_00AB, .expect_hi = 0xAB },
+        .{ .name = "p26_rw_i80", .bits = 80, .signed = true, .in_hi = 0x0000_0000_0000_8001, .expect_hi = 0xFFFF_FFFF_FFFF_8001 },
+        .{ .name = "p26_rw_u88", .bits = 88, .signed = false, .in_hi = 0xFFFF_FFFF_FF_112233, .expect_hi = 0x0000_0000_00_112233 },
+        .{ .name = "p26_rw_u104", .bits = 104, .signed = false, .in_hi = 0xFFFFFF_1122334455, .expect_hi = 0x000000_1122334455 },
+        .{ .name = "p26_rw_u112", .bits = 112, .signed = false, .in_hi = 0xFFFF_112233445566, .expect_hi = 0x0000_112233445566 },
+        .{ .name = "p26_rw_u120", .bits = 120, .signed = false, .in_hi = 0xFF_11223344556677, .expect_hi = 0x00_11223344556677 },
+        .{ .name = "p26_rw_i65", .bits = 65, .signed = true, .in_hi = 0x0000_0000_0000_00FE, .expect_hi = 0x0000_0000_0000_0000 },
+        .{ .name = "p26_rw_i65_neg", .bits = 65, .signed = true, .in_hi = 0x0000_0000_0000_0001, .expect_hi = 0xFFFF_FFFF_FFFF_FFFF },
+    };
+    for (rw_specs) |spec| {
+        const hi_bytes: u64 = (@as(u64, spec.bits - 64) + 7) / 8;
+        var f = Func.init(spec.name, t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const in_lo = try f.addBlockParam(gpa, bb, .i64);
+        const in_hi = try f.addBlockParam(gpa, bb, .i64);
+
+        const ss0 = try f.addSlot(gpa, .{ .size = 16, .alignment = 16 });
+        const slot = try f.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = ss0, .off = 0 } });
+        // Pre-fill upper 8 bytes with sentinel 0xCC so untouched tail bytes are verifiable.
+        const sent = try f.addIconst(gpa, bb, .i64, 0xCCCC_CCCC_CCCC_CCCC);
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = slot, .val = sent, .off = 8, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = slot, .val = in_lo, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const hi_store_c = try emitCanonHi(&f, gpa, bb, in_hi, spec.bits, spec.signed);
+        try emitStoreU64Bytes(&f, gpa, bb, slot, 8, hi_store_c, hi_bytes);
+
+        const raw_hi = try emitLoadBytesToU64(&f, gpa, bb, slot, 8, hi_bytes);
+        const loaded_hi = try emitCanonHi(&f, gpa, bb, raw_hi, spec.bits, spec.signed);
+        // Check that sentinel bytes at [8 + hi_bytes .. 16] were never overwritten.
+        const raw_q = try f.appendInst(gpa, bb, .load, .i64, .{
+            .load = .{ .ptr = slot, .off = 8, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const keep_mask: u64 = if (hi_bytes == 8) 0 else (@as(u64, 0xFFFF_FFFF_FFFF_FFFF) << @intCast(hi_bytes * 8));
+        const km_c = try f.addIconst(gpa, bb, .i64, keep_mask);
+        const tail_actual = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = raw_q, .b = km_c } });
+        const tail_expect = try f.addIconst(gpa, bb, .i64, 0xCCCC_CCCC_CCCC_CCCC & keep_mask);
+        const tail_ok = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tail_actual, .b = tail_expect } });
+        const zero = try f.addIconst(gpa, bb, .i64, 0xBAD);
+        const out = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = tail_ok, .t = loaded_hi, .f = zero } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(EvalResult.eql(.{ .ok = spec.expect_hi }, evalSsaFunc(&f, &.{ 0x0123_4567_89AB_CDEF, spec.in_hi })));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Pair byte_swap for u72, u80, u120, u128 (with junk upper bits in hi for < 128).
+    const bswap_specs = [_]struct {
+        name: []const u8,
+        bits: u16,
+        in_lo: u64,
+        in_hi: u64,
+        exp_lo: u64,
+        exp_hi: u64,
+    }{
+        .{
+            .name = "p26_bswap_u72",
+            .bits = 72,
+            .in_lo = 0x1122_3344_5566_7788,
+            .in_hi = 0xDEAD_BEEF_CAFE_BFAA,
+            .exp_lo = 0x7766_5544_3322_11AA,
+            .exp_hi = 0x0000_0000_0000_0088,
+        },
+        .{
+            .name = "p26_bswap_u80",
+            .bits = 80,
+            .in_lo = 0x1122_3344_5566_7788,
+            .in_hi = 0xDEAD_BEEF_CAFE_99AA,
+            .exp_lo = 0x6655_4433_2211_AA99,
+            .exp_hi = 0x0000_0000_0000_8877,
+        },
+        .{
+            .name = "p26_bswap_u120",
+            .bits = 120,
+            .in_lo = 0x1122_3344_5566_7788,
+            .in_hi = 0xFF_99AA_BBCC_DDEE00,
+            .exp_lo = 0x1100_EEDD_CCBB_AA99,
+            .exp_hi = 0x0088_7766_5544_3322,
+        },
+        .{
+            .name = "p26_bswap_u128",
+            .bits = 128,
+            .in_lo = 0x1122_3344_5566_7788,
+            .in_hi = 0x99AA_BBCC_DDEE_FF00,
+            .exp_lo = 0x00FF_EEDD_CCBB_AA99,
+            .exp_hi = 0x8877_6655_4433_2211,
+        },
+    };
+    for (bswap_specs) |spec| {
+        var f = Func.init(spec.name, t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const in_lo = try f.addBlockParam(gpa, bb, .i64);
+        const in_hi = try f.addBlockParam(gpa, bb, .i64);
+        const want_hi = try f.addBlockParam(gpa, bb, .i1);
+
+        const new_lo_full = try f.appendInst(gpa, bb, .bswap, .i64, .{ .un = .{ .a = in_hi } });
+        const new_hi_full = try f.appendInst(gpa, bb, .bswap, .i64, .{ .un = .{ .a = in_lo } });
+        var out_lo = new_lo_full;
+        var out_hi = new_hi_full;
+        if (spec.bits < 128) {
+            const shift: u64 = 128 - @as(u64, spec.bits);
+            const inv_shift: u64 = 64 - shift;
+            const sh_c = try f.addIconst(gpa, bb, .i64, shift);
+            const inv_c = try f.addIconst(gpa, bb, .i64, inv_shift);
+            const lo_part = try f.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = new_lo_full, .b = sh_c } });
+            const carry = try f.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = new_hi_full, .b = inv_c } });
+            out_lo = try f.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = lo_part, .b = carry } });
+            out_hi = try f.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = new_hi_full, .b = sh_c } });
+        }
+        const out = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = out_hi, .f = out_lo } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(EvalResult.eql(.{ .ok = spec.exp_lo }, evalSsaFunc(&f, &.{ spec.in_lo, spec.in_hi, 0 })));
+        try testing.expect(EvalResult.eql(.{ .ok = spec.exp_hi }, evalSsaFunc(&f, &.{ spec.in_lo, spec.in_hi, 1 })));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
