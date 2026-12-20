@@ -5299,9 +5299,35 @@ const LowerCtx = struct {
             self.cur_bb = ok_bb;
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
-        if (self.oddUnsignedBits(ty) != null) return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
         const sty = self.mapScalarType(ty) orelse return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
         if (!sty.isInt() or sty == .i1) return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
+        if (self.oddUnsignedBits(ty)) |ob| {
+            // Odd-width unsigned ints live in the next power-of-two container (`ob < sty_bits`),
+            // so masking both operands guarantees `a + b <= 2 * (2^ob - 1) < 2^sty_bits` and never
+            // wraps the container. Overflow/underflow checks therefore compare directly against
+            // `all_ones` (add) or `b` (sub) without risking container wraparound.
+            const raw_a = try self.lowerScalarRef(lhs_ref);
+            const raw_b = try self.lowerScalarRef(rhs_ref);
+            const a = try self.maskOddIfNeeded(raw_a, ty, sty);
+            const b = try self.maskOddIfNeeded(raw_b, ty, sty);
+            const all_ones: u64 = (@as(u64, 1) << @intCast(ob)) - 1;
+            const res: InstId, const ovf: InstId = if (tag == .add_safe) blk: {
+                const s = try self.func.appendInst(self.gpa, self.cur_bb, .add, sty, .{ .bin = .{ .a = a, .b = b } });
+                const max_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, all_ones);
+                const o = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s, .b = max_c } });
+                break :blk .{ s, o };
+            } else blk: {
+                const s = try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = a, .b = b } });
+                const o = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+                break :blk .{ s, o };
+            };
+            const trap_bb = try self.func.addBlock(self.gpa);
+            const ok_bb = try self.func.addBlock(self.gpa);
+            _ = try self.func.addBrIf(self.gpa, self.cur_bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+            self.cur_bb = ok_bb;
+            return .{ .scalar = res };
+        }
         const a = try self.lowerScalarRef(lhs_ref);
         const b = try self.lowerScalarRef(rhs_ref);
         const res: InstId, const ovf: InstId = if (tag == .add_safe) blk: {

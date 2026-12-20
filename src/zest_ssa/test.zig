@@ -16064,3 +16064,103 @@ test "Phase 13 AArch64: atomic i1 store via zext+stlrb and odd-width unsigned sa
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 14 AArch64: odd-width unsigned add_safe and sub_safe (u7, u13, u45)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    const Case = struct {
+        name: []const u8,
+        sty: ir.ScalarType,
+        bits: u6,
+        dirty_mask: u64,
+    };
+    const cases = [_]Case{
+        .{ .name = "u7", .sty = .i8, .bits = 7, .dirty_mask = 0x80 },
+        .{ .name = "u13", .sty = .i16, .bits = 13, .dirty_mask = 0xE000 },
+        .{ .name = "u45", .sty = .i64, .bits = 45, .dirty_mask = 0xFFFF_E000_0000_0000 },
+    };
+
+    for (cases) |c| {
+        const all_ones: u64 = (@as(u64, 1) << c.bits) - 1;
+
+        // add_safe: mask a and b, s = a + b, ovf = s >u all_ones, br_if ovf, trap_bb, ok_bb
+        {
+            var f = Func.init("p14_add_safe_odd", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, c.sty);
+            const bb = try f.addBlock(gpa);
+            const raw_a = try f.addBlockParam(gpa, bb, c.sty);
+            const raw_b = try f.addBlockParam(gpa, bb, c.sty);
+            const mask_c = try f.addIconst(gpa, bb, c.sty, all_ones);
+            const a = try f.appendInst(gpa, bb, .bit_and, c.sty, .{ .bin = .{ .a = raw_a, .b = mask_c } });
+            const b = try f.appendInst(gpa, bb, .bit_and, c.sty, .{ .bin = .{ .a = raw_b, .b = mask_c } });
+            const s = try f.appendInst(gpa, bb, .add, c.sty, .{ .bin = .{ .a = a, .b = b } });
+            const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s, .b = mask_c } });
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{s});
+            try verify_mod.verify(gpa, &f);
+
+            // Exact boundary fit (clean operands)
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = all_ones }, eval_mod.evalSsaFunc(&f, &.{ all_ones - 1, 1 })));
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = all_ones }, eval_mod.evalSsaFunc(&f, &.{ all_ones, 0 })));
+            // Dirty upper bits ignored
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 5 }, eval_mod.evalSsaFunc(&f, &.{ 2 | c.dirty_mask, 3 | c.dirty_mask })));
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = all_ones }, eval_mod.evalSsaFunc(&f, &.{ (all_ones - 1) | c.dirty_mask, 1 | c.dirty_mask })));
+            // Overflow traps (both clean and dirty operands)
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ all_ones, 1 }) == .trapped);
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ all_ones, all_ones }) == .trapped);
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ all_ones | c.dirty_mask, 1 | c.dirty_mask }) == .trapped);
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer ir_mir.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+            defer alloc.deinit(gpa);
+        }
+
+        // sub_safe: mask a and b, s = a - b, ovf = a <u b, br_if ovf, trap_bb, ok_bb
+        {
+            var f = Func.init("p14_sub_safe_odd", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, c.sty);
+            const bb = try f.addBlock(gpa);
+            const raw_a = try f.addBlockParam(gpa, bb, c.sty);
+            const raw_b = try f.addBlockParam(gpa, bb, c.sty);
+            const mask_c = try f.addIconst(gpa, bb, c.sty, all_ones);
+            const a = try f.appendInst(gpa, bb, .bit_and, c.sty, .{ .bin = .{ .a = raw_a, .b = mask_c } });
+            const b = try f.appendInst(gpa, bb, .bit_and, c.sty, .{ .bin = .{ .a = raw_b, .b = mask_c } });
+            const s = try f.appendInst(gpa, bb, .sub, c.sty, .{ .bin = .{ .a = a, .b = b } });
+            const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{s});
+            try verify_mod.verify(gpa, &f);
+
+            // Exact boundary fit (clean operands)
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 0, 0 })));
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ all_ones, all_ones })));
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = all_ones }, eval_mod.evalSsaFunc(&f, &.{ all_ones, 0 })));
+            // Dirty upper bits ignored
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 4 }, eval_mod.evalSsaFunc(&f, &.{ 7 | c.dirty_mask, 3 | c.dirty_mask })));
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 5 | c.dirty_mask, 5 })));
+            // Underflow traps (both clean and dirty operands)
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 0, 1 }) == .trapped);
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ all_ones - 1, all_ones }) == .trapped);
+            try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 2 | c.dirty_mask, 3 }) == .trapped);
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer ir_mir.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+}
