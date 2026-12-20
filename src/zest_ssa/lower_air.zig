@@ -674,7 +674,11 @@ const LowerCtx = struct {
     /// `Select.zig`'s `CallAbiIterator` (and must therefore fall back).
     /// Non-HFA mixed-float structs (e.g. `math.frexp.Frexp(f64) = struct { significand: f64,
     /// exponent: i32 }`) return false so they classify as `.gp_agg` / `.gp_pair` / `.sret`.
-    fn isAarch64Hfa(self: *const LowerCtx, ty: Type) bool {
+    /// For Zig `.auto`, `Select.zig:12375` (`homogeneousAggregateBaseType`) never treats
+    /// unions as HFAs, so they return false. Under real AAPCS64 C ABI (`is_c_abi`),
+    /// `extern union` types containing floats or vectors stay fail-closed because a
+    /// homogeneous float/vector `extern union` is an HFA/HVA passed/returned in `v0..v3`.
+    fn isAarch64Hfa(self: *const LowerCtx, ty: Type, is_c_abi: bool) bool {
         const zcu = self.zcu;
         if (!ty.hasRuntimeBits(zcu)) return false;
         return switch (ty.zigTypeTag(zcu)) {
@@ -683,10 +687,7 @@ const LowerCtx = struct {
                 const fdt = aarch64HfaBaseType(zcu, ty.toIntern());
                 break :blk a64_target.isHfaFromBase(ty.abiSize(zcu), fdt);
             },
-            .@"union" => blk: {
-                if (ty.containerLayout(zcu) == .@"packed") break :blk false;
-                break :blk containsFloatOrVector(ty, zcu, 0);
-            },
+            .@"union" => is_c_abi and ty.containerLayout(zcu) == .@"extern" and containsFloatOrVector(ty, zcu, 0),
             .array => containsFloatOrVector(ty, zcu, 0),
             .float, .vector => true,
             else => false,
@@ -742,7 +743,7 @@ const LowerCtx = struct {
         return self.func.appendInst(self.gpa, self.cur_bb, op, .i32, .{ .un = .{ .a = canon } });
     }
 
-    fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type) ?RetAbi {
+    fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type, is_c_abi: bool) ?RetAbi {
         const zcu = self.zcu;
         if (!ret_ty.hasRuntimeBits(zcu)) return .none;
         if (ret_ty.isVector(zcu)) return null;
@@ -760,7 +761,7 @@ const LowerCtx = struct {
             // AArch64 HFAs/HVAs return in `v0..v3`; handle 2-element `f128` HFAs (e.g.
             // `Complex(f128)`) directly in `v0, v1` and defer other HFAs to `Select.zig`.
             // Non-HFA mixed-float structs (e.g. `{ f64, i32 }`) return in GP regs / `sret`.
-            if (self.isAarch64Hfa(ret_ty)) {
+            if (self.isAarch64Hfa(ret_ty, is_c_abi)) {
                 if (self.isAarch64F128PairHfa(ret_ty)) return .fp_pair;
                 return null;
             }
@@ -5080,7 +5081,7 @@ const LowerCtx = struct {
                         .@"struct", .@"union", .array => {},
                         else => return self.fail("aapcs64_arg"),
                     }
-                    if (self.isAarch64Hfa(arg_ty)) return self.fail("aapcs64_arg_hfa");
+                    if (self.isAarch64Hfa(arg_ty, true)) return self.fail("aapcs64_arg_hfa");
                     const abi_size = arg_ty.abiSize(zcu);
                     if (abi_size == 0) return .void;
                     if (abi_size > self.target.ptrBytes() * 2) {
@@ -5275,7 +5276,7 @@ const LowerCtx = struct {
         if (self.isSupportedMemType(arg_ty)) {
             const abi_size = arg_ty.abiSize(zcu);
             if (self.isAarch64()) {
-                if (self.isAarch64Hfa(arg_ty)) {
+                if (self.isAarch64Hfa(arg_ty, false)) {
                     if (self.isAarch64F128PairHfa(arg_ty) and self.arg_fp_left >= 2) {
                         self.arg_fp_left -= 2;
                         const entry_bb = BlockId.fromIndex(0);
@@ -8571,7 +8572,7 @@ const LowerCtx = struct {
         if ((fn_info.is_var_args and !is_aapcs64_darwin_varargs) or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
-        const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
+        const ret_abi = self.classifyRetAbi(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_abi");
         if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar and !(is_aapcs64_call and ret_abi == .gp_pair and self.isA64F80(ret_ty))) return self.fail("call_cc");
         const is_darwin_sub32_ret = fn_info.cc == .aarch64_aapcs_darwin and ret_abi == .scalar and self.isSub32IntScalar(ret_ty);
 
@@ -8617,7 +8618,7 @@ const LowerCtx = struct {
             const is_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
             if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
             if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
-            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty) and !self.isAarch64F128PairHfa(arg_ty)) {
+            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and !self.isAarch64F128PairHfa(arg_ty)) {
                 return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);
@@ -9102,7 +9103,7 @@ pub fn lowerAirToSsa(
     };
     defer ctx.deinit();
 
-    const ret_abi = ctx.classifyRetAbi(ret_ty) orelse return ctx.fail("fn_ret_abi");
+    const ret_abi = ctx.classifyRetAbi(ret_ty, is_aapcs64_cc) orelse return ctx.fail("fn_ret_abi");
     if (is_spirv_kernel and ret_abi != .none) return ctx.fail("spirv_kernel_ret");
     // On AAPCS64 (Linux and Darwin), `.gp_agg` (x0), `.gp_pair` (x0:x1 for i128/non-HFA 9..16B),
     // and `.sret` (x8 for >16B non-HFA) match Zig `.auto` verbatim.

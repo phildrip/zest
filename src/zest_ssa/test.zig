@@ -20165,3 +20165,114 @@ test "Phase 38 AArch64: pair sat_ty (i96/u96/i128/u128)" {
     try Helper.buildAndCheck(gpa, t64, 128, false, false, 0, 1, 1, 0, max64, 0);
     try Helper.buildAndCheck(gpa, t64, 128, false, false, 5, 0, 6, 0, 0, 0);
 }
+
+test "Phase 39 AArch64: non-HFA union sret and gp_pair ABI" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. A >16B tagged union containing a float field (like `std.json.Value`) is NOT an HFA
+    //    under AAPCS64 / `Select.zig:CallAbiIterator.homogeneousAggregateBaseType` and returns
+    //    indirectly via `x8` (`a64_sret`). Verify `vfunc` and `alloc.operand_regs`:
+    //    - `sret` arrives in `x8` and does NOT consume `x0`, so `float_bits` arrives in `x0`.
+    //    - `store` instructions write through the `sret` pointer (`x8`).
+    //    - `A64Op.ret` has 0 return operands (no `v0..v3` FP return registers).
+    {
+        var f = Func.init("p39_union_sret_ret", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        f.a64_sret = true;
+        const bb0 = try f.addBlock(gpa);
+        const sret = try f.addBlockParam(gpa, bb0, .ptr);
+        const float_bits = try f.addBlockParam(gpa, bb0, .i64);
+        const tag = try f.addIconst(gpa, bb0, .i64, 3);
+        const flags = ir.MemFlags.fromAlign(8);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sret, .val = float_bits, .off = 0, .flags = flags },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sret, .val = tag, .off = 40, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var saw_entry_args = false;
+        var sret_vreg: ?mach.VReg = null;
+        var saw_ret = false;
+        var store_count: usize = 0;
+        const vf = &isel_res.vfunc;
+        for (vf.insts.items) |mi| {
+            const op: a64_isel.A64Op = @fromBackingInt(mi.arch_op);
+            const r = mi.operands;
+            const op_slice = vf.operands.items[r.start .. r.start + r.len];
+            const regs = alloc.operand_regs[r.start .. r.start + r.len];
+            if (op == .entry_args) {
+                saw_entry_args = true;
+                try testing.expectEqual(@as(usize, 2), op_slice.len);
+                try testing.expectEqual(mach.RegClass.gp, vf.vregs.items[op_slice[0].vreg.index()].class);
+                try testing.expectEqual(mach.RegClass.gp, vf.vregs.items[op_slice[1].vreg.index()].class);
+                try testing.expectEqual(a64_target.gp.x8, regs[0]);
+                try testing.expectEqual(a64_target.gp.x0, regs[1]);
+                sret_vreg = op_slice[0].vreg;
+            } else if (op == .store) {
+                store_count += 1;
+                try testing.expect(sret_vreg != null);
+                try testing.expectEqual(sret_vreg.?, op_slice[0].vreg);
+            } else if (op == .ret) {
+                saw_ret = true;
+                try testing.expectEqual(@as(usize, 0), op_slice.len);
+            }
+        }
+        try testing.expect(saw_entry_args);
+        try testing.expectEqual(@as(usize, 2), store_count);
+        try testing.expect(saw_ret);
+    }
+
+    // 2. A 9..16B union containing a float field is also NOT an HFA and returns in the GP pair
+    //    `x0, x1` (`.i64, .i64`), not `v0..v3`. Verify `A64Op.ret` assigns GP regs `x0` and `x1`.
+    {
+        var f = Func.init("p39_union_gp_pair_ret", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const fval = try f.addBlockParam(gpa, bb0, .f64);
+        const tag = try f.addBlockParam(gpa, bb0, .i64);
+        const lo = try f.appendInst(gpa, bb0, .bitcast, .i64, .{ .un = .{ .a = fval } });
+        _ = try f.addRet(gpa, bb0, &.{ lo, tag });
+
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var saw_ret = false;
+        const vf = &isel_res.vfunc;
+        for (vf.insts.items) |mi| {
+            const op: a64_isel.A64Op = @fromBackingInt(mi.arch_op);
+            if (op == .ret) {
+                saw_ret = true;
+                const r = mi.operands;
+                const op_slice = vf.operands.items[r.start .. r.start + r.len];
+                const regs = alloc.operand_regs[r.start .. r.start + r.len];
+                try testing.expectEqual(@as(usize, 2), op_slice.len);
+                try testing.expectEqual(mach.RegClass.gp, vf.vregs.items[op_slice[0].vreg.index()].class);
+                try testing.expectEqual(mach.RegClass.gp, vf.vregs.items[op_slice[1].vreg.index()].class);
+                try testing.expectEqual(a64_target.gp.x0, regs[0]);
+                try testing.expectEqual(a64_target.gp.x1, regs[1]);
+            }
+        }
+        try testing.expect(saw_ret);
+    }
+}
