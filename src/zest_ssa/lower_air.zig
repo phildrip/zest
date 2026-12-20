@@ -287,7 +287,7 @@ const LowerCtx = struct {
         }
         return switch (info.packed_offset.host_size) {
             1, 2, 4, 8 => true,
-            3 => self.zcu.getTarget().cpu.arch.endian() == .little and !ty.isVolatilePtr(zcu),
+            3, 10, 16 => self.zcu.getTarget().cpu.arch.endian() == .little and !ty.isVolatilePtr(zcu),
             else => false,
         };
     }
@@ -4388,23 +4388,101 @@ const LowerCtx = struct {
         });
     }
 
+    const PackedWindow = struct {
+        byte_off: u64,
+        win_bytes: u64,
+        local_bit_off: u16,
+        host_sty: ScalarType,
+        host_bits: u16,
+    };
+
+    /// Computes a non-overflowing scalar load/store window strictly inside `[0, host_bytes)`.
+    ///
+    /// For 10- and 16-byte packed hosts (e.g. `compiler_rt.f80.Repr` and `f128.Repr`),
+    /// byte-aligned scalar fields (8/16/32/64-bit) map directly to their exact bytes so
+    /// unrelated bytes are never touched and RMW loads are skipped. Non-byte-aligned fields
+    /// are contained in the smallest 1/2/3/4/8-byte LE window inside `[0, host_bytes)`.
+    fn packedWindow(
+        self: *const LowerCtx,
+        host_bytes: u64,
+        bit_off: u16,
+        fbits: u64,
+        is_volatile: bool,
+    ) ?PackedWindow {
+        if (fbits == 0) return null;
+        if (host_bytes <= 8) {
+            const host_sty: ScalarType = if (host_bytes == 3) .i32 else exactIntTyForBytes(host_bytes) orelse return null;
+            const host_bits: u16 = if (host_bytes == 3) 24 else host_sty.bitSize(self.target);
+            if (fbits > host_bits or bit_off > host_bits - fbits) return null;
+            return .{
+                .byte_off = 0,
+                .win_bytes = host_bytes,
+                .local_bit_off = bit_off,
+                .host_sty = host_sty,
+                .host_bits = host_bits,
+            };
+        }
+        if (host_bytes != 10 and host_bytes != 16) return null;
+        if (self.zcu.getTarget().cpu.arch.endian() != .little or is_volatile) return null;
+        const total_bits: u64 = host_bytes * 8;
+        if (fbits > total_bits or bit_off > total_bits - fbits) return null;
+        // Fast path: byte-aligned scalar-width fields touch only their own exact bytes.
+        if (bit_off % 8 == 0 and (fbits == 8 or fbits == 16 or fbits == 32 or fbits == 64)) {
+            const win_bytes = fbits / 8;
+            const host_sty = exactIntTyForBytes(win_bytes) orelse return null;
+            return .{
+                .byte_off = bit_off / 8,
+                .win_bytes = win_bytes,
+                .local_bit_off = 0,
+                .host_sty = host_sty,
+                .host_bits = @intCast(fbits),
+            };
+        }
+        const start_byte: u64 = bit_off / 8;
+        const end_byte: u64 = (bit_off + fbits + 7) / 8;
+        const span_bytes: u64 = end_byte - start_byte;
+        const win_bytes: u64 = switch (span_bytes) {
+            1, 2, 3, 4 => span_bytes,
+            5...8 => 8,
+            else => return null,
+        };
+        const win_byte_off: u64 = if (start_byte + win_bytes <= host_bytes)
+            start_byte
+        else if (host_bytes >= win_bytes)
+            host_bytes - win_bytes
+        else
+            return null;
+        const local_bit_off: u64 = bit_off - (win_byte_off * 8);
+        const host_sty: ScalarType = if (win_bytes == 3) .i32 else exactIntTyForBytes(win_bytes) orelse return null;
+        const host_bits: u16 = if (win_bytes == 3) 24 else host_sty.bitSize(self.target);
+        if (fbits > host_bits or local_bit_off > host_bits - fbits) return null;
+        return .{
+            .byte_off = win_byte_off,
+            .win_bytes = win_bytes,
+            .local_bit_off = @intCast(local_bit_off),
+            .host_sty = host_sty,
+            .host_bits = host_bits,
+        };
+    }
+
     fn lowerPackedLoad(self: *LowerCtx, ptr_ref: Air.Inst.Ref, ptr_ty: Type, val_ty: Type) LowerError!LoweredVal {
         const zcu = self.zcu;
         const info = ptr_ty.ptrInfo(zcu);
         const host_bytes = info.packed_offset.host_size;
         const bit_off = info.packed_offset.bit_offset;
-        const host_sty: ScalarType = if (host_bytes == 3) .i32 else exactIntTyForBytes(host_bytes) orelse return self.fail("packed_load_host");
+        const is_volatile = ptr_ty.isVolatilePtr(zcu);
         const dst_sty = self.mapScalarType(val_ty) orelse return self.fail("packed_load_dst");
         if (!dst_sty.isInt()) return self.fail("packed_load_nonint");
-        const host_bits: u16 = if (host_bytes == 3) 24 else host_sty.bitSize(self.target);
         const fbits = val_ty.bitSize(zcu);
-        if (fbits == 0 or fbits + bit_off > host_bits) return self.fail("packed_load_bits");
+        const win = self.packedWindow(host_bytes, bit_off, fbits, is_volatile) orelse return self.fail("packed_load_bits");
+        const host_sty = win.host_sty;
         const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
-        const flags = memFlagsForAlign(align_b, ptr_ty.isVolatilePtr(zcu));
-        const ptr_id = try self.lowerScalarRef(ptr_ref);
-        const host_val = try self.emitLoadHostInt(ptr_id, host_bytes, flags);
-        const shifted = if (bit_off == 0) host_val else blk: {
-            const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, bit_off);
+        const win_flags = subFlags(memFlagsForAlign(align_b, is_volatile), win.byte_off);
+        const base_ptr_id = try self.lowerScalarRef(ptr_ref);
+        const win_ptr_id = try self.emitPtrAddConst(base_ptr_id, win.byte_off);
+        const host_val = try self.emitLoadHostInt(win_ptr_id, win.win_bytes, win_flags);
+        const shifted = if (win.local_bit_off == 0) host_val else blk: {
+            const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, win.local_bit_off);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, host_sty, .{ .bin = .{ .a = host_val, .b = sh_c } });
         };
         const host_reg_bits = host_sty.bitSize(self.target);
@@ -4432,10 +4510,11 @@ const LowerCtx = struct {
         const info = ptr_ty.ptrInfo(zcu);
         const host_bytes = info.packed_offset.host_size;
         const bit_off = info.packed_offset.bit_offset;
-        const host_sty: ScalarType = if (host_bytes == 3) .i32 else exactIntTyForBytes(host_bytes) orelse return self.fail("packed_store_host");
-        const host_bits: u16 = if (host_bytes == 3) 24 else host_sty.bitSize(self.target);
+        const is_volatile = ptr_ty.isVolatilePtr(zcu);
         const fbits = val_ty.bitSize(zcu);
-        if (fbits == 0 or fbits + bit_off > host_bits) return self.fail("packed_store_bits");
+        const win = self.packedWindow(host_bytes, bit_off, fbits, is_volatile) orelse return self.fail("packed_store_bits");
+        const host_sty = win.host_sty;
+        const host_bits = win.host_bits;
         const raw_val = try self.lowerScalarRef(val_ref);
         var fv = try self.resolveSafeVal(is_safe, raw_val);
         if (self.func.instConst(fv).ty == .ptr) {
@@ -4455,23 +4534,24 @@ const LowerCtx = struct {
             const mc = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, fmask);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, host_sty, .{ .bin = .{ .a = widened, .b = mc } });
         } else widened;
-        const placed = if (bit_off == 0) masked else blk: {
-            const sh = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, bit_off);
+        const placed = if (win.local_bit_off == 0) masked else blk: {
+            const sh = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, win.local_bit_off);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shl, host_sty, .{ .bin = .{ .a = masked, .b = sh } });
         };
 
         const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
-        const flags = memFlagsForAlign(align_b, ptr_ty.isVolatilePtr(zcu));
-        const ptr_id = try self.lowerScalarRef(ptr_ref);
+        const win_flags = subFlags(memFlagsForAlign(align_b, is_volatile), win.byte_off);
+        const base_ptr_id = try self.lowerScalarRef(ptr_ref);
+        const win_ptr_id = try self.emitPtrAddConst(base_ptr_id, win.byte_off);
         const host_mask: u64 = if (host_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(host_bits)) - 1;
-        const clear_mask: u64 = (~(fmask << @intCast(bit_off))) & host_mask;
+        const clear_mask: u64 = (~(fmask << @intCast(win.local_bit_off))) & host_mask;
         const new_host = if (clear_mask == 0) placed else blk: {
-            const old = try self.emitLoadHostInt(ptr_id, host_bytes, flags);
+            const old = try self.emitLoadHostInt(win_ptr_id, win.win_bytes, win_flags);
             const cm = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, clear_mask);
             const cleared = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, host_sty, .{ .bin = .{ .a = old, .b = cm } });
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, host_sty, .{ .bin = .{ .a = cleared, .b = placed } });
         };
-        try self.emitStoreHostInt(ptr_id, host_bytes, new_host, flags);
+        try self.emitStoreHostInt(win_ptr_id, win.win_bytes, new_host, win_flags);
     }
 
     /// Records Core Zest immutability (`param_const_ro_mask`) or exclusive-mutable noalias

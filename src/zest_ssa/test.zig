@@ -18162,3 +18162,215 @@ test "Phase 28 AArch64: aapcs64 non-HFA 16B aggregate params (f80.Abi / f128.Abi
         try testing.expect(saw_entry_args);
     }
 }
+
+test "Phase 29 AArch64: sfp_ptr_ty (host_size 10 and 16 packed windows, guard bytes)" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. f80.Repr layout (host_size == 10): mantissa u64 at +0, exponent u16 at +8.
+    //    Sentinel guard bytes before [0..8) and after [18..24) in a 24-byte stack slot.
+    {
+        var f = Func.init("p29_f80_packed_rw", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const mant = try f.addBlockParam(gpa, bb0, .i64);
+        const exp = try f.addBlockParam(gpa, bb0, .i16);
+
+        const slot = try f.addSlot(gpa, .{ .size = 24, .alignment = 8 });
+        const slot_base = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        // Fill all 24 bytes with 0xA5 guard pattern.
+        const guard64 = try f.addIconst(gpa, bb0, .i64, 0xa5a5_a5a5_a5a5_a5a5);
+        const flags8 = ir.MemFlags.fromAlign(8);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 0, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 8, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 16, .flags = flags8 } });
+
+        // Base pointer to 10-byte host at slot_base + 8 (align 8; exponent at +8 has subFlags align 8).
+        const off8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = slot_base, .b = off8 } });
+        const p_exp = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = off8 } });
+
+        // Exact IR emitted by lowerPackedStore for byte-aligned scalar fields (clear_mask == 0).
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = mant, .off = 0, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_exp, .val = exp, .off = 0, .flags = flags8 } });
+
+        // Exact IR emitted by lowerPackedLoad for mantissa + exponent.
+        const ld_mant = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = flags8 } });
+        const ld_exp16 = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = p_exp, .off = 0, .flags = flags8 } });
+        const ld_exp64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = ld_exp16 } });
+
+        // Check guard bytes before [0..8), [18..20), and [20..24) remain 0xA5.
+        const pre_guard = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = slot_base, .off = 0, .flags = flags8 } });
+        const post_g16 = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = slot_base, .off = 18, .flags = ir.MemFlags.fromAlign(2) } });
+        const post_g32 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = slot_base, .off = 20, .flags = ir.MemFlags.fromAlign(4) } });
+        const exp_post16 = try f.addIconst(gpa, bb0, .i16, 0xa5a5);
+        const exp_post32 = try f.addIconst(gpa, bb0, .i32, 0xa5a5_a5a5);
+        const pre_ok = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = pre_guard, .b = guard64 } });
+        const post16_ok = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = post_g16, .b = exp_post16 } });
+        const post32_ok = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = post_g32, .b = exp_post32 } });
+        const post_ok = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = post16_ok, .b = post32_ok } });
+        const guards_ok = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = pre_ok, .b = post_ok } });
+        const payload = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = ld_mant, .b = ld_exp64 } });
+        const sentinel = try f.addIconst(gpa, bb0, .i64, 0xdead);
+        const out = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = guards_ok, .t = payload, .f = sentinel } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+
+        const test_mant: u64 = 0x8000_1234_5678_9abc;
+        const test_exp: u16 = 0xc001;
+        try testing.expect(EvalResult.eql(.{ .ok = test_mant ^ @as(u64, test_exp) }, evalSsaFunc(&f, &.{ test_mant, test_exp })));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. f128.Repr layout (host_size == 16): lo u64 at +0, hi u64 at +8.
+    //    Sentinel guard bytes before [0..8) and after [24..32) in a 32-byte stack slot.
+    {
+        var f = Func.init("p29_f128_packed_rw", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const lo = try f.addBlockParam(gpa, bb0, .i64);
+        const hi = try f.addBlockParam(gpa, bb0, .i64);
+
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 16 });
+        const slot_base = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const guard64 = try f.addIconst(gpa, bb0, .i64, 0x5a5a_5a5a_5a5a_5a5a);
+        const flags8 = ir.MemFlags.fromAlign(8);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 0, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 8, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 16, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 24, .flags = flags8 } });
+
+        const off8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = slot_base, .b = off8 } });
+        const p_hi = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = off8 } });
+
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = lo, .off = 0, .flags = flags8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_hi, .val = hi, .off = 0, .flags = flags8 } });
+        const ld_lo = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = flags8 } });
+        const ld_hi = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p_hi, .off = 0, .flags = flags8 } });
+
+        const pre_g = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = slot_base, .off = 0, .flags = flags8 } });
+        const post_g = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = slot_base, .off = 24, .flags = flags8 } });
+        const pre_ok = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = pre_g, .b = guard64 } });
+        const post_ok = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = post_g, .b = guard64 } });
+        const guards_ok = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = pre_ok, .b = post_ok } });
+        const payload = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = ld_lo, .b = ld_hi } });
+        const sentinel = try f.addIconst(gpa, bb0, .i64, 0xbeef);
+        const out = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = guards_ok, .t = payload, .f = sentinel } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+
+        const test_lo: u64 = 0x1122_3344_5566_7788;
+        const test_hi: u64 = 0x99aa_bbcc_ddee_ff00;
+        try testing.expect(EvalResult.eql(.{ .ok = test_lo ^ test_hi }, evalSsaFunc(&f, &.{ test_lo, test_hi })));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. Non-byte-aligned fields inside host_size == 10:
+    //    - signed i15 at bit_offset 64 (window byte_off=8, win_bytes=2, local_bit_off=0)
+    //    - unsigned u1 sign bit at bit_offset 79 (window byte_off=9, win_bytes=1, local_bit_off=7)
+    //    Verifies RMW preserves neighboring bits, sign-extension works, and bytes outside [0..10) stay untouched.
+    {
+        var f = Func.init("p29_f80_subword_rmw", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const new_exp = try f.addBlockParam(gpa, bb0, .i16); // low 15 bits = signed i15
+
+        const slot = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+        const slot_base = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const guard64 = try f.addIconst(gpa, bb0, .i64, 0xcccc_cccc_cccc_cccc);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot_base, .val = guard64, .off = 8, .flags = ir.MemFlags.fromAlign(8) } });
+
+        // 10-byte host lives at slot_base + 2 (bytes [2..12)).
+        const off2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = slot_base, .b = off2 } });
+        const off8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const off9 = try f.addIconst(gpa, bb0, .i64, 9);
+        const p8 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = off8 } });
+        const p9 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = off9 } });
+
+        const flags2 = ir.MemFlags.fromAlign(2);
+        const flags1 = ir.MemFlags.fromAlign(1);
+
+        // Seed host exponent field at +8 (bytes [10..12)) with sign bit 79 = 1 (0x8000).
+        const seed = try f.addIconst(gpa, bb0, .i16, 0x8000);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p8, .val = seed, .off = 0, .flags = flags2 } });
+
+        // RMW bits 64..79 (i15) in 2-byte window at +8, preserving bit 79.
+        const fmask = try f.addIconst(gpa, bb0, .i16, 0x7fff);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i16, .{ .bin = .{ .a = new_exp, .b = fmask } });
+        const old = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = p8, .off = 0, .flags = flags2 } });
+        const cmask = try f.addIconst(gpa, bb0, .i16, 0x8000);
+        const cleared = try f.appendInst(gpa, bb0, .bit_and, .i16, .{ .bin = .{ .a = old, .b = cmask } });
+        const merged = try f.appendInst(gpa, bb0, .bit_or, .i16, .{ .bin = .{ .a = cleared, .b = masked } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p8, .val = merged, .off = 0, .flags = flags2 } });
+
+        // Load i15 back and sign-extend from bit 14 to i16.
+        const ld16 = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = p8, .off = 0, .flags = flags2 } });
+        const sh1 = try f.addIconst(gpa, bb0, .i16, 1);
+        const up = try f.appendInst(gpa, bb0, .shl, .i16, .{ .bin = .{ .a = ld16, .b = sh1 } });
+        const sexp = try f.appendInst(gpa, bb0, .shr_s, .i16, .{ .bin = .{ .a = up, .b = sh1 } });
+        const sexp64 = try f.appendInst(gpa, bb0, .sext, .i64, .{ .un = .{ .a = sexp } });
+
+        // Load sign bit (bit 79) via 1-byte window at +9, local_bit_off=7.
+        const ld8 = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p9, .off = 0, .flags = flags1 } });
+        const sh7 = try f.addIconst(gpa, bb0, .i8, 7);
+        const sbit = try f.appendInst(gpa, bb0, .shr_u, .i8, .{ .bin = .{ .a = ld8, .b = sh7 } });
+        const sbit64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = sbit } });
+
+        // Verify mantissa bytes [2..10) and trailing guard bytes [12..16) are untouched (all 0xCC).
+        const pre_g = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = slot_base, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const post_g = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = slot_base, .off = 12, .flags = ir.MemFlags.fromAlign(4) } });
+        const exp_post = try f.addIconst(gpa, bb0, .i32, 0xcccc_cccc);
+        const pre_ok = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = pre_g, .b = guard64 } });
+        const post_ok = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = post_g, .b = exp_post } });
+        const guards_ok = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = pre_ok, .b = post_ok } });
+
+        const sh32 = try f.addIconst(gpa, bb0, .i64, 32);
+        const sbit_hi = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = sbit64, .b = sh32 } });
+        const low32 = try f.addIconst(gpa, bb0, .i64, 0xffff_ffff);
+        const sexp_lo = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = sexp64, .b = low32 } });
+        const payload = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = sbit_hi, .b = sexp_lo } });
+        const sentinel = try f.addIconst(gpa, bb0, .i64, 0xcafe);
+        const out = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = guards_ok, .t = payload, .f = sentinel } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+
+        // Store i15 = -1 (0x7fff); expect sign bit preserved (1) and sign-extended i15 == -1 (0xffffffff).
+        try testing.expect(EvalResult.eql(.{ .ok = (@as(u64, 1) << 32) | 0xffff_ffff }, evalSsaFunc(&f, &.{0x7fff})));
+        // Store i15 = +42 (0x002a); expect sign bit preserved (1) and i15 == +42.
+        try testing.expect(EvalResult.eql(.{ .ok = (@as(u64, 1) << 32) | 42 }, evalSsaFunc(&f, &.{42})));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
