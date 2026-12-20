@@ -19846,3 +19846,75 @@ test "Phase 36 AArch64: soft-float round, f2i_dst, and i2f_dst libcalls" {
         try testing.expectEqual(@as(u8, if (cc.dst_is_pair) 2 else 1), cp.ret_count);
     }
 }
+
+test "Phase 37 AArch64: odd_signed_f2i and call_ret_abi" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `odd_signed_f2i`: sign-extend odd-width signed integer (`i7 = -1` stored with dirty
+    //    upper bit `0x7F` in `.i8`) via `(x << 1) >>s 1`, then convert with `.int_to_float_s`
+    //    to `-1.0` (exact!).
+    {
+        var f = Func.init("p37_odd_signed_f2i_i7", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const raw = try f.addBlockParam(gpa, bb0, .i8);
+        const sh = try f.addIconst(gpa, bb0, .i8, 1);
+        const shl_v = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = raw, .b = sh } });
+        const sext_v = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = shl_v, .b = sh } });
+        const fv = try f.appendInst(gpa, bb0, .int_to_float_s, .f64, .{ .un = .{ .a = sext_v } });
+        _ = try f.addRet(gpa, bb0, &.{fv});
+
+        try verify_mod.verify(gpa, &f);
+        const res = evalSsaFunc(&f, &.{0x7F});
+        try testing.expect(res == .ok);
+        const got_f64: f64 = @bitCast(res.ok);
+        try testing.expectEqual(@as(f64, -1.0), got_f64);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. `call_ret_abi` (AArch64 `.fp_pair` = 2-element `f128` HFA such as `Complex(f128)`):
+    //    call returns two `.v128` values in `v0` and `v1`, stored into a 32-byte sret slot
+    //    passed in `x8` (modeled via `is_a64_sret`). Verify ISel and regalloc assign `v0` / `v1`.
+    {
+        var f = Func.init("p37_call_ret_fp_pair", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        f.a64_sret = true;
+        const bb0 = try f.addBlock(gpa);
+        const sret = try f.addBlockParam(gpa, bb0, .ptr);
+        const a0 = try f.addBlockParam(gpa, bb0, .v128);
+        const a1 = try f.addBlockParam(gpa, bb0, .v128);
+        const b0 = try f.addBlockParam(gpa, bb0, .v128);
+        const b1 = try f.addBlockParam(gpa, bb0, .v128);
+        const sym_id = try f.addExternSym(gpa, "div_cf128");
+        const r0 = try f.addCall(gpa, bb0, .v128, .extern_sym, sym_id, 0, &.{ a0, a1, b0, b1 });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .v128, .{ .un = .{ .a = r0 } });
+        const flags = ir.MemFlags.fromAlign(16);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sret, .val = r0, .off = 0, .flags = flags },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sret, .val = r1, .off = 16, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(usize, 1), isel_res.calls.items.len);
+        try testing.expectEqual(@as(u8, 2), isel_res.calls.items[0].ret_count);
+    }
+}

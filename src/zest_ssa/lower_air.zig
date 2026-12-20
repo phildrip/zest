@@ -114,6 +114,8 @@ const RetAbi = enum {
     /// AArch64 AAPCS64 `.auto` `double_integer` (128-bit int or 9..16B non-HFA aggregate)
     /// returned in two GP regs (`x0:x1`).
     gp_pair,
+    /// AArch64 AAPCS64 2-element `f128` HFA (`{ f128, f128 }`, 32B) returned in `v0, v1`.
+    fp_pair,
     /// Non-slice GP-class type with `abiSize > 8` (or `> 16` on AArch64) returned via
     /// hidden `sret_ptr` (`param_gpr[0]` on x86_64, `x8` on AArch64).
     sret,
@@ -691,6 +693,34 @@ const LowerCtx = struct {
         };
     }
 
+    /// Returns true if `ty` is an AArch64 2-element `f128` HFA (e.g. `Complex(f128)`),
+    /// which AAPCS64 passes and returns in two consecutive Q registers (`v0, v1`).
+    fn isAarch64F128PairHfa(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (!self.isAarch64()) return false;
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        if (ty.abiSize(zcu) != 32) return false;
+        const ip = self.ip;
+        const intern = ty.toIntern();
+        return switch (ip.indexToKey(intern)) {
+            .struct_type => blk: {
+                const loaded = ip.loadStructType(intern);
+                if (loaded.layout == .@"packed") break :blk false;
+                if (aarch64HfaBaseType(zcu, intern) != .quad) break :blk false;
+                var rt_fields: usize = 0;
+                for (0.., loaded.field_types.get(ip)) |fi, ft| {
+                    if (loaded.field_is_comptime_bits.get(ip, fi)) continue;
+                    const fty = Type.fromInterned(ft);
+                    if (!fty.hasRuntimeBits(zcu)) continue;
+                    if (!self.isA64F128(fty)) break :blk false;
+                    rt_fields += 1;
+                }
+                break :blk rt_fields == 2;
+            },
+            else => false,
+        };
+    }
+
     /// Darwin ARM64 C ABI (`.aarch64_aapcs_darwin`) requires callers to sign/zero-extend
     /// `< 32`-bit integer/bool register arguments and callees to extend `< 32`-bit returns
     /// to 32 bits. Return true if `ty` is a `< 32`-bit non-float scalar requiring extension.
@@ -727,9 +757,13 @@ const LowerCtx = struct {
         if (self.is128Int(ret_ty)) return if (self.isAarch64()) .gp_pair else .sret;
         if (!self.isSupportedMemType(ret_ty)) return null;
         if (self.isAarch64()) {
-            // AArch64 HFAs/HVAs return in `v0..v3`; defer those to `Select.zig`.
+            // AArch64 HFAs/HVAs return in `v0..v3`; handle 2-element `f128` HFAs (e.g.
+            // `Complex(f128)`) directly in `v0, v1` and defer other HFAs to `Select.zig`.
             // Non-HFA mixed-float structs (e.g. `{ f64, i32 }`) return in GP regs / `sret`.
-            if (self.isAarch64Hfa(ret_ty)) return null;
+            if (self.isAarch64Hfa(ret_ty)) {
+                if (self.isAarch64F128PairHfa(ret_ty)) return .fp_pair;
+                return null;
+            }
             if (abi_size <= self.target.ptrBytes()) return .gp_agg;
             if (abi_size <= self.target.ptrBytes() * 2) return .gp_pair;
             // Non-HFA >16B aggregate returns indirectly via `x8` (`sret`).
@@ -3904,8 +3938,9 @@ const LowerCtx = struct {
                     }
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("f2i_dst");
                     if (!dst_sty.isFloat()) return self.fail("f2i_nonfloat");
-                    if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_f2i");
-                    const a = try self.lowerScalarRef(ty_op.operand);
+                    const raw = try self.lowerScalarRef(ty_op.operand);
+                    const raw_ty = self.func.instConst(raw).ty;
+                    const a = try self.canonOddIfNeeded(raw, src_ty, raw_ty);
                     const op: ir.Opcode = if (self.isSignedIntType(src_ty)) .int_to_float_s else .int_to_float_u;
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
@@ -5240,7 +5275,24 @@ const LowerCtx = struct {
         if (self.isSupportedMemType(arg_ty)) {
             const abi_size = arg_ty.abiSize(zcu);
             if (self.isAarch64()) {
-                if (self.isAarch64Hfa(arg_ty)) return self.fail("a64_arg_hfa");
+                if (self.isAarch64Hfa(arg_ty)) {
+                    if (self.isAarch64F128PairHfa(arg_ty) and self.arg_fp_left >= 2) {
+                        self.arg_fp_left -= 2;
+                        const entry_bb = BlockId.fromIndex(0);
+                        const v0 = try self.func.addBlockParam(self.gpa, entry_bb, .v128);
+                        const v1 = try self.func.addBlockParam(self.gpa, entry_bb, .v128);
+                        const slot = try self.allocSlotForType(arg_ty);
+                        const flags = memFlagsForAlign(16, false);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = slot, .val = v0, .off = 0, .flags = flags },
+                        });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = slot, .val = v1, .off = 16, .flags = flags },
+                        });
+                        return .{ .mem = .{ .ptr = slot, .ty = arg_ty } };
+                    }
+                    return self.fail("a64_arg_hfa");
+                }
                 if (abi_size > self.target.ptrBytes() * 2) {
                     // `CallAbiIterator.indirect`: >16B non-HFA aggregate passed by pointer.
                     if (self.arg_gp_left >= 1) {
@@ -5403,6 +5455,27 @@ const LowerCtx = struct {
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ pair.lo, pair.hi });
                 }
             },
+            .fp_pair => {
+                const ptr_id = if (is_safe and op.toInterned() != null) blk: {
+                    const op_ip = op.toInterned().?;
+                    const tmp_ptr = try self.allocSlotForType(ret_ty);
+                    const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    try self.storeInternedConstInto(tmp_ptr, 0, op_ip, memFlagsForAlign(al, false), true);
+                    break :blk tmp_ptr;
+                } else blk: {
+                    const v = try self.lowerRef(op);
+                    if (v != .mem) return self.fail("ret_fp_pair");
+                    break :blk v.mem.ptr;
+                };
+                const flags = memFlagsForAlign(16, false);
+                const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                    .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                });
+                const v1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                    .load = .{ .ptr = ptr_id, .off = 16, .flags = flags },
+                });
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
+            },
             .sret => {
                 assert(self.sret_ptr != .none);
                 const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
@@ -5476,6 +5549,17 @@ const LowerCtx = struct {
                     const pair = try self.packMemToGpPair(ptr_id, ret_ty);
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ pair.lo, pair.hi });
                 }
+            },
+            .fp_pair => {
+                const ptr_id = try self.lowerScalarRef(ptr_ref);
+                const flags = try self.memFlagsForPtr(ptr_ty);
+                const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                    .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                });
+                const v1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                    .load = .{ .ptr = ptr_id, .off = 16, .flags = flags },
+                });
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
             },
             .gp_agg => {
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
@@ -6804,7 +6888,6 @@ const LowerCtx = struct {
         const signed = src_info.signedness == .signed;
 
         if (self.isA64F16(dst_ty)) {
-            if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_f2i");
             if (src_bits <= 53) {
                 const raw = try self.lowerScalarRef(operand);
                 const raw_ty = self.func.instConst(raw).ty;
@@ -6845,7 +6928,6 @@ const LowerCtx = struct {
         }
 
         if (self.isA64F80(dst_ty) or self.isA64F128(dst_ty)) {
-            if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_f2i");
             const is_f80 = self.isA64F80(dst_ty);
             if (src_bits <= 32) {
                 const raw = try self.lowerScalarRef(operand);
@@ -8392,7 +8474,7 @@ const LowerCtx = struct {
             const is_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
             if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
             if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
-            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty)) {
+            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty) and !self.isAarch64F128PairHfa(arg_ty)) {
                 return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);
@@ -8578,6 +8660,20 @@ const LowerCtx = struct {
                     continue;
                 }
                 if (gp_left == 1) return self.fail("call_a64_i128_split");
+            } else if (self.isAarch64() and self.isAarch64F128PairHfa(arg_ty)) {
+                if (fp_left < 2) return self.fail("call_a64_hfa");
+                fp_left -= 2;
+                const src_ptr = try self.ensureMemPtr(ea.val, arg_ty);
+                const flags = memFlagsForAlign(16, false);
+                const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                    .load = .{ .ptr = src_ptr, .off = 0, .flags = flags },
+                });
+                const v1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                    .load = .{ .ptr = src_ptr, .off = 16, .flags = flags },
+                });
+                try reg_args.append(self.gpa, v0);
+                try reg_args.append(self.gpa, v1);
+                continue;
             } else if (self.isAarch64() and self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) > self.target.ptrBytes() * 2) {
                 // `CallAbiIterator.indirect`: copy >16B non-HFA aggregate into a temp slot and pass its pointer.
                 const src_ptr = try self.ensureMemPtr(ea.val, arg_ty);
@@ -8684,6 +8780,7 @@ const LowerCtx = struct {
             .slice => .ptr,
             .gp_agg => intTyForBytes(ret_ty.abiSize(zcu)) orelse return self.fail("call_ret_gp_agg"),
             .gp_pair => .i64,
+            .fp_pair => .v128,
             .sret => if (is_a64_sret_call) .void else .ptr,
         };
 
@@ -8749,6 +8846,20 @@ const LowerCtx = struct {
                 } else {
                     self.vals[bi] = try self.unpackGpPairToMem(call_id, hi_id, ret_ty);
                 }
+            },
+            .fp_pair => {
+                const v1_id = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .v128, .{
+                    .un = .{ .a = call_id },
+                });
+                const slot = try self.allocSlotForType(ret_ty);
+                const flags = memFlagsForAlign(16, false);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = slot, .val = call_id, .off = 0, .flags = flags },
+                });
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = slot, .val = v1_id, .off = 16, .flags = flags },
+                });
+                self.vals[bi] = .{ .mem = .{ .ptr = slot, .ty = ret_ty } };
             },
             .sret => {
                 if (self.is128Int(ret_ty)) {
@@ -8877,6 +8988,10 @@ pub fn lowerAirToSsa(
         .gp_pair => {
             try out.addRetType(gpa, .i64);
             try out.addRetType(gpa, .i64);
+        },
+        .fp_pair => {
+            try out.addRetType(gpa, .v128);
+            try out.addRetType(gpa, .v128);
         },
         .sret => {
             // Hidden sret pointer is passed in:

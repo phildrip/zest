@@ -352,6 +352,26 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
                     vals[iid.index()] = base;
                 },
+                .int_to_float_s => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    const src_bits = src_ty.bitSize(func.target);
+                    const s: i64 = sextBits(vals[inst.data.un.a.index()], src_bits);
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => @as(u32, @bitCast(@as(f32, @floatFromInt(s)))),
+                        .f64 => @bitCast(@as(f64, @floatFromInt(s))),
+                        else => unreachable,
+                    };
+                },
+                .int_to_float_u => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    const src_bits = src_ty.bitSize(func.target);
+                    const u: u64 = maskBits(vals[inst.data.un.a.index()], src_bits);
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => @as(u32, @bitCast(@as(f32, @floatFromInt(u)))),
+                        .f64 => @bitCast(@as(f64, @floatFromInt(u))),
+                        else => unreachable,
+                    };
+                },
                 .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
                 else => unreachable,
             }
