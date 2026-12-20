@@ -95,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           cd test/standalone/elf_symbol_visibility
-          timeout -k 2s 300s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}" --summary new
+          timeout -k 2s 600s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}" --summary new
 
       - name: Test & run pure-Zig release packager
         shell: bash

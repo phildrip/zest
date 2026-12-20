@@ -20436,3 +20436,109 @@ test "Phase 41 AArch64: packed struct pair128 field init and hi canonicalization
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 42 AArch64: signed odd-width add_safe/sub_safe (i6, i13, i45)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    const Case = struct {
+        sty: ir.ScalarType,
+        bits: u6,
+        sty_bits: u16,
+        dirty_pos: u64,
+        dirty_neg: u64,
+    };
+    const cases = [_]Case{
+        .{ .sty = .i8, .bits = 6, .sty_bits = 8, .dirty_pos = 0xC0, .dirty_neg = 0x40 },
+        .{ .sty = .i16, .bits = 13, .sty_bits = 16, .dirty_pos = 0xE000, .dirty_neg = 0x4000 },
+        .{ .sty = .i64, .bits = 45, .sty_bits = 64, .dirty_pos = 0xFFFF_E000_0000_0000, .dirty_neg = 0x2AA0_0000_0000_0000 },
+    };
+
+    for (cases) |c| {
+        const container_mask: u64 = if (c.sty_bits == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(c.sty_bits)) - 1;
+        const odd_mask: u64 = (@as(u64, 1) << c.bits) - 1;
+        const max_val: i64 = @intCast((@as(u64, 1) << (c.bits - 1)) - 1);
+        const min_val: i64 = -max_val - 1;
+        const max_u: u64 = @as(u64, @bitCast(max_val)) & container_mask;
+        const min_u: u64 = @as(u64, @bitCast(min_val)) & container_mask;
+        const neg1_u: u64 = @as(u64, @bitCast(@as(i64, -1))) & container_mask;
+        const shift_amt: u64 = c.sty_bits - c.bits;
+
+        for ([_]bool{ true, false }) |is_add| {
+            var f = Func.init(if (is_add) "p42_add_safe_odd_s" else "p42_sub_safe_odd_s", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, c.sty);
+            const bb = try f.addBlock(gpa);
+            const raw_a = try f.addBlockParam(gpa, bb, c.sty);
+            const raw_b = try f.addBlockParam(gpa, bb, c.sty);
+            const sh = try f.addIconst(gpa, bb, c.sty, shift_amt);
+            const a_shl = try f.appendInst(gpa, bb, .shl, c.sty, .{ .bin = .{ .a = raw_a, .b = sh } });
+            const a = try f.appendInst(gpa, bb, .shr_s, c.sty, .{ .bin = .{ .a = a_shl, .b = sh } });
+            const b_shl = try f.appendInst(gpa, bb, .shl, c.sty, .{ .bin = .{ .a = raw_b, .b = sh } });
+            const b = try f.appendInst(gpa, bb, .shr_s, c.sty, .{ .bin = .{ .a = b_shl, .b = sh } });
+            const op: ir.Opcode = if (is_add) .add else .sub;
+            const res = try f.appendInst(gpa, bb, op, c.sty, .{ .bin = .{ .a = a, .b = b } });
+            const c_shl = try f.appendInst(gpa, bb, .shl, c.sty, .{ .bin = .{ .a = res, .b = sh } });
+            const canon = try f.appendInst(gpa, bb, .shr_s, c.sty, .{ .bin = .{ .a = c_shl, .b = sh } });
+            const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = res, .b = canon } });
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{res});
+            try verify_mod.verify(gpa, &f);
+
+            const pos5_dirty = (5 & odd_mask) | c.dirty_pos;
+            const neg3_raw = @as(u64, @bitCast(@as(i64, -3))) & odd_mask;
+            const neg3_dirty = neg3_raw | c.dirty_neg;
+            const neg3_u = @as(u64, @bitCast(@as(i64, -3))) & container_mask;
+
+            if (is_add) {
+                // Boundary fit
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_u }, eval_mod.evalSsaFunc(&f, &.{ max_u, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_u }, eval_mod.evalSsaFunc(&f, &.{ max_u - 1, 1 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = min_u }, eval_mod.evalSsaFunc(&f, &.{ min_u, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = min_u }, eval_mod.evalSsaFunc(&f, &.{ min_u + 1, neg1_u })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 0, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = neg1_u }, eval_mod.evalSsaFunc(&f, &.{ 0, neg1_u })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = neg1_u }, eval_mod.evalSsaFunc(&f, &.{ max_u, min_u })));
+                // Dirty upper bits ignored (both positive and negative values)
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 2 }, eval_mod.evalSsaFunc(&f, &.{ pos5_dirty, neg3_dirty })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_u }, eval_mod.evalSsaFunc(&f, &.{ (max_u & odd_mask) | c.dirty_pos, 0 | c.dirty_pos })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = min_u }, eval_mod.evalSsaFunc(&f, &.{ (min_u & odd_mask) | c.dirty_neg, 0 | c.dirty_pos })));
+                // Positive overflow trap: MAX_INT + 1
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ max_u, 1 }) == .trapped);
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ (max_u & odd_mask) | c.dirty_pos, 1 | c.dirty_pos }) == .trapped);
+                // Negative underflow trap: MIN_INT + (-1)
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ min_u, neg1_u }) == .trapped);
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ (min_u & odd_mask) | c.dirty_neg, (neg1_u & odd_mask) | c.dirty_neg }) == .trapped);
+            } else {
+                // Boundary fit
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_u }, eval_mod.evalSsaFunc(&f, &.{ max_u, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_u }, eval_mod.evalSsaFunc(&f, &.{ max_u - 1, neg1_u })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = min_u }, eval_mod.evalSsaFunc(&f, &.{ min_u, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = min_u }, eval_mod.evalSsaFunc(&f, &.{ min_u + 1, 1 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 0, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = neg1_u }, eval_mod.evalSsaFunc(&f, &.{ neg1_u, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = neg1_u }, eval_mod.evalSsaFunc(&f, &.{ 0, 1 })));
+                // Dirty upper bits ignored (both positive and negative values)
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 8 }, eval_mod.evalSsaFunc(&f, &.{ pos5_dirty, neg3_dirty })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = neg3_u }, eval_mod.evalSsaFunc(&f, &.{ neg3_dirty, 0 | c.dirty_pos })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = max_u }, eval_mod.evalSsaFunc(&f, &.{ ((max_u - 1) & odd_mask) | c.dirty_pos, (neg1_u & odd_mask) | c.dirty_neg })));
+                // Positive overflow trap: MAX_INT - (-1)
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ max_u, neg1_u }) == .trapped);
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ (max_u & odd_mask) | c.dirty_pos, (neg1_u & odd_mask) | c.dirty_neg }) == .trapped);
+                // Negative underflow trap: MIN_INT - 1
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ min_u, 1 }) == .trapped);
+                try testing.expect(eval_mod.evalSsaFunc(&f, &.{ (min_u & odd_mask) | c.dirty_neg, 1 | c.dirty_pos }) == .trapped);
+            }
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+}

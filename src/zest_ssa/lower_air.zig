@@ -6488,7 +6488,26 @@ const LowerCtx = struct {
             self.cur_bb = ok_bb;
             return .{ .scalar = res };
         }
-        if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_add_sub_safe");
+        if (self.oddSignedBits(ty) != null) {
+            // Odd-width signed ints live in the next power-of-two container (`ob < sty_bits`),
+            // so sign-extending both operands guarantees `a + b` / `a - b` cannot wrap the
+            // container. Comparing `res` against its re-canonicalized form detects exact signed
+            // overflow/underflow for every `i2..i63`, and `res` is already sign-extended on `ok_bb`.
+            const raw_a = try self.lowerScalarRef(lhs_ref);
+            const raw_b = try self.lowerScalarRef(rhs_ref);
+            const a = try self.canonOddIfNeeded(raw_a, ty, sty);
+            const b = try self.canonOddIfNeeded(raw_b, ty, sty);
+            const op: ir.Opcode = if (tag == .add_safe) .add else .sub;
+            const res = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
+            const canon = try self.canonOddIfNeeded(res, ty, sty);
+            const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = res, .b = canon } });
+            const trap_bb = try self.func.addBlock(self.gpa);
+            const ok_bb = try self.func.addBlock(self.gpa);
+            _ = try self.func.addBrIf(self.gpa, self.cur_bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+            self.cur_bb = ok_bb;
+            return .{ .scalar = res };
+        }
         if (self.oddUnsignedBits(ty)) |ob| {
             // Odd-width unsigned ints live in the next power-of-two container (`ob < sty_bits`),
             // so masking both operands guarantees `a + b <= 2 * (2^ob - 1) < 2^sty_bits` and never
