@@ -479,7 +479,28 @@ const LowerCtx = struct {
         };
     }
 
-    /// Maps Zig scalar types (including odd-width unsigned ints `u2..u63`, enums, error sets,
+    /// Returns the bit width of an integer/enum/packed-struct type if it is an odd-width signed
+    /// integer (`2..63` bits not equal to 8/16/32/64) that requires sign-extension to its container.
+    fn oddSignedBits(self: *const LowerCtx, ty: Type) ?u16 {
+        const zcu = self.zcu;
+        const int_ty: Type = switch (ty.zigTypeTag(zcu)) {
+            .int => ty,
+            .@"enum" => Type.fromInterned(zcu.intern_pool.loadEnumType(ty.toIntern()).int_tag_type),
+            .@"struct", .@"union" => if (ty.containerLayout(zcu) == .@"packed")
+                ty.backingIntType(zcu)
+            else
+                return null,
+            else => return null,
+        };
+        const info = int_ty.intInfo(zcu);
+        if (info.signedness != .signed) return null;
+        return switch (info.bits) {
+            2...7, 9...15, 17...31, 33...63 => info.bits,
+            else => null,
+        };
+    }
+
+    /// Maps Zig scalar types (including odd-width ints `u2..u63` and `i2..i63`, enums, error sets,
     /// `E!void`, ptr-like optionals, optional error sets, and `<= 64`-bit packed structs/unions)
     /// to a ZestSSA `ScalarType`. Returns `null` for slices, 128-bit ints, vectors, and `.mem` aggregates.
     fn mapScalarType(self: *const LowerCtx, ty: Type) ?ScalarType {
@@ -496,7 +517,7 @@ const LowerCtx = struct {
                     16 => .i16,
                     32 => .i32,
                     64 => .i64,
-                    else => if (info.signedness == .unsigned and info.bits >= 2 and info.bits <= 63)
+                    else => if (info.bits >= 2 and info.bits <= 63)
                         if (info.bits <= 8)
                             .i8
                         else if (info.bits <= 16)
@@ -677,9 +698,9 @@ const LowerCtx = struct {
         if (sty == .i32 or sty == .i64 or sty == .ptr or sty.isFloat() or sty.isVector() or sty == .void) {
             return val_id;
         }
-        const masked = try self.maskOddIfNeeded(val_id, ty, sty);
+        const canon = try self.canonOddIfNeeded(val_id, ty, sty);
         const op: ir.Opcode = if (self.isSignedIntType(ty)) .sext else .zext;
-        return self.func.appendInst(self.gpa, self.cur_bb, op, .i32, .{ .un = .{ .a = masked } });
+        return self.func.appendInst(self.gpa, self.cur_bb, op, .i32, .{ .un = .{ .a = canon } });
     }
 
     fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type) ?RetAbi {
@@ -731,6 +752,26 @@ const LowerCtx = struct {
         const mask: u64 = (@as(u64, 1) << @intCast(odd_bits)) - 1;
         const m_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, mask);
         return self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = id, .b = m_c } });
+    }
+
+    /// Sign-extends an odd-width signed integer (`i2..i63` non-power-of-two) from its logical
+    /// bit width to its enclosing container `ScalarType` via `(x << shift) >>s shift`.
+    fn sextOddIfNeeded(self: *LowerCtx, id: InstId, ty: Type, sty: ScalarType) LowerError!InstId {
+        const odd_bits = self.oddSignedBits(ty) orelse return id;
+        const sty_bits = sty.bitSize(self.target);
+        const shift_amt: u64 = sty_bits - odd_bits;
+        if (shift_amt == 0) return id;
+        const sh = try self.func.addIconst(self.gpa, self.cur_bb, sty, shift_amt);
+        const shl_v = try self.func.appendInst(self.gpa, self.cur_bb, .shl, sty, .{ .bin = .{ .a = id, .b = sh } });
+        return self.func.appendInst(self.gpa, self.cur_bb, .shr_s, sty, .{ .bin = .{ .a = shl_v, .b = sh } });
+    }
+
+    /// Canonicalizes odd-width integer values inside their enclosing container register:
+    /// zero-masks unsigned widths and sign-extends signed widths.
+    fn canonOddIfNeeded(self: *LowerCtx, id: InstId, ty: Type, sty: ScalarType) LowerError!InstId {
+        if (self.oddUnsignedBits(ty) != null) return self.maskOddIfNeeded(id, ty, sty);
+        if (self.oddSignedBits(ty) != null) return self.sextOddIfNeeded(id, ty, sty);
+        return id;
     }
 
     fn intConstBits(self: *const LowerCtx, val: Value, ty: Type, sty: ScalarType) LowerError!u64 {
@@ -2361,6 +2402,7 @@ const LowerCtx = struct {
                     } else return self.fail("arith_op");
                     var id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
                     if (sty.isInt()) {
+                        if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_arith");
                         id = try self.maskOddIfNeeded(id, ty, sty);
                     }
                     self.vals[bi] = .{ .scalar = id };
@@ -2384,7 +2426,7 @@ const LowerCtx = struct {
                         self.vals[bi] = .void;
                         continue;
                     }
-                    if (self.oddUnsignedBits(val_ty) != null) return self.fail("atomic_rmw_odd");
+                    if (self.oddUnsignedBits(val_ty) != null or self.oddSignedBits(val_ty) != null) return self.fail("atomic_rmw_odd");
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_rmw_ty");
                     switch (sty) {
                         .i8, .i16, .i32, .i64 => {},
@@ -2437,7 +2479,7 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .mem = .{ .ptr = slot_ptr, .ty = opt_ty } };
                         continue;
                     }
-                    if (self.oddUnsignedBits(val_ty) != null) return self.fail("cmpxchg_odd");
+                    if (self.oddUnsignedBits(val_ty) != null or self.oddSignedBits(val_ty) != null) return self.fail("cmpxchg_odd");
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("cmpxchg_ty");
                     switch (sty) {
                         .i8, .i16, .i32, .i64, .ptr => {},
@@ -2572,7 +2614,8 @@ const LowerCtx = struct {
                     }
                     const sty = self.mapScalarType(lhs_ty) orelse return self.fail("shift_ty");
                     if (!sty.isInt()) return self.fail("shift_nonint");
-                    const a = try self.lowerScalarRef(bin.lhs);
+                    const raw_a = try self.lowerScalarRef(bin.lhs);
+                    const a = try self.canonOddIfNeeded(raw_a, lhs_ty, sty);
                     const raw_b = try self.lowerShiftAmount(bin.rhs, sty);
                     const op: ir.Opcode = switch (tag) {
                         .shl, .shl_exact => .shl,
@@ -2581,7 +2624,7 @@ const LowerCtx = struct {
                     };
                     var id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = raw_b } });
                     if (op == .shl) {
-                        id = try self.maskOddIfNeeded(id, lhs_ty, sty);
+                        id = try self.canonOddIfNeeded(id, lhs_ty, sty);
                     }
                     self.vals[bi] = .{ .scalar = id };
                 },
@@ -2608,6 +2651,7 @@ const LowerCtx = struct {
                     }
                     const sty = self.mapScalarType(ty_op.ty) orelse return self.fail("not_ty");
                     if (!sty.isInt()) return self.fail("not_nonint");
+                    if (self.oddSignedBits(ty_op.ty) != null) return self.fail("odd_signed_not");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     var id = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, sty, .{ .un = .{ .a = a } });
                     id = try self.maskOddIfNeeded(id, ty_op.ty, sty);
@@ -2621,6 +2665,7 @@ const LowerCtx = struct {
                     const op: ir.Opcode = if (sty.isFloat()) .fneg else if (sty.isInt()) .neg else return self.fail("neg_op");
                     var id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .un = .{ .a = a } });
                     if (sty.isInt()) {
+                        if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_neg");
                         id = try self.maskOddIfNeeded(id, ty, sty);
                     }
                     self.vals[bi] = .{ .scalar = id };
@@ -2636,7 +2681,8 @@ const LowerCtx = struct {
                         const src_ty = self.air.typeOf(ty_op.operand, ip);
                         const src_sty = self.mapScalarType(src_ty) orelse return self.fail("abs_src_ty");
                         if (src_sty != sty or !self.isSignedIntType(src_ty)) return self.fail("abs_int_mismatch");
-                        const a = try self.lowerScalarRef(ty_op.operand);
+                        const raw_a = try self.lowerScalarRef(ty_op.operand);
+                        const a = try self.canonOddIfNeeded(raw_a, src_ty, src_sty);
                         const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
                         const neg_a = try self.func.appendInst(self.gpa, self.cur_bb, .neg, sty, .{ .un = .{ .a = a } });
                         const is_neg = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
@@ -2743,6 +2789,7 @@ const LowerCtx = struct {
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("bitcnt_dst");
                     if (!src_sty.isInt() or !dst_sty.isInt()) return self.fail("bitcnt_nonint");
                     const raw_a = try self.lowerScalarRef(ty_op.operand);
+                    if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_bitcnt");
                     const odd_bits = self.oddUnsignedBits(src_ty);
                     const a = if (odd_bits != null) try self.maskOddIfNeeded(raw_a, src_ty, src_sty) else raw_a;
                     const op: ir.Opcode = switch (tag) {
@@ -2784,6 +2831,7 @@ const LowerCtx = struct {
                     if (!sty.isInt()) return self.fail("bswap_nonint");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     var id = try self.func.appendInst(self.gpa, self.cur_bb, .bswap, sty, .{ .un = .{ .a = a } });
+                    if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_bswap");
                     if (self.oddUnsignedBits(ty)) |ob| {
                         // Only byte-multiple odd widths (`u24`/`u40`/`u48`/`u56`) are valid `@byteSwap` targets.
                         // Right-shifting the container bswap puts the swapped bytes in `[0..ob]` and zeroes upper bits.
@@ -2844,6 +2892,8 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .scalar = id };
                     } else if (sty.isInt() or sty == .ptr) {
                         const signed = self.isSignedIntType(lhs_ty);
+                        const a_cmp = if (sty.isInt()) try self.canonOddIfNeeded(a, lhs_ty, sty) else a;
+                        const b_cmp = if (sty.isInt()) try self.canonOddIfNeeded(b, lhs_ty, sty) else b;
                         const icond: ICmpCond = switch (tag) {
                             .cmp_eq, .cmp_eq_optimized => .eq,
                             .cmp_neq, .cmp_neq_optimized => .ne,
@@ -2854,7 +2904,7 @@ const LowerCtx = struct {
                             else => unreachable,
                         };
                         const id = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
-                            .icmp = .{ .cond = icond, .a = a, .b = b },
+                            .icmp = .{ .cond = icond, .a = a_cmp, .b = b_cmp },
                         });
                         self.vals[bi] = .{ .scalar = id };
                     } else {
@@ -3028,6 +3078,142 @@ const LowerCtx = struct {
                             }
                         }
                     }
+                },
+                .error_name => {
+                    if (!self.isAarch64()) return self.fail("error_name_arch");
+                    const err_bits = zcu.errorSetBits();
+                    if (err_bits == 0 or err_bits > 32) return self.fail("error_name_bits");
+                    const un_op = datas[bi].un_op;
+                    const err_ty = self.air.typeOf(un_op, ip);
+                    const err_sty = self.mapScalarType(err_ty) orelse return self.fail("error_name_ty");
+                    if (!err_sty.isInt()) return self.fail("error_name_nonint");
+                    const raw_err = try self.lowerScalarRef(un_op);
+                    const masked_err = try self.maskOddIfNeeded(raw_err, err_ty, err_sty);
+                    const err_i64 = if (err_sty == .i64)
+                        masked_err
+                    else
+                        try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = masked_err } });
+
+                    // Match `codegen/aarch64/Select.zig`'s `.error_name` table lookup:
+                    // `LazySymbol{ .kind = .const_data (1), .ty = .anyerror_type }` holds a table of
+                    // `u32` byte offsets indexed by error code followed by sentinel-0 strings relative
+                    // to the same base address.
+                    const lazy_id = try self.func.addLazySym(self.gpa, 1, @backingInt(InternPool.Index.anyerror_type));
+                    const base = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                        .sym = .{ .kind = .lazy_sym, .id = lazy_id },
+                    });
+                    const sh2 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 2);
+                    const entry_off = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{
+                        .bin = .{ .a = err_i64, .b = sh2 },
+                    });
+                    const entry_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                        .bin = .{ .a = base, .b = entry_off },
+                    });
+                    const start_u32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
+                        .load = .{ .ptr = entry_ptr, .off = 0, .flags = MemFlags.fromAlign(4) },
+                    });
+                    const end_u32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
+                        .load = .{ .ptr = entry_ptr, .off = 4, .flags = MemFlags.fromAlign(4) },
+                    });
+                    const start_i64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{
+                        .un = .{ .a = start_u32 },
+                    });
+                    const name_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                        .bin = .{ .a = base, .b = start_i64 },
+                    });
+                    const one_i32 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 1);
+                    const end_m1 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i32, .{
+                        .bin = .{ .a = end_u32, .b = one_i32 },
+                    });
+                    const len_u32 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i32, .{
+                        .bin = .{ .a = end_m1, .b = start_u32 },
+                    });
+                    const ptr_int_ty = self.ptrIntTy();
+                    const name_len = if (ptr_int_ty == .i32)
+                        len_u32
+                    else
+                        try self.func.appendInst(self.gpa, self.cur_bb, .zext, ptr_int_ty, .{ .un = .{ .a = len_u32 } });
+                    self.vals[bi] = .{ .slice = .{ .ptr = name_ptr, .len = name_len } };
+                },
+                .tag_name => {
+                    const un_op = datas[bi].un_op;
+                    const enum_ty = self.air.typeOf(un_op, ip);
+                    if (ip.indexToKey(enum_ty.toIntern()) != .enum_type) return self.fail("tag_name_non_enum");
+                    const loaded_enum = ip.loadEnumType(enum_ty.toIntern());
+                    if (loaded_enum.nonexhaustive) return self.fail("tag_name_nonexhaustive");
+                    const names = loaded_enum.field_names.get(ip);
+                    if (names.len == 0) return self.fail("tag_name_empty");
+                    if (names.len > 64) return self.fail("tag_name_large");
+                    const ptr_int_ty = self.ptrIntTy();
+
+                    const tag_ty = Type.fromInterned(loaded_enum.int_tag_type);
+                    const int_info = tag_ty.intInfo(zcu);
+
+                    // Helper closure isn't available in Zig, so materialize each field's
+                    // sentinel-0 byte array UAV directly and fold into a branchless select chain.
+                    const first_name_ip = names[0];
+                    const first_len = first_name_ip.length(ip);
+                    const first_arr_ty = try self.pt.arrayType(.{
+                        .len = first_len,
+                        .sentinel = .zero_u8,
+                        .child = .u8_type,
+                    });
+                    const first_ptr_ty = try self.pt.singleConstPtrType(first_arr_ty);
+                    const first_arr_val = try self.pt.intern(.{ .aggregate = .{
+                        .ty = first_arr_ty.toIntern(),
+                        .storage = .{ .bytes = first_name_ip.toString() },
+                    } });
+                    const first_uav = try self.func.addUav(self.gpa, @backingInt(first_arr_val), @backingInt(first_ptr_ty.toIntern()));
+                    var acc_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                        .sym = .{ .kind = .uav, .id = first_uav },
+                    });
+                    var acc_len = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, first_len);
+
+                    if (int_info.bits != 0 and names.len > 1) {
+                        if (int_info.bits > 64) return self.fail("tag_name_wide");
+                        const sty = self.mapScalarType(tag_ty) orelse return self.fail("tag_name_ty");
+                        const sty_bits = sty.bitSize(self.target);
+                        const sty_mask: u64 = if (sty_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sty_bits)) - 1;
+                        const raw_val = try self.lowerScalarRef(un_op);
+                        const val = try self.canonOddIfNeeded(raw_val, tag_ty, sty);
+                        const fvals = if (loaded_enum.field_values.len > 0) loaded_enum.field_values.get(ip) else &.{};
+                        for (names[1..], 1..) |name_ip, idx| {
+                            const name_len = name_ip.length(ip);
+                            const arr_ty = try self.pt.arrayType(.{
+                                .len = name_len,
+                                .sentinel = .zero_u8,
+                                .child = .u8_type,
+                            });
+                            const ptr_ty = try self.pt.singleConstPtrType(arr_ty);
+                            const arr_val = try self.pt.intern(.{ .aggregate = .{
+                                .ty = arr_ty.toIntern(),
+                                .storage = .{ .bytes = name_ip.toString() },
+                            } });
+                            const uav_idx = try self.func.addUav(self.gpa, @backingInt(arr_val), @backingInt(ptr_ty.toIntern()));
+                            const cand_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                                .sym = .{ .kind = .uav, .id = uav_idx },
+                            });
+                            const cand_len = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, name_len);
+                            const raw_bits: u64 = if (fvals.len > 0) blk_fv: {
+                                const fv = Value.fromInterned(fvals[idx]);
+                                break :blk_fv if (int_info.signedness == .signed)
+                                    @bitCast(fv.toSignedInt(zcu))
+                                else
+                                    fv.toUnsignedInt(zcu);
+                            } else @intCast(idx);
+                            const cf = try self.func.addIconst(self.gpa, self.cur_bb, sty, raw_bits & sty_mask);
+                            const is_eq = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                .icmp = .{ .cond = .eq, .a = val, .b = cf },
+                            });
+                            acc_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .select, .ptr, .{
+                                .select = .{ .cond = is_eq, .t = cand_ptr, .f = acc_ptr },
+                            });
+                            acc_len = try self.func.appendInst(self.gpa, self.cur_bb, .select, ptr_int_ty, .{
+                                .select = .{ .cond = is_eq, .t = cand_len, .f = acc_len },
+                            });
+                        }
+                    }
+                    self.vals[bi] = .{ .slice = .{ .ptr = acc_ptr, .len = acc_len } };
                 },
                 .unwrap_errunion_err => {
                     const ty_op = datas[bi].ty_op;
@@ -3346,6 +3532,7 @@ const LowerCtx = struct {
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("f2i_dst");
                     if (!dst_sty.isFloat()) return self.fail("f2i_nonfloat");
+                    if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_f2i");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const op: ir.Opcode = if (self.isSignedIntType(src_ty)) .int_to_float_s else .int_to_float_u;
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
@@ -3353,7 +3540,7 @@ const LowerCtx = struct {
                 },
                 .int_from_float, .int_from_float_optimized => {
                     const ty_op = datas[bi].ty_op;
-                    if (self.oddUnsignedBits(ty_op.ty) != null) return self.fail("i2f_odd");
+                    if (self.oddUnsignedBits(ty_op.ty) != null or self.oddSignedBits(ty_op.ty) != null) return self.fail("i2f_odd");
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("i2f_dst");
                     if (!dst_sty.isInt()) return self.fail("i2f_nonint");
                     const a = try self.lowerScalarRef(ty_op.operand);
@@ -4357,7 +4544,7 @@ const LowerCtx = struct {
                         try self.func.appendInst(self.gpa, self.cur_bb, .trunc, sty, .{ .un = .{ .a = p32 } })
                     else
                         p32;
-                    return .{ .scalar = try self.maskOddIfNeeded(p, arg_ty, sty) };
+                    return .{ .scalar = try self.canonOddIfNeeded(p, arg_ty, sty) };
                 }
                 const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
                 if (sty == .ptr) self.recordZestPtrParamMeta(p, arg_ty);
@@ -5191,13 +5378,14 @@ const LowerCtx = struct {
                 p.lo
             else
                 try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = p.lo } });
-            res = try self.maskOddIfNeeded(res, dst_ty, dst_sty);
+            res = try self.canonOddIfNeeded(res, dst_ty, dst_sty);
             return .{ .scalar = res };
         }
         if (dst_128) {
             const src_sty = self.mapScalarType(src_ty) orelse return self.fail("widen128_src");
             if (!src_sty.isInt()) return self.fail("widen128_nonint");
-            const a = try self.lowerScalarRef(op_ref);
+            const raw_a = try self.lowerScalarRef(op_ref);
+            const a = try self.canonOddIfNeeded(raw_a, src_ty, src_sty);
             const signed = self.isSignedIntType(src_ty);
             const lo = if (src_sty == .i64)
                 a
@@ -5213,7 +5401,8 @@ const LowerCtx = struct {
         const src_sty = self.mapScalarType(src_ty) orelse return self.fail("icast_src");
         const dst_sty = self.mapScalarType(dst_ty) orelse return self.fail("icast_dst");
         if (!src_sty.isInt() or !dst_sty.isInt()) return self.fail("icast_nonint");
-        const a = try self.lowerScalarRef(op_ref);
+        const raw_a = try self.lowerScalarRef(op_ref);
+        const a = try self.canonOddIfNeeded(raw_a, src_ty, src_sty);
         const src_bits = src_sty.bitSize(self.target);
         const dst_bits = dst_sty.bitSize(self.target);
         var res = if (src_bits == dst_bits)
@@ -5222,7 +5411,7 @@ const LowerCtx = struct {
             const op: ir.Opcode = if (self.isSignedIntType(src_ty)) .sext else .zext;
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
         } else try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = a } });
-        res = try self.maskOddIfNeeded(res, dst_ty, dst_sty);
+        res = try self.canonOddIfNeeded(res, dst_ty, dst_sty);
         return .{ .scalar = res };
     }
 
@@ -5237,7 +5426,7 @@ const LowerCtx = struct {
             const dst_sty = dst_sty_opt.?;
             const a = try self.lowerScalarRef(op_ref);
             if (src_sty == dst_sty) {
-                const res = if (dst_sty.isInt()) try self.maskOddIfNeeded(a, dst_ty, dst_sty) else a;
+                const res = if (dst_sty.isInt()) try self.canonOddIfNeeded(a, dst_ty, dst_sty) else a;
                 return .{ .scalar = res };
             } else if (src_sty == .ptr and dst_sty.isInt() and dst_sty.bitSize(self.target) == self.target.ptr_bits) {
                 const id = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, dst_sty, .{ .un = .{ .a = a } });
@@ -5292,7 +5481,7 @@ const LowerCtx = struct {
             if (loaded == .scalar) {
                 if (self.mapScalarType(dst_ty)) |dst_sty| {
                     if (dst_sty.isInt()) {
-                        return .{ .scalar = try self.maskOddIfNeeded(loaded.scalar, dst_ty, dst_sty) };
+                        return .{ .scalar = try self.canonOddIfNeeded(loaded.scalar, dst_ty, dst_sty) };
                     }
                 }
             }
@@ -5328,7 +5517,7 @@ const LowerCtx = struct {
             if (loaded == .scalar) {
                 if (self.mapScalarType(dst_ty)) |dst_sty| {
                     if (dst_sty.isInt()) {
-                        return .{ .scalar = try self.maskOddIfNeeded(loaded.scalar, dst_ty, dst_sty) };
+                        return .{ .scalar = try self.canonOddIfNeeded(loaded.scalar, dst_ty, dst_sty) };
                     }
                 }
             }
@@ -5452,6 +5641,7 @@ const LowerCtx = struct {
             };
         }
         if (!sty.isInt()) return self.fail("div_op");
+        if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_div");
         if (kind != .trunc and kind != .rem and self.oddUnsignedBits(ty) != null) {
             return self.fail(fail_reason);
         }
@@ -5530,6 +5720,7 @@ const LowerCtx = struct {
         }
         const sty = self.mapScalarType(ty) orelse return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
         if (!sty.isInt() or sty == .i1) return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
+        if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_add_sub_safe");
         if (self.oddUnsignedBits(ty)) |ob| {
             // Odd-width unsigned ints live in the next power-of-two container (`ob < sty_bits`),
             // so masking both operands guarantees `a + b <= 2 * (2^ob - 1) < 2^sty_bits` and never
@@ -5647,6 +5838,7 @@ const LowerCtx = struct {
         }
         const sty = self.mapScalarType(ty) orelse return self.fail("mul_safe");
         if (!sty.isInt() or sty == .i1) return self.fail("mul_safe");
+        if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_mul_safe");
         if (self.oddUnsignedBits(ty)) |ob| {
             const raw_a = try self.lowerScalarRef(lhs_ref);
             const raw_b = try self.lowerScalarRef(rhs_ref);
@@ -5855,8 +6047,8 @@ const LowerCtx = struct {
                 .fcmp = .{ .cond = if (is_eq) .oeq else .une, .a = a_pay, .b = b_pay },
             })
         else blk: {
-            a_pay = try self.maskOddIfNeeded(a_pay, child_ty, pay_sty);
-            b_pay = try self.maskOddIfNeeded(b_pay, child_ty, pay_sty);
+            a_pay = try self.canonOddIfNeeded(a_pay, child_ty, pay_sty);
+            b_pay = try self.canonOddIfNeeded(b_pay, child_ty, pay_sty);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
                 .icmp = .{ .cond = if (is_eq) .eq else .ne, .a = a_pay, .b = b_pay },
             });
@@ -5909,6 +6101,7 @@ const LowerCtx = struct {
         const lhs_ty = self.air.typeOf(lhs_ref, self.ip);
         const sty = self.mapScalarType(lhs_ty) orelse return self.fail("ovf_ty");
         if (!sty.isInt() or sty == .i1) return self.fail("ovf_nonint");
+        if (self.oddSignedBits(lhs_ty) != null) return self.fail("odd_signed_ovf");
         const signed = self.isSignedIntType(lhs_ty);
         const a = try self.lowerScalarRef(lhs_ref);
 
@@ -6028,6 +6221,7 @@ const LowerCtx = struct {
         const odd_bits = self.oddUnsignedBits(lhs_ty);
         const sty = self.mapScalarType(lhs_ty) orelse return self.fail("sat_ty");
         if (!sty.isInt() or sty == .i1) return self.fail("sat_nonint");
+        if (self.oddSignedBits(lhs_ty) != null) return self.fail("odd_signed_sat");
         const signed = self.isSignedIntType(lhs_ty);
         const sty_bits = sty.bitSize(self.target);
         const bits = odd_bits orelse sty_bits;
@@ -6158,7 +6352,8 @@ const LowerCtx = struct {
         const op_ty = self.air.typeOf(sw.operand, ip);
         const sty = self.mapScalarType(op_ty) orelse return self.fail("switch_ty");
         if (!sty.isInt() or sty.bitSize(self.target) > 64) return self.fail("switch_nonint");
-        const init_disc_id = try self.lowerScalarRef(sw.operand);
+        const raw_init_disc_id = try self.lowerScalarRef(sw.operand);
+        const init_disc_id = try self.canonOddIfNeeded(raw_init_disc_id, op_ty, sty);
 
         const signed = self.isSignedIntType(op_ty);
         const bits = sty.bitSize(self.target);
@@ -6181,7 +6376,7 @@ const LowerCtx = struct {
             _ = try self.func.addJmp(self.gpa, self.cur_bb, hdr_bb, &.{init_disc_id});
             try self.loop_switches.put(self.gpa, inst, hdr_bb);
             self.cur_bb = hdr_bb;
-            disc_id = disc_param;
+            disc_id = try self.canonOddIfNeeded(disc_param, op_ty, sty);
         }
         defer if (is_loop_switch) {
             _ = self.loop_switches.remove(inst);
@@ -6782,12 +6977,12 @@ const LowerCtx = struct {
                 // Always write the full 8-byte variadic stack slot (extending all <64-bit ints,
                 // including 32-bit `i32`/`u32`/`c_int`/`c_uint` and odd-width ints, to `.i64`).
                 const store_val = if (sty != .i64 and sty != .ptr) blk_ext: {
-                    const masked = try self.maskOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                    const canon = try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty);
                     break :blk_ext try self.func.appendInst(self.gpa, self.cur_bb, if (self.isSignedIntType(arg_ty)) .sext else .zext, .i64, .{
-                        .un = .{ .a = masked },
+                        .un = .{ .a = canon },
                     });
                 } else if (sty == .i64)
-                    try self.maskOddIfNeeded(ea.val.scalar, arg_ty, sty)
+                    try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty)
                 else
                     ea.val.scalar;
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
@@ -7038,7 +7233,7 @@ const LowerCtx = struct {
                     try self.func.appendInst(self.gpa, self.cur_bb, .trunc, nat_sty, .{ .un = .{ .a = call_id } })
                 else
                     call_id;
-                self.vals[bi] = .{ .scalar = try self.maskOddIfNeeded(v, ret_ty, nat_sty) };
+                self.vals[bi] = .{ .scalar = try self.canonOddIfNeeded(v, ret_ty, nat_sty) };
             } else {
                 self.vals[bi] = .{ .scalar = call_id };
             },

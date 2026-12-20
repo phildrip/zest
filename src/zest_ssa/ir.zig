@@ -681,6 +681,13 @@ pub const UavEntry = struct {
     orig_ty: u32,
 };
 
+/// Interned lazy symbol referenced by a `.sym_addr` with `.kind == .lazy_sym`.
+/// `kind` matches `@backingInt(link.File.LazySymbol.Kind)` (0 = code, 1 = const_data).
+pub const LazySymEntry = struct {
+    kind: u8,
+    ty: u32,
+};
+
 /// Proven dereferenceable byte extent and alignment for an entry `.ptr` block parameter
 /// originating from a non-optional, non-allowzero single-item `*T` / `*const T` (or `sret`)
 /// in a `zest_verified` function. Enables fault-safe LICM hoisting from 0-trip loop bodies.
@@ -741,6 +748,7 @@ pub const Func = struct {
     slots: std.ArrayListUnmanaged(StackSlot) = .empty,
     gpu_shared_slots: std.ArrayListUnmanaged(GpuSharedSlot) = .empty,
     uavs: std.ArrayListUnmanaged(UavEntry) = .empty,
+    lazy_syms: std.ArrayListUnmanaged(LazySymEntry) = .empty,
     call_stack_bytes: u32 = 0,
     call_stack_align: u16 = 16,
     blocks: std.ArrayListUnmanaged(Block) = .empty,
@@ -761,6 +769,7 @@ pub const Func = struct {
         self.slots.deinit(gpa);
         self.gpu_shared_slots.deinit(gpa);
         self.uavs.deinit(gpa);
+        self.lazy_syms.deinit(gpa);
         for (self.blocks.items) |*blk| blk.deinit(gpa);
         self.blocks.deinit(gpa);
         self.insts.deinit(gpa);
@@ -812,6 +821,15 @@ pub const Func = struct {
         }
         const id: u32 = @intCast(self.uavs.items.len);
         try self.uavs.append(gpa, .{ .val = val, .orig_ty = orig_ty });
+        return id;
+    }
+
+    pub fn addLazySym(self: *Func, gpa: Allocator, kind: u8, ty: u32) Allocator.Error!u32 {
+        for (self.lazy_syms.items, 0..) |ls, idx| {
+            if (ls.kind == kind and ls.ty == ty) return @intCast(idx);
+        }
+        const id: u32 = @intCast(self.lazy_syms.items.len);
+        try self.lazy_syms.append(gpa, .{ .kind = kind, .ty = ty });
         return id;
     }
 

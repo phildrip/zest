@@ -744,7 +744,7 @@ const Ctx = struct {
             },
 
             .sym_addr => {
-                if (inst.data.sym.kind != .nav and inst.data.sym.kind != .uav) return error.Unsupported;
+                if (inst.data.sym.kind != .nav and inst.data.sym.kind != .uav and inst.data.sym.kind != .lazy_sym) return error.Unsupported;
                 const dst = try self.defVReg(iid);
                 const idx: u32 = @intCast(self.out.syms.items.len);
                 try self.out.syms.append(gpa, .{

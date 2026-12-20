@@ -22,6 +22,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const InternPool = @import("../../../InternPool.zig");
+const link = @import("../../../link.zig");
 const Mir = @import("../../../codegen/aarch64/Mir.zig");
 const encoding = @import("../../../codegen/aarch64/encoding.zig");
 const Instruction = encoding.Instruction;
@@ -124,6 +125,11 @@ const FwdUavReloc = struct {
     uav: InternPool.Key.Ptr.BaseAddr.Uav,
 };
 
+const FwdLazyReloc = struct {
+    fwd_idx: u32,
+    symbol: link.File.LazySymbol,
+};
+
 const Emitter = struct {
     gpa: Allocator,
     ip: ?*const InternPool,
@@ -139,6 +145,7 @@ const Emitter = struct {
     fixups: std.ArrayListUnmanaged(BranchFixup) = .empty,
     nav_relocs_fwd: std.ArrayListUnmanaged(FwdNavReloc) = .empty,
     uav_relocs_fwd: std.ArrayListUnmanaged(FwdUavReloc) = .empty,
+    lazy_relocs_fwd: std.ArrayListUnmanaged(FwdLazyReloc) = .empty,
 
     fn deinit(self: *Emitter) void {
         self.prologue_fwd.deinit(self.gpa);
@@ -148,6 +155,7 @@ const Emitter = struct {
         self.fixups.deinit(self.gpa);
         self.nav_relocs_fwd.deinit(self.gpa);
         self.uav_relocs_fwd.deinit(self.gpa);
+        self.lazy_relocs_fwd.deinit(self.gpa);
     }
 
     fn emitPro(self: *Emitter, inst: Instruction) Allocator.Error!void {
@@ -856,6 +864,23 @@ const Emitter = struct {
                 try self.uav_relocs_fwd.append(self.gpa, .{
                     .fwd_idx = @intCast(self.body_fwd.items.len),
                     .uav = uav,
+                });
+                try self.emit(.add(xd, xd, .{ .immediate = 0 }));
+            },
+            .lazy_sym => {
+                const entry = self.ssa_func.lazy_syms.items[sym.id];
+                const symbol: link.File.LazySymbol = .{
+                    .kind = if (entry.kind == 0) .code else .const_data,
+                    .ty = @fromBackingInt(entry.ty),
+                };
+                try self.lazy_relocs_fwd.append(self.gpa, .{
+                    .fwd_idx = @intCast(self.body_fwd.items.len),
+                    .symbol = symbol,
+                });
+                try self.emit(.adrp(xd, 0));
+                try self.lazy_relocs_fwd.append(self.gpa, .{
+                    .fwd_idx = @intCast(self.body_fwd.items.len),
+                    .symbol = symbol,
                 });
                 try self.emit(.add(xd, xd, .{ .immediate = 0 }));
             },
@@ -2680,6 +2705,15 @@ const Emitter = struct {
             };
         }
 
+        const lazy_relocs = try gpa.alloc(Mir.Reloc.Lazy, self.lazy_relocs_fwd.items.len);
+        errdefer gpa.free(lazy_relocs);
+        for (self.lazy_relocs_fwd.items, 0..) |lr, i| {
+            lazy_relocs[i] = .{
+                .symbol = lr.symbol,
+                .reloc = .{ .label = @intCast(body_len - 1 - lr.fwd_idx) },
+            };
+        }
+
         return .{
             .body = buf[0..body_len],
             .prologue = buf[body_len .. body_len + pro_len],
@@ -2687,7 +2721,7 @@ const Emitter = struct {
             .literals = &.{},
             .nav_relocs = nav_relocs,
             .uav_relocs = uav_relocs,
-            .lazy_relocs = &.{},
+            .lazy_relocs = lazy_relocs,
             .global_relocs = &.{},
             .literal_relocs = &.{},
         };
@@ -4359,4 +4393,56 @@ test "AArch64 emitMir: Phase 22 over-aligned stack slots (32B and 64B) realign s
         }
         try testing.expect(found_fp_arg);
     }
+}
+
+test "AArch64 emitMir: Phase 25 lazy_sym emits paired ADRP+ADD lazy_relocs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{};
+    var f = ir.Func.init("p25_error_name_lazy_reloc", t64);
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .ptr);
+    try f.addRetType(gpa, .i64);
+    const bb = try f.addBlock(gpa);
+    const err_p = try f.addBlockParam(gpa, bb, .i16);
+
+    const lazy_id = try f.addLazySym(gpa, 1, @backingInt(InternPool.Index.anyerror_type));
+    const base = try f.appendInst(gpa, bb, .sym_addr, .ptr, .{ .sym = .{ .kind = .lazy_sym, .id = lazy_id } });
+    const err_i64 = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = err_p } });
+    const sh2 = try f.addIconst(gpa, bb, .i64, 2);
+    const off = try f.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = err_i64, .b = sh2 } });
+    const entry_ptr = try f.appendInst(gpa, bb, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+    const start_u32 = try f.appendInst(gpa, bb, .load, .i32, .{ .load = .{ .ptr = entry_ptr, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    const end_u32 = try f.appendInst(gpa, bb, .load, .i32, .{ .load = .{ .ptr = entry_ptr, .off = 4, .flags = ir.MemFlags.fromAlign(4) } });
+    const start_i64 = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = start_u32 } });
+    const name_ptr = try f.appendInst(gpa, bb, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = start_i64 } });
+    const one = try f.addIconst(gpa, bb, .i32, 1);
+    const end_m1 = try f.appendInst(gpa, bb, .sub, .i32, .{ .bin = .{ .a = end_u32, .b = one } });
+    const len_u32 = try f.appendInst(gpa, bb, .sub, .i32, .{ .bin = .{ .a = end_m1, .b = start_u32 } });
+    const name_len = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = len_u32 } });
+    _ = try f.addRet(gpa, bb, &.{ name_ptr, name_len });
+
+    var e = try emitTestFunc(gpa, &f);
+    defer {
+        e.mir.deinit(gpa);
+        e.alloc.deinit(gpa);
+        e.isel.deinit(gpa);
+        e.cfg.deinit(gpa);
+    }
+
+    try testing.expectEqual(@as(usize, 2), e.mir.lazy_relocs.len);
+    const r0 = e.mir.lazy_relocs[0];
+    const r1 = e.mir.lazy_relocs[1];
+    try testing.expectEqual(link.File.LazySymbol.Kind.const_data, r0.symbol.kind);
+    try testing.expectEqual(InternPool.Index.anyerror_type, r0.symbol.ty);
+    try testing.expectEqual(link.File.LazySymbol.Kind.const_data, r1.symbol.kind);
+    try testing.expectEqual(InternPool.Index.anyerror_type, r1.symbol.ty);
+    try testing.expect(r0.reloc.label < e.mir.body.len);
+    try testing.expect(r1.reloc.label < e.mir.body.len);
+    // In reversed `mir.body` order, `add` sits immediately before `adrp` (`r0` = adrp, `r1` = add).
+    try testing.expectEqual(r0.reloc.label, r1.reloc.label + 1);
+    const w_adrp = instWord(e.mir.body[r0.reloc.label]);
+    const w_add = instWord(e.mir.body[r1.reloc.label]);
+    try testing.expectEqual(@as(u32, 0x9000_0000), w_adrp & 0x9f00_0000);
+    try testing.expectEqual(@as(u32, 0x9100_0000), w_add & 0xffc0_0000);
 }

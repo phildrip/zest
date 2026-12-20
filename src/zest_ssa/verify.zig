@@ -392,6 +392,9 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (inst.data.sym.kind == .uav and inst.data.sym.id >= func.uavs.items.len) {
                 return error.InvalidInstRef;
             }
+            if (inst.data.sym.kind == .lazy_sym and inst.data.sym.id >= func.lazy_syms.items.len) {
+                return error.InvalidInstRef;
+            }
         },
         .tls_addr => {
             if (inst.ty != .ptr) return error.TypeMismatch;

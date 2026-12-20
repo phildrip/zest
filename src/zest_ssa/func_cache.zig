@@ -289,6 +289,11 @@ pub fn computeKey(
     // Raw InternPool indices are not hashed because they shift across compilations;
     // only the count matters for bounds, and each sym_addr(.uav, idx) hashes `idx`.
     hashU32(&h, @intCast(func.uavs.items.len));
+    hashU32(&h, @intCast(func.lazy_syms.items.len));
+    for (func.lazy_syms.items) |ls| {
+        hashU8(&h, ls.kind);
+        hashU32(&h, ls.ty);
+    }
     hashU32(&h, func.call_stack_bytes);
     hashU16(&h, func.call_stack_align);
 

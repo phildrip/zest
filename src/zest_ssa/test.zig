@@ -17489,3 +17489,202 @@ test "Phase 24 AArch64: optional scalar equality diamond CFG (?u7 masked)" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 25 AArch64: error_name lazy_sym table lookup selects cleanly" {
+    const gpa = testing.allocator;
+    const target: ir.TargetConfig = .{};
+    var f = Func.init("error_name_p25", target);
+    defer f.deinit(gpa);
+
+    try f.addRetType(gpa, .ptr);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const err_p = try f.addBlockParam(gpa, bb0, .i16);
+
+    const lazy_id = try f.addLazySym(gpa, 1, 42);
+    // Deduplication: adding the same (kind, ty) must return the same dense id.
+    try testing.expectEqual(lazy_id, try f.addLazySym(gpa, 1, 42));
+    // Distinct kind must allocate a distinct id.
+    try testing.expect(lazy_id != try f.addLazySym(gpa, 0, 42));
+
+    const err_i64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = err_p } });
+    const base = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .lazy_sym, .id = lazy_id } });
+    const sh2 = try f.addIconst(gpa, bb0, .i64, 2);
+    const entry_off = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = err_i64, .b = sh2 } });
+    const entry_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = entry_off } });
+    const start_u32 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = entry_ptr, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    const end_u32 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = entry_ptr, .off = 4, .flags = ir.MemFlags.fromAlign(4) } });
+    const start_i64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = start_u32 } });
+    const name_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = start_i64 } });
+    const one = try f.addIconst(gpa, bb0, .i32, 1);
+    const end_m1 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = end_u32, .b = one } });
+    const len_u32 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = end_m1, .b = start_u32 } });
+    const name_len = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = len_u32 } });
+    _ = try f.addRet(gpa, bb0, &.{ name_ptr, name_len });
+
+    try verify_mod.verify(gpa, &f);
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+    defer isel_res.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), isel_res.syms.items.len);
+    try testing.expectEqual(ir.SymKind.lazy_sym, isel_res.syms.items[0].kind);
+    try testing.expectEqual(lazy_id, isel_res.syms.items[0].id);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+}
+
+test "Phase 25 AArch64: tag_name branchless select chain over uav slices" {
+    const gpa = testing.allocator;
+    const target: ir.TargetConfig = .{};
+    var f = Func.init("tag_name_p25", target);
+    defer f.deinit(gpa);
+
+    try f.addRetType(gpa, .ptr);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const tag_p = try f.addBlockParam(gpa, bb0, .i8);
+
+    const uav0 = try f.addUav(gpa, 100, 200);
+    const uav1 = try f.addUav(gpa, 101, 201);
+    const uav2 = try f.addUav(gpa, 102, 202);
+    var acc_ptr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav0 } });
+    var acc_len = try f.addIconst(gpa, bb0, .i64, 3);
+
+    const cands = [_]struct { tag: u64, uav: u32, len: u64 }{
+        .{ .tag = 1, .uav = uav1, .len = 5 },
+        .{ .tag = 2, .uav = uav2, .len = 7 },
+    };
+    for (cands) |cand| {
+        const cp = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = cand.uav } });
+        const cl = try f.addIconst(gpa, bb0, .i64, cand.len);
+        const ct = try f.addIconst(gpa, bb0, .i8, cand.tag);
+        const is_eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tag_p, .b = ct } });
+        acc_ptr = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = is_eq, .t = cp, .f = acc_ptr } });
+        acc_len = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = is_eq, .t = cl, .f = acc_len } });
+    }
+    _ = try f.addRet(gpa, bb0, &.{ acc_ptr, acc_len });
+
+    try verify_mod.verify(gpa, &f);
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+    defer isel_res.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), isel_res.syms.items.len);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+}
+
+test "Phase 25 AArch64: signed i7 canonicalization matches LEB128 sign extension and fits check" {
+    const gpa = testing.allocator;
+    const target: ir.TargetConfig = .{};
+    var f = Func.init("i7_leb128_p25", target);
+    defer f.deinit(gpa);
+
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const raw_byte = try f.addBlockParam(gpa, bb0, .i8);
+    // Shift amount simulating `bits_overflowed` in `takeLeb128` (in 0..6)
+    const ovf_sh = try f.addBlockParam(gpa, bb0, .i8);
+    const rem_sh = try f.addBlockParam(gpa, bb0, .i8);
+
+    // Canonicalize raw byte -> i7 via `(x << 1) >>s 1`.
+    const c1 = try f.addIconst(gpa, bb0, .i8, 1);
+    const c6 = try f.addIconst(gpa, bb0, .i8, 6);
+    const shl1 = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = raw_byte, .b = c1 } });
+    const bits = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = shl1, .b = c1 } });
+
+    // `shifted_bits: i7 = bits << ovf_sh`, re-canonicalized to i7.
+    const sh_raw = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = bits, .b = ovf_sh } });
+    const sh_l1 = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = sh_raw, .b = c1 } });
+    const shifted = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = sh_l1, .b = c1 } });
+
+    const value_sign = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = shifted, .b = c6 } });
+    const bits_sign = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = bits, .b = rem_sh } });
+    const fits = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = bits_sign, .b = value_sign } });
+
+    // Pack `(fits << 8) | (value_sign & 0xff)` for verification.
+    const fits64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = fits } });
+    const sh8 = try f.addIconst(gpa, bb0, .i64, 8);
+    const hi = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = fits64, .b = sh8 } });
+    const lo = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = value_sign } });
+    const out = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = hi, .b = lo } });
+    _ = try f.addRet(gpa, bb0, &.{out});
+
+    try verify_mod.verify(gpa, &f);
+
+    // raw=0x7F (i7 = -1), ovf=3 (4 bits remaining): shifted=-8 -> value_sign=-1, bits_sign=-1 -> fits=1
+    try testing.expect(EvalResult.eql(.{ .ok = (1 << 8) | 0xFF }, evalSsaFunc(&f, &.{ 0x7F, 3, 4 })));
+    // raw=0xFF (dirty MSB, still i7 = -1): must match 0x7F!
+    try testing.expect(EvalResult.eql(.{ .ok = (1 << 8) | 0xFF }, evalSsaFunc(&f, &.{ 0xFF, 3, 4 })));
+    // raw=0x80 (dirty MSB, i7 = 0): value_sign=0, bits_sign=0 -> fits=1
+    try testing.expect(EvalResult.eql(.{ .ok = (1 << 8) | 0x00 }, evalSsaFunc(&f, &.{ 0x80, 3, 4 })));
+    // raw=0x3F (i7 = 63), ovf=3 (4 bits remaining): bit3=1 so value_sign=-1, bits_sign=3 -> fits=0
+    try testing.expect(EvalResult.eql(.{ .ok = (0 << 8) | 0xFF }, evalSsaFunc(&f, &.{ 0x3F, 3, 4 })));
+    // raw=0x07 (i7 = 7), ovf=3: bit3=0 -> value_sign=0, bits_sign=0 -> fits=1
+    try testing.expect(EvalResult.eql(.{ .ok = (1 << 8) | 0x00 }, evalSsaFunc(&f, &.{ 0x07, 3, 4 })));
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+    defer isel_res.deinit(gpa);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+}
+
+test "Phase 25 Round 2: verify rejects out-of-bounds lazy_sym and i7 canon equality/abs" {
+    const gpa = testing.allocator;
+    const target: ir.TargetConfig = .{};
+
+    // Out-of-bounds `.lazy_sym` id must fail verification with `error.InvalidInstRef`.
+    {
+        var f = Func.init("bad_lazy_sym_p25r2", target);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .lazy_sym, .id = 0 } });
+        _ = try f.addRet(gpa, bb0, &.{p});
+        try testing.expectError(error.InvalidInstRef, verify_mod.verify(gpa, &f));
+    }
+
+    // `i7` canonicalization equality: dirty-MSB `0xFF` (-1) equals clean `0x7F` (-1),
+    // and `abs` on canonicalized `i7` returns exact magnitude including `abs(-64) == 64`.
+    {
+        var f = Func.init("i7_canon_eq_abs_p25r2", target);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const raw_a = try f.addBlockParam(gpa, bb0, .i8);
+        const raw_b = try f.addBlockParam(gpa, bb0, .i8);
+
+        const c1 = try f.addIconst(gpa, bb0, .i8, 1);
+        const c0 = try f.addIconst(gpa, bb0, .i8, 0);
+        const a_shl = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = raw_a, .b = c1 } });
+        const a_c = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = a_shl, .b = c1 } });
+        const b_shl = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = raw_b, .b = c1 } });
+        const b_c = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = b_shl, .b = c1 } });
+
+        const eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_c, .b = b_c } });
+        const is_neg = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a_c, .b = c0 } });
+        const neg_a = try f.appendInst(gpa, bb0, .neg, .i8, .{ .un = .{ .a = a_c } });
+        const abs_a = try f.appendInst(gpa, bb0, .select, .i8, .{ .select = .{ .cond = is_neg, .t = neg_a, .f = a_c } });
+
+        const eq64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = eq } });
+        const sh8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const hi = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = eq64, .b = sh8 } });
+        const lo = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = abs_a } });
+        const out = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = hi, .b = lo } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+
+        // 0x7F (-1) vs 0xFF (-1): equal=1, abs=1
+        try testing.expect(EvalResult.eql(.{ .ok = (1 << 8) | 1 }, evalSsaFunc(&f, &.{ 0x7F, 0xFF })));
+        // 0xC0 (-64) vs 0x40 (-64): equal=1, abs=64
+        try testing.expect(EvalResult.eql(.{ .ok = (1 << 8) | 64 }, evalSsaFunc(&f, &.{ 0xC0, 0x40 })));
+        // 0xBF (63) vs 0x7F (-1): equal=0, abs=63
+        try testing.expect(EvalResult.eql(.{ .ok = (0 << 8) | 63 }, evalSsaFunc(&f, &.{ 0xBF, 0x7F })));
+    }
+}
