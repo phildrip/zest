@@ -322,7 +322,7 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.slot_off.slot));
                 hashU32(&h, inst.data.slot_off.off);
             },
-            .sym_addr => {
+            .sym_addr, .tls_addr => {
                 hashU8(&h, @backingInt(inst.data.sym.kind));
                 const normalized_id: u32 = switch (inst.data.sym.kind) {
                     .nav => try nav_table.intern(gpa, inst.data.sym.id),

@@ -74,6 +74,9 @@ pub const A64Op = enum(u16) {
     ret_addr,
     /// Materialize symbol address (`adrp` + `add`/`ldr`, `payload` = index into `syms`), rematerializable.
     sym_addr,
+    /// Resolve Darwin Mach-O TLV descriptor (`adrp x0`/`ldr x0`/`ldr x16, [x0]`/`blr x16`,
+    /// `payload` = index into `syms`). Not rematerializable: calls `_tlv_get_addr`.
+    tls_addr,
 
     // Memory
     /// Load scalar from `[base + off]` (`payload` = index into `mem_ops`).
@@ -714,6 +717,24 @@ const Ctx = struct {
                     .{ .vreg = dst, .kind = .def },
                 }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
                 vf.insts.items[vid.index()].payload = idx;
+            },
+
+            .tls_addr => {
+                if (inst.data.sym.kind != .nav) return error.Unsupported;
+                self.out.has_calls = true;
+                const dst = try self.defVReg(iid);
+                const idx: u32 = @intCast(self.out.syms.items.len);
+                try self.out.syms.append(gpa, .{
+                    .kind = inst.data.sym.kind,
+                    .id = inst.data.sym.id,
+                });
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.tls_addr), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },
+                }, .{ .flags = .{ .is_call = true } });
+                const vi = &vf.insts.items[vid.index()];
+                vi.payload = idx;
+                vi.clobbers_gp = a64_target.call_clobbers_gp;
+                vi.clobbers_fp = a64_target.call_clobbers_fp;
             },
 
             .load => {
@@ -1678,7 +1699,7 @@ fn maskForType(val: u64, ty: ScalarType) u64 {
 fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
     const inst = func.instConst(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
+        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
         .load => counts[inst.data.load.ptr.index()] += 1,
         .store => {
             counts[inst.data.store.ptr.index()] += 1;

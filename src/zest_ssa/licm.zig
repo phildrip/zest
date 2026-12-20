@@ -189,7 +189,7 @@ pub const AliasCtx = struct {
             for (blk.insts.items) |iid| {
                 const inst = func.instConst(iid);
                 switch (inst.op) {
-                    .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+                    .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
                     .ptr_add => {
                         // Base pointer derivation does not capture; offset cannot be a slot ptr.
                         try cap_ctx.mark(inst.data.bin.b);
@@ -3286,7 +3286,7 @@ fn remapClonedInst(
 ) Allocator.Error!void {
     const op = func.instConst(new_iid).op;
     switch (op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
         .neg,
         .bit_not,
         .clz,

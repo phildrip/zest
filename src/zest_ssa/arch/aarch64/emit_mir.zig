@@ -1899,6 +1899,33 @@ const Emitter = struct {
                 try self.emit(.bl(0));
             },
 
+            .tls_addr => {
+                // Darwin Mach-O ARM64 TLV descriptor resolution sequence:
+                //   adrp x0, sym@TLVPPAGE
+                //   ldr  x0, [x0, sym@TLVPPAGEOFF]
+                //   ldr  x16, [x0]
+                //   blr  x16
+                // `Mir.emit` emits `ARM64_RELOC_TLVP_LOAD_PAGE21`/`PAGEOFF12` for threadlocal
+                // navs on multi-threaded Mach-O. `Atom.zig` rewrites the `ldr` to `add` for
+                // local descriptors or keeps `ldr` for extern `__thread_ptrs` entries.
+                assert(pregs[0].index() == 0);
+                const sym = self.isel.syms.items[vi.payload];
+                if (sym.kind != .nav) return error.Unsupported;
+                const nav: InternPool.Nav.Index = @fromBackingInt(sym.id);
+                try self.nav_relocs_fwd.append(self.gpa, .{
+                    .fwd_idx = @intCast(self.body_fwd.items.len),
+                    .nav = nav,
+                });
+                try self.emit(.adrp(.x0, 0));
+                try self.nav_relocs_fwd.append(self.gpa, .{
+                    .fwd_idx = @intCast(self.body_fwd.items.len),
+                    .nav = nav,
+                });
+                try self.emit(.ldr(.x0, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } }));
+                try self.emit(.ldr(.x16, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } }));
+                try self.emit(.blr(.x16));
+            },
+
             .call_indirect => {
                 try self.emit(.blr(gpX(pregs[0])));
             },
@@ -4030,4 +4057,54 @@ test "AArch64 emitMir: atomic i1 store via zext to i8 + stlrb" {
     }
     try testing.expect(saw_stlrb);
     try testing.expect(saw_ubfm_1bit);
+}
+
+test "AArch64 emitMir: Darwin Mach-O TLV (tls_addr)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    var f = ir.Func.init("t_a64_tls_addr", t64);
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .ptr);
+    const bb0 = try f.addBlock(gpa);
+    const addr = try f.appendInst(gpa, bb0, .tls_addr, .ptr, .{
+        .sym = .{ .kind = .nav, .id = 17 },
+    });
+    _ = try f.addRet(gpa, bb0, &.{addr});
+
+    var e = try emitTestFunc(gpa, &f);
+    defer {
+        e.mir.deinit(gpa);
+        e.alloc.deinit(gpa);
+        e.isel.deinit(gpa);
+    }
+
+    // Must emit exact 4-instruction sequence:
+    //   0: adrp x0, #0
+    //   1: ldr  x0, [x0, #0]
+    //   2: ldr  x16, [x0]
+    //   3: blr  x16
+    try testing.expectEqual(@as(usize, 4), e.mir.body.len);
+    const expect_adrp: Instruction = .adrp(.x0, 0);
+    const expect_ldr_x0: Instruction = .ldr(.x0, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } });
+    const expect_ldr_x16: Instruction = .ldr(.x16, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } });
+    const expect_blr_x16: Instruction = .blr(.x16);
+
+    try testing.expectEqual(instWord(expect_adrp), instWord(bodyFwdAt(&e.mir, 0)));
+    try testing.expectEqual(instWord(expect_ldr_x0), instWord(bodyFwdAt(&e.mir, 1)));
+    try testing.expectEqual(instWord(expect_ldr_x16), instWord(bodyFwdAt(&e.mir, 2)));
+    try testing.expectEqual(instWord(expect_blr_x16), instWord(bodyFwdAt(&e.mir, 3)));
+
+    // Two nav relocations pointing at forward indices 0 (`adrp`) and 1 (`ldr`).
+    // In `Mir`'s reversed body layout, fwd 0 -> label 3, fwd 1 -> label 2.
+    try testing.expectEqual(@as(usize, 2), e.mir.nav_relocs.len);
+    try testing.expectEqual(@as(u32, 17), @backingInt(e.mir.nav_relocs[0].nav));
+    try testing.expectEqual(@as(u32, 3), e.mir.nav_relocs[0].reloc.label);
+    try testing.expectEqual(@as(u32, 17), @backingInt(e.mir.nav_relocs[1].nav));
+    try testing.expectEqual(@as(u32, 2), e.mir.nav_relocs[1].reloc.label);
+
+    // Function has a call (`_tlv_get_addr`), so prologue/epilogue must save/restore fp/lr.
+    try testing.expect(e.isel.has_calls);
+    try testing.expect(e.mir.prologue.len >= 2);
 }

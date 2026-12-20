@@ -393,6 +393,10 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 return error.InvalidInstRef;
             }
         },
+        .tls_addr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+            if (inst.data.sym.kind != .nav) return error.InvalidInstRef;
+        },
         .arg_addr, .call_arg_addr, .ret_addr => {
             if (inst.ty != .ptr) return error.TypeMismatch;
         },

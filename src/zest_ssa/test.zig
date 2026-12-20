@@ -16668,3 +16668,73 @@ test "Phase 17 AArch64: dynamic 96/128-bit shifts (shift128_dyn)" {
         }
     }
 }
+
+test "Phase 18 AArch64: Darwin Mach-O TLV (tls_addr)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. IR verifier rejects non-`.ptr` result type and non-`.nav` symbol kinds.
+    {
+        var f = Func.init("p18_tls_bad_ty", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const addr = try f.appendInst(gpa, bb, .tls_addr, .i64, .{
+            .sym = .{ .kind = .nav, .id = 3 },
+        });
+        _ = try f.addRet(gpa, bb, &.{addr});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("p18_tls_bad_kind", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const addr = try f.appendInst(gpa, bb, .tls_addr, .ptr, .{
+            .sym = .{ .kind = .uav, .id = 0 },
+        });
+        _ = try f.addRet(gpa, bb, &.{addr});
+        try testing.expectError(error.InvalidInstRef, verify_mod.verify(gpa, &f));
+    }
+
+    // 2. Valid `.tls_addr` passes verify, sets `has_calls = true`, pins def in `x0`,
+    //    and clobbers caller-saved GP+FP regs while explicitly excluding `x18`.
+    {
+        var f = Func.init("p18_tls_addr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const addr = try f.appendInst(gpa, bb, .tls_addr, .ptr, .{
+            .sym = .{ .kind = .nav, .id = 42 },
+        });
+        _ = try f.addRet(gpa, bb, &.{addr});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+
+        try testing.expect(isel_res.has_calls);
+        var found_tls = false;
+        for (isel_res.vfunc.insts.items) |vi| {
+            if (vi.arch_op == @backingInt(a64_isel.A64Op.tls_addr)) {
+                found_tls = true;
+                try testing.expect(vi.flags.is_call);
+                try testing.expect(!vi.flags.is_remat);
+                try testing.expect(!vi.flags.is_hoistable);
+                try testing.expectEqual(a64_target.call_clobbers_gp, vi.clobbers_gp);
+                try testing.expectEqual(a64_target.call_clobbers_fp, vi.clobbers_fp);
+                try testing.expectEqual(@as(u64, 0), vi.clobbers_gp & a64_target.gp.x18.mask());
+                const ops = isel_res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                try testing.expectEqual(@as(usize, 1), ops.len);
+                try testing.expectEqual(mach.OperandKind.def, ops[0].kind);
+                try testing.expectEqual(a64_target.gp.x0, ops[0].constraint.fixed);
+            }
+        }
+        try testing.expect(found_tls);
+
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

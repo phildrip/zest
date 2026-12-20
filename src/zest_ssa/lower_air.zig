@@ -3958,7 +3958,27 @@ const LowerCtx = struct {
                     if (!self.isSupportedScalarPtr(ty_nav.ty)) return self.fail("runtime_nav_ptr_ty");
                     const nav_obj = ip.getNav(ty_nav.nav);
                     const resolved = nav_obj.resolved orelse return self.fail("runtime_nav_ptr_unresolved");
-                    if (resolved.@"threadlocal") return self.fail("runtime_nav_ptr_tls");
+                    if (resolved.@"threadlocal") {
+                        if (!self.isAarch64() or !self.zcu.getTarget().os.tag.isDarwin()) {
+                            return self.fail("runtime_nav_ptr_tls");
+                        }
+                        const is_extern = nav_obj.getExtern(ip) != null;
+                        const nav_ty: Type = .fromInterned(resolved.type);
+                        if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and !is_extern) {
+                            self.vals[bi] = try self.emitDanglingZstPtr(zcu.navAlignment(ty_nav.nav), 0);
+                            continue;
+                        }
+                        // Local threadlocal vars live in __data/__bss in single-threaded Mach-O
+                        // builds (ZigObject.zig:1134), whereas extern threadlocal symbols remain
+                        // TLV descriptors unconditionally (ZigObject.zig:631).
+                        const use_tlv = zcu.comp.config.any_non_single_threaded or is_extern;
+                        const op: ir.Opcode = if (use_tlv) .tls_addr else .sym_addr;
+                        const base_id = try self.func.appendInst(self.gpa, self.cur_bb, op, .ptr, .{
+                            .sym = .{ .kind = .nav, .id = @backingInt(ty_nav.nav) },
+                        });
+                        self.vals[bi] = .{ .scalar = base_id };
+                        continue;
+                    }
                     const nav_ty: Type = .fromInterned(resolved.type);
                     if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and nav_obj.getExtern(ip) == null) {
                         self.vals[bi] = try self.emitDanglingZstPtr(zcu.navAlignment(ty_nav.nav), 0);

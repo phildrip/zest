@@ -973,7 +973,7 @@ pub fn select(
             const iid = work.pop().?;
             const inst = func.instConst(iid);
             switch (inst.op) {
-                .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+                .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
                 .gpu_subgroup => try dh.mark(inst.data.gpu_subgroup.a),
                 .gpu_atomic => {
                     try dh.mark(inst.data.gpu_atomic.ptr);

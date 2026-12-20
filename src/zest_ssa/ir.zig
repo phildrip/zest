@@ -411,6 +411,10 @@ pub const Opcode = enum(u8) {
     undef,
     stack_addr,
     sym_addr,
+    /// Darwin Mach-O Thread-Local Variable (TLV) address resolution (`ptr`, `data.sym.kind == .nav`).
+    /// Lowers to the `adrp`/`ldr`/`ldr x16`/`blr x16` descriptor thunk sequence, which calls
+    /// `_tlv_get_addr` on first access and therefore clobbers caller-saved regs and `lr`.
+    tls_addr,
     arg_addr,
     call_arg_addr,
     /// Return address of the current function (`ptr`, saved `lr` or live `lr`).
@@ -1379,6 +1383,7 @@ pub const Func = struct {
             .undef,
             .stack_addr,
             .sym_addr,
+            .tls_addr,
             .arg_addr,
             .call_arg_addr,
             .ret_addr,
