@@ -3987,6 +3987,9 @@ const LowerCtx = struct {
                         return self.fail("ret_addr");
                     }
                 },
+                .assembly => {
+                    try self.lowerAssembly(inst, datas[bi].ty_pl.ty);
+                },
                 .runtime_nav_ptr => {
                     const ty_nav = datas[bi].ty_nav;
                     if (!self.isSupportedScalarPtr(ty_nav.ty)) return self.fail("runtime_nav_ptr_ty");
@@ -6141,6 +6144,185 @@ const LowerCtx = struct {
         );
         self.vals[@backingInt(inst)] = .{ .scalar = eq_id };
         return true;
+    }
+
+    /// Recognizes the exact safe AArch64 inline assembly forms emitted by `std` and lowers
+    /// them to dedicated ZestSSA IR ops. Any unrecognized template, constraint, or clobber
+    /// fails closed with `"assembly"`.
+    fn lowerAssembly(self: *LowerCtx, inst: Air.Inst.Index, ty: Type) LowerError!void {
+        if (self.zcu.getTarget().cpu.arch != .aarch64) return self.fail("assembly");
+        const bi = @backingInt(inst);
+        const unwrapped = self.air.unwrapAsm(inst);
+        const ip = &self.zcu.intern_pool;
+
+        // Collect the set of active clobber field names without allocating.
+        var has_memory_clobber = false;
+        var has_x1_clobber = false;
+        var has_x16_clobber = false;
+        var has_other_clobber = false;
+        {
+            const clobbers_val: Value = .fromInterned(unwrapped.clobbers);
+            const clobbers_ty = clobbers_val.typeOf(self.zcu);
+            var space: Value.BigIntSpace = undefined;
+            const clobbers_bi = clobbers_val.toBigInt(&space, self.zcu);
+            const limb_bits = @bitSizeOf(std.math.big.Limb);
+            for (0..clobbers_ty.structFieldCount(self.zcu)) |field_idx| {
+                if (field_idx / limb_bits >= clobbers_bi.limbs.len) break;
+                const bit: u1 = @truncate(clobbers_bi.limbs[field_idx / limb_bits] >> @intCast(field_idx % limb_bits));
+                if (bit == 0) continue;
+                const cname = clobbers_ty.structFieldName(field_idx, self.zcu).toSlice(ip) orelse {
+                    has_other_clobber = true;
+                    break;
+                };
+                if (std.mem.eql(u8, cname, "memory")) {
+                    has_memory_clobber = true;
+                } else if (std.mem.eql(u8, cname, "x1")) {
+                    has_x1_clobber = true;
+                } else if (std.mem.eql(u8, cname, "x16")) {
+                    has_x16_clobber = true;
+                } else {
+                    has_other_clobber = true;
+                    break;
+                }
+            }
+        }
+        if (has_other_clobber) return self.fail("assembly");
+
+        const src_trimmed = std.mem.trim(u8, unwrapped.source, " \t\r\n");
+
+        // Form 1: Empty volatile compiler barrier (`std.mem.doNotOptimizeAway`).
+        if (src_trimmed.len == 0 and
+            unwrapped.is_volatile and
+            ty.toIntern() == .void_type and
+            unwrapped.outputs.len == 0 and
+            unwrapped.inputs.len == 1 and
+            !has_x1_clobber and !has_x16_clobber)
+        {
+            var in_it = unwrapped.iterateInputs();
+            const inp = in_it.next().?;
+            const is_ok_constraint = std.mem.eql(u8, inp.constraint, "r") or
+                std.mem.eql(u8, inp.constraint, "m") or
+                std.mem.eql(u8, inp.constraint, "rm");
+            if (!is_ok_constraint) return self.fail("assembly");
+            const in_ty = self.air.typeOf(inp.operand, ip);
+            if (self.mapScalarType(in_ty) == null) return self.fail("assembly");
+            const v = try self.lowerScalarRef(inp.operand);
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .asm_barrier, .void, .{ .un = .{ .a = v } });
+            self.vals[bi] = .void;
+            return;
+        }
+
+        // Form 2: `isb` instruction synchronization barrier (`std.atomic.spinLoopHint`).
+        if (std.mem.eql(u8, src_trimmed, "isb") and
+            unwrapped.is_volatile and
+            ty.toIntern() == .void_type and
+            unwrapped.outputs.len == 0 and
+            unwrapped.inputs.len == 0 and
+            !has_memory_clobber and !has_x1_clobber and !has_x16_clobber)
+        {
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .a64_isb, .void, .{ .none = {} });
+            self.vals[bi] = .void;
+            return;
+        }
+
+        // Form 3: `std.debug.stripInstructionPtrAuthCode` (`hint 0x07` / `xpaclri`).
+        const xpaclri_lines: []const []const u8 = &.{
+            "mov x16, x30",
+            "mov x30, x15",
+            "hint 0x07",
+            "mov x15, x30",
+            "mov x30, x16",
+        };
+        if (!unwrapped.is_volatile and
+            unwrapped.outputs.len == 1 and
+            unwrapped.inputs.len == 1 and
+            unwrapped.outputs[0] == .none and
+            !has_memory_clobber and !has_x1_clobber and has_x16_clobber and
+            asmLinesMatchNormalized(unwrapped.source, xpaclri_lines))
+        {
+            const out_sty = self.mapScalarType(ty) orelse return self.fail("assembly");
+            if (out_sty != .i64 and out_sty != .ptr) return self.fail("assembly");
+            var out_it = unwrapped.iterateOutputs();
+            const outp = out_it.next().?;
+            var in_it = unwrapped.iterateInputs();
+            const inp = in_it.next().?;
+            if (!std.mem.eql(u8, outp.constraint, "={x15}") or !std.mem.eql(u8, inp.constraint, "{x15}")) {
+                return self.fail("assembly");
+            }
+            const in_sty = self.mapScalarType(self.air.typeOf(inp.operand, ip)) orelse return self.fail("assembly");
+            if (in_sty != out_sty) return self.fail("assembly");
+            const v = try self.lowerScalarRef(inp.operand);
+            const res = try self.func.appendInst(self.gpa, self.cur_bb, .a64_xpaclri, out_sty, .{ .un = .{ .a = v } });
+            self.vals[bi] = .{ .scalar = res };
+            return;
+        }
+
+        // Form 4: `std.debug.cpu_context.Aarch64.current()` full GPR/SP/PC snapshot.
+        const capture_ctx_lines: []const []const u8 = &.{
+            "stp x0, x1, [x0, #0x000]",
+            "stp x2, x3, [x0, #0x010]",
+            "stp x4, x5, [x0, #0x020]",
+            "stp x6, x7, [x0, #0x030]",
+            "stp x8, x9, [x0, #0x040]",
+            "stp x10, x11, [x0, #0x050]",
+            "stp x12, x13, [x0, #0x060]",
+            "stp x14, x15, [x0, #0x070]",
+            "stp x16, x17, [x0, #0x080]",
+            "stp x18, x19, [x0, #0x090]",
+            "stp x20, x21, [x0, #0x0a0]",
+            "stp x22, x23, [x0, #0x0b0]",
+            "stp x24, x25, [x0, #0x0c0]",
+            "stp x26, x27, [x0, #0x0d0]",
+            "stp x28, x29, [x0, #0x0e0]",
+            "str x30, [x0, #0x0f0]",
+            "mov x1, sp",
+            "str x1, [x0, #0x0f8]",
+            "adr x1, .",
+            "str x1, [x0, #0x100]",
+        };
+        if (unwrapped.is_volatile and
+            ty.toIntern() == .void_type and
+            unwrapped.outputs.len == 0 and
+            unwrapped.inputs.len == 1 and
+            has_memory_clobber and has_x1_clobber and !has_x16_clobber and
+            asmLinesMatchNormalized(unwrapped.source, capture_ctx_lines))
+        {
+            var in_it = unwrapped.iterateInputs();
+            const inp = in_it.next().?;
+            if (!std.mem.eql(u8, inp.constraint, "{x0}")) return self.fail("assembly");
+            const in_sty = self.mapScalarType(self.air.typeOf(inp.operand, ip)) orelse return self.fail("assembly");
+            if (in_sty != .ptr) return self.fail("assembly");
+            const base = try self.lowerScalarRef(inp.operand);
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .a64_capture_context, .void, .{ .un = .{ .a = base } });
+            self.vals[bi] = .void;
+            return;
+        }
+
+        return self.fail("assembly");
+    }
+
+    /// Compares non-empty lines of `src` against `expected`, collapsing consecutive spaces/tabs
+    /// within each line so formatting whitespace cannot reject an exact match while any altered
+    /// mnemonic, register, or immediate fails closed.
+    fn asmLinesMatchNormalized(src: []const u8, expected: []const []const u8) bool {
+        var line_it = std.mem.splitScalar(u8, src, '\n');
+        var idx: usize = 0;
+        while (line_it.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            if (idx >= expected.len) return false;
+            var got_toks = std.mem.tokenizeAny(u8, line, " \t");
+            var exp_toks = std.mem.tokenizeAny(u8, expected[idx], " \t");
+            while (true) {
+                const g = got_toks.next();
+                const e = exp_toks.next();
+                if (g == null and e == null) break;
+                if (g == null or e == null) return false;
+                if (!std.mem.eql(u8, g.?, e.?)) return false;
+            }
+            idx += 1;
+        }
+        return idx == expected.len;
     }
 
     /// Intercepts calls to the `__zest_gpu_*` extern wrappers declared in `std.zest.gpu.intrinsics`

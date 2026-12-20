@@ -2115,6 +2115,51 @@ const Emitter = struct {
                 try self.emit(.brk(0x1));
             },
 
+            .asm_barrier => {
+                // Pure compiler value/memory barrier (`mem.doNotOptimizeAway`): regalloc
+                // keeps the operand live in a register; zero machine instructions needed.
+            },
+
+            .a64_isb => {
+                // `isb sy` (ARMv8-A C6.2.111: 0xd5033fdf) from `std.atomic.spinLoopHint()`.
+                try self.emit(@bitCast(@as(u32, 0xd5033fdf)));
+            },
+
+            .a64_xpaclri => {
+                // `hint #7` (`xpaclri`, 0xd50320ff) operates exclusively on `lr` (`x30`).
+                // Save/restore `x30` via emitter-private scratch `x17` (`ip1`) so live `lr`
+                // and all allocatable registers remain untouched.
+                const dst = gpX(pregs[0]);
+                const src = gpX(pregs[1]);
+                const scratch = gpX(a64_target.emitter_scratch_gp);
+                try self.emit(.orr(scratch, .xzr, .{ .register = .lr }));
+                try self.emit(.orr(.lr, .xzr, .{ .register = src }));
+                try self.emit(@bitCast(@as(u32, 0xd50320ff))); // hint #7 (xpaclri)
+                try self.emit(.orr(dst, .xzr, .{ .register = .lr }));
+                try self.emit(.orr(.lr, .xzr, .{ .register = scratch }));
+            },
+
+            .a64_capture_context => {
+                // Snapshot `x0..x30`, `sp`, and `pc` into `std.debug.cpu_context.Aarch64`.
+                // `base` is an allocatable GP register (never `x17`), so using `x17` as
+                // the temporary for `sp`/`pc` after storing `x16, x17` preserves all state.
+                const base = gpX(pregs[0]);
+                const scratch = gpX(a64_target.emitter_scratch_gp);
+                var reg_idx: u6 = 0;
+                while (reg_idx < 30) : (reg_idx += 2) {
+                    try self.emit(.stp(
+                        gpX(PhysReg.fromIndex(reg_idx)),
+                        gpX(PhysReg.fromIndex(reg_idx + 1)),
+                        .{ .signed_offset = .{ .base = base, .offset = @intCast(@as(u32, reg_idx) * 8) } },
+                    ));
+                }
+                try self.emit(.str(.lr, .{ .unsigned_offset = .{ .base = base, .offset = 0x0f0 } }));
+                try self.emit(@bitCast(@as(u32, 0x910003f1))); // add x17, sp, #0 (mov x17, sp)
+                try self.emit(.str(scratch, .{ .unsigned_offset = .{ .base = base, .offset = 0x0f8 } }));
+                try self.emit(@bitCast(@as(u32, 0x10000011))); // adr x17, #0
+                try self.emit(.str(scratch, .{ .unsigned_offset = .{ .base = base, .offset = 0x100 } }));
+            },
+
             // ----------------------------------------------------------------
             // NEON 128-bit vector operations (`v128`)
             // ----------------------------------------------------------------
@@ -4107,4 +4152,86 @@ test "AArch64 emitMir: Darwin Mach-O TLV (tls_addr)" {
     // Function has a call (`_tlv_get_addr`), so prologue/epilogue must save/restore fp/lr.
     try testing.expect(e.isel.has_calls);
     try testing.expect(e.mir.prologue.len >= 2);
+}
+
+test "AArch64 emitMir: asm_barrier, a64_isb, a64_xpaclri, a64_capture_context" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64 };
+
+    // 1. `asm_barrier` emits 0 instructions; `a64_isb` emits exact `ISB SY` (`0xd5033fdf`).
+    {
+        var f = ir.Func.init("p21_isb_and_barrier", t64);
+        defer f.deinit(gpa);
+        const bb = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb, .i64);
+        _ = try f.appendInst(gpa, bb, .asm_barrier, .void, .{ .un = .{ .a = x } });
+        _ = try f.appendInst(gpa, bb, .a64_isb, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, bb, &.{});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+            e.cfg.deinit(gpa);
+        }
+
+        try testing.expectEqual(@as(usize, 1), e.mir.body.len);
+        try testing.expectEqual(@as(u32, 0xd5033fdf), instWord(bodyFwdAt(&e.mir, 0)));
+    }
+
+    // 2. `a64_xpaclri` saves `x30` in `x17`, runs `hint #7` (`0xd50320ff`), writes dst, restores `x30`.
+    {
+        var f = ir.Func.init("p21_xpaclri", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb, .i64);
+        const r = try f.appendInst(gpa, bb, .a64_xpaclri, .i64, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb, &.{r});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+            e.cfg.deinit(gpa);
+        }
+
+        try testing.expectEqual(@as(usize, 5), e.mir.body.len);
+        try testing.expectEqual(instWord(.orr(.x17, .xzr, .{ .register = .lr })), instWord(bodyFwdAt(&e.mir, 0)));
+        try testing.expectEqual(instWord(.orr(.lr, .xzr, .{ .register = .x0 })), instWord(bodyFwdAt(&e.mir, 1)));
+        try testing.expectEqual(@as(u32, 0xd50320ff), instWord(bodyFwdAt(&e.mir, 2)));
+        try testing.expectEqual(instWord(.orr(.x0, .xzr, .{ .register = .lr })), instWord(bodyFwdAt(&e.mir, 3)));
+        try testing.expectEqual(instWord(.orr(.lr, .xzr, .{ .register = .x17 })), instWord(bodyFwdAt(&e.mir, 4)));
+    }
+
+    // 3. `a64_capture_context` emits 15 `stp` pairs + `str x30` + `add x17, sp, #0` + `str x17` + `adr x17, #0` + `str x17`.
+    {
+        var f = ir.Func.init("p21_capture_ctx", t64);
+        defer f.deinit(gpa);
+        const bb = try f.addBlock(gpa);
+        const ctx = try f.addBlockParam(gpa, bb, .ptr);
+        _ = try f.appendInst(gpa, bb, .a64_capture_context, .void, .{ .un = .{ .a = ctx } });
+        _ = try f.addRet(gpa, bb, &.{});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+            e.cfg.deinit(gpa);
+        }
+
+        try testing.expectEqual(@as(usize, 20), e.mir.body.len);
+        try testing.expectEqual(instWord(.stp(.x0, .x1, .{ .signed_offset = .{ .base = .x0, .offset = 0x000 } })), instWord(bodyFwdAt(&e.mir, 0)));
+        try testing.expectEqual(instWord(.stp(.x16, .x17, .{ .signed_offset = .{ .base = .x0, .offset = 0x080 } })), instWord(bodyFwdAt(&e.mir, 8)));
+        try testing.expectEqual(instWord(.stp(.x28, .x29, .{ .signed_offset = .{ .base = .x0, .offset = 0x0e0 } })), instWord(bodyFwdAt(&e.mir, 14)));
+        try testing.expectEqual(instWord(.str(.lr, .{ .unsigned_offset = .{ .base = .x0, .offset = 0x0f0 } })), instWord(bodyFwdAt(&e.mir, 15)));
+        try testing.expectEqual(@as(u32, 0x910003f1), instWord(bodyFwdAt(&e.mir, 16))); // add x17, sp, #0
+        try testing.expectEqual(instWord(.str(.x17, .{ .unsigned_offset = .{ .base = .x0, .offset = 0x0f8 } })), instWord(bodyFwdAt(&e.mir, 17)));
+        try testing.expectEqual(@as(u32, 0x10000011), instWord(bodyFwdAt(&e.mir, 18))); // adr x17, #0
+        try testing.expectEqual(instWord(.str(.x17, .{ .unsigned_offset = .{ .base = .x0, .offset = 0x100 } })), instWord(bodyFwdAt(&e.mir, 19)));
+    }
 }

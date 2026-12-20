@@ -72,6 +72,14 @@ pub const A64Op = enum(u16) {
     call_arg_addr,
     /// Load return address (`[x29, #8]` when framed, `x30` when frameless), rematerializable.
     ret_addr,
+    /// Compiler value/memory barrier (keeps `use[0]` live, emits 0 instructions).
+    asm_barrier,
+    /// AArch64 instruction synchronization barrier (`isb sy` = `0xd5033fdf`).
+    a64_isb,
+    /// AArch64 pointer-authentication strip (`hint #7` / `xpaclri` preserving `lr`).
+    a64_xpaclri,
+    /// AArch64 CPU context snapshot (`x0..x30`, `sp`, `pc` into `cpu_context.Aarch64`).
+    a64_capture_context,
     /// Materialize symbol address (`adrp` + `add`/`ldr`, `payload` = index into `syms`), rematerializable.
     sym_addr,
     /// Resolve Darwin Mach-O TLV descriptor (`adrp x0`/`ldr x0`/`ldr x16, [x0]`/`blr x16`,
@@ -703,6 +711,35 @@ const Ctx = struct {
                 _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.ret_addr), &.{
                     .{ .vreg = dst, .kind = .def },
                 }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
+            },
+
+            .asm_barrier => {
+                const src = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.asm_barrier), &.{
+                    .{ .vreg = src, .kind = .use },
+                }, .{});
+            },
+
+            .a64_isb => {
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_isb), &.{}, .{});
+            },
+
+            .a64_xpaclri => {
+                if (inst.ty != .i64 and inst.ty != .ptr) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const src = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_xpaclri), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
+            .a64_capture_context => {
+                if (self.func.instConst(inst.data.un.a).ty != .ptr) return error.Unsupported;
+                const base = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_capture_context), &.{
+                    .{ .vreg = base, .kind = .use },
+                }, .{});
             },
 
             .sym_addr => {
@@ -1699,7 +1736,7 @@ fn maskForType(val: u64, ty: ScalarType) u64 {
 fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
     const inst = func.instConst(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
+        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
         .load => counts[inst.data.load.ptr.index()] += 1,
         .store => {
             counts[inst.data.store.ptr.index()] += 1;
@@ -1714,7 +1751,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },
-        .clz, .ctz, .popcnt, .bswap, .neg, .bit_not, .fneg, .fabs, .fsqrt, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+        .clz, .ctz, .popcnt, .bswap, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .fneg, .fabs, .fsqrt, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
             counts[inst.data.un.a.index()] += 1;
         },
         .fma => {

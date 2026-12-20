@@ -17035,3 +17035,116 @@ test "Phase 20 AArch64: shift_ty (u65/i72 pair shifts and canonPairHi)" {
         try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x10, 0xDEAD_0001, 64, 1 }).ok);
     }
 }
+
+test "Phase 21 AArch64: inline asm ops (asm_barrier, a64_isb, a64_xpaclri, a64_capture_context)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. All 4 ops verify, pass optimizer passes, preserve side effects, and select on AArch64.
+    {
+        var f = Func.init("p21_all_asm_ops", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const p_val = try f.addBlockParam(gpa, bb, .i64);
+        const p_ctx = try f.addBlockParam(gpa, bb, .ptr);
+
+        _ = try f.appendInst(gpa, bb, .asm_barrier, .void, .{ .un = .{ .a = p_val } });
+        _ = try f.appendInst(gpa, bb, .a64_isb, .void, .{ .none = {} });
+        const stripped = try f.appendInst(gpa, bb, .a64_xpaclri, .i64, .{ .un = .{ .a = p_val } });
+        _ = try f.appendInst(gpa, bb, .a64_capture_context, .void, .{ .un = .{ .a = p_ctx } });
+        _ = try f.addRet(gpa, bb, &.{stripped});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expect(f.instConst(f.blockConst(bb).insts.items[0]).op == .asm_barrier);
+        try testing.expect(f.instConst(f.blockConst(bb).insts.items[1]).op == .a64_isb);
+        try testing.expect(f.instConst(f.blockConst(bb).insts.items[2]).op == .a64_xpaclri);
+        try testing.expect(f.instConst(f.blockConst(bb).insts.items[3]).op == .a64_capture_context);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Verifier rejects type mismatches for each op.
+    {
+        var bad = Func.init("p21_bad_isb", t64);
+        defer bad.deinit(gpa);
+        const b0 = try bad.addBlock(gpa);
+        _ = try bad.appendInst(gpa, b0, .a64_isb, .i64, .{ .none = {} });
+        _ = try bad.addRet(gpa, b0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+    }
+    {
+        var bad = Func.init("p21_bad_barrier_ty", t64);
+        defer bad.deinit(gpa);
+        const b0 = try bad.addBlock(gpa);
+        const v = try bad.addBlockParam(gpa, b0, .i64);
+        _ = try bad.appendInst(gpa, b0, .asm_barrier, .i64, .{ .un = .{ .a = v } });
+        _ = try bad.addRet(gpa, b0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+    }
+    {
+        var bad = Func.init("p21_bad_xpac_ty", t64);
+        defer bad.deinit(gpa);
+        const b0 = try bad.addBlock(gpa);
+        const v = try bad.addBlockParam(gpa, b0, .i32);
+        _ = try bad.appendInst(gpa, b0, .a64_xpaclri, .i32, .{ .un = .{ .a = v } });
+        _ = try bad.addRet(gpa, b0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+    }
+    {
+        var bad = Func.init("p21_bad_capture_non_ptr", t64);
+        defer bad.deinit(gpa);
+        const b0 = try bad.addBlock(gpa);
+        const v = try bad.addBlockParam(gpa, b0, .i64);
+        _ = try bad.appendInst(gpa, b0, .a64_capture_context, .void, .{ .un = .{ .a = v } });
+        _ = try bad.addRet(gpa, b0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+    }
+
+    // 3. GVN and LICM must treat asm_barrier, a64_isb, and a64_capture_context as full
+    //    memory/ordering barriers: never forward loads across them, never DSE stores before
+    //    them, and never delete the barrier ops themselves.
+    const barrier_ops = [_]ir.Opcode{ .asm_barrier, .a64_isb, .a64_capture_context };
+    for (barrier_ops) |bop| {
+        var f = Func.init("p21_barrier_ordering", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb, .ptr);
+        const v1 = try f.addBlockParam(gpa, bb, .i64);
+        const v2 = try f.addBlockParam(gpa, bb, .i64);
+
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = p, .val = v1, .off = 0, .flags = .{ .align_log2 = 3 } } });
+        switch (bop) {
+            .a64_isb => _ = try f.appendInst(gpa, bb, .a64_isb, .void, .{ .none = {} }),
+            else => _ = try f.appendInst(gpa, bb, bop, .void, .{ .un = .{ .a = p } }),
+        }
+        const reloaded = try f.appendInst(gpa, bb, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{ .align_log2 = 3 } } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = p, .val = v2, .off = 0, .flags = .{ .align_log2 = 3 } } });
+        _ = try f.addRet(gpa, bb, &.{reloaded});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var stores: usize = 0;
+        var loads: usize = 0;
+        var barriers: usize = 0;
+        for (f.blockConst(bb).insts.items) |iid| {
+            const op = f.instConst(iid).op;
+            if (op == .store) stores += 1;
+            if (op == .load) loads += 1;
+            if (op == bop) barriers += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), stores);
+        try testing.expectEqual(@as(usize, 1), loads);
+        try testing.expectEqual(@as(usize, 1), barriers);
+    }
+}

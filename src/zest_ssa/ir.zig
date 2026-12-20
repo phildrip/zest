@@ -419,6 +419,18 @@ pub const Opcode = enum(u8) {
     call_arg_addr,
     /// Return address of the current function (`ptr`, saved `lr` or live `lr`).
     ret_addr,
+    /// Compiler value/memory barrier (`void`, `data.un.a` = live scalar/ptr input).
+    /// Lowers from `mem.doNotOptimizeAway`'s empty volatile `asm ("")`.
+    asm_barrier,
+    /// AArch64 instruction synchronization barrier (`void`, `ISB SY` = `0xd5033fdf`).
+    /// Lowers from `std.atomic.spinLoopHint()` (`asm volatile ("isb")`).
+    a64_isb,
+    /// AArch64 pointer-authentication strip (`i64`/`ptr`, `data.un.a` = `src`).
+    /// Lowers from `std.debug.stripInstructionPtrAuthCode`'s `hint #7` (`xpaclri`) sequence.
+    a64_xpaclri,
+    /// AArch64 CPU context snapshot (`void`, `data.un.a` = `ptr` to `cpu_context.Aarch64`).
+    /// Lowers from `std.debug.cpu_context.Aarch64.current()`.
+    a64_capture_context,
 
     // Memory
     load,
@@ -550,6 +562,9 @@ pub const Opcode = enum(u8) {
             .gpu_atomic,
             .atomic_rmw,
             .atomic_cmpxchg,
+            .asm_barrier,
+            .a64_isb,
+            .a64_capture_context,
             .jmp,
             .br_if,
             .br_table,
@@ -1387,6 +1402,7 @@ pub const Func = struct {
             .arg_addr,
             .call_arg_addr,
             .ret_addr,
+            .a64_isb,
             .gpu_builtin,
             .gpu_push_const,
             .gpu_shared_ptr,
@@ -1410,6 +1426,9 @@ pub const Func = struct {
             },
             .neg,
             .bit_not,
+            .asm_barrier,
+            .a64_xpaclri,
+            .a64_capture_context,
             .clz,
             .ctz,
             .popcnt,

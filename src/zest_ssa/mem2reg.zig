@@ -1028,9 +1028,12 @@ fn replaceId(map: []const InstId, id: InstId) InstId {
 fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
     const inst = func.instPtr(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
         .neg,
         .bit_not,
+        .asm_barrier,
+        .a64_xpaclri,
+        .a64_capture_context,
         .clz,
         .ctz,
         .popcnt,

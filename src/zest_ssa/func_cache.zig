@@ -315,7 +315,7 @@ pub fn computeKey(
         hashU32(&h, @backingInt(inst.block));
 
         switch (inst.op) {
-            .undef, .vzero, .trap, .unreach, .ret_addr => {},
+            .undef, .vzero, .trap, .unreach, .ret_addr, .a64_isb => {},
             .iconst, .fconst => hashU64(&h, inst.data.imm64),
             .block_param, .arg_addr, .call_arg_addr => hashU32(&h, inst.data.param_index),
             .stack_addr => {
@@ -381,6 +381,9 @@ pub fn computeKey(
             .bswap,
             .neg,
             .bit_not,
+            .asm_barrier,
+            .a64_xpaclri,
+            .a64_capture_context,
             .fneg,
             .fabs,
             .fsqrt,

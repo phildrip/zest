@@ -762,7 +762,7 @@ const GvnCtx = struct {
             // 3. Local intra-block store-to-load / load-to-load forwarding.
             const inst = self.func.instConst(iid);
             switch (inst.op) {
-                .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg => {
+                .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                     recent_len = 0;
                 },
                 .vload_ext => {
@@ -1483,7 +1483,7 @@ const GvnCtx = struct {
         for (blk_insts[min_pos..idx.*]) |mid_id| {
             const mid = self.func.instConst(mid_id);
             switch (mid.op) {
-                .store, .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg => return false,
+                .store, .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return false,
                 .load => if (mid.data.load.flags.is_volatile or mid.data.load.flags.is_atomic) return false,
                 .vload_ext => if (mid.data.vload_ext.flags.is_volatile or mid.data.vload_ext.flags.is_atomic) return false,
                 else => {},

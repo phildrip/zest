@@ -400,6 +400,21 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
         .arg_addr, .call_arg_addr, .ret_addr => {
             if (inst.ty != .ptr) return error.TypeMismatch;
         },
+        .a64_isb => {
+            if (inst.ty != .void) return error.TypeMismatch;
+        },
+        .asm_barrier => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty == .void) return error.TypeMismatch;
+        },
+        .a64_xpaclri => {
+            if (inst.ty != .i64 and inst.ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
+        },
+        .a64_capture_context => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != .ptr) return error.TypeMismatch;
+        },
         .load => {
             if (inst.ty == .void) return error.TypeMismatch;
             if (func.instConst(inst.data.load.ptr).ty != .ptr) return error.TypeMismatch;
