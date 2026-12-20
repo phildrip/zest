@@ -754,6 +754,9 @@ pub const Func = struct {
     gpu_shared_slots: std.ArrayListUnmanaged(GpuSharedSlot) = .empty,
     uavs: std.ArrayListUnmanaged(UavEntry) = .empty,
     lazy_syms: std.ArrayListUnmanaged(LazySymEntry) = .empty,
+    /// Deduplicated null-terminated external symbol names referenced by `.extern_sym` calls.
+    /// Entries must outlive any emitted `Mir` (typically static string literals such as `"__addtf3"`).
+    extern_syms: std.ArrayListUnmanaged([:0]const u8) = .empty,
     call_stack_bytes: u32 = 0,
     call_stack_align: u16 = 16,
     blocks: std.ArrayListUnmanaged(Block) = .empty,
@@ -775,6 +778,7 @@ pub const Func = struct {
         self.gpu_shared_slots.deinit(gpa);
         self.uavs.deinit(gpa);
         self.lazy_syms.deinit(gpa);
+        self.extern_syms.deinit(gpa);
         for (self.blocks.items) |*blk| blk.deinit(gpa);
         self.blocks.deinit(gpa);
         self.insts.deinit(gpa);
@@ -835,6 +839,17 @@ pub const Func = struct {
         }
         const id: u32 = @intCast(self.lazy_syms.items.len);
         try self.lazy_syms.append(gpa, .{ .kind = kind, .ty = ty });
+        return id;
+    }
+
+    /// Interns a static/caller-owned null-terminated external symbol name (e.g. a `compiler_rt`
+    /// builtin like `"__addtf3"`) and returns its dense index for `.extern_sym` references.
+    pub fn addExternSym(self: *Func, gpa: Allocator, name: [:0]const u8) Allocator.Error!u32 {
+        for (self.extern_syms.items, 0..) |existing, idx| {
+            if (std.mem.eql(u8, existing, name)) return @intCast(idx);
+        }
+        const id: u32 = @intCast(self.extern_syms.items.len);
+        try self.extern_syms.append(gpa, name);
         return id;
     }
 

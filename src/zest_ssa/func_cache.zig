@@ -294,6 +294,11 @@ pub fn computeKey(
         hashU8(&h, ls.kind);
         hashU32(&h, ls.ty);
     }
+    hashU32(&h, @intCast(func.extern_syms.items.len));
+    for (func.extern_syms.items) |sym_name| {
+        hashU32(&h, @intCast(sym_name.len));
+        h.update(sym_name);
+    }
     hashU32(&h, func.call_stack_bytes);
     hashU16(&h, func.call_stack_align);
 

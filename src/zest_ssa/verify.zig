@@ -279,7 +279,13 @@ fn verifyExtraBounds(func: *const Func, inst: *const Inst, num_blocks: usize) Ve
                 try checkExtraRange(func, c.args);
             }
         },
-        .call, .call_indirect => try checkExtraRange(func, inst.data.call.args),
+        .call => {
+            if (inst.data.call.sym_kind == .extern_sym and inst.data.call.sym_id >= func.extern_syms.items.len) {
+                return error.InvalidInstRef;
+            }
+            try checkExtraRange(func, inst.data.call.args);
+        },
+        .call_indirect => try checkExtraRange(func, inst.data.call.args),
         .ret => try checkExtraRange(func, inst.data.ret.vals),
         else => {},
     }
@@ -393,6 +399,9 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 return error.InvalidInstRef;
             }
             if (inst.data.sym.kind == .lazy_sym and inst.data.sym.id >= func.lazy_syms.items.len) {
+                return error.InvalidInstRef;
+            }
+            if (inst.data.sym.kind == .extern_sym and inst.data.sym.id >= func.extern_syms.items.len) {
                 return error.InvalidInstRef;
             }
         },

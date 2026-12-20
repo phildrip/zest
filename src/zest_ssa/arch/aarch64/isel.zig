@@ -1287,7 +1287,7 @@ const Ctx = struct {
             .call, .call_indirect => {
                 self.out.has_calls = true;
                 const is_indirect = (inst.op == .call_indirect);
-                if (!is_indirect and inst.data.call.sym_kind != .nav) return error.Unsupported;
+                if (!is_indirect and inst.data.call.sym_kind != .nav and inst.data.call.sym_kind != .extern_sym) return error.Unsupported;
 
                 var ops: std.ArrayListUnmanaged(Operand) = .empty;
                 defer ops.deinit(gpa);

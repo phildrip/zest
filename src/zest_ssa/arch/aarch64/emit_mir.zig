@@ -130,6 +130,11 @@ const FwdLazyReloc = struct {
     symbol: link.File.LazySymbol,
 };
 
+const FwdGlobalReloc = struct {
+    fwd_idx: u32,
+    name: [*:0]const u8,
+};
+
 const Emitter = struct {
     gpa: Allocator,
     ip: ?*const InternPool,
@@ -146,6 +151,7 @@ const Emitter = struct {
     nav_relocs_fwd: std.ArrayListUnmanaged(FwdNavReloc) = .empty,
     uav_relocs_fwd: std.ArrayListUnmanaged(FwdUavReloc) = .empty,
     lazy_relocs_fwd: std.ArrayListUnmanaged(FwdLazyReloc) = .empty,
+    global_relocs_fwd: std.ArrayListUnmanaged(FwdGlobalReloc) = .empty,
 
     fn deinit(self: *Emitter) void {
         self.prologue_fwd.deinit(self.gpa);
@@ -156,6 +162,7 @@ const Emitter = struct {
         self.nav_relocs_fwd.deinit(self.gpa);
         self.uav_relocs_fwd.deinit(self.gpa);
         self.lazy_relocs_fwd.deinit(self.gpa);
+        self.global_relocs_fwd.deinit(self.gpa);
     }
 
     fn emitPro(self: *Emitter, inst: Instruction) Allocator.Error!void {
@@ -1970,11 +1977,22 @@ const Emitter = struct {
 
             .call_direct => {
                 const cp = self.isel.calls.items[vi.payload];
-                assert(cp.sym_kind == .nav);
-                try self.nav_relocs_fwd.append(self.gpa, .{
-                    .fwd_idx = @intCast(self.body_fwd.items.len),
-                    .nav = @fromBackingInt(cp.sym_id),
-                });
+                switch (cp.sym_kind) {
+                    .nav => {
+                        try self.nav_relocs_fwd.append(self.gpa, .{
+                            .fwd_idx = @intCast(self.body_fwd.items.len),
+                            .nav = @fromBackingInt(cp.sym_id),
+                        });
+                    },
+                    .extern_sym => {
+                        if (cp.sym_id >= self.ssa_func.extern_syms.items.len) return error.Unsupported;
+                        try self.global_relocs_fwd.append(self.gpa, .{
+                            .fwd_idx = @intCast(self.body_fwd.items.len),
+                            .name = self.ssa_func.extern_syms.items[cp.sym_id].ptr,
+                        });
+                    },
+                    else => return error.Unsupported,
+                }
                 try self.emit(.bl(0));
             },
 
@@ -2719,6 +2737,15 @@ const Emitter = struct {
             };
         }
 
+        const global_relocs = try gpa.alloc(Mir.Reloc.Global, self.global_relocs_fwd.items.len);
+        errdefer gpa.free(global_relocs);
+        for (self.global_relocs_fwd.items, 0..) |gr, i| {
+            global_relocs[i] = .{
+                .name = gr.name,
+                .reloc = .{ .label = @intCast(body_len - 1 - gr.fwd_idx) },
+            };
+        }
+
         return .{
             .body = buf[0..body_len],
             .prologue = buf[body_len .. body_len + pro_len],
@@ -2727,7 +2754,7 @@ const Emitter = struct {
             .nav_relocs = nav_relocs,
             .uav_relocs = uav_relocs,
             .lazy_relocs = lazy_relocs,
-            .global_relocs = &.{},
+            .global_relocs = global_relocs,
             .literal_relocs = &.{},
         };
     }
@@ -4499,4 +4526,42 @@ test "AArch64 emitMir: Phase 33 frintm/frintp/frintz/frinta/frintn encodings for
             try testing.expect(found);
         }
     }
+}
+
+test "AArch64 emitMir: extern_sym call_direct emits Mir.Reloc.Global with reversed-body label" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{};
+
+    var f = ir.Func.init("p35_global_reloc", t64);
+    defer f.deinit(gpa);
+    f.abi_cc = .aapcs64;
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const a_lo = try f.addBlockParam(gpa, bb0, .i64);
+    const a_hi = try f.addBlockParam(gpa, bb0, .i64);
+    const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+    const b_hi = try f.addBlockParam(gpa, bb0, .i64);
+    const sym_id = try f.addExternSym(gpa, "__addtf3");
+    const sym_id_dup = try f.addExternSym(gpa, "__addtf3");
+    try testing.expectEqual(sym_id, sym_id_dup);
+    const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a_lo, a_hi, b_lo, b_hi });
+    const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+    const sum = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r0, .b = r1 } });
+    _ = try f.addRet(gpa, bb0, &.{sum});
+
+    var e = try emitTestFunc(gpa, &f);
+    defer {
+        e.mir.deinit(gpa);
+        e.alloc.deinit(gpa);
+        e.isel.deinit(gpa);
+        e.cfg.deinit(gpa);
+    }
+
+    try testing.expectEqual(@as(usize, 1), e.mir.global_relocs.len);
+    const gr = e.mir.global_relocs[0];
+    try testing.expectEqualStrings("__addtf3", std.mem.span(gr.name));
+    try testing.expect(gr.reloc.label < e.mir.body.len);
+    // `bl #0` opcode is 0x9400_0000.
+    try testing.expectEqual(@as(u32, 0x9400_0000), instWord(e.mir.body[gr.reloc.label]));
 }

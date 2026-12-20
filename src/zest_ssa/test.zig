@@ -19589,3 +19589,100 @@ test "Phase 34 AArch64: branchless IEEE-754 f16 <-> f32/f64 and f16 arith" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 35 AArch64: extern_sym libcalls for f80/f128 arith and fpext/fptrunc" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{};
+
+    // 1. Soft-ABI binary ops for f128 and f80 (`x0:x1`, `x2:x3` -> `x0:x1`).
+    const bin_syms = [_][:0]const u8{
+        "__addtf3", "__subtf3", "__multf3", "__divtf3",
+        "__addxf3", "__subxf3", "__mulxf3", "__divxf3",
+    };
+    for (bin_syms) |sym_name| {
+        var f = Func.init("p35_bin_libcall", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i64);
+        const a1 = try f.addBlockParam(gpa, bb0, .i64);
+        const b0 = try f.addBlockParam(gpa, bb0, .i64);
+        const b1 = try f.addBlockParam(gpa, bb0, .i64);
+        const sym_id = try f.addExternSym(gpa, sym_name);
+        const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a0, a1, b0, b1 });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        const out = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r0, .b = r1 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(usize, 1), isel_res.calls.items.len);
+        const cp = isel_res.calls.items[0];
+        try testing.expectEqual(ir.SymKind.extern_sym, cp.sym_kind);
+        try testing.expectEqualStrings(sym_name, f.extern_syms.items[cp.sym_id]);
+        try testing.expectEqual(@as(u8, 2), cp.ret_count);
+    }
+
+    // 2. Conversion libcalls covering all 14 f80/f128 <-> f16/f32/f64/f80/f128 shapes.
+    const CastCase = struct {
+        name: [:0]const u8,
+        src_ty: ir.ScalarType,
+        src_is_pair: bool,
+        dst_ty: ir.ScalarType,
+        dst_is_pair: bool,
+    };
+    const cast_cases = [_]CastCase{
+        .{ .name = "__extendhfxf2", .src_ty = .v128, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__extendhftf2", .src_ty = .v128, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__extendsfxf2", .src_ty = .f32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__extendsftf2", .src_ty = .f32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__extenddfxf2", .src_ty = .f64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__extenddftf2", .src_ty = .f64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__extendxftf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__truncxfhf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .v128, .dst_is_pair = false },
+        .{ .name = "__trunctfhf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .v128, .dst_is_pair = false },
+        .{ .name = "__truncxfsf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f32, .dst_is_pair = false },
+        .{ .name = "__trunctfsf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f32, .dst_is_pair = false },
+        .{ .name = "__truncxfdf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f64, .dst_is_pair = false },
+        .{ .name = "__trunctfdf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f64, .dst_is_pair = false },
+        .{ .name = "__trunctfxf2", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+    };
+    for (cast_cases) |cc| {
+        var f = Func.init("p35_cast_libcall", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, cc.dst_ty);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, cc.src_ty);
+        const sym_id = try f.addExternSym(gpa, cc.name);
+        const r0 = if (cc.src_is_pair) blk: {
+            const p1 = try f.addBlockParam(gpa, bb0, cc.src_ty);
+            break :blk try f.addCall(gpa, bb0, cc.dst_ty, .extern_sym, sym_id, 0, &.{ p0, p1 });
+        } else try f.addCall(gpa, bb0, cc.dst_ty, .extern_sym, sym_id, 0, &.{p0});
+        const out = if (cc.dst_is_pair) blk: {
+            const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+            break :blk try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r0, .b = r1 } });
+        } else r0;
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(usize, 1), isel_res.calls.items.len);
+        try testing.expectEqual(ir.SymKind.extern_sym, isel_res.calls.items[0].sym_kind);
+        try testing.expectEqualStrings(cc.name, f.extern_syms.items[isel_res.calls.items[0].sym_id]);
+        try testing.expectEqual(@as(u8, if (cc.dst_is_pair) 2 else 1), isel_res.calls.items[0].ret_count);
+    }
+}
