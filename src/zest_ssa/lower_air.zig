@@ -2286,9 +2286,9 @@ const LowerCtx = struct {
                     }
                     self.vals[bi] = .void;
                 },
-                .memcpy => {
+                .memcpy, .memmove => {
                     const bin = datas[bi].bin_op;
-                    try self.lowerMemcpy(bin.lhs, bin.rhs);
+                    try self.lowerMemcopy(bin.lhs, bin.rhs, tag == .memmove);
                     self.vals[bi] = .void;
                 },
                 .memset, .memset_safe => {
@@ -3703,7 +3703,9 @@ const LowerCtx = struct {
                     self.vals[bi] = try self.emitLoadVal(elem_ptr, 0, elem_ty, flags);
                 },
                 .slice => {
-                    if (!self.isSliceType(datas[bi].ty_pl.ty)) return self.fail("slice_ty");
+                    // Sema also emits `.slice` with an optional slice destination type (`?[]T`)
+                    // when lowering `@ptrCast` to `?[]T` (e.g. `mem.Allocator.remap`).
+                    if (!self.isSliceRep(datas[bi].ty_pl.ty)) return self.fail("slice_ty");
                     const extra = self.air.extraData(Air.Bin, datas[bi].ty_pl.payload).data;
                     const ptr_id = try self.lowerScalarRef(extra.lhs);
                     const len_id = try self.lowerScalarRef(extra.rhs);
@@ -4875,15 +4877,30 @@ const LowerCtx = struct {
         return .{ .mem = .{ .ptr = slot_ptr, .ty = u_ty } };
     }
 
-    fn lowerMemcpy(self: *LowerCtx, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!void {
+    /// Lower AIR `.memcpy` or `.memmove` to IR `.memcpy`/`.memmove`.
+    /// Fixed-length `.memcpy` uses `emitCopyBytes` for inline chunked loads/stores;
+    /// `.memmove` always emits IR `.memmove` so overlapping ranges stay direction-safe.
+    fn lowerMemcopy(self: *LowerCtx, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref, is_memmove: bool) LowerError!void {
         const zcu = self.zcu;
         const ip = self.ip;
         const dst_ty = self.air.typeOf(lhs_ref, ip);
         const src_ty = self.air.typeOf(rhs_ref, ip);
+        if (dst_ty.zigTypeTag(zcu) != .pointer) {
+            return self.fail(if (is_memmove) "memmove_dst_ptr" else "memcpy_dst_ptr");
+        }
+        if (src_ty.zigTypeTag(zcu) != .pointer) {
+            return self.fail(if (is_memmove) "memmove_src_ptr" else "memcpy_src_ptr");
+        }
         const elem_ty: Type = switch (dst_ty.ptrSize(zcu)) {
             .slice => dst_ty.childType(zcu),
-            .one => dst_ty.childType(zcu).childType(zcu),
-            else => return self.fail("memcpy_dst_ptr"),
+            .one => blk: {
+                const arr_ty = dst_ty.childType(zcu);
+                if (arr_ty.zigTypeTag(zcu) != .array) {
+                    return self.fail(if (is_memmove) "memmove_dst_ptr" else "memcpy_dst_ptr");
+                }
+                break :blk arr_ty.childType(zcu);
+            },
+            else => return self.fail(if (is_memmove) "memmove_dst_ptr" else "memcpy_dst_ptr"),
         };
         const elem_size = elem_ty.abiSize(zcu);
         if (elem_size == 0) return;
@@ -4891,7 +4908,7 @@ const LowerCtx = struct {
         const dst_ptr: InstId, const count_opt: ?InstId, const const_count: ?u64 = switch (dst_ty.ptrSize(zcu)) {
             .slice => blk: {
                 const sl = try self.lowerRef(lhs_ref);
-                if (sl != .slice) return self.fail("memcpy_dst_sl");
+                if (sl != .slice) return self.fail(if (is_memmove) "memmove_dst_sl" else "memcpy_dst_sl");
                 break :blk .{ sl.slice.ptr, sl.slice.len, null };
             },
             .one => .{ try self.lowerScalarRef(lhs_ref), null, dst_ty.childType(zcu).arrayLen(zcu) },
@@ -4900,7 +4917,7 @@ const LowerCtx = struct {
         const src_ptr: InstId = switch (src_ty.ptrSize(zcu)) {
             .slice => blk: {
                 const sl = try self.lowerRef(rhs_ref);
-                if (sl != .slice) return self.fail("memcpy_src_sl");
+                if (sl != .slice) return self.fail(if (is_memmove) "memmove_src_sl" else "memcpy_src_sl");
                 break :blk sl.slice.ptr;
             },
             else => try self.lowerScalarRef(rhs_ref),
@@ -4908,18 +4925,41 @@ const LowerCtx = struct {
 
         const dst_flags = try self.memFlagsForPtr(dst_ty);
         const src_flags = try self.memFlagsForPtr(src_ty);
+        if (dst_flags.is_atomic or src_flags.is_atomic) {
+            return self.fail(if (is_memmove) "memmove_atomic" else "memcpy_atomic");
+        }
+        const op: ir.Opcode = if (is_memmove) .memmove else .memcpy;
+        const flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile);
         if (const_count) |n| {
-            const total = std.math.mul(u64, n, elem_size) catch return self.fail("memcpy_const_ovf");
-            try self.emitCopyBytes(dst_ptr, src_ptr, total, dst_flags, src_flags);
+            const total = std.math.mul(u64, n, elem_size) catch {
+                return self.fail(if (is_memmove) "memmove_const_ovf" else "memcpy_const_ovf");
+            };
+            if (total == 0) return;
+            if (self.target.ptr_bits == 32 and total > std.math.maxInt(u32)) {
+                return self.fail(if (is_memmove) "memmove_len32" else "memcpy_len32");
+            }
+            if (!is_memmove) {
+                try self.emitCopyBytes(dst_ptr, src_ptr, total, dst_flags, src_flags);
+                return;
+            }
+            const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), total);
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, op, .void, .{
+                .mem_op = .{
+                    .dst = dst_ptr,
+                    .src_or_byte = src_ptr,
+                    .len = len_c,
+                    .flags = flags,
+                },
+            });
             return;
         }
         const byte_len = try self.emitScaledIndex(count_opt.?, elem_size);
-        _ = try self.func.appendInst(self.gpa, self.cur_bb, .memcpy, .void, .{
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, op, .void, .{
             .mem_op = .{
                 .dst = dst_ptr,
                 .src_or_byte = src_ptr,
                 .len = byte_len,
-                .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
+                .flags = flags,
             },
         });
     }

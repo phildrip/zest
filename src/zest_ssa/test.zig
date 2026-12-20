@@ -16345,3 +16345,167 @@ test "Phase 15 AArch64: auto pair split across x7 and stack" {
         try testing.expect(saw_call);
     }
 }
+
+test "Phase 16 AArch64: memmove and slice_ty" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const A64Op = a64_isel.A64Op;
+
+    // 1. Variable-length `.memmove` verifies cleanly, lowers through AArch64 ISel + regalloc,
+    //    and reserves x9/x10/x11 as emitter-owned loop temps.
+    {
+        var f = Func.init("p16_memmove_var", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const src = try f.addBlockParam(gpa, bb0, .ptr);
+        const len = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.appendInst(gpa, bb0, .memmove, .void, .{ .mem_op = .{
+            .dst = dst,
+            .src_or_byte = src,
+            .len = len,
+            .flags = ir.MemFlags.fromAlign(1),
+        } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const want_clobber = a64_target.gp.x9.mask() | a64_target.gp.x10.mask() | a64_target.gp.x11.mask();
+        var saw_memmove = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .memmove) {
+                saw_memmove = true;
+                try testing.expectEqual(want_clobber, mi.clobbers_gp);
+                try testing.expectEqual(@as(usize, 3), mi.operands.len);
+                // Operands must never be allocated to clobbered loop temps.
+                for (0..mi.operands.len) |oi| {
+                    const pr = alloc.operand_regs[mi.operands.start + oi];
+                    try testing.expect((want_clobber & pr.mask()) == 0);
+                }
+            }
+        }
+        try testing.expect(saw_memmove);
+    }
+
+    // 1b. Constant-length `.memmove` preserves the exact byte count imm64, reserves
+    //     x9/x10/x11 as clobbers, and assigns non-aliasing operand registers.
+    {
+        var f = Func.init("p16_memmove_const", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const src = try f.addBlockParam(gpa, bb0, .ptr);
+        const const_len: u64 = 17;
+        const len_c = try f.addIconst(gpa, bb0, .i64, const_len);
+        _ = try f.appendInst(gpa, bb0, .memmove, .void, .{ .mem_op = .{
+            .dst = dst,
+            .src_or_byte = src,
+            .len = len_c,
+            .flags = ir.MemFlags.fromAlign(1),
+        } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const want_clobber = a64_target.gp.x9.mask() | a64_target.gp.x10.mask() | a64_target.gp.x11.mask();
+        var saw_len_imm = false;
+        var saw_memmove = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .mov_imm and isel_res.imms.items[mi.payload] == const_len) {
+                saw_len_imm = true;
+            } else if (op == .memmove) {
+                saw_memmove = true;
+                try testing.expectEqual(want_clobber, mi.clobbers_gp);
+                try testing.expectEqual(@as(usize, 3), mi.operands.len);
+                const r0 = alloc.operand_regs[mi.operands.start + 0];
+                const r1 = alloc.operand_regs[mi.operands.start + 1];
+                const r2 = alloc.operand_regs[mi.operands.start + 2];
+                for ([_]mach.PhysReg{ r0, r1, r2 }) |pr| {
+                    try testing.expect((want_clobber & pr.mask()) == 0);
+                }
+                // Distinct operands must not alias in regs.
+                try testing.expect(r0 != r1);
+                try testing.expect(r0 != r2);
+                try testing.expect(r1 != r2);
+            }
+        }
+        try testing.expect(saw_len_imm);
+        try testing.expect(saw_memmove);
+    }
+
+    // 2. Atomic `.memmove` fails closed on AArch64 ISel.
+    {
+        var f = Func.init("p16_memmove_atomic_reject", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const src = try f.addBlockParam(gpa, bb0, .ptr);
+        const len = try f.addBlockParam(gpa, bb0, .i64);
+        var flags = ir.MemFlags.fromAlign(8);
+        flags.is_atomic = true;
+        _ = try f.appendInst(gpa, bb0, .memmove, .void, .{ .mem_op = .{
+            .dst = dst,
+            .src_or_byte = src,
+            .len = len,
+            .flags = flags,
+        } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+
+    // 3. Optional-slice (`?[]T`) return shape: `{ ptr, len }` pair returned in (x0, x1),
+    //    matching Sema's `.slice` emission for `@ptrCast` to `?[]T` in `mem.Allocator.remap`.
+    {
+        var f = Func.init("p16_opt_slice_ret", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .auto;
+        try f.addRetType(gpa, .ptr);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const ptr_param = try f.addBlockParam(gpa, bb0, .ptr);
+        const len_param = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addRet(gpa, bb0, &.{ ptr_param, len_param });
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var saw_ret = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .ret) {
+                saw_ret = true;
+                try testing.expectEqual(@as(usize, 2), mi.operands.len);
+                const op0 = isel_res.vfunc.operands.items[mi.operands.start + 0];
+                const op1 = isel_res.vfunc.operands.items[mi.operands.start + 1];
+                try testing.expect(op0.kind == .use and op0.constraint == .fixed and op0.constraint.fixed == a64_target.gp.x0);
+                try testing.expect(op1.kind == .use and op1.constraint == .fixed and op1.constraint.fixed == a64_target.gp.x1);
+                try testing.expectEqual(a64_target.gp.x0, alloc.operand_regs[mi.operands.start + 0]);
+                try testing.expectEqual(a64_target.gp.x1, alloc.operand_regs[mi.operands.start + 1]);
+            }
+        }
+        try testing.expect(saw_ret);
+    }
+}
