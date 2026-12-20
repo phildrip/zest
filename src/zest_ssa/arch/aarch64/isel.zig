@@ -198,6 +198,8 @@ pub const A64Op = enum(u16) {
     vcmp,
     /// Lane-wise blend `mask ? t : f` (`bsl`, def tied to use[0]=mask). Payload = `VecElem`.
     vselect,
+    /// Extract MSB of each byte lane of `v128` into low 16 bits of `i32` (`ushr` + SWAR).
+    vmovemask,
 
     // Terminators
     jmp, // payload = target MBlockId
@@ -1720,8 +1722,17 @@ const Ctx = struct {
                 vf.insts.items[vid.index()].payload = @backingInt(vs.elem);
             },
 
+            .vmovemask => {
+                if (inst.ty != .i32 or self.func.instConst(inst.data.un.a).ty != .v128) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const src = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.vmovemask), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
             // x86-specific SIMD ops and GPU compute ops are not lowered on AArch64.
-            .vmovemask,
             .vshufb,
             .gpu_builtin,
             .gpu_push_const,

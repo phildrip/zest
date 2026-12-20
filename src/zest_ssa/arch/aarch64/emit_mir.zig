@@ -2673,6 +2673,30 @@ const Emitter = struct {
                     try self.emit(.bsl(fpV16B(dst), fpV16B(t_r), fpV16B(f_r)));
                 }
             },
+
+            .vmovemask => {
+                // Branchless 16-byte MSB mask (`v128 -> i32` low 16 bits) using only
+                // `v30` (`emitter_scratch_fp`), `x16` (`raScratchX`), `x17` (`scratchX`), and `dst`.
+                // `USHR Vd.16B, Vn.16B, #7` => 0x6f09_0400 | (Rn << 5) | Rd.
+                const dst = pregs[0];
+                const src = pregs[1];
+                const vtmp = a64_target.emitter_scratch_fp; // v30
+                const va_tmp = fpAlias(vtmp);
+                try self.emit(@bitCast(@as(u32, 0x6f09_0400) | (@as(u32, src.index()) << 5) | @as(u32, vtmp.index())));
+                try emitMovImmTo(&self.body_fwd, self.gpa, scratchX(), 0x0102_0408_1020_4080);
+                // Low 8 bytes -> bits 0..7 in `raScratchX()`.
+                try self.emit(.umov(raScratchX(), .{ .alias = va_tmp, .format = .{ .element = .{ .size = .double, .index = 0 } } }));
+                try self.emit(.madd(raScratchX(), raScratchX(), scratchX(), .xzr));
+                try self.emit(.ubfm(raScratchX(), raScratchX(), .{ .immr = 56, .imms = 63, .N = .doubleword }));
+                // High 8 bytes -> bits 8..15 packed into `wDst` (upper 16 bits zeroed).
+                try self.emit(.umov(gpX(dst), .{ .alias = va_tmp, .format = .{ .element = .{ .size = .double, .index = 1 } } }));
+                try self.emit(.madd(gpX(dst), gpX(dst), scratchX(), .xzr));
+                try self.emit(.ubfm(gpX(dst), gpX(dst), .{ .immr = 56, .imms = 63, .N = .doubleword }));
+                try self.emit(.orr(gpW(dst), raScratchW(), .{ .shifted_register = .{
+                    .register = gpW(dst),
+                    .shift = .{ .lsl = 8 },
+                } }));
+            },
         }
     }
 
@@ -4851,4 +4875,44 @@ test "AArch64 emitMir: Phase 56 large stack frame (>256 KiB) succeeds" {
     });
     defer layout.deinit(gpa);
     try testing.expect(layout.totalStackBytes() >= 300 * 1024 + 16);
+}
+
+test "AArch64 emitMir: Phase 57 vmovemask encodes branchless NEON USHR + SWAR mask" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = ir.Func.init("p57_vmovemask", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i32);
+    const bb0 = try f.addBlock(gpa);
+    const v = try f.addBlockParam(gpa, bb0, .v128);
+    const mm = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = v } });
+    _ = try f.addRet(gpa, bb0, &.{mm});
+
+    var e = try emitTestFunc(gpa, &f);
+    defer {
+        e.mir.deinit(gpa);
+        e.alloc.deinit(gpa);
+        e.isel.deinit(gpa);
+    }
+
+    const vi = findOp(&e.isel.vfunc, .vmovemask).?;
+    const dst = e.alloc.operand_regs[vi.operands.start];
+    const src = e.alloc.operand_regs[vi.operands.start + 1];
+    const vtmp = a64_target.emitter_scratch_fp;
+    const ushr_word: u32 = 0x6f09_0400 | (@as(u32, src.index()) << 5) | @as(u32, vtmp.index());
+
+    var saw_ushr = false;
+    var saw_orr_lsl8 = false;
+    const expected_orr = Instruction.orr(Emitter.gpW(dst), Emitter.raScratchW(), .{ .shifted_register = .{
+        .register = Emitter.gpW(dst),
+        .shift = .{ .lsl = 8 },
+    } });
+    for (0..e.mir.body.len) |i| {
+        const word = instWord(bodyFwdAt(&e.mir, i));
+        if (word == ushr_word) saw_ushr = true;
+        if (word == instWord(expected_orr)) saw_orr_lsl8 = true;
+    }
+    try testing.expect(saw_ushr);
+    try testing.expect(saw_orr_lsl8);
 }

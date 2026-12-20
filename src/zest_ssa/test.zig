@@ -22132,3 +22132,68 @@ test "phase 56: v128 uav constant load and sparse tag_name binary search" {
         try testing.expect(eval_mod.evalSsaFunc(&f, &.{ @bitCast(@as(i64, -6)), table_ptr }) == .trapped);
     }
 }
+
+test "phase 57: sin/cos libcalls and AArch64 vmovemask selection" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. AArch64 `sin`/`cos` extern libcalls (`f32`/`f64`/`f80`/`f128`).
+    inline for (.{
+        .{ .sty = ir.ScalarType.f32, .sym = "sinf" },
+        .{ .sty = ir.ScalarType.f64, .sym = "sin" },
+        .{ .sty = ir.ScalarType.v128, .sym = "sinf128" },
+        .{ .sty = ir.ScalarType.f32, .sym = "cosf" },
+        .{ .sty = ir.ScalarType.f64, .sym = "cos" },
+        .{ .sty = ir.ScalarType.v128, .sym = "cosf128" },
+    }) |tc| {
+        var f = Func.init("p57_trig_libcall", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, tc.sty);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, tc.sty);
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        const res = try f.addCall(gpa, bb0, tc.sty, .extern_sym, sym_id, 0, &.{x});
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. AArch64 `vmovemask` on `v128 -> i32` selects cleanly and `v256` stays unsupported.
+    {
+        var f = Func.init("p57_vmovemask_v128", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .v128);
+        const mm = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = v } });
+        _ = try f.addRet(gpa, bb0, &.{mm});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+    {
+        var f = Func.init("p57_vmovemask_v256", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .v256);
+        const mm = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = v } });
+        _ = try f.addRet(gpa, bb0, &.{mm});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+}

@@ -3256,6 +3256,42 @@ const LowerCtx = struct {
                     const id = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{a});
                     self.vals[bi] = .{ .scalar = id };
                 },
+                .sin, .cos => {
+                    if (!self.isAarch64()) return self.fail(@tagName(tag));
+                    const un_op = datas[bi].un_op;
+                    const ty = self.air.typeOf(un_op, ip);
+                    if (self.isA64F16(ty)) {
+                        const sym_name: [:0]const u8 = if (tag == .sin) "sinf" else "cosf";
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(un_op));
+                        const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                        const res_f32 = try self.func.addCall(self.gpa, self.cur_bb, .f32, .extern_sym, sym_id, 0, &.{a});
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
+                    if (self.isA64F80(ty) or self.isA64F128(ty)) {
+                        const is_f80 = self.isA64F80(ty);
+                        const sym_name: [:0]const u8 = switch (tag) {
+                            .sin => if (is_f80) "__sinx" else "sinf128",
+                            .cos => if (is_f80) "__cosx" else "cosf128",
+                            else => unreachable,
+                        };
+                        const a_val = try self.lowerRef(un_op);
+                        if (a_val != .pair128) return self.fail(@tagName(tag));
+                        self.vals[bi] = try self.emitA64SoftFloatUnLibcall(sym_name, is_f80, a_val.pair128);
+                        continue;
+                    }
+                    const sty = self.mapScalarType(ty) orelse return self.fail("trig_ty");
+                    if (sty != .f32 and sty != .f64) return self.fail("trig_non_f32_f64");
+                    const sym_name: [:0]const u8 = switch (tag) {
+                        .sin => if (sty == .f32) "sinf" else "sin",
+                        .cos => if (sty == .f32) "cosf" else "cos",
+                        else => unreachable,
+                    };
+                    const a = try self.lowerScalarRef(un_op);
+                    const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                    const id = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{a});
+                    self.vals[bi] = .{ .scalar = id };
+                },
                 .work_item_id, .work_group_size, .work_group_id => {
                     if (!self.is_spirv_kernel) return self.fail("gpu_builtin_non_kernel");
                     const dim = datas[bi].pl_op.payload;
@@ -6910,6 +6946,60 @@ const LowerCtx = struct {
     }
 
     fn lowerIntCastOrTrunc(self: *LowerCtx, src_ty: Type, dst_ty: Type, op_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        // Vector-to-vector integer cast / truncate (e.g., `@Vector(8, u16) -> @Vector(8, u8)`).
+        // Lower lane-by-lane through stack slots so SROA eliminates the temporary when non-escaping
+        // and non-128-bit result vectors (like `@Vector(8, u8)`) stay supported.
+        if (src_ty.isVector(zcu) and dst_ty.isVector(zcu)) {
+            const len = src_ty.vectorLen(zcu);
+            if (len == 0 or len > 64 or len != dst_ty.vectorLen(zcu)) return self.fail("icast_vec_len");
+            const src_elem_ty = src_ty.childType(zcu);
+            const dst_elem_ty = dst_ty.childType(zcu);
+            const src_elem_sty = self.mapScalarType(src_elem_ty) orelse return self.fail("icast_vec_src");
+            const dst_elem_sty = self.mapScalarType(dst_elem_ty) orelse return self.fail("icast_vec_dst");
+            if (!src_elem_sty.isInt() or !dst_elem_sty.isInt()) return self.fail("icast_vec_nonint");
+            if (src_elem_sty == .i1 or dst_elem_sty == .i1) return self.fail("icast_vec_i1");
+            const src_elem_size = src_elem_ty.abiSize(zcu);
+            const dst_elem_size = dst_elem_ty.abiSize(zcu);
+            if (src_elem_size == 0 or src_elem_size * len > src_ty.abiSize(zcu)) return self.fail("icast_vec_stride");
+            if (dst_elem_size == 0 or dst_elem_size * len > dst_ty.abiSize(zcu)) return self.fail("icast_vec_stride");
+
+            const src_val = try self.lowerRef(op_ref);
+            const src_ptr = try self.ensureMemPtr(src_val, src_ty);
+            const src_elem_align = src_elem_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            const dst_elem_align = dst_elem_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            const dst_align = @max(dst_ty.abiAlignment(zcu).toByteUnits() orelse 1, dst_elem_align);
+            const dst_size = dst_ty.abiSize(zcu);
+            const dst_slot = try self.func.addSlot(self.gpa, .{ .size = @intCast(dst_size), .alignment = @intCast(dst_align) });
+            const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .stack_addr, .ptr, .{
+                .slot_off = .{ .slot = dst_slot, .off = 0 },
+            });
+            const src_elem_bytes: i32 = @intCast(src_elem_size);
+            const dst_elem_bytes: i32 = @intCast(dst_elem_size);
+            const src_align = @min(src_ty.abiAlignment(zcu).toByteUnits() orelse 1, src_elem_align);
+            const src_bits = src_elem_sty.bitSize(self.target);
+            const dst_bits = dst_elem_sty.bitSize(self.target);
+            const src_signed = self.isSignedIntType(src_elem_ty);
+            for (0..len) |i| {
+                const idx: i32 = @intCast(i);
+                const raw_elem = try self.emitLoadVal(src_ptr, idx * src_elem_bytes, src_elem_ty, memFlagsForAlign(src_align, false));
+                const raw_id = if (raw_elem == .scalar) raw_elem.scalar else return self.fail("icast_vec_load");
+                const a = try self.canonOddIfNeeded(raw_id, src_elem_ty, src_elem_sty);
+                var res = if (src_bits == dst_bits)
+                    a
+                else if (src_bits < dst_bits) blk: {
+                    const op: ir.Opcode = if (src_signed) .sext else .zext;
+                    break :blk try self.func.appendInst(self.gpa, self.cur_bb, op, dst_elem_sty, .{ .un = .{ .a = a } });
+                } else try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_elem_sty, .{ .un = .{ .a = a } });
+                res = try self.canonOddIfNeeded(res, dst_elem_ty, dst_elem_sty);
+                try self.emitStoreVal(dst_ptr, idx * dst_elem_bytes, dst_elem_ty, .{ .scalar = res }, memFlagsForAlign(dst_elem_align, false), false);
+            }
+            if (self.mapScalarType(dst_ty) == null) {
+                return .{ .mem = .{ .ptr = dst_ptr, .ty = dst_ty } };
+            }
+            return self.emitLoadVal(dst_ptr, 0, dst_ty, memFlagsForAlign(dst_align, false));
+        }
+
         // 128-bit / 96-bit conversions
         const src_pair_bits = self.pairIntBits(src_ty);
         const dst_pair_bits = self.pairIntBits(dst_ty);
