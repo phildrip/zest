@@ -69,6 +69,7 @@ fn isPureForGvn(op: Opcode) bool {
         .sym_addr,
         .arg_addr,
         .call_arg_addr,
+        .ret_addr,
         .add,
         .sub,
         .mul,
@@ -235,6 +236,10 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .op = inst.op,
             .ty = inst.ty,
             .a = inst.data.param_index,
+        },
+        .ret_addr => .{
+            .op = .ret_addr,
+            .ty = inst.ty,
         },
         .gpu_builtin => .{
             .op = .gpu_builtin,

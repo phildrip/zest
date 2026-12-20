@@ -269,6 +269,7 @@ fn memKind(inst: *const ir.Inst) MemKind {
         .sym_addr,
         .arg_addr,
         .call_arg_addr,
+        .ret_addr,
         .add,
         .sub,
         .mul,

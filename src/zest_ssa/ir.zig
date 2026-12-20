@@ -413,6 +413,8 @@ pub const Opcode = enum(u8) {
     sym_addr,
     arg_addr,
     call_arg_addr,
+    /// Return address of the current function (`ptr`, saved `lr` or live `lr`).
+    ret_addr,
 
     // Memory
     load,
@@ -1379,6 +1381,7 @@ pub const Func = struct {
             .sym_addr,
             .arg_addr,
             .call_arg_addr,
+            .ret_addr,
             .gpu_builtin,
             .gpu_push_const,
             .gpu_shared_ptr,

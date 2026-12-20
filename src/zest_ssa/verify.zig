@@ -393,7 +393,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 return error.InvalidInstRef;
             }
         },
-        .arg_addr, .call_arg_addr => {
+        .arg_addr, .call_arg_addr, .ret_addr => {
             if (inst.ty != .ptr) return error.TypeMismatch;
         },
         .load => {

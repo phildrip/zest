@@ -70,6 +70,8 @@ pub const A64Op = enum(u16) {
     arg_addr,
     /// Compute `sp + call_arg_off` (`payload` = `call_arg_off`), rematerializable.
     call_arg_addr,
+    /// Load return address (`[x29, #8]` when framed, `x30` when frameless), rematerializable.
+    ret_addr,
     /// Materialize symbol address (`adrp` + `add`/`ldr`, `payload` = index into `syms`), rematerializable.
     sym_addr,
 
@@ -691,6 +693,13 @@ const Ctx = struct {
                     .{ .vreg = dst, .kind = .def },
                 }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
                 vf.insts.items[vid.index()].payload = inst.data.param_index;
+            },
+
+            .ret_addr => {
+                const dst = try self.defVReg(iid);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.ret_addr), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
             },
 
             .sym_addr => {
@@ -1668,7 +1677,7 @@ fn maskForType(val: u64, ty: ScalarType) u64 {
 fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
     const inst = func.instConst(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
+        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .ret_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
         .load => counts[inst.data.load.ptr.index()] += 1,
         .store => {
             counts[inst.data.store.ptr.index()] += 1;

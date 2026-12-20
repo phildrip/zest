@@ -737,6 +737,13 @@ const Emitter = struct {
             .call_arg_addr => {
                 try emitAddSpOffsetTo(&self.body_fwd, self.gpa, gpX(dst), vi.payload);
             },
+            .ret_addr => {
+                if (self.layout.has_frame) {
+                    try self.emit(.ldr(gpX(dst), .{ .unsigned_offset = .{ .base = .fp, .offset = 8 } }));
+                } else {
+                    try self.emit(.orr(gpX(dst), .xzr, .{ .register = .lr }));
+                }
+            },
             .sym_addr => {
                 try self.emitSymAddr(dst, self.isel.syms.items[vi.payload]);
             },
@@ -992,7 +999,7 @@ const Emitter = struct {
                 }
             },
 
-            .mov_imm, .fconst_f32, .fconst_f64, .stack_addr, .arg_addr, .call_arg_addr, .sym_addr, .vzero => {
+            .mov_imm, .fconst_f32, .fconst_f64, .stack_addr, .arg_addr, .call_arg_addr, .ret_addr, .sym_addr, .vzero => {
                 try self.emitRemat(vid, pregs[0]);
             },
 
@@ -3767,5 +3774,66 @@ test "AArch64 emitMir: atomic_cmpxchg LL/SC (ldaxr/stlxr/clrex)" {
             try testing.expectEqual(cbnz_neg16, instWord(e.mir.body[l + 4]));
             try testing.expectEqual(b_8, instWord(e.mir.body[l + 5]));
         }
+    }
+}
+
+test "AArch64 emitMir: ret_addr frameless emits mov x0, x30 and framed emits ldr x0, [x29, #8]" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64 };
+
+    // 1. Frameless leaf: reads live `lr` (`x30`).
+    {
+        var f = ir.Func.init("ra_frameless", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const ra = try f.appendInst(gpa, bb0, .ret_addr, .ptr, .{ .none = {} });
+        _ = try f.addRet(gpa, bb0, &.{ra});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+
+        const mov_x0_lr = instWord(.orr(.x0, .xzr, .{ .register = .lr }));
+        var saw_mov = false;
+        for (e.mir.body) |inst| {
+            if (instWord(inst) == mov_x0_lr) saw_mov = true;
+        }
+        try testing.expect(saw_mov);
+    }
+
+    // 2. Framed function (has a stack slot forcing `{x29, x30}` frame record):
+    //    reads saved `lr` from `[x29, #8]`.
+    {
+        var f = ir.Func.init("ra_framed", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const z = try f.addIconst(gpa, bb0, .i64, 0);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sp, .val = z, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const ra = try f.appendInst(gpa, bb0, .ret_addr, .ptr, .{ .none = {} });
+        _ = try f.addRet(gpa, bb0, &.{ra});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+
+        const ldr_x0_fp_8 = instWord(.ldr(.x0, .{ .unsigned_offset = .{ .base = .fp, .offset = 8 } }));
+        var saw_ldr = false;
+        for (e.mir.body) |inst| {
+            if (instWord(inst) == ldr_x0_fp_8) saw_ldr = true;
+        }
+        try testing.expect(saw_ldr);
     }
 }

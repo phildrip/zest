@@ -15693,3 +15693,37 @@ test "aarch64 emitPairSafeMul for u96, i96, u128, i128" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 10: ret_addr verifies, passes optimizer passes, and selects on AArch64" {
+    const gpa = testing.allocator;
+
+    var f = Func.init("p10_ret_addr", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .ptr);
+
+    const bb0 = try f.addBlock(gpa);
+    const ra = try f.appendInst(gpa, bb0, .ret_addr, .ptr, .{ .none = {} });
+    _ = try f.addRet(gpa, bb0, &.{ra});
+
+    try verify_mod.verify(gpa, &f);
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    _ = try gvn.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+
+    var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+    defer ir_mir.deinit(gpa);
+    var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+    defer alloc.deinit(gpa);
+    try testing.expect(!ir_mir.has_calls);
+
+    // Rejects wrong result type.
+    var bad = Func.init("p10_ret_addr_bad_ty", .{});
+    defer bad.deinit(gpa);
+    try bad.addRetType(gpa, .i64);
+    const b0 = try bad.addBlock(gpa);
+    const bad_ra = try bad.appendInst(gpa, b0, .ret_addr, .i64, .{ .none = {} });
+    _ = try bad.addRet(gpa, b0, &.{bad_ra});
+    try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+}

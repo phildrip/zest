@@ -652,6 +652,19 @@ const LowerCtx = struct {
         return ty.abiSize(self.zcu) < 4;
     }
 
+    /// Extends a sub-32-bit non-float scalar value to `.i32` per Darwin AAPCS64
+    /// (`sext` for signed integers/enums, `zext` for unsigned/bool/error_set;
+    /// odd-width unsigned values are masked first so garbage upper bits never leak).
+    fn extendDarwinSub32(self: *LowerCtx, val_id: InstId, ty: Type) LowerError!InstId {
+        const sty = self.mapScalarType(ty) orelse return self.fail("darwin_sub32_ty");
+        if (sty == .i32 or sty == .i64 or sty == .ptr or sty.isFloat() or sty.isVector() or sty == .void) {
+            return val_id;
+        }
+        const masked = try self.maskOddIfNeeded(val_id, ty, sty);
+        const op: ir.Opcode = if (self.isSignedIntType(ty)) .sext else .zext;
+        return self.func.appendInst(self.gpa, self.cur_bb, op, .i32, .{ .un = .{ .a = masked } });
+    }
+
     fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type) ?RetAbi {
         const zcu = self.zcu;
         if (!ret_ty.hasRuntimeBits(zcu)) return .none;
@@ -3893,14 +3906,21 @@ const LowerCtx = struct {
                     self.terminated = true;
                 },
                 .ret_addr => {
-                    // `arg_addr(0)` forces a frame pointer (`has_arg_addr` -> `push rbp; mov rbp, rsp`)
-                    // and yields `rbp + 16`; loading at offset `-8` reads the saved return address at `8(%rbp)`.
-                    if (self.zcu.getTarget().cpu.arch != .x86_64) return self.fail("ret_addr");
-                    const p = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = 0 });
-                    const ra = try self.func.appendInst(self.gpa, self.cur_bb, .load, self.ptrIntTy(), .{
-                        .load = .{ .ptr = p, .off = -8, .flags = .{ .align_log2 = 3 } },
-                    });
-                    self.vals[bi] = .{ .scalar = ra };
+                    const arch = self.zcu.getTarget().cpu.arch;
+                    if (arch == .aarch64) {
+                        const ra = try self.func.appendInst(self.gpa, self.cur_bb, .ret_addr, .ptr, .{ .none = {} });
+                        self.vals[bi] = .{ .scalar = ra };
+                    } else if (arch == .x86_64) {
+                        // `arg_addr(0)` forces a frame pointer (`has_arg_addr` -> `push rbp; mov rbp, rsp`)
+                        // and yields `rbp + 16`; loading at offset `-8` reads the saved return address at `8(%rbp)`.
+                        const p = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = 0 });
+                        const ra = try self.func.appendInst(self.gpa, self.cur_bb, .load, self.ptrIntTy(), .{
+                            .load = .{ .ptr = p, .off = -8, .flags = .{ .align_log2 = 3 } },
+                        });
+                        self.vals[bi] = .{ .scalar = ra };
+                    } else {
+                        return self.fail("ret_addr");
+                    }
                 },
                 else => return self.fail(@tagName(tag)),
             }
@@ -4168,8 +4188,15 @@ const LowerCtx = struct {
             const sty = self.mapScalarType(arg_ty) orelse return self.fail("aapcs64_arg");
             if (sty.isFloat() or sty.isVector()) return self.fail("aapcs64_arg");
             if (self.arg_gp_left >= 1) {
-                if (self.is_darwin_aapcs64 and self.isSub32IntScalar(arg_ty)) return self.fail("aapcs64_darwin_sub32");
                 self.arg_gp_left -= 1;
+                if (self.is_darwin_aapcs64 and self.isSub32IntScalar(arg_ty)) {
+                    const p32 = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i32);
+                    const p = if (sty != .i32)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .trunc, sty, .{ .un = .{ .a = p32 } })
+                    else
+                        p32;
+                    return .{ .scalar = try self.maskOddIfNeeded(p, arg_ty, sty) };
+                }
                 const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
                 if (sty == .ptr) self.recordZestPtrParamMeta(p, arg_ty);
                 return .{ .scalar = p };
@@ -4385,7 +4412,11 @@ const LowerCtx = struct {
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{pv});
                 } else {
                     const raw = try self.lowerScalarRef(op);
-                    const v = try self.resolveSafeVal(is_safe, raw);
+                    const v0 = try self.resolveSafeVal(is_safe, raw);
+                    const v = if (self.is_darwin_aapcs64 and self.isSub32IntScalar(ret_ty))
+                        try self.extendDarwinSub32(v0, ret_ty)
+                    else
+                        v0;
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
                 }
             },
@@ -4547,9 +4578,13 @@ const LowerCtx = struct {
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{pv});
                 } else {
                     const sty = self.mapScalarType(ret_ty) orelse return self.fail("ret_load_scalar");
-                    const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                    const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
                         .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
                     });
+                    const v = if (self.is_darwin_aapcs64 and self.isSub32IntScalar(ret_ty))
+                        try self.extendDarwinSub32(v0, ret_ty)
+                    else
+                        v0;
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
                 }
             },
@@ -5921,9 +5956,7 @@ const LowerCtx = struct {
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
         if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar and !(is_aapcs64_call and ret_abi == .gp_pair and self.isA64F80(ret_ty))) return self.fail("call_cc");
-        if (fn_info.cc == .aarch64_aapcs_darwin and ret_abi == .scalar and self.isSub32IntScalar(ret_ty)) {
-            return self.fail("call_a64_darwin_sub32");
-        }
+        const is_darwin_sub32_ret = fn_info.cc == .aarch64_aapcs_darwin and ret_abi == .scalar and self.isSub32IntScalar(ret_ty);
 
         var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
         defer reg_args.deinit(self.gpa);
@@ -6099,15 +6132,16 @@ const LowerCtx = struct {
                 if (self.isAarch64() and gp_left == 1) return self.fail("call_a64_slice_split");
             } else if (self.mapScalarType(arg_ty) != null) {
                 if (gp_left >= 1) {
-                    if (fn_info.cc == .aarch64_aapcs_darwin and self.isSub32IntScalar(arg_ty)) {
-                        return self.fail("call_a64_darwin_sub32");
-                    }
                     gp_left -= 1;
                     if (ea.val != .scalar) return self.fail("call_scalar_val");
                     if (is_nc and reg_args.items.len < 32) {
                         ssa_nc_mask |= @as(u32, 1) << @intCast(reg_args.items.len);
                     }
-                    try reg_args.append(self.gpa, ea.val.scalar);
+                    const passed_val = if (fn_info.cc == .aarch64_aapcs_darwin and self.isSub32IntScalar(arg_ty))
+                        try self.extendDarwinSub32(ea.val.scalar, arg_ty)
+                    else
+                        ea.val.scalar;
+                    try reg_args.append(self.gpa, passed_val);
                     continue;
                 }
             } else if (self.isAarch64() and self.is128Int(arg_ty)) {
@@ -6195,6 +6229,8 @@ const LowerCtx = struct {
             .none => .void,
             .scalar => if (self.isA64F16(ret_ty) or self.isA64F128(ret_ty))
                 .v128
+            else if (is_darwin_sub32_ret)
+                .i32
             else
                 self.mapScalarType(ret_ty) orelse return self.fail("call_ret_scalar"),
             .slice => .ptr,
@@ -6233,6 +6269,13 @@ const LowerCtx = struct {
                     .vextract = .{ .a = call_id, .elem = .i64, .lane = 1 },
                 });
                 self.vals[bi] = .{ .pair128 = .{ .lo = lo, .hi = hi } };
+            } else if (is_darwin_sub32_ret) {
+                const nat_sty = self.mapScalarType(ret_ty) orelse return self.fail("call_ret_scalar");
+                const v = if (nat_sty != .i32)
+                    try self.func.appendInst(self.gpa, self.cur_bb, .trunc, nat_sty, .{ .un = .{ .a = call_id } })
+                else
+                    call_id;
+                self.vals[bi] = .{ .scalar = try self.maskOddIfNeeded(v, ret_ty, nat_sty) };
             } else {
                 self.vals[bi] = .{ .scalar = call_id };
             },
@@ -6362,9 +6405,6 @@ pub fn lowerAirToSsa(
     // On AAPCS64 (Linux and Darwin), `.gp_agg` (x0), `.gp_pair` (x0:x1 for i128/non-HFA 9..16B),
     // and `.sret` (x8 for >16B non-HFA) match Zig `.auto` verbatim.
     if ((is_sysv_cc or is_win64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
-    if (ctx.is_darwin_aapcs64 and ret_abi == .scalar and ctx.isSub32IntScalar(ret_ty)) {
-        return ctx.fail("aapcs64_darwin_sub32");
-    }
     ctx.fn_ret_abi = ret_abi;
 
     switch (ret_abi) {
@@ -6372,6 +6412,8 @@ pub fn lowerAirToSsa(
         .scalar => {
             const ret_sty: ScalarType = if (ctx.isA64F16(ret_ty) or ctx.isA64F128(ret_ty))
                 .v128
+            else if (ctx.is_darwin_aapcs64 and ctx.isSub32IntScalar(ret_ty))
+                .i32
             else
                 ctx.mapScalarType(ret_ty) orelse return ctx.fail("fn_ret_scalar");
             if (ret_sty != .void) try out.addRetType(gpa, ret_sty);

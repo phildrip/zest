@@ -249,6 +249,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .sym_addr => try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id }),
         .arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
         .call_arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
+        .ret_addr => {},
         .load => {
             try w.writeAll(" [");
             try writeInstId(w, inst.data.load.ptr);
