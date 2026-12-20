@@ -50,6 +50,98 @@ const fold = @import("fold.zig");
 
 const max_union_cases: usize = 16;
 
+/// Offset/length descriptor for a slice inside `air.extra.items`.
+/// Because `air.extra` is append-only during `unwrapBlocks`, `(start, len)` pairs
+/// remain valid across reallocations of `air.extra.items`, avoiding per-body and
+/// per-switch-case `gpa.dupe` allocations.
+const ExtraRange = struct {
+    start: u32,
+    len: u32,
+};
+
+const SwitchCaseRange = struct {
+    items: ExtraRange,
+    ranges: ExtraRange, // `len` is in `[2]Air.Inst.Ref` units (`2 * len` u32 words).
+    body: ExtraRange,
+    new_body: ExtraRange = .{ .start = 0, .len = 0 },
+    body_changed: bool = false,
+};
+
+fn collectSwitchCaseRanges(
+    air: *const Air,
+    gpa: Allocator,
+    sw: Air.UnwrappedSwitch,
+    out: *std.ArrayListUnmanaged(SwitchCaseRange),
+) Allocator.Error!ExtraRange {
+    try out.ensureTotalCapacity(gpa, sw.cases_len);
+    var cursor: u32 = sw.cases_start;
+    var case_i: u32 = 0;
+    while (case_i < sw.cases_len) : (case_i += 1) {
+        const extra = air.extraData(Air.SwitchBr.Case, cursor);
+        var idx: u32 = @intCast(extra.end);
+        const items_start = idx;
+        const items_len = extra.data.items_len;
+        idx += items_len;
+        const ranges_start = idx;
+        const ranges_len = extra.data.ranges_len;
+        idx += ranges_len * 2;
+        const body_start = idx;
+        const body_len = extra.data.body_len;
+        idx += body_len;
+        out.appendAssumeCapacity(.{
+            .items = .{ .start = items_start, .len = items_len },
+            .ranges = .{ .start = ranges_start, .len = ranges_len },
+            .body = .{ .start = body_start, .len = body_len },
+        });
+        cursor = idx;
+    }
+    return .{ .start = cursor, .len = sw.else_body_len };
+}
+
+fn emitRewrittenSwitchExtra(
+    air: *Air,
+    gpa: Allocator,
+    hints: ExtraRange,
+    cases: []const SwitchCaseRange,
+    case_insts_buf: []const Air.Inst.Index,
+    else_orig: ExtraRange,
+    else_new: []const Air.Inst.Index,
+    else_changed: bool,
+) Allocator.Error!u32 {
+    const final_else_len: u32 = if (else_changed) @intCast(else_new.len) else else_orig.len;
+    var total_words: usize = 2 + hints.len + final_else_len;
+    for (cases) |c| {
+        const blen: usize = if (c.body_changed) c.new_body.len else c.body.len;
+        total_words += 3 + c.items.len + @as(usize, c.ranges.len) * 2 + blen;
+    }
+    // Pre-allocate once so reading existing slices from `air.extra.items` below cannot
+    // be invalidated by reallocation; all source ranges lie strictly below `start`.
+    try air.extra.ensureUnusedCapacity(gpa, total_words);
+    const start: u32 = @intCast(air.extra.items.len);
+    air.extra.appendAssumeCapacity(@intCast(cases.len));
+    air.extra.appendAssumeCapacity(final_else_len);
+    air.extra.appendSliceAssumeCapacity(air.extra.items[hints.start..][0..hints.len]);
+    for (cases) |c| {
+        const blen: u32 = if (c.body_changed) c.new_body.len else c.body.len;
+        air.extra.appendAssumeCapacity(c.items.len);
+        air.extra.appendAssumeCapacity(c.ranges.len);
+        air.extra.appendAssumeCapacity(blen);
+        air.extra.appendSliceAssumeCapacity(air.extra.items[c.items.start..][0..c.items.len]);
+        air.extra.appendSliceAssumeCapacity(air.extra.items[c.ranges.start..][0 .. @as(usize, c.ranges.len) * 2]);
+        if (c.body_changed) {
+            air.extra.appendSliceAssumeCapacity(@ptrCast(case_insts_buf[c.new_body.start..][0..c.new_body.len]));
+        } else {
+            air.extra.appendSliceAssumeCapacity(air.extra.items[c.body.start..][0..c.body.len]);
+        }
+    }
+    if (else_changed) {
+        air.extra.appendSliceAssumeCapacity(@ptrCast(else_new));
+    } else {
+        air.extra.appendSliceAssumeCapacity(air.extra.items[else_orig.start..][0..else_orig.len]);
+    }
+    return start;
+}
+
 const UnwrapRule = struct {
     blk: Air.Inst.Index,
     unwrap_tag: Air.Inst.Tag,
@@ -115,6 +207,13 @@ const BrStats = struct {
     unclassifiable: bool = false,
 };
 
+/// Cached layout summary for a threadable tagged union type so `unwrapBlocks`
+/// does not repeatedly call `Type.unionGetLayout` (which scans every union field).
+const UnionTagMeta = struct {
+    tag_ty: Type,
+    payload_offset: u64,
+};
+
 const Ctx = struct {
     pt: Zcu.PerThread,
     gpa: Allocator,
@@ -122,6 +221,7 @@ const Ctx = struct {
     air_instructions: std.MultiArrayList(Air.Inst),
     orig_inst_count: usize,
     use_counts: []u32,
+    union_cache: *std.AutoHashMapUnmanaged(InternPool.Index, ?UnionTagMeta),
     subst: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref),
     unwrap_rules: std.ArrayListUnmanaged(UnwrapRule),
     br_rewrites: std.ArrayListUnmanaged(ActiveBrRewrite),
@@ -131,17 +231,24 @@ const Ctx = struct {
 };
 
 pub fn unwrapBlocks(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
+    const gpa = pt.zcu.gpa;
+    var union_cache: std.AutoHashMapUnmanaged(InternPool.Index, ?UnionTagMeta) = .empty;
+    defer union_cache.deinit(gpa);
     var any_changed = false;
     var iter: u32 = 0;
     while (iter < 8) : (iter += 1) {
-        const changed = try runOnce(pt, air);
+        const changed = try runOnce(pt, air, &union_cache);
         if (!changed) break;
         any_changed = true;
     }
     return any_changed;
 }
 
-fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
+fn runOnce(
+    pt: Zcu.PerThread,
+    air: *Air,
+    union_cache: *std.AutoHashMapUnmanaged(InternPool.Index, ?UnionTagMeta),
+) Allocator.Error!bool {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
@@ -166,6 +273,7 @@ fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
         .air_instructions = air.instructions.toMultiArrayList(),
         .orig_inst_count = orig_inst_count,
         .use_counts = use_counts,
+        .union_cache = union_cache,
         .subst = .empty,
         .unwrap_rules = .empty,
         .br_rewrites = .empty,
@@ -182,13 +290,14 @@ fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
         air.instructions = ctx.air_instructions.slice();
     }
 
-    const main_body_copy = try gpa.dupe(Air.Inst.Index, air.getMainBody());
-    defer gpa.free(main_body_copy);
+    const main_idx = ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)];
+    const main_extra = ctx.air.extraData(Air.Block, main_idx);
+    if (main_extra.data.body_len == 0) return false;
 
     var new_main: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer new_main.deinit(gpa);
 
-    try rewriteBody(&ctx, main_body_copy, &new_main);
+    try rewriteBodyRange(&ctx, @intCast(main_extra.end), main_extra.data.body_len, &new_main);
 
     if (ctx.changed) {
         const new_payload = try appendBlockExtra(&ctx, new_main.items);
@@ -1365,19 +1474,27 @@ fn tryRewriteAt(
     return body_copy.len;
 }
 
-fn rewriteBody(
+/// Rewrites `air.extra.items[body_start..][0..body_len]` into `out_body` without
+/// eagerly duping unmodified bodies or switch case arrays.
+fn rewriteBodyRange(
     ctx: *Ctx,
-    body_copy: []const Air.Inst.Index,
+    body_start: u32,
+    body_len: u32,
     out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
 ) Allocator.Error!void {
     var i: usize = 0;
-    while (i < body_copy.len) {
-        if (try tryRewriteAt(ctx, body_copy, i, out_body)) |next_i| {
-            i = next_i;
-            continue;
-        }
+    while (i < body_len) {
+        const inst: Air.Inst.Index = @fromBackingInt(ctx.air.extra.items[body_start + i]);
+        ctx.air.instructions = ctx.air_instructions.slice();
+        const tag = ctx.air.instructions.items(.tag)[@backingInt(inst)];
 
-        const inst = body_copy[i];
+        if (tag == .block or tag == .alloc) {
+            const body_slice: []const Air.Inst.Index = @ptrCast(ctx.air.extra.items[body_start..][0..body_len]);
+            if (try tryRewriteAt(ctx, body_slice, i, out_body)) |next_i| {
+                i = next_i;
+                continue;
+            }
+        }
         i += 1;
 
         ctx.air.instructions = ctx.air_instructions.slice();
@@ -1391,8 +1508,117 @@ fn rewriteBody(
         }
 
         // Rewrite `br(orig_blk, val)` for active enclosing block rewrites.
+        if (tag == .br and (ctx.ret_br_rewrites.items.len != 0 or ctx.union_br_rewrites.items.len != 0 or ctx.br_rewrites.items.len != 0)) {
+            const br = ctx.air.instructions.items(.data)[@backingInt(inst)].br;
+            if (findActiveRetBrRewrite(ctx, br.block_inst)) |rrw| {
+                const new_ret = try appendUnOpInst(ctx, rrw.ret_tag, br.operand);
+                try out_body.append(ctx.gpa, new_ret);
+                ctx.changed = true;
+                continue;
+            }
+            if (findActiveUnionBrRewrite(ctx, br.block_inst)) |urw| {
+                try rewriteUnionBrInst(ctx, br.operand, urw, out_body);
+                ctx.changed = true;
+                continue;
+            }
+            if (findActiveBrRewrite(ctx, br.block_inst)) |rw| {
+                const cls = try classifyBrOperand(ctx, br.operand, out_body.items, rw.mode, rw.ty_a, rw.ty_b);
+                switch (cls) {
+                    .a => |val_a| {
+                        const new_br = try appendBrInst(ctx, rw.blk_a.?, val_a);
+                        try out_body.append(ctx.gpa, new_br);
+                        ctx.changed = true;
+                        continue;
+                    },
+                    .a_from_payload_ptr => |set_inst| {
+                        const val_a: Air.Inst.Ref = if (rw.ty_a == .void_type) .void_value else blk: {
+                            const load_inst = try appendTyOpInst(ctx, .load, rw.ty_a, set_inst.toRef());
+                            try out_body.append(ctx.gpa, load_inst);
+                            break :blk load_inst.toRef();
+                        };
+                        const new_br = try appendBrInst(ctx, rw.blk_a.?, val_a);
+                        try out_body.append(ctx.gpa, new_br);
+                        ctx.changed = true;
+                        continue;
+                    },
+                    .b => |val_b| {
+                        const new_br = try appendBrInst(ctx, rw.blk_b.?, val_b);
+                        try out_body.append(ctx.gpa, new_br);
+                        ctx.changed = true;
+                        continue;
+                    },
+                    .passthrough => |x_ref| {
+                        switch (rw.mode) {
+                            .error_union => {
+                                const err_unwrap = try appendTyOpInst(ctx, .unwrap_errunion_err, rw.ty_b, x_ref);
+                                const br_err = try appendBrInst(ctx, rw.blk_b.?, err_unwrap.toRef());
+                                const try_inst = try appendTryInst(ctx, rw.try_is_cold, x_ref, &.{ err_unwrap, br_err });
+                                const ok_val: Air.Inst.Ref = if (rw.ty_a == .void_type) .void_value else try_inst.toRef();
+                                const br_ok = try appendBrInst(ctx, rw.blk_a.?, ok_val);
+                                try out_body.append(ctx.gpa, try_inst);
+                                try out_body.append(ctx.gpa, br_ok);
+                                ctx.changed = true;
+                                continue;
+                            },
+                            .optional => {
+                                const is_nn = try appendUnOpInst(ctx, .is_non_null, x_ref);
+                                const br_null = try appendBrInst(ctx, rw.blk_b.?, .void_value);
+                                const cb = if (rw.ty_a == .void_type) blk: {
+                                    const br_val = try appendBrInst(ctx, rw.blk_a.?, .void_value);
+                                    break :blk try appendCondBrInst(ctx, is_nn.toRef(), &.{br_val}, &.{br_null});
+                                } else blk: {
+                                    const opt_payload = try appendTyOpInst(ctx, .optional_payload, rw.ty_a, x_ref);
+                                    const br_val = try appendBrInst(ctx, rw.blk_a.?, opt_payload.toRef());
+                                    break :blk try appendCondBrInst(ctx, is_nn.toRef(), &.{ opt_payload, br_val }, &.{br_null});
+                                };
+                                try out_body.append(ctx.gpa, is_nn);
+                                try out_body.append(ctx.gpa, cb);
+                                ctx.changed = true;
+                                continue;
+                            },
+                        }
+                    },
+                    .unclassifiable => unreachable,
+                }
+            }
+        }
+
+        try rewriteChildBodies(ctx, inst);
+        try out_body.append(ctx.gpa, inst);
+    }
+}
+
+fn rewriteBody(
+    ctx: *Ctx,
+    body_copy: []const Air.Inst.Index,
+    out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < body_copy.len) {
+        ctx.air.instructions = ctx.air_instructions.slice();
+        const inst = body_copy[i];
         const tag = ctx.air.instructions.items(.tag)[@backingInt(inst)];
-        if (tag == .br) {
+
+        if (tag == .block or tag == .alloc) {
+            if (try tryRewriteAt(ctx, body_copy, i, out_body)) |next_i| {
+                i = next_i;
+                continue;
+            }
+        }
+        i += 1;
+
+        ctx.air.instructions = ctx.air_instructions.slice();
+        applySubstToInst(ctx, inst);
+
+        // Replace matching `unwrap_errunion_err` / `unwrap_errunion_payload` / `optional_payload`.
+        if (findMatchingUnwrapRule(ctx, inst)) |repl| {
+            try ctx.subst.put(ctx.gpa, inst, repl);
+            ctx.changed = true;
+            continue;
+        }
+
+        // Rewrite `br(orig_blk, val)` for active enclosing block rewrites.
+        if (tag == .br and (ctx.ret_br_rewrites.items.len != 0 or ctx.union_br_rewrites.items.len != 0 or ctx.br_rewrites.items.len != 0)) {
             const br = ctx.air.instructions.items(.data)[@backingInt(inst)].br;
             if (findActiveRetBrRewrite(ctx, br.block_inst)) |rrw| {
                 const new_ret = try appendUnOpInst(ctx, rrw.ret_tag, br.operand);
@@ -1474,202 +1700,179 @@ fn rewriteBody(
 
 fn rewriteChildBodies(ctx: *Ctx, inst: Air.Inst.Index) Allocator.Error!void {
     ctx.air.instructions = ctx.air_instructions.slice();
-    const tag = ctx.air.instructions.items(.tag)[@backingInt(inst)];
+    const bi = @backingInt(inst);
+    const tag = ctx.air.instructions.items(.tag)[bi];
 
     switch (tag) {
         .block, .loop => {
-            const orig_copy = try ctx.gpa.dupe(Air.Inst.Index, ctx.air.unwrapBlock(inst).body);
-            defer ctx.gpa.free(orig_copy);
+            const extra = ctx.air.extraData(Air.Block, ctx.air_instructions.items(.data)[bi].ty_pl.payload);
+            if (extra.data.body_len == 0) return;
             const prev_changed = ctx.changed;
             ctx.changed = false;
             var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_body.deinit(ctx.gpa);
-            try rewriteBody(ctx, orig_copy, &new_body);
+            try rewriteBodyRange(ctx, @intCast(extra.end), extra.data.body_len, &new_body);
             if (ctx.changed) {
                 const new_payload = try appendBlockExtra(ctx, new_body.items);
-                ctx.air_instructions.items(.data)[@backingInt(inst)].ty_pl.payload = new_payload;
+                ctx.air_instructions.items(.data)[bi].ty_pl.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
             ctx.changed = ctx.changed or prev_changed;
         },
         .dbg_inline_block => {
-            const unwrapped = ctx.air.unwrapDbgBlock(inst);
-            const func_ip = unwrapped.func;
-            const orig_copy = try ctx.gpa.dupe(Air.Inst.Index, unwrapped.body);
-            defer ctx.gpa.free(orig_copy);
+            const extra = ctx.air.extraData(Air.DbgInlineBlock, ctx.air_instructions.items(.data)[bi].ty_pl.payload);
+            if (extra.data.body_len == 0) return;
+            const func_ip = extra.data.func;
             const prev_changed = ctx.changed;
             ctx.changed = false;
             var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_body.deinit(ctx.gpa);
-            try rewriteBody(ctx, orig_copy, &new_body);
+            try rewriteBodyRange(ctx, @intCast(extra.end), extra.data.body_len, &new_body);
             if (ctx.changed) {
                 const start: u32 = @intCast(ctx.air.extra.items.len);
                 try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2 + new_body.items.len);
                 ctx.air.extra.appendAssumeCapacity(@backingInt(func_ip));
                 ctx.air.extra.appendAssumeCapacity(@intCast(new_body.items.len));
                 ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_body.items));
-                ctx.air_instructions.items(.data)[@backingInt(inst)].ty_pl.payload = start;
+                ctx.air_instructions.items(.data)[bi].ty_pl.payload = start;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
             ctx.changed = ctx.changed or prev_changed;
         },
         .@"try", .try_cold => {
-            const orig_copy = try ctx.gpa.dupe(Air.Inst.Index, ctx.air.unwrapTry(inst).else_body);
-            defer ctx.gpa.free(orig_copy);
+            const extra = ctx.air.extraData(Air.Block, ctx.air_instructions.items(.data)[bi].pl_op.payload);
+            if (extra.data.body_len == 0) return;
             const prev_changed = ctx.changed;
             ctx.changed = false;
             var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_body.deinit(ctx.gpa);
-            try rewriteBody(ctx, orig_copy, &new_body);
+            try rewriteBodyRange(ctx, @intCast(extra.end), extra.data.body_len, &new_body);
             if (ctx.changed) {
                 const new_payload = try appendBlockExtra(ctx, new_body.items);
-                ctx.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload = new_payload;
+                ctx.air_instructions.items(.data)[bi].pl_op.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
             ctx.changed = ctx.changed or prev_changed;
         },
         .try_ptr, .try_ptr_cold => {
-            const unwrapped = ctx.air.unwrapTryPtr(inst);
-            const ptr = unwrapped.error_union_ptr;
-            const orig_copy = try ctx.gpa.dupe(Air.Inst.Index, unwrapped.else_body);
-            defer ctx.gpa.free(orig_copy);
+            const extra = ctx.air.extraData(Air.TryPtr, ctx.air_instructions.items(.data)[bi].ty_pl.payload);
+            if (extra.data.body_len == 0) return;
+            const ptr = extra.data.ptr;
             const prev_changed = ctx.changed;
             ctx.changed = false;
             var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_body.deinit(ctx.gpa);
-            try rewriteBody(ctx, orig_copy, &new_body);
+            try rewriteBodyRange(ctx, @intCast(extra.end), extra.data.body_len, &new_body);
             if (ctx.changed) {
                 const start: u32 = @intCast(ctx.air.extra.items.len);
                 try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2 + new_body.items.len);
                 ctx.air.extra.appendAssumeCapacity(@backingInt(ptr));
                 ctx.air.extra.appendAssumeCapacity(@intCast(new_body.items.len));
                 ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_body.items));
-                ctx.air_instructions.items(.data)[@backingInt(inst)].ty_pl.payload = start;
+                ctx.air_instructions.items(.data)[bi].ty_pl.payload = start;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
             ctx.changed = ctx.changed or prev_changed;
         },
         .cond_br => {
-            const old_payload = ctx.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload;
+            const old_payload = ctx.air_instructions.items(.data)[bi].pl_op.payload;
             const header = ctx.air.extraData(Air.CondBr, old_payload);
             const hints = header.data.branch_hints;
-            const orig_then: []const Air.Inst.Index = @ptrCast(ctx.air.extra.items[header.end..][0..header.data.then_body_len]);
-            const orig_else: []const Air.Inst.Index = @ptrCast(ctx.air.extra.items[header.end + header.data.then_body_len ..][0..header.data.else_body_len]);
-
-            const then_copy = try ctx.gpa.dupe(Air.Inst.Index, orig_then);
-            defer ctx.gpa.free(then_copy);
-            const else_copy = try ctx.gpa.dupe(Air.Inst.Index, orig_else);
-            defer ctx.gpa.free(else_copy);
+            const then_start: u32 = @intCast(header.end);
+            const then_len: u32 = header.data.then_body_len;
+            const else_start: u32 = then_start + then_len;
+            const else_len: u32 = header.data.else_body_len;
 
             const prev_changed = ctx.changed;
             ctx.changed = false;
 
             var new_then: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_then.deinit(ctx.gpa);
-            try rewriteBody(ctx, then_copy, &new_then);
+            if (then_len > 0) try rewriteBodyRange(ctx, then_start, then_len, &new_then);
+            const then_changed = ctx.changed;
 
+            ctx.changed = false;
             var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_else.deinit(ctx.gpa);
-            try rewriteBody(ctx, else_copy, &new_else);
+            if (else_len > 0) try rewriteBodyRange(ctx, else_start, else_len, &new_else);
+            const else_changed = ctx.changed;
 
-            if (ctx.changed) {
+            if (then_changed or else_changed) {
+                const new_then_len: u32 = if (then_changed) @intCast(new_then.items.len) else then_len;
+                const new_else_len: u32 = if (else_changed) @intCast(new_else.items.len) else else_len;
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 3 + new_then_len + new_else_len);
                 const start: u32 = @intCast(ctx.air.extra.items.len);
-                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 3 + new_then.items.len + new_else.items.len);
-                ctx.air.extra.appendAssumeCapacity(@intCast(new_then.items.len));
-                ctx.air.extra.appendAssumeCapacity(@intCast(new_else.items.len));
+                ctx.air.extra.appendAssumeCapacity(new_then_len);
+                ctx.air.extra.appendAssumeCapacity(new_else_len);
                 ctx.air.extra.appendAssumeCapacity(@bitCast(hints));
-                ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_then.items));
-                ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_else.items));
-                ctx.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload = start;
+                if (then_changed) {
+                    ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_then.items));
+                } else {
+                    ctx.air.extra.appendSliceAssumeCapacity(ctx.air.extra.items[then_start..][0..then_len]);
+                }
+                if (else_changed) {
+                    ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_else.items));
+                } else {
+                    ctx.air.extra.appendSliceAssumeCapacity(ctx.air.extra.items[else_start..][0..else_len]);
+                }
+                ctx.air_instructions.items(.data)[bi].pl_op.payload = start;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
-            ctx.changed = ctx.changed or prev_changed;
+            ctx.changed = prev_changed or then_changed or else_changed;
         },
         .switch_br, .loop_switch_br => {
             const sw = ctx.air.unwrapSwitch(inst);
-            const cases_len = sw.cases_len;
-            const hint_bag_count = @divCeil(cases_len + 1, 10);
-
-            const hints_copy = try ctx.gpa.dupe(u32, ctx.air.extra.items[sw.branch_hints_start..][0..hint_bag_count]);
-            defer ctx.gpa.free(hints_copy);
-
-            const SavedCase = struct {
-                items: []Air.Inst.Ref,
-                ranges: [][2]Air.Inst.Ref,
-                body: []Air.Inst.Index,
+            const hints: ExtraRange = .{
+                .start = @intCast(sw.branch_hints_start),
+                .len = @intCast(@divCeil(sw.cases_len + 1, 10)),
             };
-            const saved_cases = try ctx.gpa.alloc(SavedCase, cases_len);
-            var saved_count: usize = 0;
-            defer {
-                for (saved_cases[0..saved_count]) |sc| {
-                    ctx.gpa.free(sc.items);
-                    ctx.gpa.free(sc.ranges);
-                    ctx.gpa.free(sc.body);
-                }
-                ctx.gpa.free(saved_cases);
-            }
+            var case_ranges: std.ArrayListUnmanaged(SwitchCaseRange) = .empty;
+            defer case_ranges.deinit(ctx.gpa);
+            const else_orig = try collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
 
-            var it = sw.iterateCases();
-            while (it.next()) |case| {
-                const items_copy = try ctx.gpa.dupe(Air.Inst.Ref, case.items);
-                errdefer ctx.gpa.free(items_copy);
-                const ranges_copy = try ctx.gpa.dupe([2]Air.Inst.Ref, case.ranges);
-                errdefer ctx.gpa.free(ranges_copy);
-                const body_copy = try ctx.gpa.dupe(Air.Inst.Index, case.body);
-                saved_cases[saved_count] = .{
-                    .items = items_copy,
-                    .ranges = ranges_copy,
-                    .body = body_copy,
-                };
-                saved_count += 1;
-            }
-            const else_copy = try ctx.gpa.dupe(Air.Inst.Index, it.elseBody());
-            defer ctx.gpa.free(else_copy);
+            var case_insts_buf: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer case_insts_buf.deinit(ctx.gpa);
 
             const prev_changed = ctx.changed;
+            var any_case_changed = false;
+            var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer nb.deinit(ctx.gpa);
+            for (case_ranges.items) |*cr| {
+                if (cr.body.len == 0) continue;
+                nb.clearRetainingCapacity();
+                ctx.changed = false;
+                try rewriteBodyRange(ctx, cr.body.start, cr.body.len, &nb);
+                if (ctx.changed) {
+                    cr.new_body = .{ .start = @intCast(case_insts_buf.items.len), .len = @intCast(nb.items.len) };
+                    cr.body_changed = true;
+                    try case_insts_buf.appendSlice(ctx.gpa, nb.items);
+                    any_case_changed = true;
+                }
+            }
+
             ctx.changed = false;
-
-            const new_case_bodies = try ctx.gpa.alloc(std.ArrayListUnmanaged(Air.Inst.Index), cases_len);
-            var built_count: usize = 0;
-            defer {
-                for (new_case_bodies[0..built_count]) |*b| b.deinit(ctx.gpa);
-                ctx.gpa.free(new_case_bodies);
-            }
-            for (saved_cases) |sc| {
-                var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
-                errdefer nb.deinit(ctx.gpa);
-                try rewriteBody(ctx, sc.body, &nb);
-                new_case_bodies[built_count] = nb;
-                built_count += 1;
-            }
-
             var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_else.deinit(ctx.gpa);
-            if (else_copy.len > 0) {
-                try rewriteBody(ctx, else_copy, &new_else);
+            if (else_orig.len > 0) {
+                try rewriteBodyRange(ctx, else_orig.start, else_orig.len, &new_else);
             }
+            const else_changed = ctx.changed;
 
-            if (ctx.changed) {
-                const start: u32 = @intCast(ctx.air.extra.items.len);
-                try ctx.air.extra.append(ctx.gpa, cases_len);
-                try ctx.air.extra.append(ctx.gpa, @intCast(new_else.items.len));
-                try ctx.air.extra.appendSlice(ctx.gpa, hints_copy);
-                for (saved_cases, new_case_bodies) |sc, nb| {
-                    try ctx.air.extra.append(ctx.gpa, @intCast(sc.items.len));
-                    try ctx.air.extra.append(ctx.gpa, @intCast(sc.ranges.len));
-                    try ctx.air.extra.append(ctx.gpa, @intCast(nb.items.len));
-                    try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(sc.items));
-                    for (sc.ranges) |r| {
-                        try ctx.air.extra.append(ctx.gpa, @backingInt(r[0]));
-                        try ctx.air.extra.append(ctx.gpa, @backingInt(r[1]));
-                    }
-                    try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(nb.items));
-                }
-                try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(new_else.items));
-                ctx.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload = start;
+            if (any_case_changed or else_changed) {
+                const start = try emitRewrittenSwitchExtra(
+                    ctx.air,
+                    ctx.gpa,
+                    hints,
+                    case_ranges.items,
+                    case_insts_buf.items,
+                    else_orig,
+                    new_else.items,
+                    else_changed,
+                );
+                ctx.air_instructions.items(.data)[bi].pl_op.payload = start;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
-            ctx.changed = ctx.changed or prev_changed;
+            ctx.changed = prev_changed or any_case_changed or else_changed;
         },
         else => {},
     }
@@ -1708,16 +1911,29 @@ const UnionBrClass = union(enum) {
     unclassifiable,
 };
 
-fn isThreadableTaggedUnion(zcu: *const Zcu, ty: Type) ?Type {
+fn getThreadableTaggedUnionMeta(ctx: *Ctx, ty: Type) Allocator.Error!?UnionTagMeta {
+    const zcu = ctx.pt.zcu;
     if (ty.zigTypeTag(zcu) != .@"union") return null;
-    if (!ty.hasRuntimeBits(zcu)) return null;
-    const union_obj = zcu.typeToUnion(ty) orelse return null;
-    if (!union_obj.has_runtime_tag) return null;
-    const tag_ty: Type = .fromInterned(union_obj.enum_tag_type);
-    if (!tag_ty.hasRuntimeBits(zcu)) return null;
-    const layout = ty.unionGetLayout(zcu);
-    if (layout.tag_size == 0) return null;
-    return tag_ty;
+    if (ctx.union_cache.get(ty.toIntern())) |cached| return cached;
+    var computed: ?UnionTagMeta = null;
+    if (ty.hasRuntimeBits(zcu)) {
+        if (zcu.typeToUnion(ty)) |union_obj| {
+            if (union_obj.has_runtime_tag) {
+                const tag_ty: Type = .fromInterned(union_obj.enum_tag_type);
+                if (tag_ty.hasRuntimeBits(zcu)) {
+                    const layout = ty.unionGetLayout(zcu);
+                    if (layout.tag_size > 0) {
+                        computed = .{
+                            .tag_ty = tag_ty,
+                            .payload_offset = layout.payloadOffset(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    try ctx.union_cache.put(ctx.gpa, ty.toIntern(), computed);
+    return computed;
 }
 
 fn findSwitchCaseForTag(zcu: *const Zcu, sw: Air.UnwrappedSwitch, tag_ip: InternPool.Index) ?u32 {
@@ -2624,11 +2840,14 @@ fn tryRewriteTaggedUnionAt(
     var union_alloc: ?Air.Inst.Index = null;
     var union_ty: Type = undefined;
     var tag_ty: Type = undefined;
+    var allow_bit_cast: bool = false;
     var after_u_pos: usize = undefined;
 
     if (tags[first_raw] == .block) {
         const blk_ty = ctx.air.typeOfIndex(first_inst, ip);
-        tag_ty = isThreadableTaggedUnion(zcu, blk_ty) orelse return null;
+        const umeta = (try getThreadableTaggedUnionMeta(ctx, blk_ty)) orelse return null;
+        tag_ty = umeta.tag_ty;
+        allow_bit_cast = (umeta.payload_offset == 0);
         union_ty = blk_ty;
         u_blk = first_inst;
         u_val = first_inst;
@@ -2640,7 +2859,9 @@ fn tryRewriteTaggedUnionAt(
             ptr_ty.isVolatilePtr(zcu) or
             ptr_ty.ptrAddressSpace(zcu) != .generic) return null;
         const child_ty = ptr_ty.childType(zcu);
-        tag_ty = isThreadableTaggedUnion(zcu, child_ty) orelse return null;
+        const umeta = (try getThreadableTaggedUnionMeta(ctx, child_ty)) orelse return null;
+        tag_ty = umeta.tag_ty;
+        allow_bit_cast = (umeta.payload_offset == 0);
         union_ty = child_ty;
         union_alloc = first_inst;
 
@@ -2730,9 +2951,6 @@ fn tryRewriteTaggedUnionAt(
 
     const sw = ctx.air.unwrapSwitch(sw_inst);
     if (resolveSubst(ctx, sw.operand).toIndexAllowNone() != tag_inst) return null;
-
-    const layout = union_ty.unionGetLayout(zcu);
-    const allow_bit_cast = (layout.payloadOffset() == 0);
 
     // Inspect every switch case to identify single-tag cases and count payload extracts of `u_val`.
     const total_slots = sw.cases_len + 1; // +1 for else_body
