@@ -369,6 +369,46 @@ const LowerCtx = struct {
         };
     }
 
+    /// Returns true for `f16` on AArch64, where `h0..h7` occupy bits `0..15` of `v0..v7`
+    /// and memory/bitcast representations are bit-identical to `u16`.
+    fn isA64F16(self: *const LowerCtx, ty: Type) bool {
+        return self.isAarch64() and ty.zigTypeTag(self.zcu) == .float and ty.floatBits(self.zcu.getTarget()) == 16;
+    }
+
+    /// Returns true for `f80` on AArch64, which `Select.zig` lowers as `u80` in an
+    /// even-aligned GP register pair (`x0:x1` etc.) with 10 significant bytes in memory.
+    fn isA64F80(self: *const LowerCtx, ty: Type) bool {
+        return self.isAarch64() and ty.zigTypeTag(self.zcu) == .float and ty.floatBits(self.zcu.getTarget()) == 80;
+    }
+
+    /// Returns true for `f128` on AArch64, where `q0..q7` occupy `v0..v7` and memory/bitcast
+    /// representations are bit-identical to `pair128` (`u128`).
+    fn isA64F128(self: *const LowerCtx, ty: Type) bool {
+        return self.isAarch64() and ty.zigTypeTag(self.zcu) == .float and ty.floatBits(self.zcu.getTarget()) == 128;
+    }
+
+    /// Unpacks an AArch64 `f16` incoming FP register param (`v0..v7`) into an `i16` scalar
+    /// via `vextract(.i16, lane=0)` (`umov wD, vN.h[0]`).
+    fn emitUnpackA64F16Param(self: *LowerCtx) LowerError!InstId {
+        const vp = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .v128);
+        return self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
+            .vextract = .{ .a = vp, .elem = .i16, .lane = 0 },
+        });
+    }
+
+    /// Unpacks an AArch64 `f128` incoming FP register param (`v0..v7`) into a `(lo, hi)` `i64`
+    /// pair via `vextract(.i64, lane=0/1)` (`umov xD, vN.d[lane]`).
+    fn emitUnpackA64F128Param(self: *LowerCtx) LowerError!LoweredVal {
+        const vp = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .v128);
+        const lo = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i64, .{
+            .vextract = .{ .a = vp, .elem = .i64, .lane = 0 },
+        });
+        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i64, .{
+            .vextract = .{ .a = vp, .elem = .i64, .lane = 1 },
+        });
+        return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+    }
+
     /// Returns the bit width of an integer/enum/packed-struct type if it is an odd-width unsigned
     /// integer (`2..63` bits not equal to 8/16/32/64) that requires masking on wrapping ops.
     fn oddUnsignedBits(self: *const LowerCtx, ty: Type) ?u16 {
@@ -955,7 +995,7 @@ const LowerCtx = struct {
             });
             return .{ .slice = .{ .ptr = p, .len = l } };
         }
-        if (self.is128Int(ty)) {
+        if (self.is128Int(ty) or self.isA64F128(ty)) {
             const lo = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
                 .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
             });
@@ -967,6 +1007,26 @@ const LowerCtx = struct {
                 },
             });
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        }
+        if (self.isA64F80(ty)) {
+            const lo = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
+            });
+            const hi16 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                .load = .{
+                    .ptr = ptr_id,
+                    .off = std.math.add(i32, base_off, 8) catch return self.fail("load_off_ovf"),
+                    .flags = subFlags(flags, 8),
+                },
+            });
+            const hi = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = hi16 } });
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        }
+        if (self.isA64F16(ty)) {
+            const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
+            });
+            return .{ .scalar = ld };
         }
         if (self.mapScalarType(ty)) |sty| {
             const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
@@ -1022,10 +1082,14 @@ const LowerCtx = struct {
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                     .store = .{ .ptr = ptr_id, .val = lo, .off = base_off, .flags = flags },
                 });
+                const hi_store_val = if (self.isA64F80(ty))
+                    try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi } })
+                else
+                    hi;
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                     .store = .{
                         .ptr = ptr_id,
-                        .val = hi,
+                        .val = hi_store_val,
                         .off = std.math.add(i32, base_off, 8) catch return self.fail("store_off_ovf"),
                         .flags = subFlags(flags, 8),
                     },
@@ -1185,8 +1249,8 @@ const LowerCtx = struct {
             return;
         }
 
-        // Scalar / slice / 128-bit fast path:
-        if (self.isSliceRep(ty) or self.is128Int(ty) or self.mapScalarType(ty) != null) {
+        // Scalar / slice / 128-bit / AArch64 bit-transparent float fast path:
+        if (self.isSliceRep(ty) or self.is128Int(ty) or self.isA64F16(ty) or self.isA64F80(ty) or self.isA64F128(ty) or self.mapScalarType(ty) != null) {
             const lv = try self.lowerInternedConst(val_ip);
             if (base_off > std.math.maxInt(i32)) return self.fail("const_store_off");
             try self.emitStoreVal(dst_ptr, @intCast(base_off), ty, lv, subFlags(dst_flags, base_off), is_safe);
@@ -1394,6 +1458,29 @@ const LowerCtx = struct {
             const hi_bits = std.mem.readInt(u64, bytes[8..16], .little);
             const lo = try self.func.addIconst(self.gpa, self.cur_bb, .i64, lo_bits);
             const hi = try self.func.addIconst(self.gpa, self.cur_bb, .i64, hi_bits);
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        }
+        if (self.isA64F16(ty)) {
+            if (val.isUndef(zcu)) {
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .i16, .{ .none = {} });
+                return .{ .scalar = id };
+            }
+            const bits: u16 = @bitCast(val.toFloat(f16, zcu));
+            const id = try self.func.addIconst(self.gpa, self.cur_bb, .i16, bits);
+            return .{ .scalar = id };
+        }
+        if (self.isA64F80(ty) or self.isA64F128(ty)) {
+            if (val.isUndef(zcu)) {
+                const lo = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .i64, .{ .none = {} });
+                const hi = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .i64, .{ .none = {} });
+                return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+            }
+            const bits: u128 = if (self.isA64F80(ty))
+                @as(u80, @bitCast(val.toFloat(f80, zcu)))
+            else
+                @bitCast(val.toFloat(f128, zcu));
+            const lo = try self.func.addIconst(self.gpa, self.cur_bb, .i64, @truncate(bits));
+            const hi = try self.func.addIconst(self.gpa, self.cur_bb, .i64, @truncate(bits >> 64));
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
 
@@ -3843,12 +3930,62 @@ const LowerCtx = struct {
         // extension and <8B stack args pack tightly, so both fall back cleanly to `Select.zig`.
         if (self.func.abi_cc == .aapcs64) {
             if (arg_ty.zigTypeTag(zcu) == .float) {
+                if (self.isA64F80(arg_ty)) {
+                    // `Select.zig:12150` lowers `f80` as `u80` in an even-aligned GP pair.
+                    if ((self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
+                    if (self.arg_gp_left >= 2) {
+                        self.arg_gp_left -= 2;
+                        const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                        const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                        return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                    }
+                    const off = try self.allocIncomingStackArg(arg_ty);
+                    const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                    const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+                }
+                if (self.isA64F16(arg_ty)) {
+                    if (self.arg_fp_left >= 1) {
+                        self.arg_fp_left -= 1;
+                        return .{ .scalar = try self.emitUnpackA64F16Param() };
+                    }
+                    if (self.is_darwin_aapcs64 and arg_ty.abiSize(zcu) < 8) return self.fail("aapcs64_darwin_stack");
+                    const off = try self.allocIncomingStackArg(arg_ty);
+                    const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                    const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+                }
+                if (self.isA64F128(arg_ty)) {
+                    if (self.arg_fp_left >= 1) {
+                        self.arg_fp_left -= 1;
+                        return self.emitUnpackA64F128Param();
+                    }
+                    const off = try self.allocIncomingStackArg(arg_ty);
+                    const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                    const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+                }
                 const sty = self.mapScalarType(arg_ty) orelse return self.fail("aapcs64_arg");
                 if (self.arg_fp_left >= 1) {
                     self.arg_fp_left -= 1;
                     return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
                 }
                 if (self.is_darwin_aapcs64 and arg_ty.abiSize(zcu) < 8) return self.fail("aapcs64_darwin_stack");
+                const off = try self.allocIncomingStackArg(arg_ty);
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+            }
+            if (self.is128Int(arg_ty)) {
+                const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                if (nat_align == 16 and (self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
+                if (self.arg_gp_left >= 2) {
+                    self.arg_gp_left -= 2;
+                    const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                    const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                    return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                }
+                if (self.arg_gp_left == 1) return self.fail("a64_arg_i128_split");
                 const off = try self.allocIncomingStackArg(arg_ty);
                 const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
                 const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
@@ -3872,6 +4009,40 @@ const LowerCtx = struct {
 
         // Float parameter: SSE/FP reg if available, else stack.
         if (arg_ty.zigTypeTag(zcu) == .float) {
+            if (self.isA64F80(arg_ty)) {
+                // `Select.zig:12150` lowers `f80` as `u80` in an even-aligned GP pair.
+                if ((self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
+                if (self.arg_gp_left >= 2) {
+                    self.arg_gp_left -= 2;
+                    const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                    const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                    return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                }
+                const off = try self.allocIncomingStackArg(arg_ty);
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+            }
+            if (self.isA64F16(arg_ty)) {
+                if (self.arg_fp_left >= 1) {
+                    self.arg_fp_left -= 1;
+                    return .{ .scalar = try self.emitUnpackA64F16Param() };
+                }
+                const off = try self.allocIncomingStackArg(arg_ty);
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+            }
+            if (self.isA64F128(arg_ty)) {
+                if (self.arg_fp_left >= 1) {
+                    self.arg_fp_left -= 1;
+                    return self.emitUnpackA64F128Param();
+                }
+                const off = try self.allocIncomingStackArg(arg_ty);
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+            }
             const sty = self.mapScalarType(arg_ty) orelse return self.fail("arg_float_ty");
             if (self.arg_fp_left >= 1) {
                 self.arg_fp_left -= 1;
@@ -3937,7 +4108,8 @@ const LowerCtx = struct {
         if (self.is128Int(arg_ty)) {
             if (self.isAarch64()) {
                 const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                if (nat_align == 16 and (self.arg_gp_left & 1) == 1) self.arg_gp_left -= 1;
+                // Fail closed on odd `ngrn` so `isel.zig` sequential GP param mapping never drifts from C.8.
+                if (nat_align == 16 and (self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
                 if (self.arg_gp_left >= 2) {
                     self.arg_gp_left -= 2;
                     const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
@@ -5427,7 +5599,40 @@ const LowerCtx = struct {
                 continue;
             }
             if (arg_ty.zigTypeTag(zcu) == .float) {
-                if (fp_left >= 1) {
+                if (self.isA64F80(arg_ty)) {
+                    if ((gp_left & 1) == 1) return self.fail("call_a64_i128_odd_align");
+                    if (gp_left >= 2) {
+                        gp_left -= 2;
+                        if (ea.val != .pair128) return self.fail("call_a64_f80_val");
+                        try reg_args.append(self.gpa, ea.val.pair128.lo);
+                        try reg_args.append(self.gpa, ea.val.pair128.hi);
+                        continue;
+                    }
+                    if (gp_left == 1) return self.fail("call_a64_i128_split");
+                } else if (self.isA64F16(arg_ty)) {
+                    if (fp_left >= 1) {
+                        fp_left -= 1;
+                        if (ea.val != .scalar) return self.fail("call_a64_f16_val");
+                        const vp = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, .v128, .{
+                            .vsplat = .{ .a = ea.val.scalar, .elem = .i16 },
+                        });
+                        try reg_args.append(self.gpa, vp);
+                        continue;
+                    }
+                } else if (self.isA64F128(arg_ty)) {
+                    if (fp_left >= 1) {
+                        fp_left -= 1;
+                        if (ea.val != .pair128) return self.fail("call_a64_f128_val");
+                        const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, .v128, .{
+                            .vsplat = .{ .a = ea.val.pair128.lo, .elem = .i64 },
+                        });
+                        const vp = try self.func.appendInst(self.gpa, self.cur_bb, .vinsert, .v128, .{
+                            .vinsert = .{ .vec = v0, .val = ea.val.pair128.hi, .elem = .i64, .lane = 1 },
+                        });
+                        try reg_args.append(self.gpa, vp);
+                        continue;
+                    }
+                } else if (fp_left >= 1) {
                     fp_left -= 1;
                     if (ea.val != .scalar) return self.fail("call_fp_val");
                     try reg_args.append(self.gpa, ea.val.scalar);
@@ -5460,7 +5665,7 @@ const LowerCtx = struct {
                 }
             } else if (self.isAarch64() and self.is128Int(arg_ty)) {
                 const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                if (nat_align == 16 and (gp_left & 1) == 1) gp_left -= 1;
+                if (nat_align == 16 and (gp_left & 1) == 1) return self.fail("call_a64_i128_odd_align");
                 if (gp_left >= 2) {
                     gp_left -= 2;
                     if (ea.val != .pair128) return self.fail("call_a64_i128_val");
@@ -5685,7 +5890,9 @@ pub fn lowerAirToSsa(
 
     const ret_abi = ctx.classifyRetAbi(ret_ty) orelse return ctx.fail("fn_ret_abi");
     if (is_spirv_kernel and ret_abi != .none) return ctx.fail("spirv_kernel_ret");
-    if ((is_sysv_cc or is_win64_cc or is_aapcs64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
+    // On AAPCS64 (Linux and Darwin), `.gp_agg` (x0), `.gp_pair` (x0:x1 for i128/non-HFA 9..16B),
+    // and `.sret` (x8 for >16B non-HFA) match Zig `.auto` verbatim.
+    if ((is_sysv_cc or is_win64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
     if (ctx.is_darwin_aapcs64 and ret_abi == .scalar and ctx.isSub32IntScalar(ret_ty)) {
         return ctx.fail("aapcs64_darwin_sub32");
     }

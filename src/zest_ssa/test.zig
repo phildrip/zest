@@ -14501,3 +14501,101 @@ test "AArch64 Phase 2: odd-width unsigned clz/ctz/popcnt IR semantics" {
         }
     }
 }
+
+test "aarch64: f16/f128 v128 bit-unpack and repack via vextract/vsplat/vinsert" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64 };
+
+    // f16: v128 -> vextract(.i16, 0) -> bit_xor sign bit -> vsplat(.i16) -> v128
+    {
+        var f = Func.init("a64_f16_neg_bits", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb = try f.addBlock(gpa);
+        const vp = try f.addBlockParam(gpa, bb, .v128);
+        const bits = try f.appendInst(gpa, bb, .vextract, .i16, .{
+            .vextract = .{ .a = vp, .elem = .i16, .lane = 0 },
+        });
+        const sign_mask = try f.addIconst(gpa, bb, .i16, 0x8000);
+        const flipped = try f.appendInst(gpa, bb, .bit_xor, .i16, .{
+            .bin = .{ .a = bits, .b = sign_mask },
+        });
+        const packed_v = try f.appendInst(gpa, bb, .vsplat, .v128, .{
+            .vsplat = .{ .a = flipped, .elem = .i16 },
+        });
+        _ = try f.addRet(gpa, bb, &.{packed_v});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        try testing.expect(ir_mir.vfunc.insts.items.len > 0);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    }
+
+    // f128: v128 -> vextract(.i64, 0/1) -> bit_xor sign bit in hi -> vsplat(.i64) + vinsert(.i64, 1) -> v128
+    {
+        var f = Func.init("a64_f128_neg_bits", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb = try f.addBlock(gpa);
+        const vp = try f.addBlockParam(gpa, bb, .v128);
+        const lo = try f.appendInst(gpa, bb, .vextract, .i64, .{
+            .vextract = .{ .a = vp, .elem = .i64, .lane = 0 },
+        });
+        const hi = try f.appendInst(gpa, bb, .vextract, .i64, .{
+            .vextract = .{ .a = vp, .elem = .i64, .lane = 1 },
+        });
+        const sign_mask = try f.addIconst(gpa, bb, .i64, 0x8000_0000_0000_0000);
+        const hi_flip = try f.appendInst(gpa, bb, .bit_xor, .i64, .{
+            .bin = .{ .a = hi, .b = sign_mask },
+        });
+        const v0 = try f.appendInst(gpa, bb, .vsplat, .v128, .{
+            .vsplat = .{ .a = lo, .elem = .i64 },
+        });
+        const packed_v = try f.appendInst(gpa, bb, .vinsert, .v128, .{
+            .vinsert = .{ .vec = v0, .val = hi_flip, .elem = .i64, .lane = 1 },
+        });
+        _ = try f.addRet(gpa, bb, &.{packed_v});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        try testing.expect(ir_mir.vfunc.insts.items.len > 0);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    }
+
+    // f80: 10-byte store (u64 lo + trunc u16 hi) + load (u64 lo + zext u16 hi) preserves low 80 bits.
+    {
+        var f = Func.init("a64_f80_roundtrip_hi", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const lo = try f.addBlockParam(gpa, bb, .i64);
+        const hi = try f.addBlockParam(gpa, bb, .i64);
+        const slot = try f.addSlot(gpa, .{ .size = 16, .alignment = 16 });
+        const ptr = try f.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = ptr, .val = lo, .off = 0, .flags = .{ .align_log2 = 4 } },
+        });
+        const hi16 = try f.appendInst(gpa, bb, .trunc, .i16, .{ .un = .{ .a = hi } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = ptr, .val = hi16, .off = 8, .flags = .{ .align_log2 = 3 } },
+        });
+        const ld_hi16 = try f.appendInst(gpa, bb, .load, .i16, .{
+            .load = .{ .ptr = ptr, .off = 8, .flags = .{ .align_log2 = 3 } },
+        });
+        const ld_hi = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = ld_hi16 } });
+        _ = try f.addRet(gpa, bb, &.{ld_hi});
+        try verify_mod.verify(gpa, &f);
+
+        const got = eval_mod.evalSsaFunc(&f, &.{ 0x1122_3344_5566_7788, 0xDEAD_BEEF_CAFE_3FFF });
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0x3FFF }, got));
+    }
+}
