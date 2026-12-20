@@ -30,9 +30,9 @@ const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 const ZestCommon = @import("../zest_common.zig");
 const codegen = @import("../codegen.zig");
-const aarch64_abi = @import("../codegen/aarch64/abi.zig");
 
 const ir = @import("ir.zig");
+const a64_target = @import("arch/aarch64/target.zig");
 const Func = ir.Func;
 const InstId = ir.InstId;
 const BlockId = ir.BlockId;
@@ -493,20 +493,83 @@ const LowerCtx = struct {
         };
     }
 
-    /// Returns true if `ty` is a non-GP aggregate on AArch64 (HFA, HVA, >8B memory/pair),
-    /// which must fall back to `Select.zig` rather than being packed into a single GP register.
-    fn isAarch64HfaOrMemory(self: *const LowerCtx, ty: Type) bool {
-        const tag = ty.zigTypeTag(self.zcu);
-        if (tag == .@"struct" or tag == .@"union" or tag == .array) {
-            if (containsFloatOrVector(ty, self.zcu, 0)) return true;
-            if (tag == .@"struct" or tag == .@"union") {
-                return switch (aarch64_abi.classifyType(ty, self.zcu)) {
-                    .float_array, .memory, .double_integer => true,
-                    .byval, .integer => false,
-                };
-            }
-        }
-        return false;
+    /// Mirrors `Select.zig`'s `CallAbiIterator.homogeneousAggregateBaseType` verbatim
+    /// (including `mergeHfaField`'s handling of leading non-float fields at
+    /// `Select.zig:12413-12424`) so ZestSSA and upstream `Select.zig` never disagree on
+    /// GP vs FP register placement across call boundaries.
+    fn aarch64HfaBaseType(zcu: *Zcu, initial_ty: InternPool.Index) ?a64_target.HfaBase {
+        const ip = &zcu.intern_pool;
+        var ty = initial_ty;
+        return type_key: switch (ip.indexToKey(ty)) {
+            .array_type => |array_type| {
+                ty = array_type.child;
+                continue :type_key ip.indexToKey(ty);
+            },
+            .vector_type => switch (Type.fromInterned(ty).abiSize(zcu)) {
+                8 => .vector64,
+                16 => .vector128,
+                else => null,
+            },
+            .simple_type => |simple_type| switch (simple_type) {
+                .f16 => .half,
+                .f32 => .single,
+                .f64 => .double,
+                .f128 => .quad,
+                .c_longdouble => switch (zcu.getTarget().cTypeBitSize(.longdouble).?) {
+                    64 => .double,
+                    80 => null,
+                    128 => .quad,
+                    else => null,
+                },
+                else => null,
+            },
+            .struct_type => blk: {
+                const loaded = ip.loadStructType(ty);
+                if (loaded.layout == .@"packed") break :blk null;
+                var common: ?a64_target.HfaBase = null;
+                for (0.., loaded.field_types.get(ip)) |fi, ft| {
+                    if (loaded.field_is_comptime_bits.get(ip, fi)) continue;
+                    if (loaded.field_aligns.getOrNone(ip, fi) != .none) break :blk null;
+                    if (!Type.fromInterned(ft).hasRuntimeBits(zcu)) continue;
+                    const fdt = aarch64HfaBaseType(zcu, ft);
+                    if (!a64_target.mergeHfaField(&common, fdt)) break :blk null;
+                }
+                break :blk common;
+            },
+            .tuple_type => |tuple_type| blk: {
+                var common: ?a64_target.HfaBase = null;
+                for (tuple_type.values.get(ip), tuple_type.types.get(ip)) |fv, ft| {
+                    if (fv != .none) continue;
+                    const fdt = aarch64HfaBaseType(zcu, ft);
+                    if (!a64_target.mergeHfaField(&common, fdt)) break :blk null;
+                }
+                break :blk common;
+            },
+            else => null,
+        };
+    }
+
+    /// Returns true if `ty` is classified as an AArch64 HFA/HVA (`v0..v3`) by
+    /// `Select.zig`'s `CallAbiIterator` (and must therefore fall back).
+    /// Non-HFA mixed-float structs (e.g. `math.frexp.Frexp(f64) = struct { significand: f64,
+    /// exponent: i32 }`) return false so they classify as `.gp_agg` / `.gp_pair` / `.sret`.
+    fn isAarch64Hfa(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        return switch (ty.zigTypeTag(zcu)) {
+            .@"struct" => blk: {
+                if (ty.containerLayout(zcu) == .@"packed") break :blk false;
+                const fdt = aarch64HfaBaseType(zcu, ty.toIntern());
+                break :blk a64_target.isHfaFromBase(ty.abiSize(zcu), fdt);
+            },
+            .@"union" => blk: {
+                if (ty.containerLayout(zcu) == .@"packed") break :blk false;
+                break :blk containsFloatOrVector(ty, zcu, 0);
+            },
+            .array => containsFloatOrVector(ty, zcu, 0),
+            .float, .vector => true,
+            else => false,
+        };
     }
 
     /// Darwin ARM64 C ABI (`.aarch64_aapcs_darwin`) requires callers to sign/zero-extend
@@ -531,7 +594,8 @@ const LowerCtx = struct {
         if (!self.isSupportedMemType(ret_ty)) return null;
         if (self.isAarch64()) {
             // AArch64 HFAs/HVAs return in `v0..v3`; defer those to `Select.zig`.
-            if (containsFloatOrVector(ret_ty, self.zcu, 0)) return null;
+            // Non-HFA mixed-float structs (e.g. `{ f64, i32 }`) return in GP regs / `sret`.
+            if (self.isAarch64Hfa(ret_ty)) return null;
             if (abi_size <= self.target.ptrBytes()) return .gp_agg;
             if (abi_size <= self.target.ptrBytes() * 2) return .gp_pair;
             // Non-HFA >16B aggregate returns indirectly via `x8` (`sret`).
@@ -2353,18 +2417,36 @@ const LowerCtx = struct {
                 .clz, .ctz, .popcount => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
-                    if (self.oddUnsignedBits(src_ty) != null) return self.fail("bitcnt_odd");
                     const src_sty = self.mapScalarType(src_ty) orelse return self.fail("bitcnt_src");
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("bitcnt_dst");
                     if (!src_sty.isInt() or !dst_sty.isInt()) return self.fail("bitcnt_nonint");
-                    const a = try self.lowerScalarRef(ty_op.operand);
+                    const raw_a = try self.lowerScalarRef(ty_op.operand);
+                    const odd_bits = self.oddUnsignedBits(src_ty);
+                    const a = if (odd_bits != null) try self.maskOddIfNeeded(raw_a, src_ty, src_sty) else raw_a;
                     const op: ir.Opcode = switch (tag) {
                         .clz => .clz,
                         .ctz => .ctz,
                         .popcount => .popcnt,
                         else => unreachable,
                     };
-                    const raw = try self.func.appendInst(self.gpa, self.cur_bb, op, src_sty, .{ .un = .{ .a = a } });
+                    const raw = if (odd_bits) |ob| switch (tag) {
+                        .clz => blk: {
+                            // `a` is masked to `ob` bits in a wider `src_sty` container, so
+                            // `clz(a)` includes `container_bits - ob` leading zero padding bits.
+                            const lead = try self.func.appendInst(self.gpa, self.cur_bb, .clz, src_sty, .{ .un = .{ .a = a } });
+                            const pad: u64 = src_sty.bitSize(self.target) - ob;
+                            const pad_c = try self.func.addIconst(self.gpa, self.cur_bb, src_sty, pad);
+                            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .sub, src_sty, .{ .bin = .{ .a = lead, .b = pad_c } });
+                        },
+                        .ctz => blk: {
+                            // Setting bit `ob` forces `ctz(0)` to return `ob` without a branch.
+                            const sentinel_c = try self.func.addIconst(self.gpa, self.cur_bb, src_sty, @as(u64, 1) << @intCast(ob));
+                            const with_sentinel = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, src_sty, .{ .bin = .{ .a = a, .b = sentinel_c } });
+                            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .ctz, src_sty, .{ .un = .{ .a = with_sentinel } });
+                        },
+                        .popcount => try self.func.appendInst(self.gpa, self.cur_bb, .popcnt, src_sty, .{ .un = .{ .a = a } }),
+                        else => unreachable,
+                    } else try self.func.appendInst(self.gpa, self.cur_bb, op, src_sty, .{ .un = .{ .a = a } });
                     const res = if (dst_sty == src_sty)
                         raw
                     else if (dst_sty.bitSize(self.target) < src_sty.bitSize(self.target))
@@ -3874,7 +3956,7 @@ const LowerCtx = struct {
         if (self.isSupportedMemType(arg_ty)) {
             const abi_size = arg_ty.abiSize(zcu);
             if (self.isAarch64()) {
-                if (containsFloatOrVector(arg_ty, self.zcu, 0)) return self.fail("a64_arg_hfa");
+                if (self.isAarch64Hfa(arg_ty)) return self.fail("a64_arg_hfa");
                 if (abi_size > self.target.ptrBytes() * 2) {
                     // `CallAbiIterator.indirect`: >16B non-HFA aggregate passed by pointer.
                     if (self.arg_gp_left >= 1) {
@@ -5263,7 +5345,7 @@ const LowerCtx = struct {
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
             if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
             if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
-            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and containsFloatOrVector(arg_ty, self.zcu, 0)) {
+            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty)) {
                 return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);

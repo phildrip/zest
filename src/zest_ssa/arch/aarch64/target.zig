@@ -164,6 +164,55 @@ pub const fp_return_regs = [2]PhysReg{
     fp.v0, fp.v1,
 };
 
+/// Fundamental base type of an AArch64 Homogeneous Floating-Point / Short-Vector
+/// Aggregate (HFA/HVA), mirroring `src/codegen/aarch64/Select.zig`'s
+/// `CallAbiIterator.FundamentalDataType`.
+pub const HfaBase = enum {
+    half,
+    single,
+    double,
+    quad,
+    vector64,
+    vector128,
+
+    pub fn log2Size(b: HfaBase) u3 {
+        return switch (b) {
+            .half => 1,
+            .single => 2,
+            .double, .vector64 => 3,
+            .quad, .vector128 => 4,
+        };
+    }
+};
+
+/// Folds one runtime field's `HfaBase` into the running aggregate classification.
+///
+/// Mirrors `src/codegen/aarch64/Select.zig:12413-12424` (`homogeneousStructBaseType` /
+/// `homogeneousTupleBaseType`) verbatim: when `common.*` is still `null`, a `null`
+/// (non-float/non-vector) leading field leaves `common.*` as `null` rather than bailing
+/// out, so a subsequent float/vector field sets `common.*` and causes upstream `Select.zig`
+/// to treat `{ non_float..., float }` as an HFA in `v0..v3`. Matching that exact rule
+/// ensures ZestSSA defers those structs/tuples to `Select.zig` so cross-boundary calls
+/// never disagree on GP vs FP registers.
+pub fn mergeHfaField(common: *?HfaBase, fdt: ?HfaBase) bool {
+    if (common.* == null) {
+        common.* = fdt;
+        return true;
+    }
+    return fdt == common.*;
+}
+
+/// Returns true if an aggregate of byte size `size` with folded base type `fdt` is
+/// classified as an HFA/HVA (`<= 4` elements, `<= 64` bytes) under `Select.zig`.
+/// Non-multiple sizes conservatively return `true` to defer to `Select.zig`.
+pub fn isHfaFromBase(size: u64, fdt: ?HfaBase) bool {
+    if (size == 0 or size > 16 * 4) return false;
+    const base = fdt orelse return false;
+    const unit_sz = @as(u64, 1) << base.log2Size();
+    if (size % unit_sz != 0) return true;
+    return (size / unit_sz) <= 4;
+}
+
 comptime {
     aapcs64_target_desc.validate() catch unreachable;
     // Guarantee `x18` (Darwin/macOS platform register) is NEVER allocatable or clobbered.

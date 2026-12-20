@@ -14381,3 +14381,123 @@ test "AArch64 Phase 1: x8 indirect sret entry/call and x0:x1 double_integer retu
         try testing.expect(!std.mem.eql(u8, &k_i0.digest, &k_i1.digest));
     }
 }
+
+test "AArch64 Phase 2: HFA merge/classification parity with Select.zig" {
+    const foldFields = struct {
+        fn run(fields: []const ?a64_target.HfaBase) ?a64_target.HfaBase {
+            var common: ?a64_target.HfaBase = null;
+            for (fields) |fdt| {
+                if (!a64_target.mergeHfaField(&common, fdt)) return null;
+            }
+            return common;
+        }
+    }.run;
+
+    // Non-HFA mixed-float structs where the float comes first: e.g. `Frexp(f64)` / `Frexp(f32)`.
+    try testing.expectEqual(@as(?a64_target.HfaBase, null), foldFields(&.{ .double, null }));
+    try testing.expect(!a64_target.isHfaFromBase(16, foldFields(&.{ .double, null })));
+    try testing.expectEqual(@as(?a64_target.HfaBase, null), foldFields(&.{ .single, null }));
+    try testing.expect(!a64_target.isHfaFromBase(8, foldFields(&.{ .single, null })));
+
+    // Leading non-float before float: matches `Select.zig:12413-12424` verbatim so ZestSSA
+    // defers `{ i32, f64 }` / `{ i32, f32 }` to `Select.zig` instead of disagreeing on regs.
+    try testing.expectEqual(@as(?a64_target.HfaBase, .double), foldFields(&.{ null, .double }));
+    try testing.expect(a64_target.isHfaFromBase(16, foldFields(&.{ null, .double })));
+    try testing.expectEqual(@as(?a64_target.HfaBase, .single), foldFields(&.{ null, .single }));
+    try testing.expect(a64_target.isHfaFromBase(8, foldFields(&.{ null, .single })));
+
+    // Leading non-float followed by mismatched floats still yields non-HFA.
+    try testing.expectEqual(@as(?a64_target.HfaBase, null), foldFields(&.{ null, .single, .double }));
+    try testing.expect(!a64_target.isHfaFromBase(16, foldFields(&.{ null, .single, .double })));
+
+    // True HFAs (<= 4 elements, <= 64 bytes) vs >4 elements.
+    try testing.expectEqual(@as(?a64_target.HfaBase, .single), foldFields(&.{ .single, .single }));
+    try testing.expect(a64_target.isHfaFromBase(8, foldFields(&.{ .single, .single })));
+    try testing.expect(a64_target.isHfaFromBase(16, foldFields(&.{ .single, .single, .single, .single })));
+    try testing.expect(!a64_target.isHfaFromBase(20, foldFields(&.{ .single, .single, .single, .single, .single })));
+    try testing.expect(a64_target.isHfaFromBase(64, .vector128));
+    try testing.expect(!a64_target.isHfaFromBase(80, .vector128));
+
+    // All-zero-bit / zero-size / non-multiple-size edge cases.
+    try testing.expectEqual(@as(?a64_target.HfaBase, null), foldFields(&.{}));
+    try testing.expect(!a64_target.isHfaFromBase(0, .single));
+    try testing.expect(!a64_target.isHfaFromBase(0, null));
+    try testing.expect(a64_target.isHfaFromBase(10, .single)); // Conservative defer on odd size.
+}
+
+test "AArch64 Phase 2: odd-width unsigned clz/ctz/popcnt IR semantics" {
+    const gpa = testing.allocator;
+    const Case = struct {
+        ob: u6,
+        src_sty: ir.ScalarType,
+        dst_sty: ir.ScalarType,
+    };
+    const cases = [_]Case{
+        .{ .ob = 7, .src_sty = .i8, .dst_sty = .i8 },
+        .{ .ob = 15, .src_sty = .i16, .dst_sty = .i8 }, // trunc dst
+        .{ .ob = 24, .src_sty = .i32, .dst_sty = .i64 }, // zext dst
+        .{ .ob = 52, .src_sty = .i64, .dst_sty = .i32 }, // frexp(f64) mantissa shape
+        .{ .ob = 63, .src_sty = .i64, .dst_sty = .i64 },
+    };
+
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    for (cases) |c| {
+        const mask: u64 = (@as(u64, 1) << c.ob) - 1;
+        const container_bits = c.src_sty.bitSize(t64);
+        const pad: u64 = container_bits - c.ob;
+        const sentinel: u64 = @as(u64, 1) << c.ob;
+        // Include high garbage bits above `ob` to verify masking protects clz/ctz/popcnt.
+        const inputs = [_]u64{
+            0,
+            ~mask & (if (container_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(container_bits)) - 1),
+            1,
+            (@as(u64, 1) << (c.ob - 1)),
+            0b1010 & mask,
+            mask,
+        };
+
+        for ([_]ir.Opcode{ .clz, .ctz, .popcnt }) |op| {
+            var f = Func.init("odd_bitcnt", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, c.dst_sty);
+            const bb = try f.addBlock(gpa);
+            const p = try f.addBlockParam(gpa, bb, c.src_sty);
+            const m_c = try f.addIconst(gpa, bb, c.src_sty, mask);
+            const a = try f.appendInst(gpa, bb, .bit_and, c.src_sty, .{ .bin = .{ .a = p, .b = m_c } });
+            const raw = switch (op) {
+                .clz => blk: {
+                    const lead = try f.appendInst(gpa, bb, .clz, c.src_sty, .{ .un = .{ .a = a } });
+                    const pad_c = try f.addIconst(gpa, bb, c.src_sty, pad);
+                    break :blk try f.appendInst(gpa, bb, .sub, c.src_sty, .{ .bin = .{ .a = lead, .b = pad_c } });
+                },
+                .ctz => blk: {
+                    const sent_c = try f.addIconst(gpa, bb, c.src_sty, sentinel);
+                    const ws = try f.appendInst(gpa, bb, .bit_or, c.src_sty, .{ .bin = .{ .a = a, .b = sent_c } });
+                    break :blk try f.appendInst(gpa, bb, .ctz, c.src_sty, .{ .un = .{ .a = ws } });
+                },
+                .popcnt => try f.appendInst(gpa, bb, .popcnt, c.src_sty, .{ .un = .{ .a = a } }),
+                else => unreachable,
+            };
+            const res = if (c.dst_sty == c.src_sty)
+                raw
+            else if (c.dst_sty.bitSize(t64) < container_bits)
+                try f.appendInst(gpa, bb, .trunc, c.dst_sty, .{ .un = .{ .a = raw } })
+            else
+                try f.appendInst(gpa, bb, .zext, c.dst_sty, .{ .un = .{ .a = raw } });
+            _ = try f.addRet(gpa, bb, &.{res});
+            try verify_mod.verify(gpa, &f);
+
+            for (inputs) |inp| {
+                const masked = inp & mask;
+                const expected: u64 = switch (op) {
+                    .clz => @clz(masked) - (64 - @as(u64, c.ob)),
+                    .ctz => if (masked == 0) c.ob else @ctz(masked),
+                    .popcnt => @popCount(masked),
+                    else => unreachable,
+                };
+                const got = eval_mod.evalSsaFunc(&f, &.{inp});
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = expected }, got));
+            }
+        }
+    }
+}
