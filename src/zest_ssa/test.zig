@@ -15974,3 +15974,93 @@ test "Phase 12 AArch64: atomic i1 load via i8+trunc, sym_addr nav, and Darwin va
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 13 AArch64: atomic i1 store via zext+stlrb and odd-width unsigned saturating ops" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Atomic `i1` store lowers as `.zext` to `.i8` followed by atomic `.i8` `.store`.
+    {
+        var f = Func.init("p13_atomic_store_i1", t64);
+        defer f.deinit(gpa);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const val = try f.addBlockParam(gpa, bb, .i1);
+        var flags = ir.MemFlags.fromAlign(1);
+        flags.is_atomic = true;
+        const ext = try f.appendInst(gpa, bb, .zext, .i8, .{
+            .un = .{ .a = val },
+        });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = ptr, .val = ext, .off = 0, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Odd-width unsigned `sub_sat` / `add_sat` on `u13` (held in `.i16`).
+    {
+        var f = Func.init("p13_sat_odd_u13", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i16);
+        const bb = try f.addBlock(gpa);
+        const raw_a = try f.addBlockParam(gpa, bb, .i16);
+        const raw_b = try f.addBlockParam(gpa, bb, .i16);
+        const mask13 = try f.addIconst(gpa, bb, .i16, 0x1fff);
+        const a = try f.appendInst(gpa, bb, .bit_and, .i16, .{ .bin = .{ .a = raw_a, .b = mask13 } });
+        const b = try f.appendInst(gpa, bb, .bit_and, .i16, .{ .bin = .{ .a = raw_b, .b = mask13 } });
+        const d = try f.appendInst(gpa, bb, .sub, .i16, .{ .bin = .{ .a = a, .b = b } });
+        const under = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+        const zero = try f.addIconst(gpa, bb, .i16, 0);
+        const sub_sat = try f.appendInst(gpa, bb, .select, .i16, .{ .select = .{ .cond = under, .t = zero, .f = d } });
+        const s = try f.appendInst(gpa, bb, .add, .i16, .{ .bin = .{ .a = sub_sat, .b = b } });
+        const over = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s, .b = mask13 } });
+        const add_sat = try f.appendInst(gpa, bb, .select, .i16, .{ .select = .{ .cond = over, .t = mask13, .f = s } });
+        _ = try f.addRet(gpa, bb, &.{add_sat});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. Odd-width unsigned `mul_sat` on `u45` (held in `.i64`).
+    {
+        var f = Func.init("p13_mul_sat_odd_u45", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const raw_a = try f.addBlockParam(gpa, bb, .i64);
+        const raw_b = try f.addBlockParam(gpa, bb, .i64);
+        const mask45: u64 = (@as(u64, 1) << 45) - 1;
+        const max_c = try f.addIconst(gpa, bb, .i64, mask45);
+        const a = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = raw_a, .b = max_c } });
+        const b = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = raw_b, .b = max_c } });
+        const p = try f.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const hi = try f.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const zero = try f.addIconst(gpa, bb, .i64, 0);
+        const hi_ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = zero } });
+        const lo_ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = p, .b = max_c } });
+        const ovf = try f.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = hi_ovf, .b = lo_ovf } });
+        const mul_sat = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = ovf, .t = max_c, .f = p } });
+        _ = try f.addRet(gpa, bb, &.{mul_sat});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

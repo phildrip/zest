@@ -2264,15 +2264,26 @@ const LowerCtx = struct {
                         continue;
                     }
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_store_ty");
-                    if (sty == .i1 or sty.isFloat() or sty.isVector()) return self.fail("atomic_store_sty");
+                    if (sty.isFloat() or sty.isVector()) return self.fail("atomic_store_sty");
                     var flags = try self.memFlagsForPtr(ptr_ty);
                     if (flags.alignment() < sty.byteSize(self.target)) return self.fail("atomic_store_align");
                     flags.is_atomic = true;
                     const ptr_id = try self.lowerScalarRef(bin.lhs);
                     const val_id = try self.lowerScalarRef(bin.rhs);
-                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                        .store = .{ .ptr = ptr_id, .val = val_id, .off = 0, .flags = flags },
-                    });
+                    if (sty == .i1) {
+                        // Lower atomic `bool`/`enum(u1)` stores by zero-extending to `.i8` and
+                        // issuing a 1-byte atomic store (`stlrb` on AArch64, `mov` on x86_64).
+                        const ext = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{
+                            .un = .{ .a = val_id },
+                        });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = ptr_id, .val = ext, .off = 0, .flags = flags },
+                        });
+                    } else {
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = ptr_id, .val = val_id, .off = 0, .flags = flags },
+                        });
+                    }
                     self.vals[bi] = .void;
                 },
                 .memcpy => {
@@ -5556,24 +5567,32 @@ const LowerCtx = struct {
 
     fn lowerSatArith(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
         const lhs_ty = self.air.typeOf(lhs_ref, self.ip);
-        if (self.oddUnsignedBits(lhs_ty) != null) return self.fail("sat_odd");
+        const odd_bits = self.oddUnsignedBits(lhs_ty);
         const sty = self.mapScalarType(lhs_ty) orelse return self.fail("sat_ty");
         if (!sty.isInt() or sty == .i1) return self.fail("sat_nonint");
         const signed = self.isSignedIntType(lhs_ty);
-        const bits = sty.bitSize(self.target);
+        const sty_bits = sty.bitSize(self.target);
+        const bits = odd_bits orelse sty_bits;
         const all_ones: u64 = if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
         const sign_bit: u64 = @as(u64, 1) << @intCast(bits - 1);
         const smax: u64 = sign_bit - 1;
         const smin: u64 = sign_bit;
-        const a = try self.lowerScalarRef(lhs_ref);
+        const a_raw = try self.lowerScalarRef(lhs_ref);
+        const a = if (odd_bits != null) try self.maskOddIfNeeded(a_raw, lhs_ty, sty) else a_raw;
 
         switch (tag) {
             .add_sat => {
-                const b = try self.lowerScalarRef(rhs_ref);
+                const b_raw = try self.lowerScalarRef(rhs_ref);
+                const b = if (odd_bits != null) try self.maskOddIfNeeded(b_raw, lhs_ty, sty) else b_raw;
                 const s = try self.func.appendInst(self.gpa, self.cur_bb, .add, sty, .{ .bin = .{ .a = a, .b = b } });
                 if (!signed) {
-                    const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s, .b = a } });
                     const max_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, all_ones);
+                    // Odd-width unsigned operands are masked strictly narrower than `sty`, so
+                    // `a + b` cannot wrap in `sty` and overflow is simply `s > all_ones`.
+                    const ovf = if (odd_bits != null)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s, .b = max_c } })
+                    else
+                        try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s, .b = a } });
                     return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = max_c, .f = s } }) };
                 }
                 const xa = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = s, .b = a } });
@@ -5588,7 +5607,8 @@ const LowerCtx = struct {
                 return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = sat, .f = s } }) };
             },
             .sub_sat => {
-                const b = try self.lowerScalarRef(rhs_ref);
+                const b_raw = try self.lowerScalarRef(rhs_ref);
+                const b = if (odd_bits != null) try self.maskOddIfNeeded(b_raw, lhs_ty, sty) else b_raw;
                 const d = try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = a, .b = b } });
                 if (!signed) {
                     const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
@@ -5607,13 +5627,18 @@ const LowerCtx = struct {
                 return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = sat, .f = d } }) };
             },
             .mul_sat => {
-                const b = try self.lowerScalarRef(rhs_ref);
+                const b_raw = try self.lowerScalarRef(rhs_ref);
+                const b = if (odd_bits != null) try self.maskOddIfNeeded(b_raw, lhs_ty, sty) else b_raw;
                 const p = try self.func.appendInst(self.gpa, self.cur_bb, .mul, sty, .{ .bin = .{ .a = a, .b = b } });
-                const ovf: InstId = if (bits < 64) ov: {
+                const ovf: InstId = if (sty_bits < 64) ov: {
                     const ext_op: ir.Opcode = if (signed) .sext else .zext;
                     const a64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = a } });
                     const b64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = b } });
                     const p64 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a64, .b = b64 } });
+                    if (odd_bits != null) {
+                        const max_c64 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, all_ones);
+                        break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = p64, .b = max_c64 } });
+                    }
                     const p_ext = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = p } });
                     break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p64, .b = p_ext } });
                 } else ov: {
@@ -5622,7 +5647,13 @@ const LowerCtx = struct {
                         const c63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
                         break :exp try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = p, .b = c63 } });
                     } else try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
-                    break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = expected_hi } });
+                    const hi_ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = expected_hi } });
+                    if (odd_bits != null) {
+                        const max_c64 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, all_ones);
+                        const lo_ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = p, .b = max_c64 } });
+                        break :ov try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = hi_ovf, .b = lo_ovf } });
+                    }
+                    break :ov hi_ovf;
                 };
                 if (!signed) {
                     const max_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, all_ones);
