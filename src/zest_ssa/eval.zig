@@ -342,6 +342,12 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                         else => unreachable,
                     }
                 },
+                .memset => {
+                    const dst: usize = @intCast(vals[inst.data.mem_op.dst.index()]);
+                    const byte: u8 = @truncate(vals[inst.data.mem_op.src_or_byte.index()]);
+                    const len: usize = @intCast(vals[inst.data.mem_op.len.index()]);
+                    @memset(@as([*]u8, @ptrFromInt(dst))[0..len], byte);
+                },
                 .stack_addr => {
                     const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
                     vals[iid.index()] = base;

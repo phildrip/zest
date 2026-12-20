@@ -16738,3 +16738,155 @@ test "Phase 18 AArch64: Darwin Mach-O TLV (tls_addr)" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 19 AArch64: bitcast_ty (zero-padded odd-width, pair96, f80, odd bswap)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `[3]u8` (3B) -> `u24` (4B): pre-fill slot with garbage 0xDEAD_BEEF, zero-pad via memset,
+    //    write 3 bytes [0xAA, 0xBB, 0xCC], load `.i32`, mask 0x00FF_FFFF -> exact 0x00CC_BBAA.
+    {
+        var f = Func.init("p19_arr3_to_u24", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+
+        const bb = try f.addBlock(gpa);
+        const b0 = try f.addBlockParam(gpa, bb, .i8);
+        const b1 = try f.addBlockParam(gpa, bb, .i8);
+        const b2 = try f.addBlockParam(gpa, bb, .i8);
+
+        const ss = try f.addSlot(gpa, .{ .size = 4, .alignment = 4 });
+        const ptr = try f.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = ss, .off = 0 } });
+        const junk = try f.addIconst(gpa, bb, .i32, 0xDEAD_BEEF);
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = junk, .off = 0, .flags = .{} } });
+        const z = try f.addIconst(gpa, bb, .i8, 0);
+        const len4 = try f.addIconst(gpa, bb, .i64, 4);
+        _ = try f.appendInst(gpa, bb, .memset, .void, .{ .mem_op = .{ .dst = ptr, .src_or_byte = z, .len = len4, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = b0, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = b1, .off = 1, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = b2, .off = 2, .flags = .{} } });
+        const ld = try f.appendInst(gpa, bb, .load, .i32, .{ .load = .{ .ptr = ptr, .off = 0, .flags = .{} } });
+        const mask = try f.addIconst(gpa, bb, .i32, 0x00FF_FFFF);
+        const out = try f.appendInst(gpa, bb, .bit_and, .i32, .{ .bin = .{ .a = ld, .b = mask } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(u64, 0x00CC_BBAA), evalSsaFunc(&f, &.{ 0xAA, 0xBB, 0xCC }).ok);
+        try testing.expectEqual(@as(u64, 0x00FF_FFFF), evalSsaFunc(&f, &.{ 0xFF, 0xFF, 0xFF }).ok);
+    }
+
+    // 2. `[3]u32` (12B) -> `u96` / `i96` (`pair128`): garbage in bytes [12..16] must NEVER leak
+    //    into `hi`, and `hi` must be zero-extended for `u96` and sign-extended for `i96`.
+    inline for (.{
+        .{ "p19_arr3u32_to_u96", false },
+        .{ "p19_arr3u32_to_i96", true },
+    }) |spec| {
+        var f = Func.init(spec[0], t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb = try f.addBlock(gpa);
+        const w0 = try f.addBlockParam(gpa, bb, .i32);
+        const w1 = try f.addBlockParam(gpa, bb, .i32);
+        const w2 = try f.addBlockParam(gpa, bb, .i32);
+        const want_hi = try f.addBlockParam(gpa, bb, .i1);
+
+        const ss = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+        const ptr = try f.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = ss, .off = 0 } });
+        const junk = try f.addIconst(gpa, bb, .i32, 0xCAFE_BABE);
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = junk, .off = 12, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = w0, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = w1, .off = 4, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = w2, .off = 8, .flags = .{} } });
+        const lo = try f.appendInst(gpa, bb, .load, .i64, .{ .load = .{ .ptr = ptr, .off = 0, .flags = .{} } });
+        const hi32 = try f.appendInst(gpa, bb, .load, .i32, .{ .load = .{ .ptr = ptr, .off = 8, .flags = .{} } });
+        const hi = try f.appendInst(gpa, bb, if (spec[1]) .sext else .zext, .i64, .{ .un = .{ .a = hi32 } });
+        const out = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = hi, .f = lo } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const exp_hi: u64 = if (spec[1]) 0xFFFF_FFFF_8000_0001 else 0x0000_0000_8000_0001;
+        try testing.expectEqual(@as(u64, 0x2222_2222_1111_1111), evalSsaFunc(&f, &.{ 0x1111_1111, 0x2222_2222, 0x8000_0001, 0 }).ok);
+        try testing.expectEqual(exp_hi, evalSsaFunc(&f, &.{ 0x1111_1111, 0x2222_2222, 0x8000_0001, 1 }).ok);
+    }
+
+    // 3. `[10]u8` (10B) -> `f80` (16B `pair128`): garbage in bytes [10..16] must NEVER leak;
+    //    `hi` is zero-extended `i16` (`0x0000..0xFFFF`).
+    {
+        var f = Func.init("p19_arr10_to_f80", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb = try f.addBlock(gpa);
+        const lo_in = try f.addBlockParam(gpa, bb, .i64);
+        const hi_in = try f.addBlockParam(gpa, bb, .i16);
+        const want_hi = try f.addBlockParam(gpa, bb, .i1);
+
+        const ss = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+        const ptr = try f.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = ss, .off = 0 } });
+        const junk = try f.addIconst(gpa, bb, .i64, 0xDEAD_BEEF_CAFE_BABE);
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = junk, .off = 8, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = lo_in, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{ .store = .{ .ptr = ptr, .val = hi_in, .off = 8, .flags = .{} } });
+        const lo = try f.appendInst(gpa, bb, .load, .i64, .{ .load = .{ .ptr = ptr, .off = 0, .flags = .{} } });
+        const hi16 = try f.appendInst(gpa, bb, .load, .i16, .{ .load = .{ .ptr = ptr, .off = 8, .flags = .{} } });
+        const hi = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = hi16 } });
+        const out = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = hi, .f = lo } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), evalSsaFunc(&f, &.{ 0x8000_0000_0000_0000, 0xBFFF, 0 }).ok);
+        try testing.expectEqual(@as(u64, 0x0000_0000_0000_BFFF), evalSsaFunc(&f, &.{ 0x8000_0000_0000_0000, 0xBFFF, 1 }).ok);
+    }
+
+    // 4. Odd-width byte-swap (`u24` in `.i32`, `u40` in `.i64`, `u48` in `.i64`, `u56` in `.i64`):
+    //    `shr_u(bswap(x), container_bits - ob)` swaps bytes and zeroes upper bits even with junk input.
+    inline for (.{
+        .{ "p19_bswap_u24", ir.ScalarType.i32, @as(u64, 8), @as(u64, 0xFF_112233), @as(u64, 0x00_332211) },
+        .{ "p19_bswap_u40", ir.ScalarType.i64, @as(u64, 24), @as(u64, 0xDEADBE_1122334455), @as(u64, 0x000000_5544332211) },
+        .{ "p19_bswap_u48", ir.ScalarType.i64, @as(u64, 16), @as(u64, 0xDEAD_112233445566), @as(u64, 0x0000_665544332211) },
+        .{ "p19_bswap_u56", ir.ScalarType.i64, @as(u64, 8), @as(u64, 0xFF_11223344556677), @as(u64, 0x00_77665544332211) },
+    }) |spec| {
+        var f = Func.init(spec[0], t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, spec[1]);
+
+        const bb = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb, spec[1]);
+        const sw = try f.appendInst(gpa, bb, .bswap, spec[1], .{ .un = .{ .a = x } });
+        const sh = try f.addIconst(gpa, bb, spec[1], spec[2]);
+        const out = try f.appendInst(gpa, bb, .shr_u, spec[1], .{ .bin = .{ .a = sw, .b = sh } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(spec[4], evalSsaFunc(&f, &.{spec[3]}).ok);
+    }
+}

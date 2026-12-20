@@ -2752,11 +2752,18 @@ const LowerCtx = struct {
                 .byte_swap => {
                     const ty_op = datas[bi].ty_op;
                     const ty = ty_op.ty;
-                    if (self.oddUnsignedBits(ty) != null) return self.fail("bswap_odd");
                     const sty = self.mapScalarType(ty) orelse return self.fail("bswap_ty");
                     if (!sty.isInt()) return self.fail("bswap_nonint");
                     const a = try self.lowerScalarRef(ty_op.operand);
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .bswap, sty, .{ .un = .{ .a = a } });
+                    var id = try self.func.appendInst(self.gpa, self.cur_bb, .bswap, sty, .{ .un = .{ .a = a } });
+                    if (self.oddUnsignedBits(ty)) |ob| {
+                        // Only byte-multiple odd widths (`u24`/`u40`/`u48`/`u56`) are valid `@byteSwap` targets.
+                        // Right-shifting the container bswap puts the swapped bytes in `[0..ob]` and zeroes upper bits.
+                        if (ob % 8 != 0) return self.fail("bswap_odd");
+                        const shift_amt = sty.bitSize(self.target) - ob;
+                        const sh = try self.func.addIconst(self.gpa, self.cur_bb, sty, shift_amt);
+                        id = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, sty, .{ .bin = .{ .a = id, .b = sh } });
+                    }
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .cmp_eq,
@@ -5193,10 +5200,59 @@ const LowerCtx = struct {
             const src_val = try self.lowerRef(op_ref);
             const ptr = try self.ensureMemPtr(src_val, src_ty);
             const al = @min(src_ty.abiAlignment(zcu).toByteUnits() orelse 1, dst_ty.abiAlignment(zcu).toByteUnits() orelse 1);
-            return self.emitLoadVal(ptr, 0, dst_ty, memFlagsForAlign(al, false));
+            const loaded = try self.emitLoadVal(ptr, 0, dst_ty, memFlagsForAlign(al, false));
+            if (loaded == .scalar) {
+                if (self.mapScalarType(dst_ty)) |dst_sty| {
+                    if (dst_sty.isInt()) {
+                        return .{ .scalar = try self.maskOddIfNeeded(loaded.scalar, dst_ty, dst_sty) };
+                    }
+                }
+            }
+            return loaded;
+        }
+
+        // Same-bit-width bitcast where `abiSize` differs due to ABI rounding on non-power-of-two
+        // byte-sized types (e.g. `[3]u8` <-> `u24`, `[5]u8` <-> `u40`, `[3]u32` <-> `u96`/`i96`,
+        // `[10]u8` <-> `f80`). On little-endian targets, copy through a zero-padded slot of size
+        // `@max(src_size, dst_size)` so trailing padding bytes are never read out of bounds or
+        // leaked into upper bits.
+        if (self.target.endian == .little and src_size != dst_size and
+            src_size > 0 and dst_size > 0 and src_size <= 262144 and dst_size <= 262144 and
+            src_vec_ok and dst_vec_ok and
+            self.canBitCastMemType(src_ty) and self.canBitCastMemType(dst_ty) and
+            src_ty.bitSize(zcu) == dst_ty.bitSize(zcu))
+        {
+            const src_align = src_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            const dst_align = dst_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            const slot_align = @max(src_align, dst_align);
+            const max_align: u64 = if (self.mapVectorType(src_ty) != null or self.mapVectorType(dst_ty) != null) 32 else 16;
+            if (slot_align > max_align) return self.fail("slot_align_gt16");
+
+            const slot_size = @max(src_size, dst_size);
+            const slot_ptr = try self.allocTempSlot(slot_size, slot_align);
+            const slot_flags = memFlagsForAlign(slot_align, false);
+            if (dst_size > src_size) {
+                try self.emitFillConstBytes(slot_ptr, 0, slot_size, slot_flags);
+            }
+            const src_val = try self.lowerRef(op_ref);
+            try self.emitStoreVal(slot_ptr, 0, src_ty, src_val, slot_flags, false);
+            const loaded = try self.emitLoadVal(slot_ptr, 0, dst_ty, slot_flags);
+            if (loaded == .scalar) {
+                if (self.mapScalarType(dst_ty)) |dst_sty| {
+                    if (dst_sty.isInt()) {
+                        return .{ .scalar = try self.maskOddIfNeeded(loaded.scalar, dst_ty, dst_sty) };
+                    }
+                }
+            }
+            return loaded;
         }
 
         return self.fail("bitcast_ty");
+    }
+
+    fn canBitCastMemType(self: *const LowerCtx, ty: Type) bool {
+        return self.is128Int(ty) or self.isA64F128(ty) or self.isA64F80(ty) or self.isA64F16(ty) or
+            self.mapScalarType(ty) != null or self.isSupportedMemType(ty);
     }
 
     fn lowerArith128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
