@@ -5255,11 +5255,23 @@ const LowerCtx = struct {
         return .{ .scalar = res };
     }
 
-    /// Lowers safety-checked `mul_safe` for scalar integers (`i8..i64` / `u8..u64`),
-    /// reusing the exact overflow check from `mul_with_overflow` and branching to `.trap` on overflow.
+    /// Lowers safety-checked `mul_safe` for scalar integers (`i8..i64` / `u8..u64`) and
+    /// 96/128-bit integer pairs (`i96`/`u96`/`i128`/`u128`), branching to `.trap` on overflow.
     fn lowerSafeMul(self: *LowerCtx, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
         const ty = self.air.typeOf(lhs_ref, self.ip);
         if (self.oddUnsignedBits(ty) != null) return self.fail("mul_safe");
+        if (self.pairIntBits(ty)) |bits| {
+            const signed = self.isSignedIntType(ty);
+            const a = try self.lowerPair128Ref(lhs_ref);
+            const b = try self.lowerPair128Ref(rhs_ref);
+            const res = try self.func.emitPairSafeMul(self.gpa, self.cur_bb, a.lo, a.hi, b.lo, b.hi, bits, signed);
+            const trap_bb = try self.func.addBlock(self.gpa);
+            const ok_bb = try self.func.addBlock(self.gpa);
+            _ = try self.func.addBrIf(self.gpa, self.cur_bb, res.ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+            self.cur_bb = ok_bb;
+            return .{ .pair128 = .{ .lo = res.lo, .hi = res.hi } };
+        }
         const sty = self.mapScalarType(ty) orelse return self.fail("mul_safe");
         if (!sty.isInt() or sty == .i1) return self.fail("mul_safe");
         const signed = self.isSignedIntType(ty);

@@ -15548,3 +15548,148 @@ test "div_floor, div_ceil, mod scalar and i96/i128 const-u32 lowering semantics"
         try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp >> 64) }, eval_mod.evalSsaFunc(&f, &.{ @truncate(u_max), @truncate(u_max >> 64), 1 })));
     }
 }
+
+test "aarch64 emitPairSafeMul for u96, i96, u128, i128" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Helper: builds a function taking (a_lo, a_hi, b_lo, b_hi, sel) where
+    // sel == 0 -> res.lo, sel == 1 -> res.hi, sel == 2 -> zext(ovf).
+    const buildFn = struct {
+        fn build(alloc: std.mem.Allocator, target: TargetConfig, bits: u16, signed: bool) !Func {
+            var f = Func.init("pair_safe_mul", target);
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+            const bb = try f.addBlock(alloc);
+            const a_lo = try f.addBlockParam(alloc, bb, .i64);
+            const a_hi = try f.addBlockParam(alloc, bb, .i64);
+            const b_lo = try f.addBlockParam(alloc, bb, .i64);
+            const b_hi = try f.addBlockParam(alloc, bb, .i64);
+            const sel = try f.addBlockParam(alloc, bb, .i64);
+            const res = try f.emitPairSafeMul(alloc, bb, a_lo, a_hi, b_lo, b_hi, bits, signed);
+            const ovf64 = try f.appendInst(alloc, bb, .zext, .i64, .{ .un = .{ .a = res.ovf } });
+            const c0 = try f.addIconst(alloc, bb, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb, .i64, 1);
+            const is0 = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sel, .b = c0 } });
+            const is1 = try f.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sel, .b = c1 } });
+            const hi_or_ovf = try f.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = is1, .t = res.hi, .f = ovf64 } });
+            const out = try f.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = is0, .t = res.lo, .f = hi_or_ovf } });
+            _ = try f.addRet(alloc, bb, &.{out});
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    }.build;
+
+    // Unsigned u96 and u128 cases.
+    inline for (.{ u96, u128 }) |T| {
+        const bits: u16 = @bitSizeOf(T);
+        var f = try buildFn(gpa, t64, bits, false);
+        defer f.deinit(gpa);
+
+        const max_v: T = std.math.maxInt(T);
+        const half_lo: T = @as(T, 1) << (bits / 2);
+        const cases = [_][2]T{
+            .{ 0, 0 },
+            .{ 0, max_v },
+            .{ max_v, 0 },
+            .{ 1, max_v },
+            .{ max_v, 1 },
+            .{ max_v, 2 }, // overflow
+            .{ max_v, max_v }, // overflow
+            .{ half_lo, half_lo - 1 }, // exact max? 2^half * (2^half - 1) = 2^bits - 2^half (fits!)
+            .{ half_lo, half_lo }, // 2^bits (overflow by 1!)
+            .{ (@as(T, 1) << 64) - 1, (@as(T, 1) << 31) }, // cross-term boundary
+            .{ (@as(T, 1) << 64), (@as(T, 1) << (bits - 64)) - 1 }, // exact fit with a_hi != 0, b_hi != 0
+            .{ (@as(T, 1) << 64), (@as(T, 1) << (bits - 64)) }, // overflow with a_hi != 0, b_hi != 0
+            .{ 1_000_000_000, 123_456_789_012_345 },
+        };
+        for (cases) |pair| {
+            const a = pair[0];
+            const b = pair[1];
+            const a128: u128 = a;
+            const b128: u128 = b;
+            const a_lo: u64 = @truncate(a128);
+            const a_hi: u64 = @truncate(a128 >> 64);
+            const b_lo: u64 = @truncate(b128);
+            const b_hi: u64 = @truncate(b128 >> 64);
+            const ovf_res = @mulWithOverflow(a, b);
+            const exp_ovf: u64 = ovf_res[1];
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = exp_ovf }, eval_mod.evalSsaFunc(&f, &.{ a_lo, a_hi, b_lo, b_hi, 2 })));
+            if (exp_ovf == 0) {
+                const exp128: u128 = ovf_res[0];
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp128) }, eval_mod.evalSsaFunc(&f, &.{ a_lo, a_hi, b_lo, b_hi, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp128 >> 64) }, eval_mod.evalSsaFunc(&f, &.{ a_lo, a_hi, b_lo, b_hi, 1 })));
+            }
+        }
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // Signed i96 and i128 cases.
+    inline for (.{ i96, i128 }) |T| {
+        const bits: u16 = @bitSizeOf(T);
+        var f = try buildFn(gpa, t64, bits, true);
+        defer f.deinit(gpa);
+
+        const min_v: T = std.math.minInt(T);
+        const max_v: T = std.math.maxInt(T);
+        const neg_one_shift: T = -(@as(T, 1) << (bits - 2));
+        const cases = [_][2]T{
+            .{ 0, 0 },
+            .{ 0, min_v },
+            .{ min_v, 0 },
+            .{ 0, max_v },
+            .{ 1, min_v },
+            .{ min_v, 1 },
+            .{ -1, min_v }, // overflow: -MIN_INT
+            .{ min_v, -1 }, // overflow: -MIN_INT
+            .{ 1, max_v },
+            .{ -1, max_v }, // -MAX_INT (fits!)
+            .{ max_v, 2 }, // overflow
+            .{ max_v, -2 }, // overflow (-2^bits + 2)
+            .{ min_v, 2 }, // overflow
+            .{ min_v, -2 }, // overflow
+            .{ min_v, min_v }, // overflow
+            .{ max_v, max_v }, // overflow
+            .{ neg_one_shift, 4 }, // exactly MIN_INT (fits!)
+            .{ neg_one_shift, -4 }, // exactly -MIN_INT (overflow!)
+            .{ (@as(T, 1) << (bits - 2)) - 1, 2 }, // 2^(bits-1) - 2 (fits!)
+            .{ (@as(T, 1) << 64), -1 },
+            .{ -(@as(T, 1) << 64), -(@as(T, 1) << (bits - 66)) }, // negative * negative fits
+            .{ -(@as(T, 1) << 64), (@as(T, 1) << (bits - 65)) }, // exact MIN_INT!
+            .{ -(@as(T, 1) << 64) - 1, (@as(T, 1) << (bits - 65)) }, // overflow just past MIN_INT
+            .{ -1_000_000_000, 123_456_789_012_345 },
+            .{ -1_000_000_000, -123_456_789_012_345 },
+        };
+        for (cases) |pair| {
+            const a = pair[0];
+            const b = pair[1];
+            const a128: u128 = @bitCast(@as(i128, a));
+            const b128: u128 = @bitCast(@as(i128, b));
+            const a_lo: u64 = @truncate(a128);
+            const a_hi: u64 = @truncate(a128 >> 64);
+            const b_lo: u64 = @truncate(b128);
+            const b_hi: u64 = @truncate(b128 >> 64);
+            const ovf_res = @mulWithOverflow(a, b);
+            const exp_ovf: u64 = ovf_res[1];
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = exp_ovf }, eval_mod.evalSsaFunc(&f, &.{ a_lo, a_hi, b_lo, b_hi, 2 })));
+            if (exp_ovf == 0) {
+                const exp128: u128 = @bitCast(@as(i128, ovf_res[0]));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp128) }, eval_mod.evalSsaFunc(&f, &.{ a_lo, a_hi, b_lo, b_hi, 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp128 >> 64) }, eval_mod.evalSsaFunc(&f, &.{ a_lo, a_hi, b_lo, b_hi, 1 })));
+            }
+        }
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

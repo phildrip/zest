@@ -1234,6 +1234,133 @@ pub const Func = struct {
         }
     }
 
+    /// Result of `emitPairSafeMul`: the wrapped 96-bit or 128-bit product `(lo, hi)`
+    /// together with an `i1` overflow flag `ovf` that is true iff the true mathematical
+    /// product does not fit in the signed/unsigned `bits`-wide integer type.
+    pub const PairSafeMulResult = struct {
+        lo: InstId,
+        hi: InstId,
+        ovf: InstId,
+    };
+
+    /// Emits branchless 96/128-bit overflow-checked multiplication into `(lo, hi, ovf)`.
+    ///
+    /// Why: `Io.Threaded.{nanosecondsFromPosix,timestampFromPosix,nowPosix,now}` and
+    /// `Random.ChaCha.{init,refill,fill}` perform safety-checked `i96`/`u96`/`i128`/`u128`
+    /// multiplication under `-OReleaseSafe`. Lowering directly to 64-bit `mul` and `mul_hi_u`
+    /// avoids libcalls and lets `lowerSafeMul` emit a single `.trap` branch.
+    ///
+    /// How:
+    /// - For unsigned inputs, computes the exact 128-bit product `(lo, hi)` plus `ovf128`
+    ///   (true iff `a.hi != 0 && b.hi != 0`, either cross-term `mul_hi_u` is non-zero, or
+    ///   accumulating `mid_hi + p1 + p2` carries). For `u96`, also checks `hi >u 0xFFFF_FFFF`
+    ///   and masks `hi` to 32 bits so the result stays canonical.
+    /// - For signed inputs, takes 128-bit two's-complement unsigned magnitudes (which handles
+    ///   `MIN_I96`/`MIN_I128` without overflow), runs the exact unsigned product + `ovf128`,
+    ///   and checks `mag <= 2^(bits-1) - 1` (or `mag == 2^(bits-1)` when `neg`). Negating the
+    ///   magnitude when `neg` yields the exact canonicalized sign-extended `(lo, hi)` whenever
+    ///   `ovf` is false (including `0 * MIN_INT -> 0` and `1 * MIN_INT -> MIN_INT`).
+    pub fn emitPairSafeMul(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        a_lo: InstId,
+        a_hi: InstId,
+        b_lo: InstId,
+        b_hi: InstId,
+        bits: u16,
+        signed: bool,
+    ) Allocator.Error!PairSafeMulResult {
+        assert(bits == 96 or bits == 128);
+
+        const zero = try self.addIconst(gpa, bb, .i64, 0);
+
+        const a_neg: ?InstId, const b_neg: ?InstId, const ua_lo: InstId, const ua_hi: InstId, const ub_lo: InstId, const ub_hi: InstId = if (!signed)
+            .{ null, null, a_lo, a_hi, b_lo, b_hi }
+        else blk: {
+            const an = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a_hi, .b = zero } });
+            const an_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_lo } });
+            const a_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a_lo, .b = zero } });
+            const a_borrow64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = a_borrow } });
+            const an_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_hi } });
+            const an_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = an_hi0, .b = a_borrow64 } });
+            const alo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = an, .t = an_lo, .f = a_lo } });
+            const ahi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = an, .t = an_hi, .f = a_hi } });
+
+            const bn = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = b_hi, .b = zero } });
+            const bn_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = b_lo } });
+            const b_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b_lo, .b = zero } });
+            const b_borrow64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = b_borrow } });
+            const bn_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = b_hi } });
+            const bn_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = bn_hi0, .b = b_borrow64 } });
+            const blo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = bn, .t = bn_lo, .f = b_lo } });
+            const bhi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = bn, .t = bn_hi, .f = b_hi } });
+
+            break :blk .{ an, bn, alo, ahi, blo, bhi };
+        };
+
+        // Exact unsigned 128-bit product and overflow detection.
+        const lo = try self.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_lo } });
+        const mid_hi = try self.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_lo } });
+        const p1 = try self.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_hi } });
+        const p1_hi = try self.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_hi } });
+        const p2 = try self.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = ua_hi, .b = ub_lo } });
+        const p2_hi = try self.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = ua_hi, .b = ub_lo } });
+
+        const hi1 = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = mid_hi, .b = p1 } });
+        const c1 = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi1, .b = mid_hi } });
+        const hi = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = hi1, .b = p2 } });
+        const c2 = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi, .b = hi1 } });
+
+        const a_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = ua_hi, .b = zero } });
+        const b_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = ub_hi, .b = zero } });
+        const both_hi_nz = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = a_hi_nz, .b = b_hi_nz } });
+        const p1_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p1_hi, .b = zero } });
+        const p2_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p2_hi, .b = zero } });
+
+        const ovf_a = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = both_hi_nz, .b = p1_hi_nz } });
+        const ovf_b = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = p2_hi_nz, .b = c1 } });
+        const ovf_c = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf_a, .b = ovf_b } });
+        const ovf128 = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf_c, .b = c2 } });
+
+        if (!signed) {
+            if (bits == 128) {
+                return .{ .lo = lo, .hi = hi, .ovf = ovf128 };
+            }
+            const mask32 = try self.addIconst(gpa, bb, .i64, 0xFFFF_FFFF);
+            const hi_oob = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = hi, .b = mask32 } });
+            const ovf96 = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf128, .b = hi_oob } });
+            const res_hi = try self.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = mask32 } });
+            return .{ .lo = lo, .hi = res_hi, .ovf = ovf96 };
+        }
+
+        const neg = try self.appendInst(gpa, bb, .bit_xor, .i1, .{ .bin = .{ .a = a_neg.?, .b = b_neg.? } });
+        const sign_bit_hi_val: u64 = if (bits == 96) (@as(u64, 1) << 31) else (@as(u64, 1) << 63);
+        const sign_bit_hi = try self.addIconst(gpa, bb, .i64, sign_bit_hi_val);
+
+        const mag_hi_lt = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi, .b = sign_bit_hi } });
+        const mag_hi_eq = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = hi, .b = sign_bit_hi } });
+        const mag_lo_z = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = lo, .b = zero } });
+        const is_min_mag = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = mag_hi_eq, .b = mag_lo_z } });
+        const is_min_signed = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = neg, .b = is_min_mag } });
+        const fits_mag = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = mag_hi_lt, .b = is_min_signed } });
+        const c_false = try self.addIconst(gpa, bb, .i1, 0);
+        const mag_signed_ovf = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = fits_mag, .b = c_false } });
+        const ovf = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf128, .b = mag_signed_ovf } });
+
+        // Re-apply sign via two's complement negation; when `ovf` is false, `i96` results are
+        // already properly sign-extended in bits `[32, 63]` of `res_hi`.
+        const n_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = lo } });
+        const n_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = lo, .b = zero } });
+        const n_borrow64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = n_borrow } });
+        const n_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = hi } });
+        const n_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = n_hi0, .b = n_borrow64 } });
+
+        const res_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_lo, .f = lo } });
+        const res_hi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_hi, .f = hi } });
+        return .{ .lo = res_lo, .hi = res_hi, .ovf = ovf };
+    }
+
     /// Calls `cb(ctx, operand_id)` for every SSA `InstId` operand read by `inst`.
     pub fn forEachOperand(
         self: *const Func,
