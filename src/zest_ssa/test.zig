@@ -22226,3 +22226,61 @@ test "phase 58: tan libcalls" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "phase 59: f16 min/max and exp/exp2 libcalls" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. AArch64 `f16` min/max via `f32` promote -> `.fmin`/`.fmax` -> truncate back to `.i16`.
+    inline for (.{ ir.Opcode.fmin, ir.Opcode.fmax }) |op| {
+        var f = Func.init("p59_f16_minmax", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i16);
+        const bb0 = try f.addBlock(gpa);
+        const a_h = try f.addBlockParam(gpa, bb0, .i16);
+        const b_h = try f.addBlockParam(gpa, bb0, .i16);
+        const a_w = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = a_h } });
+        const b_w = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = b_h } });
+        const a_f = try f.appendInst(gpa, bb0, .bitcast, .f32, .{ .un = .{ .a = a_w } });
+        const b_f = try f.appendInst(gpa, bb0, .bitcast, .f32, .{ .un = .{ .a = b_w } });
+        const r_f = try f.appendInst(gpa, bb0, op, .f32, .{ .bin = .{ .a = a_f, .b = b_f } });
+        const r_w = try f.appendInst(gpa, bb0, .bitcast, .i32, .{ .un = .{ .a = r_f } });
+        const r_h = try f.appendInst(gpa, bb0, .trunc, .i16, .{ .un = .{ .a = r_w } });
+        _ = try f.addRet(gpa, bb0, &.{r_h});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. AArch64 `exp`/`exp2` extern libcalls (`f32`/`f64`/`f128`).
+    inline for (.{
+        .{ .sty = ir.ScalarType.f32, .sym = "expf" },
+        .{ .sty = ir.ScalarType.f64, .sym = "exp" },
+        .{ .sty = ir.ScalarType.v128, .sym = "expf128" },
+        .{ .sty = ir.ScalarType.f32, .sym = "exp2f" },
+        .{ .sty = ir.ScalarType.f64, .sym = "exp2" },
+        .{ .sty = ir.ScalarType.v128, .sym = "exp2f128" },
+    }) |tc| {
+        var f = Func.init("p59_exp_libcall", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, tc.sty);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, tc.sty);
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        const res = try f.addCall(gpa, bb0, tc.sty, .extern_sym, sym_id, 0, &.{x});
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

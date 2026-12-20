@@ -3237,20 +3237,46 @@ const LowerCtx = struct {
                     const id = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{a});
                     self.vals[bi] = .{ .scalar = id };
                 },
-                .exp => {
+                .exp, .exp2 => {
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
-                    const sty = self.mapScalarType(ty) orelse return self.fail("exp_ty");
                     if (self.is_spirv_kernel) {
+                        if (tag != .exp) return self.fail("exp2_kernel");
+                        const sty = self.mapScalarType(ty) orelse return self.fail("exp_ty");
                         if (sty != .f32) return self.fail("exp_non_f32");
                         const a = try self.lowerScalarRef(un_op);
                         const id = try self.func.appendInst(self.gpa, self.cur_bb, .fexp, .f32, .{ .un = .{ .a = a } });
                         self.vals[bi] = .{ .scalar = id };
                         continue;
                     }
-                    if (!self.isAarch64()) return self.fail("exp_non_kernel");
+                    if (!self.isAarch64()) return self.fail(if (tag == .exp) "exp_non_kernel" else @tagName(tag));
+                    if (self.isA64F16(ty)) {
+                        const sym_name: [:0]const u8 = if (tag == .exp) "expf" else "exp2f";
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(un_op));
+                        const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                        const res_f32 = try self.func.addCall(self.gpa, self.cur_bb, .f32, .extern_sym, sym_id, 0, &.{a});
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
+                    if (self.isA64F80(ty) or self.isA64F128(ty)) {
+                        const is_f80 = self.isA64F80(ty);
+                        const sym_name: [:0]const u8 = switch (tag) {
+                            .exp => if (is_f80) "__expx" else "expf128",
+                            .exp2 => if (is_f80) "__exp2x" else "exp2f128",
+                            else => unreachable,
+                        };
+                        const a_val = try self.lowerRef(un_op);
+                        if (a_val != .pair128) return self.fail(@tagName(tag));
+                        self.vals[bi] = try self.emitA64SoftFloatUnLibcall(sym_name, is_f80, a_val.pair128);
+                        continue;
+                    }
+                    const sty = self.mapScalarType(ty) orelse return self.fail("exp_ty");
                     if (sty != .f32 and sty != .f64) return self.fail("exp_non_f32_f64");
-                    const sym_name: [:0]const u8 = if (sty == .f32) "expf" else "exp";
+                    const sym_name: [:0]const u8 = switch (tag) {
+                        .exp => if (sty == .f32) "expf" else "exp",
+                        .exp2 => if (sty == .f32) "exp2f" else "exp2",
+                        else => unreachable,
+                    };
                     const a = try self.lowerScalarRef(un_op);
                     const sym_id = try self.func.addExternSym(self.gpa, sym_name);
                     const id = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{a});
@@ -3347,6 +3373,14 @@ const LowerCtx = struct {
                     const ty = self.air.typeOf(bin.lhs, ip);
                     if (self.isA64F128(ty) or self.isA64F80(ty)) {
                         self.vals[bi] = try self.lowerMinMaxSoftFloat(tag, self.isA64F80(ty), bin.lhs, bin.rhs);
+                        continue;
+                    }
+                    if (self.isA64F16(ty)) {
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(bin.lhs));
+                        const b = try self.emitF16ToF32(try self.lowerScalarRef(bin.rhs));
+                        const op: ir.Opcode = if (tag == .min) .fmin else .fmax;
+                        const res_f32 = try self.func.appendInst(self.gpa, self.cur_bb, op, .f32, .{ .bin = .{ .a = a, .b = b } });
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
                         continue;
                     }
                     const sty = self.mapScalarType(ty) orelse return self.fail("minmax_ty");
