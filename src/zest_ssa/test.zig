@@ -20339,3 +20339,100 @@ test "Phase 40 AArch64: u1 add_safe and sub_safe" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 41 AArch64: packed struct pair128 field init and hi canonicalization" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Case 1: FloatRepr(f128)-like layout: mantissa: u112 @ bit 0, exponent: u15 @ bit 112, sign: u1 @ bit 127.
+    // Feed dirty bits in mantissa.hi (bits 48..63 = 0xFFFF) to verify zero upper-bit leakage into exponent/sign.
+    {
+        var f = Func.init("p41_packed_f128_repr_hi", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const m_hi_dirty = try f.addBlockParam(gpa, bb0, .i64);
+        const exp = try f.addBlockParam(gpa, bb0, .i16);
+        const sign = try f.addBlockParam(gpa, bb0, .i1);
+
+        var acc_hi = try f.addIconst(gpa, bb0, .i64, 0);
+
+        // Field 0: mantissa (u112) @ bit_off = 0 -> canonPairHi(m_hi_dirty, 112, false) masks to low 48 bits.
+        const m_hi_mask = try f.addIconst(gpa, bb0, .i64, (@as(u64, 1) << 48) - 1);
+        const m_hi = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = m_hi_dirty, .b = m_hi_mask } });
+        acc_hi = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = m_hi } });
+
+        // Field 1: exponent (u15) @ bit_off = 112.
+        const exp64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = exp } });
+        const exp_mask = try f.addIconst(gpa, bb0, .i64, (@as(u64, 1) << 15) - 1);
+        const exp_masked = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = exp64, .b = exp_mask } });
+        const exp_sh = try f.addIconst(gpa, bb0, .i64, 112 - 64);
+        const exp_part = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = exp_masked, .b = exp_sh } });
+        acc_hi = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = exp_part } });
+
+        // Field 2: sign (u1) @ bit_off = 127.
+        const sign64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = sign } });
+        const sign_sh = try f.addIconst(gpa, bb0, .i64, 127 - 64);
+        const sign_part = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = sign64, .b = sign_sh } });
+        acc_hi = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = sign_part } });
+
+        _ = try f.addRet(gpa, bb0, &.{acc_hi});
+        try verify_mod.verify(gpa, &f);
+
+        const mant_hi_clean: u64 = 0x0000_fedc_ba98_7654;
+        const mant_hi_dirty: u64 = 0xffff_0000_0000_0000 | mant_hi_clean;
+        const got_pos = evalSsaFunc(&f, &.{ mant_hi_dirty, 0x3fff, 0 });
+        try testing.expect(got_pos == .ok);
+        try testing.expectEqual(mant_hi_clean | (@as(u64, 0x3fff) << 48), got_pos.ok);
+
+        const got_neg = evalSsaFunc(&f, &.{ mant_hi_dirty, 0x3fff, 1 });
+        try testing.expect(got_neg == .ok);
+        try testing.expectEqual(mant_hi_clean | (@as(u64, 0x3fff) << 48) | (@as(u64, 1) << 63), got_neg.ok);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // Case 2: Unaligned wide field (fbits = 72) at bit_off = 12 inside a 96-bit packed struct.
+    {
+        var f = Func.init("p41_packed_pair_unaligned_hi", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const v_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const v_hi_dirty = try f.addBlockParam(gpa, bb0, .i64);
+
+        const v_hi_mask = try f.addIconst(gpa, bb0, .i64, (@as(u64, 1) << (72 - 64)) - 1);
+        const v_hi = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = v_hi_dirty, .b = v_hi_mask } });
+
+        const lsh = try f.addIconst(gpa, bb0, .i64, 12);
+        const rsh = try f.addIconst(gpa, bb0, .i64, 64 - 12);
+        const carry = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = v_lo, .b = rsh } });
+        const hi_shifted = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = v_hi, .b = lsh } });
+        const hi_part = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = hi_shifted, .b = carry } });
+        // Canonicalize 96-bit backing int hi (trunc.i32 + zext.i64).
+        const h32 = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = hi_part } });
+        const acc_hi = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = h32 } });
+
+        _ = try f.addRet(gpa, bb0, &.{acc_hi});
+        try verify_mod.verify(gpa, &f);
+
+        const v_lo_in: u64 = 0xabc0_0000_0000_0001;
+        const v_hi_dirty_in: u64 = 0xffff_ffff_ffff_ff5a; // valid low 8 bits = 0x5a
+        const expected_hi: u64 = (@as(u64, 0x5a) << 12) | (v_lo_in >> 52);
+        const got = evalSsaFunc(&f, &.{ v_lo_in, v_hi_dirty_in });
+        try testing.expect(got == .ok);
+        try testing.expectEqual(expected_hi, got.ok);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

@@ -5746,7 +5746,44 @@ const LowerCtx = struct {
                             if (!fty.hasRuntimeBits(zcu)) continue;
                             const bit_off = zcu.structPackedFieldBitOffset(loaded, @intCast(fi));
                             if (bit_off >= 128) return self.fail("agg_init_packed_bit_off");
-                            var fv = try self.lowerScalarRef(elem_ref);
+                            const fbits = fty.bitSize(zcu);
+                            if (fbits > 128) return self.fail("agg_init_packed_field");
+                            const raw_val = try self.lowerRef(elem_ref);
+                            // Wide fields (e.g. `u112` mantissa in `FloatRepr(f128)`) lower to `.pair128`.
+                            // Zero-extend `hi` to `fbits - 64` so signed/unmasked upper bits never leak into
+                            // higher packed fields (such as `exponent` and `sign`).
+                            if (raw_val == .pair128) {
+                                const p = raw_val.pair128;
+                                if (fbits > 64) {
+                                    const val_lo = p.lo;
+                                    const val_hi = try self.canonPairHi(p.hi, @intCast(fbits), false);
+                                    if (bit_off == 0) {
+                                        acc_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_lo, .b = val_lo } });
+                                        acc_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = val_hi } });
+                                    } else if (bit_off == 64) {
+                                        acc_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = val_lo } });
+                                    } else if (bit_off < 64) {
+                                        const lsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off);
+                                        const rsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64 - bit_off);
+                                        const lo_part = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = val_lo, .b = lsh } });
+                                        const carry = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = val_lo, .b = rsh } });
+                                        const hi_shifted = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = val_hi, .b = lsh } });
+                                        const hi_part = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = hi_shifted, .b = carry } });
+                                        acc_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_lo, .b = lo_part } });
+                                        acc_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = hi_part } });
+                                    } else {
+                                        const lsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off - 64);
+                                        const hi_part = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = val_lo, .b = lsh } });
+                                        acc_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = hi_part } });
+                                    }
+                                    continue;
+                                }
+                            }
+                            var fv = switch (raw_val) {
+                                .scalar => |id| id,
+                                .pair128 => |p| p.lo,
+                                else => return self.fail("expected_scalar"),
+                            };
                             const fsty = self.func.instConst(fv).ty;
                             if (fsty == .ptr) {
                                 fv = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, self.ptrIntTy(), .{ .un = .{ .a = fv } });
@@ -5759,8 +5796,6 @@ const LowerCtx = struct {
                                 try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = fv } })
                             else
                                 try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i64, .{ .un = .{ .a = fv } });
-                            const fbits = fty.bitSize(zcu);
-                            if (fbits > 64) return self.fail("agg_init_packed_field");
                             const masked = if (fbits < 64) blk: {
                                 const m = try self.func.addIconst(self.gpa, self.cur_bb, .i64, (@as(u64, 1) << @intCast(fbits)) - 1);
                                 break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = widened, .b = m } });
