@@ -20276,3 +20276,66 @@ test "Phase 39 AArch64: non-HFA union sret and gp_pair ABI" {
         try testing.expect(saw_ret);
     }
 }
+
+test "Phase 40 AArch64: u1 add_safe and sub_safe" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Verify exact truth table for unsigned 1-bit (`u1`) checked add/sub lowered as pure `.i1`
+    // bitwise ops (the lowering emitted by `lowerSafeAddSub` for `sty == .i1`, e.g.
+    // `EnumIndexer.indexOf` on 2-variant enums like `link.File.LazySymbol.Kind`):
+    // - add_safe: res = a ^ b, ovf = a & b (traps only on 1 + 1)
+    // - sub_safe: res = a ^ b, ovf = (a ^ 1) & b (traps only on 0 - 1)
+    for ([_]bool{ true, false }) |is_add| {
+        var f = Func.init(if (is_add) "p40_u1_add_safe" else "p40_u1_sub_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i1);
+        const b = try f.addBlockParam(gpa, bb0, .i1);
+        const res = try f.appendInst(gpa, bb0, .bit_xor, .i1, .{ .bin = .{ .a = a, .b = b } });
+        const ovf = if (is_add)
+            try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = a, .b = b } })
+        else blk: {
+            const one = try f.addIconst(gpa, bb0, .i1, 1);
+            const not_a = try f.appendInst(gpa, bb0, .bit_xor, .i1, .{ .bin = .{ .a = a, .b = one } });
+            break :blk try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = not_a, .b = b } });
+        };
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb0, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+
+        const Case = struct { a: u64, b: u64, trap: bool, expected: u64 };
+        const cases: [4]Case = if (is_add) .{
+            .{ .a = 0, .b = 0, .trap = false, .expected = 0 },
+            .{ .a = 0, .b = 1, .trap = false, .expected = 1 },
+            .{ .a = 1, .b = 0, .trap = false, .expected = 1 },
+            .{ .a = 1, .b = 1, .trap = true, .expected = 0 },
+        } else .{
+            .{ .a = 0, .b = 0, .trap = false, .expected = 0 },
+            .{ .a = 0, .b = 1, .trap = true, .expected = 0 },
+            .{ .a = 1, .b = 0, .trap = false, .expected = 1 },
+            .{ .a = 1, .b = 1, .trap = false, .expected = 0 },
+        };
+        for (cases) |c| {
+            const got = evalSsaFunc(&f, &.{ c.a, c.b });
+            if (c.trap) {
+                try testing.expect(got == .trapped);
+            } else {
+                try testing.expect(got == .ok);
+                try testing.expectEqual(c.expected, got.ok);
+            }
+        }
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

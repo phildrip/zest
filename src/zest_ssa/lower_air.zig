@@ -6430,7 +6430,29 @@ const LowerCtx = struct {
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
         const sty = self.mapScalarType(ty) orelse return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
-        if (!sty.isInt() or sty == .i1) return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
+        if (!sty.isInt()) return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
+        if (sty == .i1) {
+            // Unsigned 1-bit (`u1`) checked add/sub (e.g. `EnumIndexer.indexOf` on 2-variant
+            // enums like `link.File.LazySymbol.Kind`). `mapScalarType` already rejects signed `i1`.
+            // Lower via pure `.i1` bitwise ops so ISel and `eval` never see `.add`/`.sub` on `.i1`.
+            if (signed) return self.fail(if (tag == .add_safe) "add_safe" else "sub_safe");
+            const a = try self.lowerScalarRef(lhs_ref);
+            const b = try self.lowerScalarRef(rhs_ref);
+            const res = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = a, .b = b } });
+            const ovf = if (tag == .add_safe)
+                try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = a, .b = b } })
+            else blk: {
+                const one = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 1);
+                const not_a = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = a, .b = one } });
+                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = not_a, .b = b } });
+            };
+            const trap_bb = try self.func.addBlock(self.gpa);
+            const ok_bb = try self.func.addBlock(self.gpa);
+            _ = try self.func.addBrIf(self.gpa, self.cur_bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+            self.cur_bb = ok_bb;
+            return .{ .scalar = res };
+        }
         if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_add_sub_safe");
         if (self.oddUnsignedBits(ty)) |ob| {
             // Odd-width unsigned ints live in the next power-of-two container (`ob < sty_bits`),
