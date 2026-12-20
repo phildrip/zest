@@ -5039,6 +5039,26 @@ const LowerCtx = struct {
         }
     }
 
+    /// Enforces AAPCS64 rule C.8 on 16B-aligned GP-pair call arguments (`f80`, 16B-aligned
+    /// `pairIntBits`, and 16B-aligned `9..16B` aggregates): when `gp_left` is odd (`7, 5, 3`),
+    /// emits a dummy zero `.i64` argument into `reg_args` so `aarch64/isel.zig`'s sequential
+    /// `x0..x7` assignment skips the odd register (`x1`, `x3`, `x5`). When `gp_left == 1`
+    /// (`ngrn == 7`), rounds `gp_left` down to `0` so the entire pair spills to the stack
+    /// (matching `Select.zig`'s `CallAbiIterator.integers` without emitting an unused `x7` move).
+    fn alignA64CallGpPair(
+        self: *LowerCtx,
+        gp_left: *usize,
+        reg_args: *std.ArrayListUnmanaged(InstId),
+    ) LowerError!void {
+        if ((gp_left.* & 1) == 1) {
+            if (gp_left.* > 1) {
+                const pad = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                try reg_args.append(self.gpa, pad);
+            }
+            gp_left.* -= 1;
+        }
+    }
+
     fn lowerArg(self: *LowerCtx, arg_ty: Type) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (!arg_ty.hasRuntimeBits(zcu)) return .void;
@@ -8905,7 +8925,7 @@ const LowerCtx = struct {
             }
             if (arg_ty.zigTypeTag(zcu) == .float) {
                 if (self.isA64F80(arg_ty)) {
-                    if ((gp_left & 1) == 1) return self.fail("call_a64_i128_odd_align");
+                    try self.alignA64CallGpPair(&gp_left, &reg_args);
                     if (gp_left >= 2) {
                         gp_left -= 2;
                         if (ea.val != .pair128) return self.fail("call_a64_f80_val");
@@ -8913,7 +8933,6 @@ const LowerCtx = struct {
                         try reg_args.append(self.gpa, ea.val.pair128.hi);
                         continue;
                     }
-                    if (gp_left == 1) return self.fail("call_a64_i128_split");
                 } else if (self.isA64F16(arg_ty)) {
                     if (fp_left >= 1) {
                         fp_left -= 1;
@@ -8971,7 +8990,7 @@ const LowerCtx = struct {
                 }
             } else if (self.isAarch64() and self.is128Int(arg_ty)) {
                 const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                if (nat_align == 16 and (gp_left & 1) == 1) return self.fail("call_a64_i128_odd_align");
+                if (nat_align == 16) try self.alignA64CallGpPair(&gp_left, &reg_args);
                 if (gp_left >= 2) {
                     gp_left -= 2;
                     if (ea.val != .pair128) return self.fail("call_a64_i128_val");
@@ -9035,7 +9054,7 @@ const LowerCtx = struct {
                 continue;
             } else if (self.isAarch64() and self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) > self.target.ptrBytes()) {
                 const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                if (nat_align == 16 and (gp_left & 1) == 1) gp_left -= 1;
+                if (nat_align == 16) try self.alignA64CallGpPair(&gp_left, &reg_args);
                 if (gp_left >= 2) {
                     gp_left -= 2;
                     if (ea.val != .mem) return self.fail("call_a64_pair_val");

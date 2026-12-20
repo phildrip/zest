@@ -20639,3 +20639,195 @@ test "Phase 43 AArch64: HFA f64/f32 params" {
         try testing.expectEqual(c.count, store_count);
     }
 }
+
+test "Phase 47 AArch64: AAPCS64 C.8 odd-ngrn GP-pair call site padding" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const gp = a64_target.gp;
+
+    // 1. `(u64, u128)`: ngrn=1 (`gp_left=7`) -> dummy zero `.i64` in `x1`, pair in `x2:x3`.
+    {
+        var f = Func.init("p47_call_odd_ngrn1", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i64);
+        const lo = try f.addBlockParam(gpa, bb0, .i64);
+        const hi = try f.addBlockParam(gpa, bb0, .i64);
+        const pad = try f.addIconst(gpa, bb0, .i64, 0);
+        const sym_id = try f.addExternSym(gpa, "callee_u64_u128");
+        const r = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a0, pad, lo, hi });
+        _ = try f.addRet(gpa, bb0, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const expected = [_]mach.PhysReg{ gp.x0, gp.x1, gp.x2, gp.x3 };
+        var saw_call = false;
+        for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
+            const vi = isel_res.vfunc.insts.items[vid.index()];
+            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            if (op == .call_direct) {
+                saw_call = true;
+                const ops = isel_res.vfunc.instOperands(vid);
+                // 4 arg uses + 1 return def (x0).
+                try testing.expectEqual(@as(usize, 5), ops.len);
+                for (expected, 0..) |reg, i| {
+                    try testing.expectEqual(mach.RegConstraint{ .fixed = reg }, ops[i].constraint);
+                    try testing.expectEqual(reg, alloc.operand_regs[vi.operands.start + i]);
+                }
+                try testing.expectEqual(mach.RegConstraint{ .fixed = gp.x0 }, ops[4].constraint);
+            }
+        }
+        try testing.expect(saw_call);
+    }
+
+    // 2. `(u64, u64, u64, u128)`: ngrn=3 (`gp_left=5`) -> dummy zero `.i64` in `x3`, pair in `x4:x5`.
+    {
+        var f = Func.init("p47_call_odd_ngrn3", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i64);
+        const a1 = try f.addBlockParam(gpa, bb0, .i64);
+        const a2 = try f.addBlockParam(gpa, bb0, .i64);
+        const lo = try f.addBlockParam(gpa, bb0, .i64);
+        const hi = try f.addBlockParam(gpa, bb0, .i64);
+        const pad = try f.addIconst(gpa, bb0, .i64, 0);
+        const sym_id = try f.addExternSym(gpa, "callee_3u64_u128");
+        const r = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a0, a1, a2, pad, lo, hi });
+        _ = try f.addRet(gpa, bb0, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const expected = [_]mach.PhysReg{ gp.x0, gp.x1, gp.x2, gp.x3, gp.x4, gp.x5 };
+        var saw_call = false;
+        for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
+            const vi = isel_res.vfunc.insts.items[vid.index()];
+            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            if (op == .call_direct) {
+                saw_call = true;
+                const ops = isel_res.vfunc.instOperands(vid);
+                try testing.expectEqual(@as(usize, 7), ops.len);
+                for (expected, 0..) |reg, i| {
+                    try testing.expectEqual(mach.RegConstraint{ .fixed = reg }, ops[i].constraint);
+                    try testing.expectEqual(reg, alloc.operand_regs[vi.operands.start + i]);
+                }
+            }
+        }
+        try testing.expect(saw_call);
+    }
+
+    // 3. 7 GP args + `u128`: ngrn=7 (`gp_left=1` -> rounded to `0`) -> `x0..x6` only,
+    //    entire 16B pair stored at `call_arg_addr(0)` on stack (NO `x7` split!).
+    {
+        var f = Func.init("p47_call_odd_ngrn7_stack", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        f.call_stack_bytes = 16;
+        f.call_stack_align = 16;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        var gp_args: [7]ir.InstId = undefined;
+        for (&gp_args) |*slot| {
+            slot.* = try f.addBlockParam(gpa, bb0, .i64);
+        }
+        const lo = try f.addIconst(gpa, bb0, .i64, 0x1122_3344_5566_7788);
+        const hi = try f.addIconst(gpa, bb0, .i64, 0x99aa_bbcc_ddee_ff00);
+        const stack_dst = try f.appendInst(gpa, bb0, .call_arg_addr, .ptr, .{ .param_index = 0 });
+        const flags = ir.MemFlags.fromAlign(16);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = stack_dst, .val = lo, .off = 0, .flags = flags },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = stack_dst, .val = hi, .off = 8, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const sym_id = try f.addExternSym(gpa, "callee_7u64_u128");
+        const r = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &gp_args);
+        _ = try f.addRet(gpa, bb0, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const expected = [_]mach.PhysReg{ gp.x0, gp.x1, gp.x2, gp.x3, gp.x4, gp.x5, gp.x6 };
+        var saw_call = false;
+        for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
+            const vi = isel_res.vfunc.insts.items[vid.index()];
+            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            if (op == .call_direct) {
+                saw_call = true;
+                const ops = isel_res.vfunc.instOperands(vid);
+                // 7 GP arg uses (x0..x6) + 1 return def (x0); x7 must NOT be used.
+                try testing.expectEqual(@as(usize, 8), ops.len);
+                for (expected, 0..) |reg, i| {
+                    try testing.expectEqual(mach.RegConstraint{ .fixed = reg }, ops[i].constraint);
+                    try testing.expectEqual(reg, alloc.operand_regs[vi.operands.start + i]);
+                }
+            }
+        }
+        try testing.expect(saw_call);
+    }
+
+    // 4. `(u64, PairStruct16B)`: 16B-aligned struct packed from memory at odd ngrn=1
+    //    must pad `x1` with dummy zero `.i64` so its halves land in `x2:x3` (not `x1:x2`).
+    {
+        var f = Func.init("p47_call_pair_struct_odd_ngrn1", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i64);
+        const struct_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const flags16 = ir.MemFlags.fromAlign(16);
+        const flags8 = ir.MemFlags.fromAlign(8);
+        const p_lo = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = struct_ptr, .off = 0, .flags = flags16 } });
+        const p_hi = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = struct_ptr, .off = 8, .flags = flags8 } });
+        const pad = try f.addIconst(gpa, bb0, .i64, 0);
+        const sym_id = try f.addExternSym(gpa, "callee_u64_pair16");
+        const r = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a0, pad, p_lo, p_hi });
+        _ = try f.addRet(gpa, bb0, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const expected = [_]mach.PhysReg{ gp.x0, gp.x1, gp.x2, gp.x3 };
+        var saw_call = false;
+        for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
+            const vi = isel_res.vfunc.insts.items[vid.index()];
+            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            if (op == .call_direct) {
+                saw_call = true;
+                const ops = isel_res.vfunc.instOperands(vid);
+                try testing.expectEqual(@as(usize, 5), ops.len);
+                for (expected, 0..) |reg, i| {
+                    try testing.expectEqual(mach.RegConstraint{ .fixed = reg }, ops[i].constraint);
+                    try testing.expectEqual(reg, alloc.operand_regs[vi.operands.start + i]);
+                }
+            }
+        }
+        try testing.expect(saw_call);
+    }
+}
