@@ -20542,3 +20542,100 @@ test "Phase 42 AArch64: signed odd-width add_safe/sub_safe (i6, i13, i45)" {
         }
     }
 }
+
+test "Phase 43 AArch64: HFA f64/f32 params" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    const Case = struct {
+        name: []const u8,
+        sty: ir.ScalarType,
+        elem_bytes: u64,
+        count: usize,
+        expected_regs: []const mach.PhysReg,
+        expected_offs: []const i32,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "p43_hfa_2xf64",
+            .sty = .f64,
+            .elem_bytes = 8,
+            .count = 2,
+            .expected_regs = &.{ a64_target.fp.v0, a64_target.fp.v1 },
+            .expected_offs = &.{ 0, 8 },
+        },
+        .{
+            .name = "p43_hfa_3xf32",
+            .sty = .f32,
+            .elem_bytes = 4,
+            .count = 3,
+            .expected_regs = &.{ a64_target.fp.v0, a64_target.fp.v1, a64_target.fp.v2 },
+            .expected_offs = &.{ 0, 4, 8 },
+        },
+    };
+
+    for (cases) |c| {
+        var f = Func.init(c.name, t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, c.sty);
+        const bb0 = try f.addBlock(gpa);
+        const slot_id = try f.addSlot(gpa, .{ .size = @intCast(c.elem_bytes * c.count), .alignment = @intCast(c.elem_bytes) });
+        const slot = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot_id, .off = 0 } });
+        const flags = ir.MemFlags.fromAlign(@intCast(c.elem_bytes));
+
+        for (0..c.count) |i| {
+            const p = try f.addBlockParam(gpa, bb0, c.sty);
+            const off: i32 = @intCast(i * c.elem_bytes);
+            _ = try f.appendInst(gpa, bb0, .store, .void, .{
+                .store = .{ .ptr = slot, .val = p, .off = off, .flags = flags },
+            });
+        }
+        const last_off: i32 = @intCast((c.count - 1) * c.elem_bytes);
+        const out_v = try f.appendInst(gpa, bb0, .load, c.sty, .{
+            .load = .{ .ptr = slot, .off = last_off, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb0, &.{out_v});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        // Verify entry_args assigns v0..v{count-1} (RegClass.fp, exact byte_size) and
+        // stores each parameter to its exact HFA element offset.
+        var saw_entry = false;
+        var store_count: usize = 0;
+        const entry_mb = isel_res.vfunc.blocks.items[0];
+        for (entry_mb.insts.items) |vid| {
+            const vi = isel_res.vfunc.insts.items[vid.index()];
+            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            switch (op) {
+                .entry_args => {
+                    saw_entry = true;
+                    const ops = isel_res.vfunc.instOperands(vid);
+                    try testing.expectEqual(c.count, ops.len);
+                    for (ops, 0..) |o, i| {
+                        const vr = isel_res.vfunc.vregs.items[o.vreg.index()];
+                        try testing.expectEqual(mach.RegClass.fp, vr.class);
+                        try testing.expectEqual(@as(u8, @intCast(c.elem_bytes)), vr.byte_size);
+                        try testing.expectEqual(mach.RegConstraint{ .fixed = c.expected_regs[i] }, o.constraint);
+                        try testing.expectEqual(c.expected_regs[i], alloc.operand_regs[vi.operands.start + i]);
+                    }
+                },
+                .store => {
+                    try testing.expect(store_count < c.expected_offs.len);
+                    const mo = isel_res.mem_ops.items[vi.payload];
+                    try testing.expectEqual(c.sty, mo.ty);
+                    try testing.expectEqual(c.expected_offs[store_count], mo.off);
+                    store_count += 1;
+                },
+                else => {},
+            }
+        }
+        try testing.expect(saw_entry);
+        try testing.expectEqual(c.count, store_count);
+    }
+}

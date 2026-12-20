@@ -722,6 +722,85 @@ const LowerCtx = struct {
         };
     }
 
+    const A64FloatHfa = struct {
+        scalar_ty: ScalarType,
+        elem_bytes: u64,
+        count: u8,
+    };
+
+    /// Strict recursive base-type classifier for `.auto` AArch64 `f32`/`f64` HFAs.
+    /// Unlike `aarch64HfaBaseType` (which mirrors `Select.zig`'s leading-non-float quirk
+    /// to fail closed safely), this returns `null` on ANY non-`f32`/`f64` runtime field so
+    /// mixed structs like `{ i32, f64 }`, `f16` aggregates, `f128` arrays, packed structs,
+    /// custom-aligned fields, and unions stay fail-closed.
+    fn aarch64StrictFloatHfaBase(zcu: *Zcu, initial_ty: InternPool.Index, depth: u8) ?a64_target.HfaBase {
+        if (depth >= 16) return null;
+        const ip = &zcu.intern_pool;
+        var ty = initial_ty;
+        return type_key: switch (ip.indexToKey(ty)) {
+            .array_type => |array_type| {
+                if (array_type.len == 0 or array_type.len > 4) return null;
+                ty = array_type.child;
+                continue :type_key ip.indexToKey(ty);
+            },
+            .simple_type => |simple_type| switch (simple_type) {
+                .f32 => .single,
+                .f64 => .double,
+                .c_longdouble => switch (zcu.getTarget().cTypeBitSize(.longdouble).?) {
+                    64 => .double,
+                    else => null,
+                },
+                else => null,
+            },
+            .struct_type => blk: {
+                const loaded = ip.loadStructType(ty);
+                if (loaded.layout == .@"packed") break :blk null;
+                var common: ?a64_target.HfaBase = null;
+                for (0.., loaded.field_types.get(ip)) |fi, ft| {
+                    if (loaded.field_is_comptime_bits.get(ip, fi)) continue;
+                    if (loaded.field_aligns.getOrNone(ip, fi) != .none) break :blk null;
+                    if (!Type.fromInterned(ft).hasRuntimeBits(zcu)) continue;
+                    const fdt = aarch64StrictFloatHfaBase(zcu, ft, depth + 1) orelse break :blk null;
+                    if (common == null) common = fdt else if (fdt != common) break :blk null;
+                }
+                break :blk common;
+            },
+            .tuple_type => |tuple_type| blk: {
+                var common: ?a64_target.HfaBase = null;
+                for (tuple_type.values.get(ip), tuple_type.types.get(ip)) |fv, ft| {
+                    if (fv != .none) continue;
+                    // Match `Select.zig:12416-12425` (`homogeneousTupleBaseType`): tuples do NOT
+                    // skip zero-bit fields, so `struct { f64, void }` is NOT an HFA.
+                    const fdt = aarch64StrictFloatHfaBase(zcu, ft, depth + 1) orelse break :blk null;
+                    if (common == null) common = fdt else if (fdt != common) break :blk null;
+                }
+                break :blk common;
+            },
+            else => null,
+        };
+    }
+
+    /// Classifies a non-packed AArch64 `.auto` 1..4-element `f32`/`f64` HFA (e.g. `[2]f64`,
+    /// `[3]f32`, `struct { x: f64, y: f64 }`) whose ABI size is exactly `count * elem_bytes`.
+    fn a64FloatHfa(self: *const LowerCtx, ty: Type) ?A64FloatHfa {
+        const zcu = self.zcu;
+        if (!self.isAarch64() or !ty.hasRuntimeBits(zcu)) return null;
+        const tag = ty.zigTypeTag(zcu);
+        if (tag != .array and tag != .@"struct") return null;
+        if (tag == .@"struct" and ty.containerLayout(zcu) == .@"packed") return null;
+        const base = aarch64StrictFloatHfaBase(zcu, ty.toIntern(), 0) orelse return null;
+        const scalar_ty: ScalarType, const elem_bytes: u64 = switch (base) {
+            .single => .{ .f32, 4 },
+            .double => .{ .f64, 8 },
+            else => return null,
+        };
+        const abi_size = ty.abiSize(zcu);
+        if (abi_size == 0 or abi_size % elem_bytes != 0) return null;
+        const count = abi_size / elem_bytes;
+        if (count < 1 or count > 4) return null;
+        return .{ .scalar_ty = scalar_ty, .elem_bytes = elem_bytes, .count = @intCast(count) };
+    }
+
     /// Darwin ARM64 C ABI (`.aarch64_aapcs_darwin`) requires callers to sign/zero-extend
     /// `< 32`-bit integer/bool register arguments and callees to extend `< 32`-bit returns
     /// to 32 bits. Return true if `ty` is a `< 32`-bit non-float scalar requiring extension.
@@ -5292,6 +5371,24 @@ const LowerCtx = struct {
                         });
                         return .{ .mem = .{ .ptr = slot, .ty = arg_ty } };
                     }
+                    if (self.func.abi_cc == .auto) {
+                        if (self.a64FloatHfa(arg_ty)) |hfa| {
+                            if (self.arg_fp_left >= hfa.count) {
+                                self.arg_fp_left -= hfa.count;
+                                const entry_bb = BlockId.fromIndex(0);
+                                const slot = try self.allocSlotForType(arg_ty);
+                                const flags = memFlagsForAlign(@min(arg_ty.abiAlignment(zcu).toByteUnits() orelse 1, hfa.elem_bytes), false);
+                                for (0..hfa.count) |i| {
+                                    const v = try self.func.addBlockParam(self.gpa, entry_bb, hfa.scalar_ty);
+                                    const off: i32 = @intCast(i * hfa.elem_bytes);
+                                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                        .store = .{ .ptr = slot, .val = v, .off = off, .flags = flags },
+                                    });
+                                }
+                                return .{ .mem = .{ .ptr = slot, .ty = arg_ty } };
+                            }
+                        }
+                    }
                     return self.fail("a64_arg_hfa");
                 }
                 if (abi_size > self.target.ptrBytes() * 2) {
@@ -8694,7 +8791,10 @@ const LowerCtx = struct {
             const is_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
             if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
             if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
-            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and !self.isAarch64F128PairHfa(arg_ty)) {
+            if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and
+                !self.isAarch64F128PairHfa(arg_ty) and
+                !(fn_info.cc == .auto and self.a64FloatHfa(arg_ty) != null))
+            {
                 return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);
@@ -8893,6 +8993,21 @@ const LowerCtx = struct {
                 });
                 try reg_args.append(self.gpa, v0);
                 try reg_args.append(self.gpa, v1);
+                continue;
+            } else if (self.isAarch64() and fn_info.cc == .auto and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and self.a64FloatHfa(arg_ty) != null) {
+                const hfa = self.a64FloatHfa(arg_ty).?;
+                if (fp_left < hfa.count) return self.fail("call_a64_hfa");
+                if (ea.val != .mem) return self.fail("call_a64_hfa");
+                fp_left -= hfa.count;
+                const src_ptr = try self.ensureMemPtr(ea.val, arg_ty);
+                const flags = memFlagsForAlign(@min(arg_ty.abiAlignment(zcu).toByteUnits() orelse 1, hfa.elem_bytes), false);
+                for (0..hfa.count) |i| {
+                    const off: i32 = @intCast(i * hfa.elem_bytes);
+                    const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, hfa.scalar_ty, .{
+                        .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
+                    });
+                    try reg_args.append(self.gpa, v);
+                }
                 continue;
             } else if (self.isAarch64() and self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) > self.target.ptrBytes() * 2) {
                 // `CallAbiIterator.indirect`: copy >16B non-HFA aggregate into a temp slot and pass its pointer.
