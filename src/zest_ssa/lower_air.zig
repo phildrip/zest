@@ -2185,15 +2185,27 @@ const LowerCtx = struct {
                         continue;
                     }
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_load_ty");
-                    if (sty == .i1 or sty.isFloat() or sty.isVector()) return self.fail("atomic_load_sty");
+                    if (sty.isFloat() or sty.isVector()) return self.fail("atomic_load_sty");
                     var flags = try self.memFlagsForPtr(ptr_ty);
                     if (flags.alignment() < sty.byteSize(self.target)) return self.fail("atomic_load_align");
                     flags.is_atomic = true;
                     const ptr_id = try self.lowerScalarRef(al.ptr);
-                    const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
-                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                    });
-                    self.vals[bi] = .{ .scalar = ld };
+                    if (sty == .i1) {
+                        // Lower atomic `bool`/`enum(u1)` loads as a 1-byte atomic load (`ldarb` on AArch64,
+                        // `mov` on x86_64) followed by `trunc` to `.i1` so the SSA value stays canonical 0/1.
+                        const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+                            .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                        });
+                        const tr = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i1, .{
+                            .un = .{ .a = ld },
+                        });
+                        self.vals[bi] = .{ .scalar = tr };
+                    } else {
+                        const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                            .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                        });
+                        self.vals[bi] = .{ .scalar = ld };
+                    }
                 },
                 .store, .store_safe => {
                     const bin = datas[bi].bin_op;
@@ -3425,7 +3437,9 @@ const LowerCtx = struct {
                     const u_ty = ptr_ty.childType(zcu);
                     const layout = u_ty.unionGetLayout(zcu);
                     if (layout.tag_size > 0) {
-                        const tag_ty = u_ty.unionTagType(zcu) orelse return self.fail("set_utag_notag");
+                        // Use `unionTagTypeRuntime` (not `unionTagType`) so untagged unions carrying
+                        // a runtime safety tag in Debug/ReleaseSafe still store their tag.
+                        const tag_ty = u_ty.unionTagTypeRuntime(zcu) orelse return self.fail("set_utag_notag");
                         const tag_val = try self.lowerRef(bin.rhs);
                         const ptr_id = try self.lowerScalarRef(bin.lhs);
                         const flags = try self.memFlagsForPtr(ptr_ty);
@@ -3925,6 +3939,22 @@ const LowerCtx = struct {
                     } else {
                         return self.fail("ret_addr");
                     }
+                },
+                .runtime_nav_ptr => {
+                    const ty_nav = datas[bi].ty_nav;
+                    if (!self.isSupportedScalarPtr(ty_nav.ty)) return self.fail("runtime_nav_ptr_ty");
+                    const nav_obj = ip.getNav(ty_nav.nav);
+                    const resolved = nav_obj.resolved orelse return self.fail("runtime_nav_ptr_unresolved");
+                    if (resolved.@"threadlocal") return self.fail("runtime_nav_ptr_tls");
+                    const nav_ty: Type = .fromInterned(resolved.type);
+                    if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and nav_obj.getExtern(ip) == null) {
+                        self.vals[bi] = try self.emitDanglingZstPtr(zcu.navAlignment(ty_nav.nav), 0);
+                        continue;
+                    }
+                    const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                        .sym = .{ .kind = .nav, .id = @backingInt(ty_nav.nav) },
+                    });
+                    self.vals[bi] = .{ .scalar = base_id };
                 },
                 else => return self.fail(@tagName(tag)),
             }
@@ -4799,7 +4829,9 @@ const LowerCtx = struct {
         }
 
         if (layout.tag_size > 0) {
-            const tag_ty = u_ty.unionTagType(zcu) orelse return self.fail("uinit_notag");
+            // Use `unionTagTypeRuntime` so untagged unions with a Debug/ReleaseSafe safety tag
+            // also initialize their runtime tag slot.
+            const tag_ty = u_ty.unionTagTypeRuntime(zcu) orelse return self.fail("uinit_notag");
             const tag_val = try self.pt.enumValueFieldIndex(tag_ty, field_idx);
             const tag_off = layout.tagOffset();
             try self.storeInternedConstInto(slot_ptr, tag_off, tag_val.toIntern(), flags, false);
@@ -5955,7 +5987,10 @@ const LowerCtx = struct {
         const is_sysv_call = (fn_info.cc == .x86_64_sysv) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
         const is_win64_call = (fn_info.cc == .x86_64_win) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
         const is_aapcs64_call = (fn_info.cc == .aarch64_aapcs or fn_info.cc == .aarch64_aapcs_darwin) and !self.any_error_tracing and self.isAarch64();
-        if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
+        // Darwin ARM64 passes all variadic arguments on the stack in 8-byte aligned slots
+        // (matching `Select.zig`'s `CallAbiIterator.nonSysvVarArg`).
+        const is_aapcs64_darwin_varargs = fn_info.is_var_args and fn_info.cc == .aarch64_aapcs_darwin and !self.any_error_tracing and self.isAarch64();
+        if ((fn_info.is_var_args and !is_aapcs64_darwin_varargs) or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
@@ -5993,19 +6028,22 @@ const LowerCtx = struct {
             ty: Type,
             val: LoweredVal,
             ref: Air.Inst.Ref,
+            is_vararg: bool,
         };
         var eval_args: std.ArrayListUnmanaged(LoweredArg) = .empty;
         defer eval_args.deinit(self.gpa);
-        for (unwrapped.args) |arg_ref| {
+        for (unwrapped.args, 0..) |arg_ref, raw_idx| {
             const arg_ty = self.air.typeOf(arg_ref, ip);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
             if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
+            const is_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
             if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
+            if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
             if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty)) {
                 return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);
-            try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref });
+            try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref, .is_vararg = is_vararg });
         }
 
         // Inline small constant-length `std.mem.eqlBytes(a, b)` calls (0..16B) directly in SSA
@@ -6062,6 +6100,34 @@ const LowerCtx = struct {
         for (eval_args.items, 0..) |ea, arg_idx| {
             const is_nc = zest_call_all_nc or (arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(arg_idx))) != 0));
             const arg_ty = ea.ty;
+            if (ea.is_vararg) {
+                // Apple ARM64 varargs ABI places each variadic scalar in an 8-byte aligned 8-byte stack slot.
+                if (ea.val != .scalar) return self.fail("call_a64_darwin_vararg_ty");
+                stack_off = std.mem.alignForward(u64, stack_off, 8);
+                max_stack_align = @max(max_stack_align, 8);
+                if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                    .param_index = @intCast(stack_off),
+                });
+                const sty = self.mapScalarType(arg_ty) orelse return self.fail("call_a64_darwin_vararg_ty");
+                if (sty.isFloat() or sty.isVector() or sty == .void or sty == .i128) return self.fail("call_a64_darwin_vararg_ty");
+                // Always write the full 8-byte variadic stack slot (extending all <64-bit ints,
+                // including 32-bit `i32`/`u32`/`c_int`/`c_uint` and odd-width ints, to `.i64`).
+                const store_val = if (sty != .i64 and sty != .ptr) blk_ext: {
+                    const masked = try self.maskOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                    break :blk_ext try self.func.appendInst(self.gpa, self.cur_bb, if (self.isSignedIntType(arg_ty)) .sext else .zext, .i64, .{
+                        .un = .{ .a = masked },
+                    });
+                } else if (sty == .i64)
+                    try self.maskOddIfNeeded(ea.val.scalar, arg_ty, sty)
+                else
+                    ea.val.scalar;
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = store_val, .off = 0, .flags = memFlagsForAlign(8, false) },
+                });
+                stack_off = std.math.add(u64, stack_off, 8) catch return self.fail("call_stack_end_ovf");
+                continue;
+            }
             if (is_win64_call) {
                 if (ea.val != .scalar) return self.fail("call_win64_val");
                 if (win64_slot < 4) {

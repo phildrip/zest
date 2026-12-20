@@ -15870,3 +15870,107 @@ test "phase 11: aarch64 ptr atomic_rmw, atomic_cmpxchg, and atomic load/store" {
         try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
     }
 }
+
+test "Phase 12 AArch64: atomic i1 load via i8+trunc, sym_addr nav, and Darwin vararg stack slot" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Atomic `i1` load lowers as atomic `.i8` load followed by `.trunc` to `.i1`.
+    {
+        var f = Func.init("p12_atomic_load_i1", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        var flags = ir.MemFlags.fromAlign(1);
+        flags.is_atomic = true;
+        const ld = try f.appendInst(gpa, bb, .load, .i8, .{
+            .load = .{ .ptr = ptr, .off = 0, .flags = flags },
+        });
+        const tr = try f.appendInst(gpa, bb, .trunc, .i1, .{
+            .un = .{ .a = ld },
+        });
+        _ = try f.addRet(gpa, bb, &.{tr});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. `.sym_addr` with `.kind = .nav` (used by `.runtime_nav_ptr`).
+    {
+        var f = Func.init("p12_runtime_nav_ptr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const addr = try f.appendInst(gpa, bb, .sym_addr, .ptr, .{
+            .sym = .{ .kind = .nav, .id = 7 },
+        });
+        _ = try f.addRet(gpa, bb, &.{addr});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. Darwin AArch64 vararg call places variadic args in 8-byte aligned 8-byte stack slots,
+    //    extending 32-bit `i32`/`u32` and odd-width `u24` (masked) to full `.i64` before storing.
+    {
+        var f = Func.init("p12_darwin_vararg_call", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb = try f.addBlock(gpa);
+        const fd = try f.addBlockParam(gpa, bb, .i32);
+        const cmd = try f.addBlockParam(gpa, bb, .i32);
+        const arg_s32 = try f.addBlockParam(gpa, bb, .i32);
+        const arg_u32 = try f.addBlockParam(gpa, bb, .i32);
+        const arg_u24 = try f.addBlockParam(gpa, bb, .i32);
+        const arg_u64 = try f.addBlockParam(gpa, bb, .i64);
+
+        const slot0 = try f.appendInst(gpa, bb, .call_arg_addr, .ptr, .{ .param_index = 0 });
+        const ext_s32 = try f.appendInst(gpa, bb, .sext, .i64, .{ .un = .{ .a = arg_s32 } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = slot0, .val = ext_s32, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+
+        const slot1 = try f.appendInst(gpa, bb, .call_arg_addr, .ptr, .{ .param_index = 8 });
+        const ext_u32 = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = arg_u32 } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = slot1, .val = ext_u32, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+
+        const slot2 = try f.appendInst(gpa, bb, .call_arg_addr, .ptr, .{ .param_index = 16 });
+        const mask24 = try f.addIconst(gpa, bb, .i32, 0x00ff_ffff);
+        const masked_u24 = try f.appendInst(gpa, bb, .bit_and, .i32, .{ .bin = .{ .a = arg_u24, .b = mask24 } });
+        const ext_u24 = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = masked_u24 } });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = slot2, .val = ext_u24, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+
+        const slot3 = try f.appendInst(gpa, bb, .call_arg_addr, .ptr, .{ .param_index = 24 });
+        _ = try f.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = slot3, .val = arg_u64, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+
+        const call = try f.addCall(gpa, bb, .i32, .nav, 9, 0, &.{ fd, cmd });
+        f.call_stack_bytes = 32;
+        f.call_stack_align = 8;
+        _ = try f.addRet(gpa, bb, &.{call});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

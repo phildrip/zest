@@ -3953,3 +3953,42 @@ test "AArch64 emitMir: ptr atomic_rmw(.xchg), atomic_cmpxchg, and atomic load/st
         try testing.expect(saw_stlr);
     }
 }
+
+test "AArch64 emitMir: atomic i1 load via i8 ldarb + trunc masks to bit 0" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    var flags = ir.MemFlags.fromAlign(1);
+    flags.is_atomic = true;
+    const expect_ldarb: u32 = (0 << 30) | 0x08df_fc00;
+
+    var f = ir.Func.init("t_a64_atomic_load_i1", t64);
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i1);
+    const bb0 = try f.addBlock(gpa);
+    const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+    const ld = try f.appendInst(gpa, bb0, .load, .i8, .{
+        .load = .{ .ptr = ptr, .off = 0, .flags = flags },
+    });
+    const tr = try f.appendInst(gpa, bb0, .trunc, .i1, .{
+        .un = .{ .a = ld },
+    });
+    _ = try f.addRet(gpa, bb0, &.{tr});
+
+    var e = try emitTestFunc(gpa, &f);
+    defer {
+        e.mir.deinit(gpa);
+        e.alloc.deinit(gpa);
+        e.isel.deinit(gpa);
+    }
+    var saw_ldarb = false;
+    var saw_ubfm_1bit = false;
+    for (e.mir.body) |inst| {
+        const w = instWord(inst);
+        if ((w & 0xffff_fc00) == expect_ldarb) saw_ldarb = true;
+        // `ubfm wd, wn, #0, #0` -> 0x5300_0000 | (rn << 5) | rd
+        if ((w & 0xffff_fc00) == 0x5300_0000) saw_ubfm_1bit = true;
+    }
+    try testing.expect(saw_ldarb);
+    try testing.expect(saw_ubfm_1bit);
+}
