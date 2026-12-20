@@ -19918,3 +19918,250 @@ test "Phase 37 AArch64: odd_signed_f2i and call_ret_abi" {
         try testing.expectEqual(@as(u8, 2), isel_res.calls.items[0].ret_count);
     }
 }
+
+test "Phase 38 AArch64: pair sat_ty (i96/u96/i128/u128)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    const Helper = struct {
+        fn canonHi(f: *Func, alloc: std.mem.Allocator, bb: ir.BlockId, hi: ir.InstId, bits: u16, signed: bool) !ir.InstId {
+            if (bits == 128) return hi;
+            if (bits == 96) {
+                const h32 = try f.appendInst(alloc, bb, .trunc, .i32, .{ .un = .{ .a = hi } });
+                return f.appendInst(alloc, bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+            }
+            unreachable;
+        }
+
+        fn buildAndCheck(
+            alloc: std.mem.Allocator,
+            target: ir.TargetConfig,
+            bits: u16,
+            signed: bool,
+            is_add: bool,
+            a_lo: u64,
+            a_hi: u64,
+            b_lo: u64,
+            b_hi: u64,
+            exp_lo: u64,
+            exp_hi: u64,
+        ) !void {
+            var f = Func.init("p38_pair_sat", target);
+            defer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+            try f.addRetType(alloc, .i64);
+            const bb0 = try f.addBlock(alloc);
+            const p_a_lo = try f.addBlockParam(alloc, bb0, .i64);
+            const p_a_hi = try f.addBlockParam(alloc, bb0, .i64);
+            const p_b_lo = try f.addBlockParam(alloc, bb0, .i64);
+            const p_b_hi = try f.addBlockParam(alloc, bb0, .i64);
+
+            const ca_hi = try canonHi(&f, alloc, bb0, p_a_hi, bits, signed);
+            const cb_hi = try canonHi(&f, alloc, bb0, p_b_hi, bits, signed);
+            const hi_bits: u16 = bits - 64;
+
+            const lo: ir.InstId, const raw_hi: ir.InstId, const ovf_full: ir.InstId = if (is_add) blk: {
+                const sum_lo = try f.appendInst(alloc, bb0, .add, .i64, .{ .bin = .{ .a = p_a_lo, .b = p_b_lo } });
+                const carry1 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = sum_lo, .b = p_a_lo } });
+                const carry_i64 = try f.appendInst(alloc, bb0, .zext, .i64, .{ .un = .{ .a = carry1 } });
+                const hi0 = try f.appendInst(alloc, bb0, .add, .i64, .{ .bin = .{ .a = ca_hi, .b = cb_hi } });
+                const r_hi = try f.appendInst(alloc, bb0, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry_i64 } });
+                const ovf_i: ir.InstId = if (!signed) o: {
+                    const c0 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi0, .b = ca_hi } });
+                    const c1 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = r_hi, .b = hi0 } });
+                    break :o try f.appendInst(alloc, bb0, .bit_or, .i1, .{ .bin = .{ .a = c0, .b = c1 } });
+                } else o: {
+                    const xa = try f.appendInst(alloc, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r_hi, .b = ca_hi } });
+                    const xb = try f.appendInst(alloc, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r_hi, .b = cb_hi } });
+                    const both = try f.appendInst(alloc, bb0, .bit_and, .i64, .{ .bin = .{ .a = xa, .b = xb } });
+                    const zero = try f.addIconst(alloc, bb0, .i64, 0);
+                    break :o try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                break :blk .{ sum_lo, r_hi, ovf_i };
+            } else blk: {
+                const borrow1 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_a_lo, .b = p_b_lo } });
+                const borrow_i64 = try f.appendInst(alloc, bb0, .zext, .i64, .{ .un = .{ .a = borrow1 } });
+                const diff_lo = try f.appendInst(alloc, bb0, .sub, .i64, .{ .bin = .{ .a = p_a_lo, .b = p_b_lo } });
+                const hi0 = try f.appendInst(alloc, bb0, .sub, .i64, .{ .bin = .{ .a = ca_hi, .b = cb_hi } });
+                const r_hi = try f.appendInst(alloc, bb0, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow_i64 } });
+                const ovf_i: ir.InstId = if (!signed) o: {
+                    const b0 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = ca_hi, .b = cb_hi } });
+                    const b1 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi0, .b = borrow_i64 } });
+                    break :o try f.appendInst(alloc, bb0, .bit_or, .i1, .{ .bin = .{ .a = b0, .b = b1 } });
+                } else o: {
+                    const xab = try f.appendInst(alloc, bb0, .bit_xor, .i64, .{ .bin = .{ .a = ca_hi, .b = cb_hi } });
+                    const xad = try f.appendInst(alloc, bb0, .bit_xor, .i64, .{ .bin = .{ .a = ca_hi, .b = r_hi } });
+                    const both = try f.appendInst(alloc, bb0, .bit_and, .i64, .{ .bin = .{ .a = xab, .b = xad } });
+                    const zero = try f.addIconst(alloc, bb0, .i64, 0);
+                    break :o try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                break :blk .{ diff_lo, r_hi, ovf_i };
+            };
+
+            const canon_hi = try canonHi(&f, alloc, bb0, raw_hi, bits, signed);
+            const ovf: ir.InstId = if (bits == 128 or (!signed and !is_add))
+                ovf_full
+            else
+                try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = raw_hi, .b = canon_hi } });
+
+            const res_lo: ir.InstId, const res_hi: ir.InstId = if (!signed) blk: {
+                const sat_lo_val: u64 = if (is_add) std.math.maxInt(u64) else 0;
+                const sat_hi_val: u64 = if (is_add)
+                    (if (hi_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(hi_bits)) - 1)
+                else
+                    0;
+                const c_sat_lo = try f.addIconst(alloc, bb0, .i64, sat_lo_val);
+                const c_sat_hi = try f.addIconst(alloc, bb0, .i64, sat_hi_val);
+                break :blk .{
+                    try f.appendInst(alloc, bb0, .select, .i64, .{ .select = .{ .cond = ovf, .t = c_sat_lo, .f = lo } }),
+                    try f.appendInst(alloc, bb0, .select, .i64, .{ .select = .{ .cond = ovf, .t = c_sat_hi, .f = canon_hi } }),
+                };
+            } else blk: {
+                const smax_hi: u64 = (@as(u64, 1) << @intCast(hi_bits - 1)) - 1;
+                const smin_hi: u64 = 0 -% (@as(u64, 1) << @intCast(hi_bits - 1));
+                const zero = try f.addIconst(alloc, bb0, .i64, 0);
+                const a_neg = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = ca_hi, .b = zero } });
+                const c_max_lo = try f.addIconst(alloc, bb0, .i64, std.math.maxInt(u64));
+                const c_min_hi = try f.addIconst(alloc, bb0, .i64, smin_hi);
+                const c_max_hi = try f.addIconst(alloc, bb0, .i64, smax_hi);
+                const sat_lo = try f.appendInst(alloc, bb0, .select, .i64, .{ .select = .{ .cond = a_neg, .t = zero, .f = c_max_lo } });
+                const sat_hi = try f.appendInst(alloc, bb0, .select, .i64, .{ .select = .{ .cond = a_neg, .t = c_min_hi, .f = c_max_hi } });
+                break :blk .{
+                    try f.appendInst(alloc, bb0, .select, .i64, .{ .select = .{ .cond = ovf, .t = sat_lo, .f = lo } }),
+                    try f.appendInst(alloc, bb0, .select, .i64, .{ .select = .{ .cond = ovf, .t = sat_hi, .f = canon_hi } }),
+                };
+            };
+            _ = try f.addRet(alloc, bb0, &.{ res_lo, res_hi });
+
+            try verify_mod.verify(alloc, &f);
+            // Verify AArch64 ISel + regalloc lower the pair select cleanly.
+            var cfg = try Cfg.compute(alloc, &f);
+            defer cfg.deinit(alloc);
+            var isel_res = try a64_isel.select(alloc, &f, &cfg, .{});
+            defer isel_res.deinit(alloc);
+            var valloc = try regalloc.allocate(alloc, &isel_res.vfunc);
+            defer valloc.deinit(alloc);
+
+            // Evaluate directly by checking `res_lo` and `res_hi` with a selector param.
+            var f_chk = Func.init("p38_chk", target);
+            defer f_chk.deinit(alloc);
+            try f_chk.addRetType(alloc, .i64);
+            const bb = try f_chk.addBlock(alloc);
+            const q_a_lo = try f_chk.addBlockParam(alloc, bb, .i64);
+            const q_a_hi = try f_chk.addBlockParam(alloc, bb, .i64);
+            const q_b_lo = try f_chk.addBlockParam(alloc, bb, .i64);
+            const q_b_hi = try f_chk.addBlockParam(alloc, bb, .i64);
+            const q_pick = try f_chk.addBlockParam(alloc, bb, .i1);
+
+            const qca_hi = try canonHi(&f_chk, alloc, bb, q_a_hi, bits, signed);
+            const qcb_hi = try canonHi(&f_chk, alloc, bb, q_b_hi, bits, signed);
+            const qlo: ir.InstId, const qraw_hi: ir.InstId, const qovf_full: ir.InstId = if (is_add) blk: {
+                const sum_lo = try f_chk.appendInst(alloc, bb, .add, .i64, .{ .bin = .{ .a = q_a_lo, .b = q_b_lo } });
+                const carry1 = try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = sum_lo, .b = q_a_lo } });
+                const carry_i64 = try f_chk.appendInst(alloc, bb, .zext, .i64, .{ .un = .{ .a = carry1 } });
+                const hi0 = try f_chk.appendInst(alloc, bb, .add, .i64, .{ .bin = .{ .a = qca_hi, .b = qcb_hi } });
+                const r_hi = try f_chk.appendInst(alloc, bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry_i64 } });
+                const ovf_i: ir.InstId = if (!signed) o: {
+                    const c0 = try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi0, .b = qca_hi } });
+                    const c1 = try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = r_hi, .b = hi0 } });
+                    break :o try f_chk.appendInst(alloc, bb, .bit_or, .i1, .{ .bin = .{ .a = c0, .b = c1 } });
+                } else o: {
+                    const xa = try f_chk.appendInst(alloc, bb, .bit_xor, .i64, .{ .bin = .{ .a = r_hi, .b = qca_hi } });
+                    const xb = try f_chk.appendInst(alloc, bb, .bit_xor, .i64, .{ .bin = .{ .a = r_hi, .b = qcb_hi } });
+                    const both = try f_chk.appendInst(alloc, bb, .bit_and, .i64, .{ .bin = .{ .a = xa, .b = xb } });
+                    const zero = try f_chk.addIconst(alloc, bb, .i64, 0);
+                    break :o try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                break :blk .{ sum_lo, r_hi, ovf_i };
+            } else blk: {
+                const borrow1 = try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = q_a_lo, .b = q_b_lo } });
+                const borrow_i64 = try f_chk.appendInst(alloc, bb, .zext, .i64, .{ .un = .{ .a = borrow1 } });
+                const diff_lo = try f_chk.appendInst(alloc, bb, .sub, .i64, .{ .bin = .{ .a = q_a_lo, .b = q_b_lo } });
+                const hi0 = try f_chk.appendInst(alloc, bb, .sub, .i64, .{ .bin = .{ .a = qca_hi, .b = qcb_hi } });
+                const r_hi = try f_chk.appendInst(alloc, bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow_i64 } });
+                const ovf_i: ir.InstId = if (!signed) o: {
+                    const b0 = try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = qca_hi, .b = qcb_hi } });
+                    const b1 = try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi0, .b = borrow_i64 } });
+                    break :o try f_chk.appendInst(alloc, bb, .bit_or, .i1, .{ .bin = .{ .a = b0, .b = b1 } });
+                } else o: {
+                    const xab = try f_chk.appendInst(alloc, bb, .bit_xor, .i64, .{ .bin = .{ .a = qca_hi, .b = qcb_hi } });
+                    const xad = try f_chk.appendInst(alloc, bb, .bit_xor, .i64, .{ .bin = .{ .a = qca_hi, .b = r_hi } });
+                    const both = try f_chk.appendInst(alloc, bb, .bit_and, .i64, .{ .bin = .{ .a = xab, .b = xad } });
+                    const zero = try f_chk.addIconst(alloc, bb, .i64, 0);
+                    break :o try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                break :blk .{ diff_lo, r_hi, ovf_i };
+            };
+            const qcanon_hi = try canonHi(&f_chk, alloc, bb, qraw_hi, bits, signed);
+            const qovf: ir.InstId = if (bits == 128 or (!signed and !is_add))
+                qovf_full
+            else
+                try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = qraw_hi, .b = qcanon_hi } });
+            const qres_lo: ir.InstId, const qres_hi: ir.InstId = if (!signed) blk: {
+                const sat_lo_val: u64 = if (is_add) std.math.maxInt(u64) else 0;
+                const sat_hi_val: u64 = if (is_add)
+                    (if (hi_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(hi_bits)) - 1)
+                else
+                    0;
+                const c_sat_lo = try f_chk.addIconst(alloc, bb, .i64, sat_lo_val);
+                const c_sat_hi = try f_chk.addIconst(alloc, bb, .i64, sat_hi_val);
+                break :blk .{
+                    try f_chk.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = qovf, .t = c_sat_lo, .f = qlo } }),
+                    try f_chk.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = qovf, .t = c_sat_hi, .f = qcanon_hi } }),
+                };
+            } else blk: {
+                const smax_hi: u64 = (@as(u64, 1) << @intCast(hi_bits - 1)) - 1;
+                const smin_hi: u64 = 0 -% (@as(u64, 1) << @intCast(hi_bits - 1));
+                const zero = try f_chk.addIconst(alloc, bb, .i64, 0);
+                const a_neg = try f_chk.appendInst(alloc, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = qca_hi, .b = zero } });
+                const c_max_lo = try f_chk.addIconst(alloc, bb, .i64, std.math.maxInt(u64));
+                const c_min_hi = try f_chk.addIconst(alloc, bb, .i64, smin_hi);
+                const c_max_hi = try f_chk.addIconst(alloc, bb, .i64, smax_hi);
+                const sat_lo = try f_chk.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = a_neg, .t = zero, .f = c_max_lo } });
+                const sat_hi = try f_chk.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = a_neg, .t = c_min_hi, .f = c_max_hi } });
+                break :blk .{
+                    try f_chk.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = qovf, .t = sat_lo, .f = qlo } }),
+                    try f_chk.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = qovf, .t = sat_hi, .f = qcanon_hi } }),
+                };
+            };
+            const picked = try f_chk.appendInst(alloc, bb, .select, .i64, .{ .select = .{ .cond = q_pick, .t = qres_hi, .f = qres_lo } });
+            _ = try f_chk.addRet(alloc, bb, &.{picked});
+
+            try verify_mod.verify(alloc, &f_chk);
+            const got_lo = evalSsaFunc(&f_chk, &.{ a_lo, a_hi, b_lo, b_hi, 0 });
+            try testing.expect(got_lo == .ok);
+            try testing.expectEqual(exp_lo, got_lo.ok);
+            const got_hi = evalSsaFunc(&f_chk, &.{ a_lo, a_hi, b_lo, b_hi, 1 });
+            try testing.expect(got_hi == .ok);
+            try testing.expectEqual(exp_hi, got_hi.ok);
+        }
+    };
+
+    const max64 = std.math.maxInt(u64);
+
+    // i96 add_sat / sub_sat: normal, positive saturate, negative saturate (with dirty upper hi bits)
+    try Helper.buildAndCheck(gpa, t64, 96, true, true, max64, 0, 1, 0, 0, 1);
+    try Helper.buildAndCheck(gpa, t64, 96, true, true, max64, 0x0000_0000_7FFF_FFFF, 1, 0, max64, 0x0000_0000_7FFF_FFFF);
+    try Helper.buildAndCheck(gpa, t64, 96, true, true, 0, 0x0000_0000_8000_0000, max64, 0x0000_0000_FFFF_FFFF, 0, 0xFFFF_FFFF_8000_0000);
+    try Helper.buildAndCheck(gpa, t64, 96, true, false, 0, 0x0000_0000_8000_0000, 1, 0, 0, 0xFFFF_FFFF_8000_0000);
+    try Helper.buildAndCheck(gpa, t64, 96, true, false, max64, 0x0000_0000_7FFF_FFFF, max64, 0xFFFF_FFFF_FFFF_FFFF, max64, 0x0000_0000_7FFF_FFFF);
+
+    // u96 add_sat / sub_sat: normal, saturate max, underflow to 0 (with dirty upper hi bits)
+    try Helper.buildAndCheck(gpa, t64, 96, false, true, max64, 0, 1, 0, 0, 1);
+    try Helper.buildAndCheck(gpa, t64, 96, false, true, max64, 0xAAAA_BBBB_FFFF_FFFF, 1, 0, max64, 0x0000_0000_FFFF_FFFF);
+    try Helper.buildAndCheck(gpa, t64, 96, false, false, 0, 1, 1, 0, max64, 0);
+    try Helper.buildAndCheck(gpa, t64, 96, false, false, 0, 1, 1, 1, 0, 0);
+
+    // i128 add_sat / sub_sat: normal, positive saturate, negative saturate
+    try Helper.buildAndCheck(gpa, t64, 128, true, true, max64, 0, 1, 0, 0, 1);
+    try Helper.buildAndCheck(gpa, t64, 128, true, true, max64, 0x7FFF_FFFF_FFFF_FFFF, 1, 0, max64, 0x7FFF_FFFF_FFFF_FFFF);
+    try Helper.buildAndCheck(gpa, t64, 128, true, true, 0, 0x8000_0000_0000_0000, max64, max64, 0, 0x8000_0000_0000_0000);
+    try Helper.buildAndCheck(gpa, t64, 128, true, false, 0, 0x8000_0000_0000_0000, 1, 0, 0, 0x8000_0000_0000_0000);
+    try Helper.buildAndCheck(gpa, t64, 128, true, false, 0, 0, 0, 0x8000_0000_0000_0000, max64, 0x7FFF_FFFF_FFFF_FFFF);
+
+    // u128 add_sat / sub_sat: normal, saturate max, underflow to 0
+    try Helper.buildAndCheck(gpa, t64, 128, false, true, max64, 0, 1, 0, 0, 1);
+    try Helper.buildAndCheck(gpa, t64, 128, false, true, max64, max64, 1, 0, max64, max64);
+    try Helper.buildAndCheck(gpa, t64, 128, false, false, 0, 1, 1, 0, max64, 0);
+    try Helper.buildAndCheck(gpa, t64, 128, false, false, 5, 0, 6, 0, 0, 0);
+}
