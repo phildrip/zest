@@ -287,6 +287,7 @@ const LowerCtx = struct {
         }
         return switch (info.packed_offset.host_size) {
             1, 2, 4, 8 => true,
+            3 => self.zcu.getTarget().cpu.arch.endian() == .little and !ty.isVolatilePtr(zcu),
             else => false,
         };
     }
@@ -2812,6 +2813,18 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .scalar = try self.lowerCmp128(tag, lhs_ty, bin.lhs, bin.rhs) };
                         continue;
                     }
+                    if (lhs_ty.zigTypeTag(zcu) == .optional and
+                        !self.isSupportedPtrLikeOptional(lhs_ty) and
+                        !self.isErrSetOptional(lhs_ty))
+                    {
+                        const is_eq = switch (tag) {
+                            .cmp_eq, .cmp_eq_optimized => true,
+                            .cmp_neq, .cmp_neq_optimized => false,
+                            else => return self.fail("cmp_opt_ord"),
+                        };
+                        self.vals[bi] = .{ .scalar = try self.lowerCmpOptional(lhs_ty, bin.lhs, bin.rhs, is_eq) };
+                        continue;
+                    }
                     const sty = self.mapScalarType(lhs_ty) orelse return self.fail("cmp_ty");
                     const a = try self.lowerScalarRef(bin.lhs);
                     const b = try self.lowerScalarRef(bin.rhs);
@@ -4031,34 +4044,82 @@ const LowerCtx = struct {
         }
     }
 
+    /// Loads a packed host integer of 1, 2, 3, 4, or 8 bytes from `ptr_id`.
+    /// For 3-byte hosts (e.g. `packed struct(u24)`), performs a strict 2-byte + 1-byte
+    /// little-endian load into `.i32` (bits 24..31 zero) so byte +3 is never read.
+    fn emitLoadHostInt(self: *LowerCtx, ptr_id: InstId, host_bytes: u64, flags: MemFlags) LowerError!InstId {
+        if (host_bytes == 3) {
+            if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("packed_load_be");
+            if (flags.is_volatile) return self.fail("packed_load_volatile_3");
+            const lo16 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+            });
+            const lo32 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i32, .{ .un = .{ .a = lo16 } });
+            const hi8 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+                .load = .{ .ptr = ptr_id, .off = 2, .flags = subFlags(flags, 2) },
+            });
+            const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i32, .{ .un = .{ .a = hi8 } });
+            const sh16 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 16);
+            const hi_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i32, .{ .bin = .{ .a = hi32, .b = sh16 } });
+            return self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i32, .{ .bin = .{ .a = lo32, .b = hi_sh } });
+        }
+        const host_sty = exactIntTyForBytes(host_bytes) orelse return self.fail("packed_load_host");
+        return self.func.appendInst(self.gpa, self.cur_bb, .load, host_sty, .{
+            .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+        });
+    }
+
+    /// Stores a packed host integer of 1, 2, 3, 4, or 8 bytes to `ptr_id`.
+    /// For 3-byte hosts, stores strictly bytes [0..2] + [2..3] on little-endian.
+    fn emitStoreHostInt(self: *LowerCtx, ptr_id: InstId, host_bytes: u64, val: InstId, flags: MemFlags) LowerError!void {
+        if (host_bytes == 3) {
+            if (self.zcu.getTarget().cpu.arch.endian() != .little) return self.fail("packed_store_be");
+            if (flags.is_volatile) return self.fail("packed_store_volatile_3");
+            const lo16 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = val } });
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                .store = .{ .ptr = ptr_id, .val = lo16, .off = 0, .flags = flags },
+            });
+            const sh16 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 16);
+            const hi_sh = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i32, .{ .bin = .{ .a = val, .b = sh16 } });
+            const hi8 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i8, .{ .un = .{ .a = hi_sh } });
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                .store = .{ .ptr = ptr_id, .val = hi8, .off = 2, .flags = subFlags(flags, 2) },
+            });
+            return;
+        }
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = ptr_id, .val = val, .off = 0, .flags = flags },
+        });
+    }
+
     fn lowerPackedLoad(self: *LowerCtx, ptr_ref: Air.Inst.Ref, ptr_ty: Type, val_ty: Type) LowerError!LoweredVal {
         const zcu = self.zcu;
         const info = ptr_ty.ptrInfo(zcu);
         const host_bytes = info.packed_offset.host_size;
         const bit_off = info.packed_offset.bit_offset;
-        const host_sty = exactIntTyForBytes(host_bytes) orelse return self.fail("packed_load_host");
+        const host_sty: ScalarType = if (host_bytes == 3) .i32 else exactIntTyForBytes(host_bytes) orelse return self.fail("packed_load_host");
         const dst_sty = self.mapScalarType(val_ty) orelse return self.fail("packed_load_dst");
         if (!dst_sty.isInt()) return self.fail("packed_load_nonint");
+        const host_bits: u16 = if (host_bytes == 3) 24 else host_sty.bitSize(self.target);
+        const fbits = val_ty.bitSize(zcu);
+        if (fbits == 0 or fbits + bit_off > host_bits) return self.fail("packed_load_bits");
         const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
         const flags = memFlagsForAlign(align_b, ptr_ty.isVolatilePtr(zcu));
         const ptr_id = try self.lowerScalarRef(ptr_ref);
-        const host_val = try self.func.appendInst(self.gpa, self.cur_bb, .load, host_sty, .{
-            .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-        });
+        const host_val = try self.emitLoadHostInt(ptr_id, host_bytes, flags);
         const shifted = if (bit_off == 0) host_val else blk: {
             const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, bit_off);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, host_sty, .{ .bin = .{ .a = host_val, .b = sh_c } });
         };
-        const host_bits = host_sty.bitSize(self.target);
+        const host_reg_bits = host_sty.bitSize(self.target);
         const dst_bits = dst_sty.bitSize(self.target);
-        var res = if (dst_bits == host_bits)
+        var res = if (dst_bits == host_reg_bits)
             shifted
-        else if (dst_bits < host_bits)
+        else if (dst_bits < host_reg_bits)
             try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = shifted } })
         else
             try self.func.appendInst(self.gpa, self.cur_bb, .zext, dst_sty, .{ .un = .{ .a = shifted } });
         if (self.isSignedIntType(val_ty)) {
-            const fbits = val_ty.bitSize(zcu);
             if (fbits < dst_bits) {
                 const lsh = try self.func.addIconst(self.gpa, self.cur_bb, dst_sty, dst_bits - fbits);
                 const up = try self.func.appendInst(self.gpa, self.cur_bb, .shl, dst_sty, .{ .bin = .{ .a = res, .b = lsh } });
@@ -4075,8 +4136,8 @@ const LowerCtx = struct {
         const info = ptr_ty.ptrInfo(zcu);
         const host_bytes = info.packed_offset.host_size;
         const bit_off = info.packed_offset.bit_offset;
-        const host_sty = exactIntTyForBytes(host_bytes) orelse return self.fail("packed_store_host");
-        const host_bits = host_sty.bitSize(self.target);
+        const host_sty: ScalarType = if (host_bytes == 3) .i32 else exactIntTyForBytes(host_bytes) orelse return self.fail("packed_store_host");
+        const host_bits: u16 = if (host_bytes == 3) 24 else host_sty.bitSize(self.target);
         const fbits = val_ty.bitSize(zcu);
         if (fbits == 0 or fbits + bit_off > host_bits) return self.fail("packed_store_bits");
         const raw_val = try self.lowerScalarRef(val_ref);
@@ -4086,9 +4147,10 @@ const LowerCtx = struct {
         }
         const fsty = self.func.instConst(fv).ty;
         if (!fsty.isInt()) return self.fail("packed_store_nonint");
+        const host_reg_bits = host_sty.bitSize(self.target);
         const widened = if (fsty == host_sty)
             fv
-        else if (fsty.bitSize(self.target) < host_bits)
+        else if (fsty.bitSize(self.target) < host_reg_bits)
             try self.func.appendInst(self.gpa, self.cur_bb, .zext, host_sty, .{ .un = .{ .a = fv } })
         else
             try self.func.appendInst(self.gpa, self.cur_bb, .trunc, host_sty, .{ .un = .{ .a = fv } });
@@ -4108,16 +4170,12 @@ const LowerCtx = struct {
         const host_mask: u64 = if (host_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(host_bits)) - 1;
         const clear_mask: u64 = (~(fmask << @intCast(bit_off))) & host_mask;
         const new_host = if (clear_mask == 0) placed else blk: {
-            const old = try self.func.appendInst(self.gpa, self.cur_bb, .load, host_sty, .{
-                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-            });
+            const old = try self.emitLoadHostInt(ptr_id, host_bytes, flags);
             const cm = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, clear_mask);
             const cleared = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, host_sty, .{ .bin = .{ .a = old, .b = cm } });
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, host_sty, .{ .bin = .{ .a = cleared, .b = placed } });
         };
-        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-            .store = .{ .ptr = ptr_id, .val = new_host, .off = 0, .flags = flags },
-        });
+        try self.emitStoreHostInt(ptr_id, host_bytes, new_host, flags);
     }
 
     /// Records Core Zest immutability (`param_const_ro_mask`) or exclusive-mutable noalias
@@ -5731,6 +5789,82 @@ const LowerCtx = struct {
             const hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = sign_fill, .f = hi_small } });
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
+    }
+
+    /// Lowers `==` / `!=` for non-ptr-like, non-error-set optionals (`?bool`, `?usize`,
+    /// `?uN`, `?iN`, `?enum`, `?f32`, `?f64`, `?void`, etc.) backed by `.mem` slots.
+    /// Branches before loading the payload so uninitialized/poison payload bytes are never
+    /// read when either operand is `null`. Odd-width unsigned payloads are masked before `icmp`.
+    fn lowerCmpOptional(self: *LowerCtx, opt_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref, is_eq: bool) LowerError!InstId {
+        const zcu = self.zcu;
+        const child_ty = opt_ty.optionalChild(zcu);
+        const child_has_bits = child_ty.hasRuntimeBits(zcu);
+        const pay_sty_opt: ?ScalarType = if (child_has_bits) blk: {
+            const s = self.mapScalarType(child_ty) orelse return self.fail("cmp_opt_pay_ty");
+            if (s == .void or s.isVector() or s == .i128) return self.fail("cmp_opt_pay_ty");
+            break :blk s;
+        } else null;
+        if (child_ty.abiSize(zcu) > std.math.maxInt(i32)) return self.fail("cmp_opt_off");
+
+        const a = try self.lowerRef(lhs_ref);
+        const b = try self.lowerRef(rhs_ref);
+        if (a != .mem or b != .mem) return self.fail("cmp_opt_val");
+
+        const a_nn = try self.emitIsNull(a, opt_ty, true);
+        const b_nn = try self.emitIsNull(b, opt_ty, true);
+        if (!child_has_bits) {
+            return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = if (is_eq) .eq else .ne, .a = a_nn, .b = b_nn },
+            });
+        }
+
+        const pay_sty = pay_sty_opt.?;
+        const same_tag = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = .eq, .a = a_nn, .b = b_nn },
+        });
+        const both_nn = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{
+            .bin = .{ .a = a_nn, .b = b_nn },
+        });
+        const bb_pay = try self.func.addBlock(self.gpa);
+        const bb_tag = try self.func.addBlock(self.gpa);
+        const bb_merge = try self.func.addBlock(self.gpa);
+        const res_param = try self.func.addBlockParam(self.gpa, bb_merge, .i1);
+
+        _ = try self.func.addBrIf(self.gpa, self.cur_bb, both_nn, bb_pay, &.{}, bb_tag, &.{});
+
+        // Tag-only path: at least one operand is null, so equality is true iff both are null.
+        self.cur_bb = bb_tag;
+        const tag_res = if (is_eq) same_tag else blk: {
+            const one = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 1);
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = same_tag, .b = one } });
+        };
+        _ = try self.func.addJmp(self.gpa, self.cur_bb, bb_merge, &.{tag_res});
+
+        // Payload path: both operands are non-null, safe to load and compare payloads.
+        self.cur_bb = bb_pay;
+        const al = child_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        const flags = memFlagsForAlign(al, false);
+        var a_pay = try self.func.appendInst(self.gpa, self.cur_bb, .load, pay_sty, .{
+            .load = .{ .ptr = a.mem.ptr, .off = 0, .flags = flags },
+        });
+        var b_pay = try self.func.appendInst(self.gpa, self.cur_bb, .load, pay_sty, .{
+            .load = .{ .ptr = b.mem.ptr, .off = 0, .flags = flags },
+        });
+        const pay_res = if (pay_sty.isFloat())
+            try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{
+                .fcmp = .{ .cond = if (is_eq) .oeq else .une, .a = a_pay, .b = b_pay },
+            })
+        else blk: {
+            a_pay = try self.maskOddIfNeeded(a_pay, child_ty, pay_sty);
+            b_pay = try self.maskOddIfNeeded(b_pay, child_ty, pay_sty);
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = if (is_eq) .eq else .ne, .a = a_pay, .b = b_pay },
+            });
+        };
+        _ = try self.func.addJmp(self.gpa, self.cur_bb, bb_merge, &.{pay_res});
+
+        self.cur_bb = bb_merge;
+        return res_param;
     }
 
     fn lowerCmp128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!InstId {
