@@ -360,9 +360,10 @@ const LowerCtx = struct {
         return ty.optionalChild(zcu).zigTypeTag(zcu) == .error_set;
     }
 
-    /// Returns the bit width (`96` or `128`) if `ty` is a wide integer/enum lowered as a `(lo, hi)` `i64` pair.
-    /// For 96-bit integers (`i96`/`u96`), `hi` is kept canonically sign- or zero-extended from its low 32 bits
-    /// so comparisons, bitwise ops, and right shifts share the exact 128-bit logic.
+    /// Returns the bit width (`65..128`) if `ty` is a wide integer/enum lowered as a `(lo, hi)` `i64` pair.
+    /// For `65..127`-bit integers (including `u65` from `std.math.ceilPowerOfTwoPromote` and `i96`/`u96`),
+    /// `hi` is kept canonically sign- or zero-extended from its low `bits - 64` bits so comparisons,
+    /// bitwise ops, shifts, and wrapping/checked add/sub share the exact 128-bit logic.
     fn pairIntBits(self: *const LowerCtx, ty: Type) ?u16 {
         const zcu = self.zcu;
         const bits: u16 = switch (ty.zigTypeTag(zcu)) {
@@ -370,18 +371,33 @@ const LowerCtx = struct {
             .@"enum" => Type.fromInterned(zcu.intern_pool.loadEnumType(ty.toIntern()).int_tag_type).intInfo(zcu).bits,
             else => return null,
         };
-        return if (bits == 128 or bits == 96) bits else null;
+        return if (bits >= 65 and bits <= 128) bits else null;
     }
 
     fn is128Int(self: *const LowerCtx, ty: Type) bool {
         return self.pairIntBits(ty) != null;
     }
 
-    /// Canonicalizes the upper `i64` lane of a 96-bit integer pair by truncating to `i32`
-    /// and sign- or zero-extending back to `i64`.
-    fn canonPair96Hi(self: *LowerCtx, hi: InstId, signed: bool) LowerError!InstId {
-        const h32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
-        return self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+    /// Canonicalizes the upper `i64` lane of a `65..127`-bit integer pair to its valid
+    /// `bits - 64` low bits (zero-extended for unsigned, sign-extended for signed).
+    /// No-op for 128-bit integers; uses `trunc.i32` + `sext/zext.i64` for 96-bit.
+    fn canonPairHi(self: *LowerCtx, hi: InstId, bits: u16, signed: bool) LowerError!InstId {
+        if (bits == 128) return hi;
+        if (bits == 96) {
+            const h32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
+            return self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+        }
+        std.debug.assert(bits > 64 and bits < 128);
+        const hi_bits: u6 = @intCast(bits - 64);
+        if (!signed) {
+            const mask: u64 = (@as(u64, 1) << hi_bits) - 1;
+            const m_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, mask);
+            return self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = m_c } });
+        }
+        const sh: u64 = 64 - @as(u64, hi_bits);
+        const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, sh);
+        const tmp = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = hi, .b = sh_c } });
+        return self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = tmp, .b = sh_c } });
     }
 
     /// Returns true for `f16` on AArch64, where `h0..h7` occupy bits `0..15` of `v0..v7`
@@ -1047,13 +1063,23 @@ const LowerCtx = struct {
                 .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
             });
             const hi_off = std.math.add(i32, base_off, 8) catch return self.fail("load_off_ovf");
-            const hi = if (self.pairIntBits(ty) == 96) blk: {
-                // Load only the 4 defined bytes [8..12] so uninitialized padding [12..16] is never read.
-                const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
-                    .load = .{ .ptr = ptr_id, .off = hi_off, .flags = subFlags(flags, 8) },
+            const hi = if (self.pairIntBits(ty)) |bits| blk: {
+                if (bits == 96) {
+                    // Load only the 4 defined bytes [8..12] so uninitialized padding [12..16] is never read.
+                    const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
+                        .load = .{ .ptr = ptr_id, .off = hi_off, .flags = subFlags(flags, 8) },
+                    });
+                    const ext_op: ir.Opcode = if (self.isSignedIntType(ty)) .sext else .zext;
+                    break :blk try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = hi32 } });
+                }
+                if (bits != 128) return self.fail("load_pair_odd");
+                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                    .load = .{
+                        .ptr = ptr_id,
+                        .off = hi_off,
+                        .flags = subFlags(flags, 8),
+                    },
                 });
-                const ext_op: ir.Opcode = if (self.isSignedIntType(ty)) .sext else .zext;
-                break :blk try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = hi32 } });
             } else try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
                 .load = .{
                     .ptr = ptr_id,
@@ -1139,10 +1165,11 @@ const LowerCtx = struct {
                 });
                 const hi_store_val = if (self.isA64F80(ty))
                     try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi } })
-                else if (self.pairIntBits(ty) == 96)
-                    try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } })
-                else
-                    hi;
+                else if (self.pairIntBits(ty)) |bits| blk: {
+                    if (bits == 96) break :blk try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
+                    if (bits != 128) return self.fail("store_pair_odd");
+                    break :blk hi;
+                } else hi;
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                     .store = .{
                         .ptr = ptr_id,
@@ -2571,8 +2598,8 @@ const LowerCtx = struct {
                         const a = try self.lowerPair128Ref(ty_op.operand);
                         const lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, .i64, .{ .un = .{ .a = a.lo } });
                         const raw_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, .i64, .{ .un = .{ .a = a.hi } });
-                        const hi = if (self.pairIntBits(ty_op.ty) == 96)
-                            try self.canonPair96Hi(raw_hi, self.isSignedIntType(ty_op.ty))
+                        const hi = if (self.pairIntBits(ty_op.ty)) |pbits|
+                            try self.canonPairHi(raw_hi, pbits, self.isSignedIntType(ty_op.ty))
                         else
                             raw_hi;
                         self.vals[bi] = .{ .pair128 = .{ .lo = lo, .hi = hi } };
@@ -4247,8 +4274,8 @@ const LowerCtx = struct {
                     self.arg_gp_left -= 2;
                     const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
                     const raw_hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
-                    const hi = if (self.pairIntBits(arg_ty) == 96)
-                        try self.canonPair96Hi(raw_hi, self.isSignedIntType(arg_ty))
+                    const hi = if (self.pairIntBits(arg_ty)) |pbits|
+                        try self.canonPairHi(raw_hi, pbits, self.isSignedIntType(arg_ty))
                     else
                         raw_hi;
                     return .{ .pair128 = .{ .lo = lo, .hi = hi } };
@@ -4389,8 +4416,8 @@ const LowerCtx = struct {
                     self.arg_gp_left -= 2;
                     const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
                     const raw_hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
-                    const hi = if (self.pairIntBits(arg_ty) == 96)
-                        try self.canonPair96Hi(raw_hi, self.isSignedIntType(arg_ty))
+                    const hi = if (self.pairIntBits(arg_ty)) |pbits|
+                        try self.canonPairHi(raw_hi, pbits, self.isSignedIntType(arg_ty))
                     else
                         raw_hi;
                     return .{ .pair128 = .{ .lo = lo, .hi = hi } };
@@ -5088,9 +5115,9 @@ const LowerCtx = struct {
         const src_128 = src_pair_bits != null;
         const dst_128 = dst_pair_bits != null;
         if (src_128 and dst_128) {
-            if (dst_pair_bits.? == 96) {
+            if (dst_pair_bits.? < 128) {
                 const p = try self.lowerPair128Ref(op_ref);
-                const hi = try self.canonPair96Hi(p.hi, self.isSignedIntType(dst_ty));
+                const hi = try self.canonPairHi(p.hi, dst_pair_bits.?, self.isSignedIntType(dst_ty));
                 return .{ .pair128 = .{ .lo = p.lo, .hi = hi } };
             }
             return self.lowerRef(op_ref);
@@ -5258,7 +5285,7 @@ const LowerCtx = struct {
     fn lowerArith128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
         const a = try self.lowerPair128Ref(lhs_ref);
         const b = try self.lowerPair128Ref(rhs_ref);
-        const is96 = self.pairIntBits(lhs_ty) == 96;
+        const pair_bits = self.pairIntBits(lhs_ty) orelse 128;
         const signed = self.isSignedIntType(lhs_ty);
         switch (tag) {
             .add, .add_wrap, .add_optimized => {
@@ -5269,7 +5296,7 @@ const LowerCtx = struct {
                 const carry = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = carry1 } });
                 const hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = a.hi, .b = b.hi } });
                 const raw_hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry } });
-                const hi = if (is96) try self.canonPair96Hi(raw_hi, signed) else raw_hi;
+                const hi = try self.canonPairHi(raw_hi, pair_bits, signed);
                 return .{ .pair128 = .{ .lo = lo, .hi = hi } };
             },
             .sub, .sub_wrap, .sub_optimized => {
@@ -5280,7 +5307,7 @@ const LowerCtx = struct {
                 const lo = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = a.lo, .b = b.lo } });
                 const hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = a.hi, .b = b.hi } });
                 const raw_hi = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow } });
-                const hi = if (is96) try self.canonPair96Hi(raw_hi, signed) else raw_hi;
+                const hi = try self.canonPairHi(raw_hi, pair_bits, signed);
                 return .{ .pair128 = .{ .lo = lo, .hi = hi } };
             },
             .mul, .mul_wrap, .mul_optimized => {
@@ -5299,7 +5326,7 @@ const LowerCtx = struct {
                     const t2 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a.hi, .b = b.lo } });
                     hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = hi, .b = t2 } });
                 }
-                if (is96) hi = try self.canonPair96Hi(hi, signed);
+                hi = try self.canonPairHi(hi, pair_bits, signed);
                 return .{ .pair128 = .{ .lo = lo, .hi = hi } };
             },
             else => unreachable,
@@ -5328,6 +5355,7 @@ const LowerCtx = struct {
             else => "div_ty",
         };
         if (self.pairIntBits(ty)) |bits| {
+            if (bits != 96 and bits != 128) return self.fail(fail_reason);
             const d_opt: ?u32 = blk: {
                 const rip = rhs_ref.toInterned() orelse break :blk null;
                 const val = Value.fromInterned(rip);
@@ -5397,10 +5425,10 @@ const LowerCtx = struct {
                 const h = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow } });
                 break :blk .{ l, h };
             };
-            const hi: InstId, const ovf: InstId = if (bits == 96) blk: {
-                // Because a.hi and b.hi are canonically extended from 32 bits, raw_hi never overflows i64/u64;
-                // it overflows 96 bits iff raw_hi differs from its 32-bit canonicalized form.
-                const canon = try self.canonPair96Hi(raw_hi, signed);
+            const hi: InstId, const ovf: InstId = if (bits < 128) blk: {
+                // Because a.hi and b.hi are canonically extended from `bits - 64` bits, raw_hi never overflows i64/u64;
+                // it overflows `bits` bits iff raw_hi differs from its canonicalized form.
+                const canon = try self.canonPairHi(raw_hi, bits, signed);
                 const o = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = raw_hi, .b = canon } });
                 break :blk .{ canon, o };
             } else if (!signed) blk: {
@@ -5509,6 +5537,7 @@ const LowerCtx = struct {
         const ty = self.air.typeOf(lhs_ref, self.ip);
         if (self.oddUnsignedBits(ty) != null) return self.fail("mul_safe");
         if (self.pairIntBits(ty)) |bits| {
+            if (bits != 96 and bits != 128) return self.fail("mul_safe");
             const signed = self.isSignedIntType(ty);
             const a = try self.lowerPair128Ref(lhs_ref);
             const b = try self.lowerPair128Ref(rhs_ref);
@@ -5554,7 +5583,6 @@ const LowerCtx = struct {
         const a = try self.lowerPair128Ref(lhs_ref);
         const signed = self.isSignedIntType(lhs_ty);
         const bits = self.pairIntBits(lhs_ty) orelse 128;
-        const is96 = bits == 96;
         // Fast path for constant shift amounts (e.g. `m >> 64` in Wyhash.mum!).
         if (rhs_ref.toInterned()) |rip| {
             const v = Value.fromInterned(rip);
@@ -5565,12 +5593,12 @@ const LowerCtx = struct {
                 const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
                 if (tag == .shl or tag == .shl_exact) {
                     if (k == 64) {
-                        const hi = if (is96) try self.canonPair96Hi(a.lo, signed) else a.lo;
+                        const hi = try self.canonPairHi(a.lo, bits, signed);
                         return .{ .pair128 = .{ .lo = zero, .hi = hi } };
                     } else if (k > 64) {
                         const sk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, k - 64);
                         const raw_hi = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.lo, .b = sk } });
-                        const hi = if (is96) try self.canonPair96Hi(raw_hi, signed) else raw_hi;
+                        const hi = try self.canonPairHi(raw_hi, bits, signed);
                         return .{ .pair128 = .{ .lo = zero, .hi = hi } };
                     } else {
                         const sk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, k);
@@ -5579,7 +5607,7 @@ const LowerCtx = struct {
                         const hi1 = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.hi, .b = sk } });
                         const hi2 = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = a.lo, .b = rk } });
                         const raw_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = hi1, .b = hi2 } });
-                        const hi = if (is96) try self.canonPair96Hi(raw_hi, signed) else raw_hi;
+                        const hi = try self.canonPairHi(raw_hi, bits, signed);
                         return .{ .pair128 = .{ .lo = lo, .hi = hi } };
                     }
                 } else {
@@ -5606,7 +5634,7 @@ const LowerCtx = struct {
                 }
             }
         }
-        // Branchless dynamic 96/128-bit shift with every lane shift strictly in 0..63.
+        // Branchless dynamic 65..128-bit shift with every lane shift strictly in 0..63.
         // Splitting the cross-lane carry as `(x >> 1) >> (63 - sh64)` (or `<<`) guarded by
         // `select(sh64 == 0, 0, ...)` avoids the `64 - sh64 == 64` modulo-64 wrap bug on
         // AArch64 and x86_64 hardware shift instructions.
@@ -5633,11 +5661,11 @@ const LowerCtx = struct {
             const hi_small = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = hi_shift, .b = carry } });
             const lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = zero, .f = lo_small } });
             const raw_hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = lo_small, .f = hi_small } });
-            const hi = if (is96) try self.canonPair96Hi(raw_hi, signed) else raw_hi;
+            const hi = try self.canonPairHi(raw_hi, bits, signed);
             return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         } else {
             const shr_op: ir.Opcode = if (signed) .shr_s else .shr_u;
-            const a_hi = if (is96) try self.canonPair96Hi(a.hi, signed) else a.hi;
+            const a_hi = try self.canonPairHi(a.hi, bits, signed);
             const sign_fill = if (signed)
                 try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = a_hi, .b = c63 } })
             else
@@ -6630,8 +6658,8 @@ const LowerCtx = struct {
                     .un = .{ .a = call_id },
                 });
                 if (self.is128Int(ret_ty) or self.isA64F80(ret_ty)) {
-                    const hi = if (self.pairIntBits(ret_ty) == 96)
-                        try self.canonPair96Hi(hi_id, self.isSignedIntType(ret_ty))
+                    const hi = if (self.pairIntBits(ret_ty)) |pbits|
+                        try self.canonPairHi(hi_id, pbits, self.isSignedIntType(ret_ty))
                     else
                         hi_id;
                     self.vals[bi] = .{ .pair128 = .{ .lo = call_id, .hi = hi } };

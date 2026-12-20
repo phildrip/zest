@@ -16890,3 +16890,148 @@ test "Phase 19 AArch64: bitcast_ty (zero-padded odd-width, pair96, f80, odd bswa
         try testing.expectEqual(spec[4], evalSsaFunc(&f, &.{spec[3]}).ok);
     }
 }
+
+test "Phase 20 AArch64: shift_ty (u65/i72 pair shifts and canonPairHi)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Dynamic `u65` left shift mirroring `std.math.ceilPowerOfTwoPromote(u64, v)`:
+    //    `hi` is canonicalized with `& 0x1` (`(1 << (65 - 64)) - 1`), so shifting `lo` past
+    //    bit 64 sets bit 0 of `hi` while discarding bits 65..127.
+    {
+        var f = Func.init("p20_u65_shl_dyn", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const sh_in = try f.addBlockParam(gpa, bb, .i64);
+        const want_hi = try f.addBlockParam(gpa, bb, .i1);
+
+        const zero = try f.addIconst(gpa, bb, .i64, 0);
+        const one = try f.addIconst(gpa, bb, .i64, 1);
+        const c63 = try f.addIconst(gpa, bb, .i64, 63);
+        const c64 = try f.addIconst(gpa, bb, .i64, 64);
+
+        const sh64 = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = sh_in, .b = c63 } });
+        const inv = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = c63, .b = sh64 } });
+        const is_zero = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sh64, .b = zero } });
+        const is_big = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = sh_in, .b = c64 } });
+
+        const lo_small = try f.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = a_lo, .b = sh64 } });
+        const lo_shr1 = try f.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = a_lo, .b = one } });
+        const carry_raw = try f.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = lo_shr1, .b = inv } });
+        const carry = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_zero, .t = zero, .f = carry_raw } });
+        const hi_shift = try f.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = a_hi, .b = sh64 } });
+        const hi_small = try f.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = hi_shift, .b = carry } });
+        const lo = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = zero, .f = lo_small } });
+        const raw_hi = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = lo_small, .f = hi_small } });
+        const mask1 = try f.addIconst(gpa, bb, .i64, 1);
+        const hi = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = raw_hi, .b = mask1 } });
+        const out = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = hi, .f = lo } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        // `1 << 0` == 1
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 1, 0, 0, 0 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 1, 0, 0, 1 }).ok);
+        // `1 << 63` == 0x8000_0000_0000_0000
+        try testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), evalSsaFunc(&f, &.{ 1, 0, 63, 0 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 1, 0, 63, 1 }).ok);
+        // `1 << 64` == (lo=0, hi=1) — overflow bit detected by `ceilPowerOfTwo`
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 1, 0, 64, 0 }).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 1, 0, 64, 1 }).ok);
+        // `3 << 64` == (lo=0, hi=1) — bit 65 is masked out by `canonPairHi`
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 3, 0, 64, 0 }).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 3, 0, 64, 1 }).ok);
+        // `0x8000_0000_0000_0001 << 1` == (lo=2, hi=1)
+        try testing.expectEqual(@as(u64, 2), evalSsaFunc(&f, &.{ 0x8000_0000_0000_0001, 0, 1, 0 }).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 0x8000_0000_0000_0001, 0, 1, 1 }).ok);
+    }
+
+    // 2. Signed `i72` upper-lane canonicalization (`shl` + `shr_s` by `64 - 8 = 56`)
+    //    followed by `shr_u` / `shr_s` dynamic shift.
+    {
+        var f = Func.init("p20_i72_canon_shr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb = try f.addBlock(gpa);
+        const raw_hi = try f.addBlockParam(gpa, bb, .i64);
+        const sh = try f.addIconst(gpa, bb, .i64, 56);
+        const tmp = try f.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = raw_hi, .b = sh } });
+        const canon = try f.appendInst(gpa, bb, .shr_s, .i64, .{ .bin = .{ .a = tmp, .b = sh } });
+        _ = try f.addRet(gpa, bb, &.{canon});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FF80), evalSsaFunc(&f, &.{0x1280}).ok);
+        try testing.expectEqual(@as(u64, 0x0000_0000_0000_007F), evalSsaFunc(&f, &.{0xFF7F}).ok);
+        try testing.expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFF), evalSsaFunc(&f, &.{0x00FF}).ok);
+    }
+
+    // 3. Dynamic `u65` right shift: uncanonicalized junk in bits 65..127 is masked
+    //    before shifting so `hi >> 1` yields `0` and bit 64 shifts into bit 63 of `lo`.
+    {
+        var f = Func.init("p20_u65_shr_dyn", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi_raw = try f.addBlockParam(gpa, bb, .i64);
+        const sh_in = try f.addBlockParam(gpa, bb, .i64);
+        const want_hi = try f.addBlockParam(gpa, bb, .i1);
+
+        const zero = try f.addIconst(gpa, bb, .i64, 0);
+        const one = try f.addIconst(gpa, bb, .i64, 1);
+        const c63 = try f.addIconst(gpa, bb, .i64, 63);
+        const c64 = try f.addIconst(gpa, bb, .i64, 64);
+
+        const a_hi = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = a_hi_raw, .b = one } });
+        const sh64 = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = sh_in, .b = c63 } });
+        const inv = try f.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = c63, .b = sh64 } });
+        const is_zero = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sh64, .b = zero } });
+        const is_big = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = sh_in, .b = c64 } });
+
+        const hi_small = try f.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = a_hi, .b = sh64 } });
+        const hi_shl1 = try f.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = a_hi, .b = one } });
+        const carry_raw = try f.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = hi_shl1, .b = inv } });
+        const carry = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_zero, .t = zero, .f = carry_raw } });
+        const lo_shift = try f.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = a_lo, .b = sh64 } });
+        const lo_small = try f.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = lo_shift, .b = carry } });
+        const lo = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = hi_small, .f = lo_small } });
+        const hi = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = zero, .f = hi_small } });
+        const out = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = hi, .f = lo } });
+        _ = try f.addRet(gpa, bb, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        // `(0xDEAD_0001:0x10) >> 1` canonicalizes hi to `1`, yielding `(0x8000_0000_0000_0008, 0)`.
+        try testing.expectEqual(@as(u64, 0x8000_0000_0000_0008), evalSsaFunc(&f, &.{ 0x10, 0xDEAD_0001, 1, 0 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x10, 0xDEAD_0001, 1, 1 }).ok);
+        // `(0xDEAD_0001:0x10) >> 64` yields `(1, 0)`.
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 0x10, 0xDEAD_0001, 64, 0 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x10, 0xDEAD_0001, 64, 1 }).ok);
+    }
+}
