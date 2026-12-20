@@ -20831,3 +20831,165 @@ test "Phase 47 AArch64: AAPCS64 C.8 odd-ngrn GP-pair call site padding" {
         try testing.expect(saw_call);
     }
 }
+
+test "p48: signed i1 canonicalization/widening and non-exhaustive tag_name safety trap" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Signed `i1` lives sign-extended (0x00 / 0xff) in `.i8`; `canonOddIfNeeded` emits
+    //    `(x << 7) >>s 7`, and widening to `.i64` emits `sext .i8 -> .i64`.
+    {
+        var f = Func.init("p48_signed_i1_sext", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const raw = try f.addBlockParam(gpa, bb0, .i8);
+        const sh = try f.addIconst(gpa, bb0, .i8, 7);
+        const shl_v = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = raw, .b = sh } });
+        const canon = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = shl_v, .b = sh } });
+        const wide = try f.appendInst(gpa, bb0, .sext, .i64, .{ .un = .{ .a = canon } });
+        _ = try f.addRet(gpa, bb0, &.{wide});
+
+        try verify_mod.verify(gpa, &f);
+
+        // Even LSB -> 0; odd LSB (including dirty upper bits) -> -1 (0xffffffffffffffff).
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0x00}).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0xfe}).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0xaa}).ok);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64)), evalSsaFunc(&f, &.{0x01}).ok);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64)), evalSsaFunc(&f, &.{0xff}).ok);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64)), evalSsaFunc(&f, &.{0x55}).ok);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Non-exhaustive `@tagName` in safe mode checks every named tag value (including
+    //    `names[0]`) and branches to `.trap` when none match; matches return the selected name len.
+    {
+        var f = Func.init("p48_tag_name_nonexhaustive_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const tag = try f.addBlockParam(gpa, bb0, .i8);
+
+        // Mirror `lower_air.zig` `.tag_name` for `enum(u8) { alpha = 2, beta = 7, _ }` in safe mode.
+        const len_alpha = try f.addIconst(gpa, bb0, .i64, 5);
+        const len_beta = try f.addIconst(gpa, bb0, .i64, 4);
+        const c2 = try f.addIconst(gpa, bb0, .i8, 2);
+        const c7 = try f.addIconst(gpa, bb0, .i8, 7);
+
+        const eq0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tag, .b = c2 } });
+        const eq1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tag, .b = c7 } });
+        const acc_len = try f.appendInst(gpa, bb0, .select, .i64, .{
+            .select = .{ .cond = eq1, .t = len_beta, .f = len_alpha },
+        });
+        const matched = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = eq0, .b = eq1 } });
+
+        const ok_bb = try f.addBlock(gpa);
+        const trap_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb0, matched, ok_bb, &.{}, trap_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{acc_len});
+
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u64, 5), evalSsaFunc(&f, &.{2}).ok);
+        try testing.expectEqual(@as(u64, 4), evalSsaFunc(&f, &.{7}).ok);
+        try testing.expect(evalSsaFunc(&f, &.{0}) == .trapped);
+        try testing.expect(evalSsaFunc(&f, &.{3}) == .trapped);
+        try testing.expect(evalSsaFunc(&f, &.{255}) == .trapped);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. `@bitCast` between signed `i1` (`.i8`) and `u1`/`bool` (`.i1`):
+    //    - `i1 -> u1/bool`: `.trunc .i1` masks bit 0 (`0xff` -> `0x01`, `0xfe` -> `0x00`).
+    //    - `u1/bool -> i1`: `.zext .i8` + `(x << 7) >>s 7` (`0x01` -> `0xff`, `0x00` -> `0x00`).
+    {
+        var f = Func.init("p48_bitcast_i1_to_u1", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const raw = try f.addBlockParam(gpa, bb0, .i8);
+        const res = try f.appendInst(gpa, bb0, .trunc, .i1, .{ .un = .{ .a = raw } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0x00}).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0xfe}).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{0x01}).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{0xff}).ok);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+    {
+        var f = Func.init("p48_bitcast_u1_to_i1", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb0 = try f.addBlock(gpa);
+        const raw = try f.addBlockParam(gpa, bb0, .i1);
+        const ext = try f.appendInst(gpa, bb0, .zext, .i8, .{ .un = .{ .a = raw } });
+        const sh = try f.addIconst(gpa, bb0, .i8, 7);
+        const shl_v = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = ext, .b = sh } });
+        const res = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = shl_v, .b = sh } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, 0x00), evalSsaFunc(&f, &.{0}).ok);
+        try testing.expectEqual(@as(u64, 0xff), evalSsaFunc(&f, &.{1}).ok);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 4. Signed `i1` `.min` / `.max` canonicalize dirty upper bits before `.icmp` + `.select`,
+    //    so raw `0x01` (representing `-1`) vs `0x00` yields `@min(-1, 0) == -1 (0xff)` and
+    //    `@max(-1, 0) == 0 (0x00)`.
+    inline for (.{ ir.ICmpCond.slt, ir.ICmpCond.sgt }) |cond| {
+        const name = if (cond == .slt) "p48_i1_min" else "p48_i1_max";
+        var f = Func.init(name, t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i8);
+        const b = try f.addBlockParam(gpa, bb0, .i8);
+        const sh = try f.addIconst(gpa, bb0, .i8, 7);
+        const a_shl = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = a, .b = sh } });
+        const ca = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = a_shl, .b = sh } });
+        const b_shl = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = b, .b = sh } });
+        const cb = try f.appendInst(gpa, bb0, .shr_s, .i8, .{ .bin = .{ .a = b_shl, .b = sh } });
+        const cmp = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = cond, .a = ca, .b = cb } });
+        const sel = try f.appendInst(gpa, bb0, .select, .i8, .{ .select = .{ .cond = cmp, .t = ca, .f = cb } });
+        _ = try f.addRet(gpa, bb0, &.{sel});
+
+        try verify_mod.verify(gpa, &f);
+        if (cond == .slt) {
+            try testing.expectEqual(@as(u64, 0xff), evalSsaFunc(&f, &.{ 0x01, 0x00 }).ok);
+            try testing.expectEqual(@as(u64, 0xff), evalSsaFunc(&f, &.{ 0x00, 0x55 }).ok);
+            try testing.expectEqual(@as(u64, 0x00), evalSsaFunc(&f, &.{ 0xfe, 0x00 }).ok);
+        } else {
+            try testing.expectEqual(@as(u64, 0x00), evalSsaFunc(&f, &.{ 0x01, 0x00 }).ok);
+            try testing.expectEqual(@as(u64, 0x00), evalSsaFunc(&f, &.{ 0x00, 0x55 }).ok);
+            try testing.expectEqual(@as(u64, 0xff), evalSsaFunc(&f, &.{ 0x01, 0xff }).ok);
+        }
+    }
+}

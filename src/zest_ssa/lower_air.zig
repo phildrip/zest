@@ -141,6 +141,9 @@ const LowerCtx = struct {
     shared_nav_slots: std.AutoHashMapUnmanaged(InternPool.Nav.Index, ir.SlotId) = .empty,
     /// True iff the current function uses `.aarch64_aapcs_darwin` C calling convention.
     is_darwin_aapcs64: bool = false,
+    /// True iff the owning module is compiled in `.debug` or `.safe` mode (for backend-side
+    /// safety checks when `Sema` did not emit them, e.g. non-exhaustive `@tagName` on AArch64).
+    is_safe_mode: bool = false,
     why_out: ?*?[]const u8,
 
     /// Lowered value for each `Air.Inst.Index`.
@@ -491,7 +494,8 @@ const LowerCtx = struct {
     }
 
     /// Returns the bit width of an integer/enum/packed-struct type if it is an odd-width signed
-    /// integer (`2..63` bits not equal to 8/16/32/64) that requires sign-extension to its container.
+    /// integer (`1..63` bits not equal to 8/16/32/64) that requires sign-extension to its container.
+    /// Signed `i1` lives sign-extended (`0x00` / `0xff`) in `.i8`, unlike unsigned `bool`/`u1`.
     fn oddSignedBits(self: *const LowerCtx, ty: Type) ?u16 {
         const zcu = self.zcu;
         const int_ty: Type = switch (ty.zigTypeTag(zcu)) {
@@ -506,12 +510,12 @@ const LowerCtx = struct {
         const info = int_ty.intInfo(zcu);
         if (info.signedness != .signed) return null;
         return switch (info.bits) {
-            2...7, 9...15, 17...31, 33...63 => info.bits,
+            1...7, 9...15, 17...31, 33...63 => info.bits,
             else => null,
         };
     }
 
-    /// Maps Zig scalar types (including odd-width ints `u2..u63` and `i2..i63`, enums, error sets,
+    /// Maps Zig scalar types (including odd-width ints `u2..u63` and `i1..i63`, enums, error sets,
     /// `E!void`, ptr-like optionals, optional error sets, and `<= 64`-bit packed structs/unions)
     /// to a ZestSSA `ScalarType`. Returns `null` for slices, 128-bit ints, vectors, and `.mem` aggregates.
     fn mapScalarType(self: *const LowerCtx, ty: Type) ?ScalarType {
@@ -522,8 +526,8 @@ const LowerCtx = struct {
             .int => blk: {
                 const info = ty.intInfo(zcu);
                 break :blk switch (info.bits) {
-                    // Signed 1-bit `i1` is stored sign-extended (0x00 / 0xff) unlike `bool`/`u1`.
-                    1 => if (info.signedness == .unsigned) .i1 else null,
+                    // Signed 1-bit `i1` is stored sign-extended (0x00 / 0xff) in `.i8`, unlike `bool`/`u1`.
+                    1 => if (info.signedness == .unsigned) .i1 else .i8,
                     8 => .i8,
                     16 => .i16,
                     32 => .i32,
@@ -3149,16 +3153,18 @@ const LowerCtx = struct {
                         const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
                         self.vals[bi] = .{ .scalar = id };
                     } else if (sty.isInt()) {
+                        const ca = try self.canonOddIfNeeded(a, ty, sty);
+                        const cb = try self.canonOddIfNeeded(b, ty, sty);
                         const signed = self.isSignedIntType(ty);
                         const cond: ICmpCond = if (tag == .min)
                             (if (signed) .slt else .ult)
                         else
                             (if (signed) .sgt else .ugt);
                         const cmp_id = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
-                            .icmp = .{ .cond = cond, .a = a, .b = b },
+                            .icmp = .{ .cond = cond, .a = ca, .b = cb },
                         });
                         const sel_id = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{
-                            .select = .{ .cond = cmp_id, .t = a, .f = b },
+                            .select = .{ .cond = cmp_id, .t = ca, .f = cb },
                         });
                         self.vals[bi] = .{ .scalar = sel_id };
                     } else return self.fail("minmax_op");
@@ -3620,7 +3626,6 @@ const LowerCtx = struct {
                     const enum_ty = self.air.typeOf(un_op, ip);
                     if (ip.indexToKey(enum_ty.toIntern()) != .enum_type) return self.fail("tag_name_non_enum");
                     const loaded_enum = ip.loadEnumType(enum_ty.toIntern());
-                    if (loaded_enum.nonexhaustive) return self.fail("tag_name_nonexhaustive");
                     const names = loaded_enum.field_names.get(ip);
                     if (names.len == 0) return self.fail("tag_name_empty");
                     if (names.len > 64) return self.fail("tag_name_large");
@@ -3628,6 +3633,11 @@ const LowerCtx = struct {
 
                     const tag_ty = Type.fromInterned(loaded_enum.int_tag_type);
                     const int_info = tag_ty.intInfo(zcu);
+                    // On backends without `.is_named_enum_value` (e.g. AArch64), `Sema` does not
+                    // emit a pre-check for `@tagName`, so trap here on unnamed values in safe builds.
+                    const need_tag_safety = loaded_enum.nonexhaustive and
+                        self.is_safe_mode and
+                        !zcu.backendSupportsFeature(.is_named_enum_value);
 
                     // Helper closure isn't available in Zig, so materialize each field's
                     // sentinel-0 byte array UAV directly and fold into a branchless select chain.
@@ -3649,7 +3659,7 @@ const LowerCtx = struct {
                     });
                     var acc_len = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, first_len);
 
-                    if (int_info.bits != 0 and names.len > 1) {
+                    if (int_info.bits != 0 and (names.len > 1 or need_tag_safety)) {
                         if (int_info.bits > 64) return self.fail("tag_name_wide");
                         const sty = self.mapScalarType(tag_ty) orelse return self.fail("tag_name_ty");
                         const sty_bits = sty.bitSize(self.target);
@@ -3657,6 +3667,20 @@ const LowerCtx = struct {
                         const raw_val = try self.lowerScalarRef(un_op);
                         const val = try self.canonOddIfNeeded(raw_val, tag_ty, sty);
                         const fvals = if (loaded_enum.field_values.len > 0) loaded_enum.field_values.get(ip) else &.{};
+                        var matched: InstId = .none;
+                        if (need_tag_safety) {
+                            const first_raw_bits: u64 = if (fvals.len > 0) blk_fv0: {
+                                const fv0 = Value.fromInterned(fvals[0]);
+                                break :blk_fv0 if (int_info.signedness == .signed)
+                                    @bitCast(fv0.toSignedInt(zcu))
+                                else
+                                    fv0.toUnsignedInt(zcu);
+                            } else 0;
+                            const cf0 = try self.func.addIconst(self.gpa, self.cur_bb, sty, first_raw_bits & sty_mask);
+                            matched = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                .icmp = .{ .cond = .eq, .a = val, .b = cf0 },
+                            });
+                        }
                         for (names[1..], 1..) |name_ip, idx| {
                             const name_len = name_ip.length(ip);
                             const arr_ty = try self.pt.arrayType(.{
@@ -3691,6 +3715,18 @@ const LowerCtx = struct {
                             acc_len = try self.func.appendInst(self.gpa, self.cur_bb, .select, ptr_int_ty, .{
                                 .select = .{ .cond = is_eq, .t = cand_len, .f = acc_len },
                             });
+                            if (need_tag_safety) {
+                                matched = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{
+                                    .bin = .{ .a = matched, .b = is_eq },
+                                });
+                            }
+                        }
+                        if (need_tag_safety) {
+                            const ok_bb = try self.func.addBlock(self.gpa);
+                            const trap_bb = try self.func.addBlock(self.gpa);
+                            _ = try self.func.addBrIf(self.gpa, self.cur_bb, matched, ok_bb, &.{}, trap_bb, &.{});
+                            _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+                            self.cur_bb = ok_bb;
                         }
                     }
                     self.vals[bi] = .{ .slice = .{ .ptr = acc_ptr, .len = acc_len } };
@@ -6297,6 +6333,20 @@ const LowerCtx = struct {
             } else if (src_sty.isInt() and dst_sty == .ptr and src_sty.bitSize(self.target) == self.target.ptr_bits) {
                 const id = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = a } });
                 return .{ .scalar = id };
+            } else if (src_sty == .i8 and dst_sty == .i1 and
+                src_ty.bitSize(zcu) == 1 and dst_ty.bitSize(zcu) == 1)
+            {
+                // Signed `i1` (`.i8` sign-extended) -> unsigned `u1`/`bool`/`enum(u1)`/1b packed (`.i1`):
+                // truncate directly to bit 0 so upper sign bits never leak into `.i1`.
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i1, .{ .un = .{ .a = a } });
+                return .{ .scalar = id };
+            } else if (src_sty == .i1 and dst_sty == .i8 and
+                src_ty.bitSize(zcu) == 1 and dst_ty.bitSize(zcu) == 1)
+            {
+                // Unsigned `u1`/`bool`/`enum(u1)`/1b packed (`.i1`) -> signed `i1` (`.i8` sign-extended):
+                // zero-extend to `.i8` and canonicalize via `(x << 7) >>s 7` without a stack slot.
+                const ext = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = a } });
+                return .{ .scalar = try self.canonOddIfNeeded(ext, dst_ty, .i8) };
             } else if (src_sty != .ptr and dst_sty != .ptr and
                 src_sty.bitSize(self.target) == dst_sty.bitSize(self.target))
             {
@@ -9301,6 +9351,7 @@ pub fn lowerAirToSsa(
         .has_avx2 = opts.has_avx2,
         .is_spirv_kernel = is_spirv_kernel,
         .is_darwin_aapcs64 = fn_info.cc == .aarch64_aapcs_darwin,
+        .is_safe_mode = if (owner_file.mod) |m| (m.optimize_mode == .debug or m.optimize_mode == .safe) else true,
         .why_out = opts.why_out,
         .vals = vals,
         .fn_ret_ty = ret_ty,
