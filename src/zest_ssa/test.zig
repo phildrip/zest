@@ -17162,3 +17162,183 @@ test "Phase 21 AArch64: inline asm ops (asm_barrier, a64_isb, a64_xpaclri, a64_c
         try testing.expectEqual(@as(usize, 1), barriers);
     }
 }
+
+test "Phase 23 AArch64: odd-width unsigned mul_safe and *_with_overflow (u7, u13, u45)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const Case = struct {
+        name: []const u8,
+        sty: ir.ScalarType,
+        ob: u6,
+        dirty_hi: u64,
+        fit_a: u64,
+        fit_b: u64,
+        ovf_a: u64,
+        ovf_b: u64,
+    };
+    const cases = [_]Case{
+        // u7: all_ones = 0x7f (127)
+        .{ .name = "u7", .sty = .i8, .ob = 7, .dirty_hi = 0x80, .fit_a = 127, .fit_b = 1, .ovf_a = 16, .ovf_b = 8 },
+        // u13: all_ones = 0x1fff (8191)
+        .{ .name = "u13", .sty = .i16, .ob = 13, .dirty_hi = 0xE000, .fit_a = 8191, .fit_b = 1, .ovf_a = 100, .ovf_b = 100 },
+        // u45: all_ones = (1<<45)-1
+        .{
+            .name = "u45",
+            .sty = .i64,
+            .ob = 45,
+            .dirty_hi = 0xFFFF_E000_0000_0000,
+            .fit_a = (@as(u64, 1) << 45) - 1,
+            .fit_b = 1,
+            .ovf_a = (@as(u64, 1) << 30),
+            .ovf_b = (@as(u64, 1) << 20),
+        },
+    };
+
+    const emitMulOvf = struct {
+        fn emit(f: *Func, bb: ir.BlockId, sty: ir.ScalarType, ob: u6, a: ir.InstId, b: ir.InstId) !struct { lo: ir.InstId, ovf: ir.InstId } {
+            const all_ones: u64 = (@as(u64, 1) << ob) - 1;
+            if (ob <= 31) {
+                const a64 = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = a } });
+                const b64 = try f.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = b } });
+                const p64 = try f.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = a64, .b = b64 } });
+                const max_c64 = try f.addIconst(gpa, bb, .i64, all_ones);
+                const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = p64, .b = max_c64 } });
+                const lo = if (sty == .i64) p64 else try f.appendInst(gpa, bb, .trunc, sty, .{ .un = .{ .a = p64 } });
+                return .{ .lo = lo, .ovf = ovf };
+            }
+            const lo = try f.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = a, .b = b } });
+            const hi = try f.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+            const zero = try f.addIconst(gpa, bb, .i64, 0);
+            const max_c = try f.addIconst(gpa, bb, .i64, all_ones);
+            const hi_nz = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = zero } });
+            const lo_gt = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = lo, .b = max_c } });
+            const ovf = try f.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = hi_nz, .b = lo_gt } });
+            return .{ .lo = lo, .ovf = ovf };
+        }
+    }.emit;
+
+    for (cases) |c| {
+        const all_ones: u64 = (@as(u64, 1) << c.ob) - 1;
+
+        // 1. mul_safe
+        {
+            var f = Func.init(c.name, t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, c.sty);
+            const bb0 = try f.addBlock(gpa);
+            const raw_a = try f.addBlockParam(gpa, bb0, c.sty);
+            const raw_b = try f.addBlockParam(gpa, bb0, c.sty);
+            const max_c = try f.addIconst(gpa, bb0, c.sty, all_ones);
+            const am = try f.appendInst(gpa, bb0, .bit_and, c.sty, .{ .bin = .{ .a = raw_a, .b = max_c } });
+            const bm = try f.appendInst(gpa, bb0, .bit_and, c.sty, .{ .bin = .{ .a = raw_b, .b = max_c } });
+            const m = try emitMulOvf(&f, bb0, c.sty, c.ob, am, bm);
+            const trap_bb = try f.addBlock(gpa);
+            const ok_bb = try f.addBlock(gpa);
+            _ = try f.addBrIf(gpa, bb0, m.ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+            _ = try f.addRet(gpa, ok_bb, &.{m.lo});
+
+            try verify_mod.verify(gpa, &f);
+            // Boundary fit: res == all_ones
+            try testing.expect(EvalResult.eql(.{ .ok = all_ones }, evalSsaFunc(&f, &.{ c.fit_a, c.fit_b })));
+            // Dirty upper bits ignored
+            try testing.expect(EvalResult.eql(.{ .ok = all_ones }, evalSsaFunc(&f, &.{ c.fit_a | c.dirty_hi, c.fit_b | c.dirty_hi })));
+            // Overflow traps
+            try testing.expect(EvalResult.eql(.trapped, evalSsaFunc(&f, &.{ c.ovf_a, c.ovf_b })));
+            // Dirty upper bits on 0 * anything still fit
+            try testing.expect(EvalResult.eql(.{ .ok = 0 }, evalSsaFunc(&f, &.{ c.dirty_hi, all_ones | c.dirty_hi })));
+            // For u45, also test hi_nz-only overflow: (1 << 32) * (1 << 32) = 1 << 64 (hi == 1, lo == 0 <= all_ones)
+            if (c.ob == 45) {
+                const p32 = (@as(u64, 1) << 32);
+                try testing.expect(EvalResult.eql(.trapped, evalSsaFunc(&f, &.{ p32, p32 })));
+                const big = (@as(u64, 1) << 40);
+                try testing.expect(EvalResult.eql(.trapped, evalSsaFunc(&f, &.{ big, big })));
+            }
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+
+        // 2. add_with_overflow, sub_with_overflow, mul_with_overflow
+        const OvfKind = enum { add, sub, mul };
+        inline for ([_]OvfKind{ .add, .sub, .mul }) |kind| {
+            var f = Func.init(c.name, t64);
+            defer f.deinit(gpa);
+            // Pack (res << 1) | ovf into i64 return value so evalSsaFunc checks both simultaneously.
+            try f.addRetType(gpa, .i64);
+            const bb0 = try f.addBlock(gpa);
+            const raw_a = try f.addBlockParam(gpa, bb0, c.sty);
+            const raw_b = try f.addBlockParam(gpa, bb0, c.sty);
+            const max_c = try f.addIconst(gpa, bb0, c.sty, all_ones);
+            const am = try f.appendInst(gpa, bb0, .bit_and, c.sty, .{ .bin = .{ .a = raw_a, .b = max_c } });
+            const bm = try f.appendInst(gpa, bb0, .bit_and, c.sty, .{ .bin = .{ .a = raw_b, .b = max_c } });
+            const res: ir.InstId, const ovf: ir.InstId = switch (kind) {
+                .add => blk: {
+                    const s = try f.appendInst(gpa, bb0, .add, c.sty, .{ .bin = .{ .a = am, .b = bm } });
+                    const o = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s, .b = max_c } });
+                    const r = try f.appendInst(gpa, bb0, .bit_and, c.sty, .{ .bin = .{ .a = s, .b = max_c } });
+                    break :blk .{ r, o };
+                },
+                .sub => blk: {
+                    const d = try f.appendInst(gpa, bb0, .sub, c.sty, .{ .bin = .{ .a = am, .b = bm } });
+                    const o = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = am, .b = bm } });
+                    const r = try f.appendInst(gpa, bb0, .bit_and, c.sty, .{ .bin = .{ .a = d, .b = max_c } });
+                    break :blk .{ r, o };
+                },
+                .mul => blk: {
+                    const m = try emitMulOvf(&f, bb0, c.sty, c.ob, am, bm);
+                    const r = try f.appendInst(gpa, bb0, .bit_and, c.sty, .{ .bin = .{ .a = m.lo, .b = max_c } });
+                    break :blk .{ r, m.ovf };
+                },
+            };
+            const res64 = if (c.sty == .i64) res else try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = res } });
+            const ovf64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = ovf } });
+            const one64 = try f.addIconst(gpa, bb0, .i64, 1);
+            const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = res64, .b = one64 } });
+            const packed_ret = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = sh, .b = ovf64 } });
+            _ = try f.addRet(gpa, bb0, &.{packed_ret});
+
+            try verify_mod.verify(gpa, &f);
+
+            switch (kind) {
+                .add => {
+                    // Exact fit: all_ones + 0 -> (all_ones, 0)
+                    try testing.expect(EvalResult.eql(.{ .ok = (all_ones << 1) | 0 }, evalSsaFunc(&f, &.{ all_ones | c.dirty_hi, 0 | c.dirty_hi })));
+                    // Overflow wrap: all_ones + 1 -> (0, 1)
+                    try testing.expect(EvalResult.eql(.{ .ok = (0 << 1) | 1 }, evalSsaFunc(&f, &.{ all_ones | c.dirty_hi, 1 | c.dirty_hi })));
+                    // Overflow wrap: all_ones + all_ones -> (all_ones - 1, 1)
+                    try testing.expect(EvalResult.eql(.{ .ok = ((all_ones - 1) << 1) | 1 }, evalSsaFunc(&f, &.{ all_ones, all_ones })));
+                },
+                .sub => {
+                    // Exact fit: all_ones - all_ones -> (0, 0)
+                    try testing.expect(EvalResult.eql(.{ .ok = (0 << 1) | 0 }, evalSsaFunc(&f, &.{ all_ones | c.dirty_hi, all_ones | c.dirty_hi })));
+                    // Underflow wrap: 0 - 1 -> (all_ones, 1)
+                    try testing.expect(EvalResult.eql(.{ .ok = (all_ones << 1) | 1 }, evalSsaFunc(&f, &.{ 0 | c.dirty_hi, 1 | c.dirty_hi })));
+                },
+                .mul => {
+                    // Exact fit: all_ones * 1 -> (all_ones, 0)
+                    try testing.expect(EvalResult.eql(.{ .ok = (all_ones << 1) | 0 }, evalSsaFunc(&f, &.{ c.fit_a | c.dirty_hi, c.fit_b | c.dirty_hi })));
+                    // Overflow wrap with masked result in 0..all_ones and ovf == 1
+                    const expected_lo = (@as(u128, c.ovf_a) * @as(u128, c.ovf_b)) & all_ones;
+                    try testing.expect(EvalResult.eql(.{ .ok = (@as(u64, @intCast(expected_lo)) << 1) | 1 }, evalSsaFunc(&f, &.{ c.ovf_a | c.dirty_hi, c.ovf_b | c.dirty_hi })));
+                    // For u45, also test hi_nz-only overflow: (1 << 32) * (1 << 32) = 1 << 64 (hi == 1, lo == 0 <= all_ones)
+                    if (c.ob == 45) {
+                        const p32 = (@as(u64, 1) << 32);
+                        try testing.expect(EvalResult.eql(.{ .ok = (0 << 1) | 1 }, evalSsaFunc(&f, &.{ p32 | c.dirty_hi, p32 | c.dirty_hi })));
+                    }
+                },
+            }
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+}

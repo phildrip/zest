@@ -5534,11 +5534,46 @@ const LowerCtx = struct {
         return .{ .scalar = res };
     }
 
-    /// Lowers safety-checked `mul_safe` for scalar integers (`i8..i64` / `u8..u64`) and
-    /// 96/128-bit integer pairs (`i96`/`u96`/`i128`/`u128`), branching to `.trap` on overflow.
+    /// Emits overflow-checked multiplication for already-masked odd-width unsigned integers
+    /// (`ob` in `2..7, 9..15, 17..31, 33..63`). For `ob <= 31`, widening to `.i64` cannot wrap
+    /// `u64`, so a single `ugt` against `all_ones` suffices. For `33 <= ob <= 63`, uses
+    /// `mul_hi_u != 0 || lo >u all_ones`. Callers must mask `a` and `b` to `ob` bits first;
+    /// `lo` is truncated to `sty` and may contain upper bits above `ob` when `ovf == 1`.
+    fn emitOddUnsignedMulOvf(
+        self: *LowerCtx,
+        sty: ScalarType,
+        ob: u16,
+        a: InstId,
+        b: InstId,
+    ) LowerError!struct { lo: InstId, ovf: InstId } {
+        const all_ones: u64 = (@as(u64, 1) << @intCast(ob)) - 1;
+        if (ob <= 31) {
+            const a64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = a } });
+            const b64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = b } });
+            const p64 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a64, .b = b64 } });
+            const max_c64 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, all_ones);
+            const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = p64, .b = max_c64 } });
+            const lo = if (sty == .i64)
+                p64
+            else
+                try self.func.appendInst(self.gpa, self.cur_bb, .trunc, sty, .{ .un = .{ .a = p64 } });
+            return .{ .lo = lo, .ovf = ovf };
+        }
+        const lo = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+        const max_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, all_ones);
+        const hi_nz = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = zero } });
+        const lo_gt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = lo, .b = max_c } });
+        const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = hi_nz, .b = lo_gt } });
+        return .{ .lo = lo, .ovf = ovf };
+    }
+
+    /// Lowers safety-checked `mul_safe` for scalar integers (`i8..i64` / `u8..u64`),
+    /// odd-width unsigned integers (`2..63` non-power-of-two), and 96/128-bit integer pairs
+    /// (`i96`/`u96`/`i128`/`u128`), branching to `.trap` on overflow.
     fn lowerSafeMul(self: *LowerCtx, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
         const ty = self.air.typeOf(lhs_ref, self.ip);
-        if (self.oddUnsignedBits(ty) != null) return self.fail("mul_safe");
         if (self.pairIntBits(ty)) |bits| {
             if (bits != 96 and bits != 128) return self.fail("mul_safe");
             const signed = self.isSignedIntType(ty);
@@ -5554,6 +5589,19 @@ const LowerCtx = struct {
         }
         const sty = self.mapScalarType(ty) orelse return self.fail("mul_safe");
         if (!sty.isInt() or sty == .i1) return self.fail("mul_safe");
+        if (self.oddUnsignedBits(ty)) |ob| {
+            const raw_a = try self.lowerScalarRef(lhs_ref);
+            const raw_b = try self.lowerScalarRef(rhs_ref);
+            const a = try self.maskOddIfNeeded(raw_a, ty, sty);
+            const b = try self.maskOddIfNeeded(raw_b, ty, sty);
+            const res = try self.emitOddUnsignedMulOvf(sty, ob, a, b);
+            const trap_bb = try self.func.addBlock(self.gpa);
+            const ok_bb = try self.func.addBlock(self.gpa);
+            _ = try self.func.addBrIf(self.gpa, self.cur_bb, res.ovf, trap_bb, &.{}, ok_bb, &.{});
+            _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+            self.cur_bb = ok_bb;
+            return .{ .scalar = res.lo };
+        }
         const signed = self.isSignedIntType(ty);
         const a = try self.lowerScalarRef(lhs_ref);
         const b = try self.lowerScalarRef(rhs_ref);
@@ -5725,13 +5773,47 @@ const LowerCtx = struct {
     fn lowerWithOverflow(self: *LowerCtx, tag: Air.Inst.Tag, res_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
         const zcu = self.zcu;
         const lhs_ty = self.air.typeOf(lhs_ref, self.ip);
-        if (self.oddUnsignedBits(lhs_ty) != null) return self.fail("ovf_odd");
         const sty = self.mapScalarType(lhs_ty) orelse return self.fail("ovf_ty");
         if (!sty.isInt() or sty == .i1) return self.fail("ovf_nonint");
         const signed = self.isSignedIntType(lhs_ty);
         const a = try self.lowerScalarRef(lhs_ref);
 
-        const res: InstId, const ovf: InstId = switch (tag) {
+        const res: InstId, const ovf: InstId = if (self.oddUnsignedBits(lhs_ty)) |ob| blk_odd: {
+            // Odd-width unsigned ints live in the next power-of-two container (`ob < sty_bits`).
+            // Mask both operands so dirty upper bits cannot affect arithmetic or overflow flags,
+            // and mask the wrapped result back to `0..all_ones`.
+            const all_ones: u64 = (@as(u64, 1) << @intCast(ob)) - 1;
+            const max_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, all_ones);
+            break :blk_odd switch (tag) {
+                .add_with_overflow => blk: {
+                    const am = try self.maskOddIfNeeded(a, lhs_ty, sty);
+                    const raw_b = try self.lowerScalarRef(rhs_ref);
+                    const bm = try self.maskOddIfNeeded(raw_b, lhs_ty, sty);
+                    const s = try self.func.appendInst(self.gpa, self.cur_bb, .add, sty, .{ .bin = .{ .a = am, .b = bm } });
+                    const o = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = s, .b = max_c } });
+                    const r = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = s, .b = max_c } });
+                    break :blk .{ r, o };
+                },
+                .sub_with_overflow => blk: {
+                    const am = try self.maskOddIfNeeded(a, lhs_ty, sty);
+                    const raw_b = try self.lowerScalarRef(rhs_ref);
+                    const bm = try self.maskOddIfNeeded(raw_b, lhs_ty, sty);
+                    const d = try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = am, .b = bm } });
+                    const o = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = am, .b = bm } });
+                    const r = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = d, .b = max_c } });
+                    break :blk .{ r, o };
+                },
+                .mul_with_overflow => blk: {
+                    const am = try self.maskOddIfNeeded(a, lhs_ty, sty);
+                    const raw_b = try self.lowerScalarRef(rhs_ref);
+                    const bm = try self.maskOddIfNeeded(raw_b, lhs_ty, sty);
+                    const m = try self.emitOddUnsignedMulOvf(sty, ob, am, bm);
+                    const r = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = m.lo, .b = max_c } });
+                    break :blk .{ r, m.ovf };
+                },
+                else => return self.fail("ovf_odd"),
+            };
+        } else switch (tag) {
             .add_with_overflow => blk: {
                 const b = try self.lowerScalarRef(rhs_ref);
                 const s = try self.func.appendInst(self.gpa, self.cur_bb, .add, sty, .{ .bin = .{ .a = a, .b = b } });
