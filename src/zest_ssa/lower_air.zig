@@ -2922,9 +2922,6 @@ const LowerCtx = struct {
                     if (!self.isAarch64()) return self.fail(@tagName(tag));
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
-                    const sty = self.mapScalarType(ty) orelse return self.fail(@tagName(tag));
-                    if (sty != .f32 and sty != .f64) return self.fail(@tagName(tag));
-                    const a = try self.lowerScalarRef(un_op);
                     const op: ir.Opcode = switch (tag) {
                         .floor => .ffloor,
                         .ceil => .fceil,
@@ -2932,6 +2929,29 @@ const LowerCtx = struct {
                         .round => .fround,
                         else => unreachable,
                     };
+                    if (self.isA64F16(ty)) {
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(un_op));
+                        const res_f32 = try self.func.appendInst(self.gpa, self.cur_bb, op, .f32, .{ .un = .{ .a = a } });
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
+                    if (self.isA64F80(ty) or self.isA64F128(ty)) {
+                        const is_f80 = self.isA64F80(ty);
+                        const sym_name: [:0]const u8 = switch (tag) {
+                            .floor => if (is_f80) "__floorx" else "floorf128",
+                            .ceil => if (is_f80) "__ceilx" else "ceilf128",
+                            .trunc_float => if (is_f80) "__truncx" else "truncf128",
+                            .round => if (is_f80) "__roundx" else "roundf128",
+                            else => unreachable,
+                        };
+                        const a_val = try self.lowerRef(un_op);
+                        if (a_val != .pair128) return self.fail(@tagName(tag));
+                        self.vals[bi] = try self.emitA64SoftFloatUnLibcall(sym_name, is_f80, a_val.pair128);
+                        continue;
+                    }
+                    const sty = self.mapScalarType(ty) orelse return self.fail(@tagName(tag));
+                    if (sty != .f32 and sty != .f64) return self.fail(@tagName(tag));
+                    const a = try self.lowerScalarRef(un_op);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
                 },
@@ -3876,6 +3896,12 @@ const LowerCtx = struct {
                 .float_from_int => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
+                    if (self.isAarch64()) {
+                        if (try self.emitA64FloatFromInt(src_ty, ty_op.ty, ty_op.operand)) |val| {
+                            self.vals[bi] = val;
+                            continue;
+                        }
+                    }
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("f2i_dst");
                     if (!dst_sty.isFloat()) return self.fail("f2i_nonfloat");
                     if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_f2i");
@@ -3886,6 +3912,13 @@ const LowerCtx = struct {
                 },
                 .int_from_float, .int_from_float_optimized => {
                     const ty_op = datas[bi].ty_op;
+                    if (self.isAarch64()) {
+                        const src_ty = self.air.typeOf(ty_op.operand, ip);
+                        if (try self.emitA64IntFromFloat(src_ty, ty_op.ty, ty_op.operand)) |val| {
+                            self.vals[bi] = val;
+                            continue;
+                        }
+                    }
                     if (self.oddUnsignedBits(ty_op.ty) != null or self.oddSignedBits(ty_op.ty) != null) return self.fail("i2f_odd");
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("i2f_dst");
                     if (!dst_sty.isInt()) return self.fail("i2f_nonint");
@@ -6694,6 +6727,307 @@ const LowerCtx = struct {
     fn emitMaskF80Hi(self: *LowerCtx, hi: InstId) LowerError!InstId {
         const mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0xffff);
         return self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = mask } });
+    }
+
+    /// Calls a `compiler_rt` builtin returning `f80` or `f128` on AArch64, honoring
+    /// `compilerRtFloatAbi` for both `.soft` (`x0:x1` via `call_ret2`) and `.hard`
+    /// (`v0` extracted via `vextract`). Masks `f80` high limbs to 16 bits.
+    fn emitA64SoftFloatPairRet(
+        self: *LowerCtx,
+        sym_name: [:0]const u8,
+        is_f80: bool,
+        args: []const InstId,
+    ) LowerError!LoweredVal {
+        const target = self.zcu.getTarget();
+        const is_soft = std.zig.target.compilerRtFloatAbi(target, if (is_f80) 80 else 128) == .soft;
+        const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+        if (is_soft) {
+            const is_be = !is_f80 and target.cpu.arch.endian() == .big;
+            const r0 = try self.func.addCall(self.gpa, self.cur_bb, .i64, .extern_sym, sym_id, 0, args);
+            const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
+                .un = .{ .a = r0 },
+            });
+            if (is_be) {
+                return .{ .pair128 = .{ .lo = r1, .hi = r0 } };
+            }
+            return .{ .pair128 = .{ .lo = r0, .hi = if (is_f80) try self.emitMaskF80Hi(r1) else r1 } };
+        }
+        const vr = try self.func.addCall(self.gpa, self.cur_bb, .v128, .extern_sym, sym_id, 0, args);
+        const lo = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i64, .{
+            .vextract = .{ .a = vr, .elem = .i64, .lane = 0 },
+        });
+        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i64, .{
+            .vextract = .{ .a = vr, .elem = .i64, .lane = 1 },
+        });
+        return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+    }
+
+    /// Lowers unary `f80`/`f128` rounding (`floor`/`ceil`/`trunc_float`/`round`) on AArch64
+    /// to the exact `compiler_rt` symbol (`__floorx`/`floorf128`, etc.).
+    fn emitA64SoftFloatUnLibcall(
+        self: *LowerCtx,
+        sym_name: [:0]const u8,
+        is_f80: bool,
+        a: @FieldType(LoweredVal, "pair128"),
+    ) LowerError!LoweredVal {
+        const target = self.zcu.getTarget();
+        const is_soft = std.zig.target.compilerRtFloatAbi(target, if (is_f80) 80 else 128) == .soft;
+        if (is_soft) {
+            const is_be = !is_f80 and target.cpu.arch.endian() == .big;
+            const a_hi = if (is_f80) try self.emitMaskF80Hi(a.hi) else a.hi;
+            const args = if (is_be) [2]InstId{ a_hi, a.lo } else [2]InstId{ a.lo, a_hi };
+            return self.emitA64SoftFloatPairRet(sym_name, is_f80, &args);
+        }
+        const va = try self.emitPackA64F128Ret(a.lo, a.hi);
+        return self.emitA64SoftFloatPairRet(sym_name, is_f80, &.{va});
+    }
+
+    /// Lowers `float_from_int` on AArch64 when the destination is `f16`/`f80`/`f128` or the
+    /// source is `i128`/`u128`. Returns `null` to fall back to the generic scalar path.
+    ///
+    /// For `f16` with `<= 53`-bit integer sources, converts via `.f64` and `emitFloatToF16(.f64)`
+    /// because `f64` represents every `<= 53`-bit integer exactly (zero double rounding, zero
+    /// libcalls). Larger integers and `f80`/`f128` destinations call the matching `compiler_rt`
+    /// `__float*` builtin.
+    fn emitA64FloatFromInt(
+        self: *LowerCtx,
+        src_ty: Type,
+        dst_ty: Type,
+        operand: Air.Inst.Ref,
+    ) LowerError!?LoweredVal {
+        if (src_ty.zigTypeTag(self.zcu) != .int) return null;
+        if (dst_ty.zigTypeTag(self.zcu) != .float) return null;
+        const target = self.zcu.getTarget();
+        const is_be = target.cpu.arch.endian() == .big;
+        const src_info = src_ty.intInfo(self.zcu);
+        const src_bits = src_info.bits;
+        const signed = src_info.signedness == .signed;
+
+        if (self.isA64F16(dst_ty)) {
+            if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_f2i");
+            if (src_bits <= 53) {
+                const raw = try self.lowerScalarRef(operand);
+                const raw_ty = self.func.instConst(raw).ty;
+                const a = try self.canonOddIfNeeded(raw, src_ty, raw_ty);
+                const op: ir.Opcode = if (signed) .int_to_float_s else .int_to_float_u;
+                const f = try self.func.appendInst(self.gpa, self.cur_bb, op, .f64, .{ .un = .{ .a = a } });
+                return .{ .scalar = try self.emitFloatToF16(f, .f64) };
+            }
+            if (src_bits <= 64) {
+                const raw = try self.lowerScalarRef(operand);
+                const raw_ty = self.func.instConst(raw).ty;
+                const canon = try self.canonOddIfNeeded(raw, src_ty, raw_ty);
+                const a = if (raw_ty == .i64)
+                    canon
+                else
+                    try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = canon } });
+                const sym_name: [:0]const u8 = if (signed) "__floatdihf" else "__floatundihf";
+                const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                const vr = try self.func.addCall(self.gpa, self.cur_bb, .v128, .extern_sym, sym_id, 0, &.{a});
+                const h = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
+                    .vextract = .{ .a = vr, .elem = .i16, .lane = 0 },
+                });
+                return .{ .scalar = h };
+            }
+            if (src_bits == 128) {
+                const sym_name: [:0]const u8 = if (signed) "__floattihf" else "__floatuntihf";
+                const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                const v = try self.lowerRef(operand);
+                if (v != .pair128) return self.fail("f2i_src");
+                const args = if (is_be) [2]InstId{ v.pair128.hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, v.pair128.hi };
+                const vr = try self.func.addCall(self.gpa, self.cur_bb, .v128, .extern_sym, sym_id, 0, &args);
+                const h = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
+                    .vextract = .{ .a = vr, .elem = .i16, .lane = 0 },
+                });
+                return .{ .scalar = h };
+            }
+            return null;
+        }
+
+        if (self.isA64F80(dst_ty) or self.isA64F128(dst_ty)) {
+            if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_f2i");
+            const is_f80 = self.isA64F80(dst_ty);
+            if (src_bits <= 32) {
+                const raw = try self.lowerScalarRef(operand);
+                const raw_ty = self.func.instConst(raw).ty;
+                const canon = try self.canonOddIfNeeded(raw, src_ty, raw_ty);
+                const a = if (raw_ty == .i32)
+                    canon
+                else
+                    try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i32, .{ .un = .{ .a = canon } });
+                const sym_name: [:0]const u8 = if (is_f80)
+                    (if (signed) "__floatsixf" else "__floatunsixf")
+                else
+                    (if (signed) "__floatsitf" else "__floatunsitf");
+                return try self.emitA64SoftFloatPairRet(sym_name, is_f80, &.{a});
+            }
+            if (src_bits <= 64) {
+                const raw = try self.lowerScalarRef(operand);
+                const raw_ty = self.func.instConst(raw).ty;
+                const canon = try self.canonOddIfNeeded(raw, src_ty, raw_ty);
+                const a = if (raw_ty == .i64)
+                    canon
+                else
+                    try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = canon } });
+                const sym_name: [:0]const u8 = if (is_f80)
+                    (if (signed) "__floatdixf" else "__floatundixf")
+                else
+                    (if (signed) "__floatditf" else "__floatunditf");
+                return try self.emitA64SoftFloatPairRet(sym_name, is_f80, &.{a});
+            }
+            if (src_bits == 128) {
+                const v = try self.lowerRef(operand);
+                if (v != .pair128) return self.fail("f2i_src");
+                const args = if (is_be) [2]InstId{ v.pair128.hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, v.pair128.hi };
+                const sym_name: [:0]const u8 = if (is_f80)
+                    (if (signed) "__floattixf" else "__floatuntixf")
+                else
+                    (if (signed) "__floattitf" else "__floatuntitf");
+                return try self.emitA64SoftFloatPairRet(sym_name, is_f80, &args);
+            }
+            return null;
+        }
+
+        if (src_bits == 128) {
+            const dst_sty = self.mapScalarType(dst_ty) orelse return null;
+            if (dst_sty != .f32 and dst_sty != .f64) return null;
+            const v = try self.lowerRef(operand);
+            if (v != .pair128) return self.fail("f2i_src");
+            const args = if (is_be) [2]InstId{ v.pair128.hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, v.pair128.hi };
+            const sym_name: [:0]const u8 = if (dst_sty == .f32)
+                (if (signed) "__floattisf" else "__floatuntisf")
+            else
+                (if (signed) "__floattidf" else "__floatuntidf");
+            const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+            return .{ .scalar = try self.func.addCall(self.gpa, self.cur_bb, dst_sty, .extern_sym, sym_id, 0, &args) };
+        }
+        return null;
+    }
+
+    /// Lowers `int_from_float` / `int_from_float_optimized` on AArch64 when the source is
+    /// `f16`/`f80`/`f128` or the destination is `i128`/`u128`. Returns `null` to fall back to
+    /// the generic scalar path.
+    ///
+    /// For `f16` -> `<= 64`-bit integers, widens via `emitF16ToF32` (exact for all `f16`
+    /// values) and uses hardware `fcvtzs`/`fcvtzu`. All other combinations call the matching
+    /// `compiler_rt` `__fix*` builtin.
+    fn emitA64IntFromFloat(
+        self: *LowerCtx,
+        src_ty: Type,
+        dst_ty: Type,
+        operand: Air.Inst.Ref,
+    ) LowerError!?LoweredVal {
+        if (src_ty.zigTypeTag(self.zcu) != .float) return null;
+        if (dst_ty.zigTypeTag(self.zcu) != .int) return null;
+        const target = self.zcu.getTarget();
+        const is_be = target.cpu.arch.endian() == .big;
+        const dst_info = dst_ty.intInfo(self.zcu);
+        const dst_bits = dst_info.bits;
+        const signed = dst_info.signedness == .signed;
+        const is_odd = self.oddUnsignedBits(dst_ty) != null or self.oddSignedBits(dst_ty) != null;
+
+        if (self.isA64F16(src_ty)) {
+            if (dst_bits <= 64 and !is_odd) {
+                const dst_sty = self.mapScalarType(dst_ty) orelse return null;
+                const f = try self.emitF16ToF32(try self.lowerScalarRef(operand));
+                const op: ir.Opcode = if (signed) .float_to_int_s else .float_to_int_u;
+                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = f } }) };
+            }
+            if (dst_bits == 128) {
+                const vh = try self.emitPackA64F16Ret(try self.lowerScalarRef(operand));
+                const sym_name: [:0]const u8 = if (signed) "__fixhfti" else "__fixunshfti";
+                const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                const r0 = try self.func.addCall(self.gpa, self.cur_bb, .i64, .extern_sym, sym_id, 0, &.{vh});
+                const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
+                    .un = .{ .a = r0 },
+                });
+                return if (is_be)
+                    .{ .pair128 = .{ .lo = r1, .hi = r0 } }
+                else
+                    .{ .pair128 = .{ .lo = r0, .hi = r1 } };
+            }
+            return null;
+        }
+
+        if (self.isA64F80(src_ty) or self.isA64F128(src_ty)) {
+            const is_f80 = self.isA64F80(src_ty);
+            const v = try self.lowerRef(operand);
+            if (v != .pair128) return self.fail("i2f_src");
+            var args_buf: [2]InstId = undefined;
+            var arg_count: usize = 0;
+            if (is_f80) {
+                args_buf[0] = v.pair128.lo;
+                args_buf[1] = try self.emitMaskF80Hi(v.pair128.hi);
+                arg_count = 2;
+            } else if (std.zig.target.compilerRtFloatAbi(target, 128) == .soft) {
+                args_buf[0] = if (is_be) v.pair128.hi else v.pair128.lo;
+                args_buf[1] = if (is_be) v.pair128.lo else v.pair128.hi;
+                arg_count = 2;
+            } else {
+                args_buf[0] = try self.emitPackA64F128Ret(v.pair128.lo, v.pair128.hi);
+                arg_count = 1;
+            }
+            const args = args_buf[0..arg_count];
+
+            if (dst_bits <= 32 and !is_odd) {
+                const dst_sty = self.mapScalarType(dst_ty) orelse return null;
+                const sym_name: [:0]const u8 = if (is_f80)
+                    (if (signed) "__fixxfsi" else "__fixunsxfsi")
+                else
+                    (if (signed) "__fixtfsi" else "__fixunstfsi");
+                const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                const r = try self.func.addCall(self.gpa, self.cur_bb, .i32, .extern_sym, sym_id, 0, args);
+                if (dst_sty == .i32) return .{ .scalar = r };
+                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = r } }) };
+            }
+            if (dst_bits <= 64 and !is_odd) {
+                const dst_sty = self.mapScalarType(dst_ty) orelse return null;
+                const sym_name: [:0]const u8 = if (is_f80)
+                    (if (signed) "__fixxfdi" else "__fixunsxfdi")
+                else
+                    (if (signed) "__fixtfdi" else "__fixunstfdi");
+                const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                const r = try self.func.addCall(self.gpa, self.cur_bb, .i64, .extern_sym, sym_id, 0, args);
+                if (dst_sty == .i64) return .{ .scalar = r };
+                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = r } }) };
+            }
+            if (dst_bits == 128) {
+                const sym_name: [:0]const u8 = if (is_f80)
+                    (if (signed) "__fixxfti" else "__fixunsxfti")
+                else
+                    (if (signed) "__fixtfti" else "__fixunstfti");
+                const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                const r0 = try self.func.addCall(self.gpa, self.cur_bb, .i64, .extern_sym, sym_id, 0, args);
+                const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
+                    .un = .{ .a = r0 },
+                });
+                return if (is_be)
+                    .{ .pair128 = .{ .lo = r1, .hi = r0 } }
+                else
+                    .{ .pair128 = .{ .lo = r0, .hi = r1 } };
+            }
+            return null;
+        }
+
+        if (dst_bits == 128) {
+            const src_sty = self.mapScalarType(src_ty) orelse return null;
+            if (src_sty != .f32 and src_sty != .f64) return null;
+            const a = try self.lowerScalarRef(operand);
+            const sym_name: [:0]const u8 = if (src_sty == .f32)
+                (if (signed) "__fixsfti" else "__fixunssfti")
+            else
+                (if (signed) "__fixdfti" else "__fixunsdfti");
+            const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+            const r0 = try self.func.addCall(self.gpa, self.cur_bb, .i64, .extern_sym, sym_id, 0, &.{a});
+            const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
+                .un = .{ .a = r0 },
+            });
+            return if (is_be)
+                .{ .pair128 = .{ .lo = r1, .hi = r0 } }
+            else
+                .{ .pair128 = .{ .lo = r0, .hi = r1 } };
+        }
+        return null;
     }
 
     /// Lowers binary `f80`/`f128` arithmetic (`add`/`sub`/`mul`/`div`) on AArch64 to a

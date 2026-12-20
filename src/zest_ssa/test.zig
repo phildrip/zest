@@ -19686,3 +19686,163 @@ test "Phase 35 AArch64: extern_sym libcalls for f80/f128 arith and fpext/fptrunc
         try testing.expectEqual(@as(u8, if (cc.dst_is_pair) 2 else 1), isel_res.calls.items[0].ret_count);
     }
 }
+
+test "Phase 36 AArch64: soft-float round, f2i_dst, and i2f_dst libcalls" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{};
+
+    // 1. Soft-ABI unary rounding libcalls for f80 and f128 (`x0:x1` -> `x0:x1`).
+    const round_syms = [_][:0]const u8{
+        "__floorx", "floorf128",
+        "__ceilx",  "ceilf128",
+        "__truncx", "truncf128",
+        "__roundx", "roundf128",
+    };
+    for (round_syms) |sym_name| {
+        var f = Func.init("p36_round_libcall", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i64);
+        const a1 = try f.addBlockParam(gpa, bb0, .i64);
+        const sym_id = try f.addExternSym(gpa, sym_name);
+        const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a0, a1 });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        const out = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r0, .b = r1 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(usize, 1), isel_res.calls.items.len);
+        const cp = isel_res.calls.items[0];
+        try testing.expectEqual(ir.SymKind.extern_sym, cp.sym_kind);
+        try testing.expectEqualStrings(sym_name, f.extern_syms.items[cp.sym_id]);
+        try testing.expectEqual(@as(u8, 2), cp.ret_count);
+    }
+
+    // 2. f16 floor/ceil/trunc/round via f32 frint* (verify ISel emits frintm/p/z/a).
+    const f16_ops = [_]struct {
+        op: ir.Opcode,
+        a64_op: a64_isel.A64Op,
+    }{
+        .{ .op = .ffloor, .a64_op = .frintm },
+        .{ .op = .fceil, .a64_op = .frintp },
+        .{ .op = .ftrunc, .a64_op = .frintz },
+        .{ .op = .fround, .a64_op = .frinta },
+    };
+    for (f16_ops) |tc| {
+        var f = Func.init("p36_f16_round", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, .f32);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .f32);
+        const r = try f.appendInst(gpa, bb0, tc.op, .f32, .{ .un = .{ .a = p } });
+        _ = try f.addRet(gpa, bb0, &.{r});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var saw_op = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            if (mi.arch_op == @backingInt(tc.a64_op)) {
+                saw_op = true;
+                break;
+            }
+        }
+        try testing.expect(saw_op);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. float_from_int and int_from_float compiler_rt libcall shapes.
+    const ConvCase = struct {
+        name: [:0]const u8,
+        src_ty: ir.ScalarType,
+        src_is_pair: bool,
+        dst_ty: ir.ScalarType,
+        dst_is_pair: bool,
+    };
+    const conv_cases = [_]ConvCase{
+        // float_from_int
+        .{ .name = "__floatdihf", .src_ty = .i64, .src_is_pair = false, .dst_ty = .v128, .dst_is_pair = false },
+        .{ .name = "__floatundihf", .src_ty = .i64, .src_is_pair = false, .dst_ty = .v128, .dst_is_pair = false },
+        .{ .name = "__floattihf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .v128, .dst_is_pair = false },
+        .{ .name = "__floatuntihf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .v128, .dst_is_pair = false },
+        .{ .name = "__floatsixf", .src_ty = .i32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatunsixf", .src_ty = .i32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatdixf", .src_ty = .i64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatundixf", .src_ty = .i64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floattixf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatuntixf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatsitf", .src_ty = .i32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatunsitf", .src_ty = .i32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatditf", .src_ty = .i64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatunditf", .src_ty = .i64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floattitf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floatuntitf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__floattisf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f32, .dst_is_pair = false },
+        .{ .name = "__floatuntisf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f32, .dst_is_pair = false },
+        .{ .name = "__floattidf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f64, .dst_is_pair = false },
+        .{ .name = "__floatuntidf", .src_ty = .i64, .src_is_pair = true, .dst_ty = .f64, .dst_is_pair = false },
+        // int_from_float
+        .{ .name = "__fixhfti", .src_ty = .v128, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixunshfti", .src_ty = .v128, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixsfti", .src_ty = .f32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixunssfti", .src_ty = .f32, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixdfti", .src_ty = .f64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixunsdfti", .src_ty = .f64, .src_is_pair = false, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixxfsi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i32, .dst_is_pair = false },
+        .{ .name = "__fixunsxfsi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i32, .dst_is_pair = false },
+        .{ .name = "__fixxfdi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = false },
+        .{ .name = "__fixunsxfdi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = false },
+        .{ .name = "__fixxfti", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixunsxfti", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixtfsi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i32, .dst_is_pair = false },
+        .{ .name = "__fixunstfsi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i32, .dst_is_pair = false },
+        .{ .name = "__fixtfdi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = false },
+        .{ .name = "__fixunstfdi", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = false },
+        .{ .name = "__fixtfti", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+        .{ .name = "__fixunstfti", .src_ty = .i64, .src_is_pair = true, .dst_ty = .i64, .dst_is_pair = true },
+    };
+    for (conv_cases) |cc| {
+        var f = Func.init("p36_conv_libcall", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, cc.dst_ty);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, cc.src_ty);
+        const sym_id = try f.addExternSym(gpa, cc.name);
+        const r0 = if (cc.src_is_pair) blk: {
+            const p1 = try f.addBlockParam(gpa, bb0, cc.src_ty);
+            break :blk try f.addCall(gpa, bb0, cc.dst_ty, .extern_sym, sym_id, 0, &.{ p0, p1 });
+        } else try f.addCall(gpa, bb0, cc.dst_ty, .extern_sym, sym_id, 0, &.{p0});
+        const out = if (cc.dst_is_pair) blk: {
+            const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+            break :blk try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r0, .b = r1 } });
+        } else r0;
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(usize, 1), isel_res.calls.items.len);
+        const cp = isel_res.calls.items[0];
+        try testing.expectEqual(ir.SymKind.extern_sym, cp.sym_kind);
+        try testing.expectEqualStrings(cc.name, f.extern_syms.items[cp.sym_id]);
+        try testing.expectEqual(@as(u8, if (cc.dst_is_pair) 2 else 1), cp.ret_count);
+    }
+}
