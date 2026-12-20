@@ -15330,3 +15330,221 @@ test "aarch64 atomic_cmpxchg IR verify and isel" {
         try testing.expect(!std.mem.eql(u8, &k1.digest, &k2.digest));
     }
 }
+
+test "div_floor, div_ceil, mod scalar and i96/i128 const-u32 lowering semantics" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64 };
+
+    // Scalar i64: div_floor, div_ceil, mod across signs, exact multiples, MIN_INT / -1, and / 0.
+    const ScalarCase = struct { a: i64, b: i64 };
+    const cases_i64 = [_]ScalarCase{
+        .{ .a = 0, .b = 3 },
+        .{ .a = 0, .b = -3 },
+        .{ .a = 7, .b = 3 },
+        .{ .a = 6, .b = 3 },
+        .{ .a = -7, .b = 3 },
+        .{ .a = -6, .b = 3 },
+        .{ .a = 7, .b = -3 },
+        .{ .a = 6, .b = -3 },
+        .{ .a = -7, .b = -3 },
+        .{ .a = -6, .b = -3 },
+        .{ .a = std.math.minInt(i64), .b = 2 },
+        .{ .a = std.math.minInt(i64), .b = 3 },
+        .{ .a = std.math.minInt(i64), .b = -2 },
+        .{ .a = std.math.minInt(i64), .b = -3 },
+        .{ .a = std.math.maxInt(i64), .b = 2 },
+        .{ .a = std.math.maxInt(i64), .b = -2 },
+        .{ .a = std.math.minInt(i64), .b = 1 },
+        .{ .a = std.math.maxInt(i64), .b = -1 },
+    };
+    const signed_kinds = [_]ir.DivModKind{ .floor, .ceil, .mod };
+    for (signed_kinds) |kind| {
+        var f = Func.init("scalar_sdiv_mod", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb, .i64);
+        const b = try f.addBlockParam(gpa, bb, .i64);
+        const res = try f.emitScalarDivMod(gpa, bb, .i64, true, kind, a, b);
+        _ = try f.addRet(gpa, bb, &.{res});
+        try verify_mod.verify(gpa, &f);
+
+        for (cases_i64) |c| {
+            const expected: i64 = switch (kind) {
+                .floor => @divFloor(c.a, c.b),
+                .ceil => @divCeil(c.a, c.b),
+                .mod => @mod(c.a, c.b),
+                else => unreachable,
+            };
+            const got = eval_mod.evalSsaFunc(&f, &.{ @bitCast(c.a), @bitCast(c.b) });
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @bitCast(expected) }, got));
+        }
+        // Traps on / 0 and MIN_INT / -1.
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 7, 0 }) == .trapped);
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ @bitCast(@as(i64, std.math.minInt(i64))), @bitCast(@as(i64, -1)) }) == .trapped);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // Scalar i8/u8 edge cases (including MIN_I8 / -1 and unsigned ceil of odd values).
+    {
+        var f = Func.init("scalar_i8_div_floor", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb, .i8);
+        const b = try f.addBlockParam(gpa, bb, .i8);
+        const res = try f.emitScalarDivMod(gpa, bb, .i8, true, .floor, a, b);
+        _ = try f.addRet(gpa, bb, &.{res});
+        try verify_mod.verify(gpa, &f);
+
+        const got_neg = eval_mod.evalSsaFunc(&f, &.{ @as(u8, @bitCast(@as(i8, -127))), 3 });
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @as(u8, @bitCast(@as(i8, -43))) }, got_neg));
+        const got_min = eval_mod.evalSsaFunc(&f, &.{ @as(u8, @bitCast(@as(i8, -128))), 3 });
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @as(u8, @bitCast(@as(i8, -43))) }, got_min));
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ @as(u8, @bitCast(@as(i8, -128))), @as(u8, @bitCast(@as(i8, -1))) }) == .trapped);
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 5, 0 }) == .trapped);
+    }
+    {
+        var f = Func.init("scalar_u8_div_ceil", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb, .i8);
+        const b = try f.addBlockParam(gpa, bb, .i8);
+        const res = try f.emitScalarDivMod(gpa, bb, .i8, false, .ceil, a, b);
+        _ = try f.addRet(gpa, bb, &.{res});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f, &.{ 0, 5 })));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 128 }, eval_mod.evalSsaFunc(&f, &.{ 255, 2 })));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 51 }, eval_mod.evalSsaFunc(&f, &.{ 255, 5 })));
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 5, 0 }) == .trapped);
+    }
+
+    // i96 & i128 div_floor / mod / div_ceil / div_trunc / rem by positive u32 constant (1_000_000_000).
+    const ns_per_s: u32 = 1_000_000_000;
+    const cases_i96 = [_]i96{
+        0,
+        1,
+        ns_per_s - 1,
+        ns_per_s,
+        ns_per_s + 1,
+        -1,
+        -(@as(i96, ns_per_s) - 1),
+        -@as(i96, ns_per_s),
+        -(@as(i96, ns_per_s) + 1),
+        (@as(i96, 1) << 64),
+        -(@as(i96, 1) << 64),
+        (@as(i96, 1) << 64) + 1,
+        -(@as(i96, 1) << 64) - 1,
+        std.math.minInt(i96),
+        std.math.maxInt(i96),
+    };
+    const all_kinds = [_]ir.DivModKind{ .trunc, .floor, .ceil, .rem, .mod };
+    for (all_kinds) |kind| {
+        var f = Func.init("i96_divmod_ns", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const want_hi = try f.addBlockParam(gpa, bb, .i1);
+        const out = try f.emitPairDivModConstU32(gpa, bb, a_lo, a_hi, 96, true, kind, ns_per_s);
+        const sel = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = out.hi, .f = out.lo } });
+        _ = try f.addRet(gpa, bb, &.{sel});
+        try verify_mod.verify(gpa, &f);
+
+        for (cases_i96) |v| {
+            const exp: i96 = switch (kind) {
+                .trunc => @divTrunc(v, ns_per_s),
+                .floor => @divFloor(v, ns_per_s),
+                .ceil => @divCeil(v, ns_per_s),
+                .rem => @rem(v, ns_per_s),
+                .mod => @mod(v, ns_per_s),
+            };
+            const v128: u128 = @bitCast(@as(i128, v));
+            const exp128: u128 = @bitCast(@as(i128, exp));
+            const v_lo: u64 = @truncate(v128);
+            const v_hi: u64 = @truncate(v128 >> 64);
+            const e_lo: u64 = @truncate(exp128);
+            const e_hi: u64 = @truncate(exp128 >> 64);
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = e_lo }, eval_mod.evalSsaFunc(&f, &.{ v_lo, v_hi, 0 })));
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = e_hi }, eval_mod.evalSsaFunc(&f, &.{ v_lo, v_hi, 1 })));
+        }
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // i128 MIN/MAX with d = 1_000_000_000 and d = 1.
+    const cases_i128 = [_]i128{
+        0,
+        -1,
+        -(@as(i128, ns_per_s) + 1),
+        std.math.minInt(i128),
+        std.math.maxInt(i128),
+    };
+    for ([_]u32{ 1, ns_per_s }) |d| {
+        for ([_]ir.DivModKind{ .floor, .mod, .ceil }) |kind| {
+            var f = Func.init("i128_divmod_const", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, .i64);
+            const bb = try f.addBlock(gpa);
+            const a_lo = try f.addBlockParam(gpa, bb, .i64);
+            const a_hi = try f.addBlockParam(gpa, bb, .i64);
+            const want_hi = try f.addBlockParam(gpa, bb, .i1);
+            const out = try f.emitPairDivModConstU32(gpa, bb, a_lo, a_hi, 128, true, kind, d);
+            const sel = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = out.hi, .f = out.lo } });
+            _ = try f.addRet(gpa, bb, &.{sel});
+            try verify_mod.verify(gpa, &f);
+
+            for (cases_i128) |v| {
+                const exp: i128 = switch (kind) {
+                    .floor => @divFloor(v, d),
+                    .mod => @mod(v, d),
+                    .ceil => @divCeil(v, d),
+                    else => unreachable,
+                };
+                const v128: u128 = @bitCast(v);
+                const exp128: u128 = @bitCast(exp);
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp128) }, eval_mod.evalSsaFunc(&f, &.{ @truncate(v128), @truncate(v128 >> 64), 0 })));
+                try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp128 >> 64) }, eval_mod.evalSsaFunc(&f, &.{ @truncate(v128), @truncate(v128 >> 64), 1 })));
+            }
+        }
+    }
+
+    // u128 MAX div_ceil / floor / mod by 1_000_000_000.
+    for ([_]ir.DivModKind{ .floor, .ceil, .mod }) |kind| {
+        var f = Func.init("u128_divmod_const", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb, .i64);
+        const want_hi = try f.addBlockParam(gpa, bb, .i1);
+        const out = try f.emitPairDivModConstU32(gpa, bb, a_lo, a_hi, 128, false, kind, ns_per_s);
+        const sel = try f.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = want_hi, .t = out.hi, .f = out.lo } });
+        _ = try f.addRet(gpa, bb, &.{sel});
+        try verify_mod.verify(gpa, &f);
+
+        const u_max: u128 = std.math.maxInt(u128);
+        const exp: u128 = switch (kind) {
+            .floor => u_max / ns_per_s,
+            .ceil => std.math.divCeil(u128, u_max, ns_per_s) catch unreachable,
+            .mod => u_max % ns_per_s,
+            else => unreachable,
+        };
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp) }, eval_mod.evalSsaFunc(&f, &.{ @truncate(u_max), @truncate(u_max >> 64), 0 })));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @truncate(exp >> 64) }, eval_mod.evalSsaFunc(&f, &.{ @truncate(u_max), @truncate(u_max >> 64), 1 })));
+    }
+}

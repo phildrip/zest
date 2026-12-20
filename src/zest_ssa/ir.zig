@@ -398,6 +398,9 @@ pub const VecRedOp = enum(u8) {
     umax,
 };
 
+/// Integer division/remainder rounding mode shared between AIR lowering and IR tests.
+pub const DivModKind = enum { trunc, floor, ceil, rem, mod };
+
 pub const Opcode = enum(u8) {
     // Pseudo / SSA block parameter (only valid in `Block.params`)
     block_param,
@@ -1001,6 +1004,234 @@ pub const Func = struct {
     pub fn addFconst(self: *Func, gpa: Allocator, bb: BlockId, ty: ScalarType, bits: u64) Allocator.Error!InstId {
         assert(ty.isFloat());
         return self.appendInst(gpa, bb, .fconst, ty, .{ .imm64 = bits });
+    }
+
+    /// Low/high `i64` SSA halves representing a 96- or 128-bit integer value.
+    pub const PairVal = struct { lo: InstId, hi: InstId };
+
+    /// Emits scalar `div_floor`, `div_ceil`, `mod`, `div_trunc`, or `rem` for integer type `sty`.
+    ///
+    /// Why: Core SSA IR only provides truncating `div_{u,s}` and `rem_{u,s}`. Expanding floored,
+    /// ceiled, and Euclidean-like `mod` here keeps backends minimal while preserving exact trap
+    /// semantics on `b == 0` and signed `MIN_INT / -1` (via `div_s` / `rem_s`).
+    ///
+    /// Overflow safety: When adjusting `q` by `±1`, `r != 0` guarantees `|b| >= 2`, so `q` is
+    /// strictly inside `(MIN_INT, MAX_INT)` and never overflows. For signed `mod`, `r` and `b`
+    /// have opposite signs with `0 < |r| < |b|`, so `r + b` lies strictly between `0` and `b`.
+    pub fn emitScalarDivMod(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        sty: ScalarType,
+        signed: bool,
+        kind: DivModKind,
+        a: InstId,
+        b: InstId,
+    ) Allocator.Error!InstId {
+        assert(sty.isInt());
+        if (!signed) {
+            return switch (kind) {
+                .trunc, .floor => self.appendInst(gpa, bb, .div_u, sty, .{ .bin = .{ .a = a, .b = b } }),
+                .rem, .mod => self.appendInst(gpa, bb, .rem_u, sty, .{ .bin = .{ .a = a, .b = b } }),
+                .ceil => blk: {
+                    const q = try self.appendInst(gpa, bb, .div_u, sty, .{ .bin = .{ .a = a, .b = b } });
+                    const r = try self.appendInst(gpa, bb, .rem_u, sty, .{ .bin = .{ .a = a, .b = b } });
+                    const zero = try self.addIconst(gpa, bb, sty, 0);
+                    const one = try self.addIconst(gpa, bb, sty, 1);
+                    const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                    const q_plus_1 = try self.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = q, .b = one } });
+                    break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = r_nz, .t = q_plus_1, .f = q } });
+                },
+            };
+        }
+        return switch (kind) {
+            .trunc => self.appendInst(gpa, bb, .div_s, sty, .{ .bin = .{ .a = a, .b = b } }),
+            .rem => self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } }),
+            .floor => blk: {
+                const q = try self.appendInst(gpa, bb, .div_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const r = try self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const zero = try self.addIconst(gpa, bb, sty, 0);
+                const one = try self.addIconst(gpa, bb, sty, 1);
+                const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                const x = try self.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const diff_sign = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = x, .b = zero } });
+                const adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = r_nz, .b = diff_sign } });
+                const q_minus_1 = try self.appendInst(gpa, bb, .sub, sty, .{ .bin = .{ .a = q, .b = one } });
+                break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = adj, .t = q_minus_1, .f = q } });
+            },
+            .ceil => blk: {
+                const q = try self.appendInst(gpa, bb, .div_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const r = try self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const zero = try self.addIconst(gpa, bb, sty, 0);
+                const one = try self.addIconst(gpa, bb, sty, 1);
+                const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                const x = try self.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const same_sign = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .sge, .a = x, .b = zero } });
+                const adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = r_nz, .b = same_sign } });
+                const q_plus_1 = try self.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = q, .b = one } });
+                break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = adj, .t = q_plus_1, .f = q } });
+            },
+            .mod => blk: {
+                const r = try self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const zero = try self.addIconst(gpa, bb, sty, 0);
+                const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                const x = try self.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const diff_sign = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = x, .b = zero } });
+                const adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = r_nz, .b = diff_sign } });
+                const r_plus_b = try self.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = r, .b = b } });
+                break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = adj, .t = r_plus_b, .f = r } });
+            },
+        };
+    }
+
+    /// Emits branchless 96/128-bit integer division or remainder by a positive `u32` constant `d`.
+    ///
+    /// Why: `Io.Threaded.timestampToPosix` and `Io.Threaded.sleepNanosleep` divide `i96`
+    /// nanoseconds by `std.time.ns_per_s` (`1_000_000_000`) using `@divFloor` and `@mod`.
+    /// Because `d <= maxInt(u32)`, every intermediate remainder `r < d < 2^32`, so
+    /// `(r << 32) | half` never overflows `u64`. That yields an exact, loop-free, target-
+    /// independent lowering using three 64-bit `div_u`/`rem_u` pairs with zero libcalls.
+    ///
+    /// Signed negative inputs are negated in two's complement into unsigned magnitude (which
+    /// handles `MIN_I96`/`MIN_I128` without overflow). For `floor` with `a < 0` and `rem != 0`,
+    /// `-(q + 1)` is emitted as `~q`. For 96-bit results, `hi` is canonicalized back to 32 bits.
+    pub fn emitPairDivModConstU32(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        a_lo: InstId,
+        a_hi: InstId,
+        bits: u16,
+        signed: bool,
+        kind: DivModKind,
+        d: u32,
+    ) Allocator.Error!PairVal {
+        assert(bits == 96 or bits == 128);
+        assert(d >= 1);
+
+        const zero = try self.addIconst(gpa, bb, .i64, 0);
+        if (d == 1) {
+            return switch (kind) {
+                .trunc, .floor, .ceil => .{ .lo = a_lo, .hi = a_hi },
+                .rem, .mod => .{ .lo = zero, .hi = zero },
+            };
+        }
+
+        const is_neg: ?InstId, const abs_lo: InstId, const abs_hi: InstId = if (!signed)
+            .{ null, a_lo, a_hi }
+        else blk: {
+            const neg = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a_hi, .b = zero } });
+            const neg_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_lo } });
+            const borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a_lo, .b = zero } });
+            const borrow_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = borrow } });
+            const neg_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_hi } });
+            const neg_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = neg_hi0, .b = borrow_64 } });
+            const alo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = neg_lo, .f = a_lo } });
+            const ahi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = neg_hi, .f = a_hi } });
+            break :blk .{ neg, alo, ahi };
+        };
+
+        const dc = try self.addIconst(gpa, bb, .i64, d);
+        const c32 = try self.addIconst(gpa, bb, .i64, 32);
+        const mask32 = try self.addIconst(gpa, bb, .i64, 0xFFFF_FFFF);
+
+        const q_hi = try self.appendInst(gpa, bb, .div_u, .i64, .{ .bin = .{ .a = abs_hi, .b = dc } });
+        const r_hi = try self.appendInst(gpa, bb, .rem_u, .i64, .{ .bin = .{ .a = abs_hi, .b = dc } });
+
+        const lo_hi32 = try self.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = abs_lo, .b = c32 } });
+        const r_hi_sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = r_hi, .b = c32 } });
+        const mid = try self.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = r_hi_sh, .b = lo_hi32 } });
+        const q_mid = try self.appendInst(gpa, bb, .div_u, .i64, .{ .bin = .{ .a = mid, .b = dc } });
+        const r_mid = try self.appendInst(gpa, bb, .rem_u, .i64, .{ .bin = .{ .a = mid, .b = dc } });
+
+        const lo_lo32 = try self.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = abs_lo, .b = mask32 } });
+        const r_mid_sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = r_mid, .b = c32 } });
+        const low = try self.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = r_mid_sh, .b = lo_lo32 } });
+        const q_low = try self.appendInst(gpa, bb, .div_u, .i64, .{ .bin = .{ .a = low, .b = dc } });
+        const rem_u = try self.appendInst(gpa, bb, .rem_u, .i64, .{ .bin = .{ .a = low, .b = dc } });
+
+        const q_mid_sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = q_mid, .b = c32 } });
+        const q_lo = try self.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = q_mid_sh, .b = q_low } });
+
+        if (!signed) {
+            return switch (kind) {
+                .trunc, .floor => .{ .lo = q_lo, .hi = q_hi },
+                .rem, .mod => .{ .lo = rem_u, .hi = zero },
+                .ceil => blk: {
+                    const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = rem_u, .b = zero } });
+                    const inc = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = r_nz } });
+                    const q2_lo = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_lo, .b = inc } });
+                    const carry = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = q2_lo, .b = q_lo } });
+                    const carry_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = carry } });
+                    const q2_hi = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_hi, .b = carry_64 } });
+                    const out_hi = if (bits == 96) try self.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = q2_hi, .b = mask32 } }) else q2_hi;
+                    break :blk .{ .lo = q2_lo, .hi = out_hi };
+                },
+            };
+        }
+
+        const neg = is_neg.?;
+        const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = rem_u, .b = zero } });
+        switch (kind) {
+            .mod => {
+                // With `d > 0`, `mod(a, d)` is always in `[0, d - 1]`, so `hi` is unconditionally 0.
+                const do_adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = neg, .b = r_nz } });
+                const adj_r = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = dc, .b = rem_u } });
+                const out_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = do_adj, .t = adj_r, .f = rem_u } });
+                return .{ .lo = out_lo, .hi = zero };
+            },
+            .rem => {
+                const all_ones = try self.addIconst(gpa, bb, .i64, std.math.maxInt(u64));
+                const neg_r = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = rem_u } });
+                const out_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = neg_r, .f = rem_u } });
+                const neg_nz = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = neg, .b = r_nz } });
+                const out_hi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg_nz, .t = all_ones, .f = zero } });
+                return .{ .lo = out_lo, .hi = out_hi };
+            },
+            .trunc, .floor, .ceil => {
+                const q_neg_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = q_lo } });
+                const q_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = q_lo, .b = zero } });
+                const q_borrow_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = q_borrow } });
+                const q_neg_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = q_hi } });
+                const q_neg_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = q_neg_hi0, .b = q_borrow_64 } });
+
+                const raw_lo: InstId, const raw_hi: InstId = switch (kind) {
+                    .trunc => .{
+                        try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_lo, .f = q_lo } }),
+                        try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_hi, .f = q_hi } }),
+                    },
+                    .floor => blk: {
+                        // In two's complement, `-(q + 1) == ~q`.
+                        const all_ones = try self.addIconst(gpa, bb, .i64, std.math.maxInt(u64));
+                        const not_q_lo = try self.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = q_lo, .b = all_ones } });
+                        const not_q_hi = try self.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = q_hi, .b = all_ones } });
+                        const n_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = r_nz, .t = not_q_lo, .f = q_neg_lo } });
+                        const n_hi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = r_nz, .t = not_q_hi, .f = q_neg_hi } });
+                        break :blk .{
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_lo, .f = q_lo } }),
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_hi, .f = q_hi } }),
+                        };
+                    },
+                    .ceil => blk: {
+                        const inc = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = r_nz } });
+                        const p_lo = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_lo, .b = inc } });
+                        const carry = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_lo, .b = q_lo } });
+                        const carry_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = carry } });
+                        const p_hi = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_hi, .b = carry_64 } });
+                        break :blk .{
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_lo, .f = p_lo } }),
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_hi, .f = p_hi } }),
+                        };
+                    },
+                    else => unreachable,
+                };
+                const out_hi = if (bits == 96) blk: {
+                    const sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = raw_hi, .b = c32 } });
+                    break :blk try self.appendInst(gpa, bb, .shr_s, .i64, .{ .bin = .{ .a = sh, .b = c32 } });
+                } else raw_hi;
+                return .{ .lo = raw_lo, .hi = out_hi };
+            },
+        }
     }
 
     /// Calls `cb(ctx, operand_id)` for every SSA `InstId` operand read by `inst`.

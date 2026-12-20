@@ -2440,22 +2440,21 @@ const LowerCtx = struct {
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .fdiv, sty, .{ .bin = .{ .a = a, .b = b } });
                     self.vals[bi] = .{ .scalar = id };
                 },
-                .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized, .rem, .rem_optimized => {
+                .div_trunc,
+                .div_trunc_optimized,
+                .div_exact,
+                .div_exact_optimized,
+                .rem,
+                .rem_optimized,
+                .div_floor,
+                .div_floor_optimized,
+                .div_ceil,
+                .div_ceil_optimized,
+                .mod,
+                .mod_optimized,
+                => {
                     const bin = datas[bi].bin_op;
-                    const ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(ty) orelse return self.fail("div_ty");
-                    const a = try self.lowerScalarRef(bin.lhs);
-                    const b = try self.lowerScalarRef(bin.rhs);
-                    const op: ir.Opcode = if (sty.isFloat()) switch (tag) {
-                        .div_exact, .div_exact_optimized => .fdiv,
-                        else => return self.fail("div_float_trunc"),
-                    } else if (sty.isInt()) switch (tag) {
-                        .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized => if (self.isSignedIntType(ty)) .div_s else .div_u,
-                        .rem, .rem_optimized => if (self.isSignedIntType(ty)) .rem_s else .rem_u,
-                        else => unreachable,
-                    } else return self.fail("div_op");
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
-                    self.vals[bi] = .{ .scalar = id };
+                    self.vals[bi] = try self.lowerDivMod(tag, bin.lhs, bin.rhs);
                 },
                 .bit_and, .bit_or, .xor => {
                     const bin = datas[bi].bin_op;
@@ -5083,6 +5082,73 @@ const LowerCtx = struct {
             },
             else => unreachable,
         }
+    }
+
+    /// Lowers integer `div_trunc`/`div_exact`/`rem`/`div_floor`/`div_ceil`/`mod` (plus
+    /// float `div_exact`). Scalar ints delegate to `ir.Func.emitScalarDivMod`; 96/128-bit
+    /// integer pairs with a positive `u32` constant divisor delegate to
+    /// `ir.Func.emitPairDivModConstU32` (handling `Io.Threaded.timestampToPosix` /
+    /// `sleepNanosleep` division by `std.time.ns_per_s` with zero libcalls).
+    fn lowerDivMod(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const ty = self.air.typeOf(lhs_ref, self.ip);
+        const kind: ir.DivModKind = switch (tag) {
+            .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized => .trunc,
+            .rem, .rem_optimized => .rem,
+            .div_floor, .div_floor_optimized => .floor,
+            .div_ceil, .div_ceil_optimized => .ceil,
+            .mod, .mod_optimized => .mod,
+            else => unreachable,
+        };
+        const fail_reason: []const u8 = switch (tag) {
+            .div_floor, .div_floor_optimized => "div_floor",
+            .div_ceil, .div_ceil_optimized => "div_ceil",
+            .mod, .mod_optimized => "mod",
+            else => "div_ty",
+        };
+        if (self.pairIntBits(ty)) |bits| {
+            const d_opt: ?u32 = blk: {
+                const rip = rhs_ref.toInterned() orelse break :blk null;
+                const val = Value.fromInterned(rip);
+                if (val.isUndef(self.zcu)) break :blk null;
+                var space: Value.BigIntSpace = undefined;
+                const bi_val = val.toBigInt(&space, self.zcu);
+                if (!bi_val.positive) break :blk null;
+                var bytes: [16]u8 = @splat(0);
+                bi_val.writeTwosComplement(&bytes, .little);
+                const lo_bits = std.mem.readInt(u64, bytes[0..8], .little);
+                const hi_bits = std.mem.readInt(u64, bytes[8..16], .little);
+                if (hi_bits != 0 or lo_bits == 0 or lo_bits > std.math.maxInt(u32)) break :blk null;
+                break :blk @intCast(lo_bits);
+            };
+            const d = d_opt orelse return self.fail(fail_reason);
+            const a = try self.lowerPair128Ref(lhs_ref);
+            const signed = self.isSignedIntType(ty);
+            const out = try self.func.emitPairDivModConstU32(self.gpa, self.cur_bb, a.lo, a.hi, bits, signed, kind, d);
+            return .{ .pair128 = .{ .lo = out.lo, .hi = out.hi } };
+        }
+        const sty = self.mapScalarType(ty) orelse return self.fail(fail_reason);
+        if (sty.isFloat()) {
+            const a = try self.lowerScalarRef(lhs_ref);
+            const b = try self.lowerScalarRef(rhs_ref);
+            return switch (tag) {
+                .div_exact, .div_exact_optimized => .{
+                    .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .fdiv, sty, .{ .bin = .{ .a = a, .b = b } }),
+                },
+                .div_floor, .div_floor_optimized => self.fail("div_floor"),
+                .div_ceil, .div_ceil_optimized => self.fail("div_ceil"),
+                .mod, .mod_optimized => self.fail("mod"),
+                else => self.fail("div_float_trunc"),
+            };
+        }
+        if (!sty.isInt()) return self.fail("div_op");
+        if (kind != .trunc and kind != .rem and self.oddUnsignedBits(ty) != null) {
+            return self.fail(fail_reason);
+        }
+        const a = try self.lowerScalarRef(lhs_ref);
+        const b = try self.lowerScalarRef(rhs_ref);
+        const signed = self.isSignedIntType(ty);
+        const res = try self.func.emitScalarDivMod(self.gpa, self.cur_bb, sty, signed, kind, a, b);
+        return .{ .scalar = res };
     }
 
     /// Lowers safety-checked `add_safe` / `sub_safe` for scalar integers and 96/128-bit integer pairs,
