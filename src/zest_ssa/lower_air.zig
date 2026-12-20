@@ -4530,6 +4530,17 @@ const LowerCtx = struct {
         }
     }
 
+    /// Enforces AAPCS64 rule C.8 on 16B-aligned GP-pair parameters (`f80`, 16B-aligned `pairIntBits`,
+    /// and 16B-aligned `9..16B` aggregates): when `arg_gp_left` is odd (`7, 5, 3, 1`), inserts an
+    /// unused `.i64` padding parameter on the entry block so `isel.zig`'s sequential `x0..x7` mapping
+    /// advances past the skipped register (and drives `ngrn == 7` to `0` so the pair spills to stack).
+    fn alignA64GpPair(self: *LowerCtx) LowerError!void {
+        if ((self.arg_gp_left & 1) == 1) {
+            _ = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+            self.arg_gp_left -= 1;
+        }
+    }
+
     fn lowerArg(self: *LowerCtx, arg_ty: Type) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (!arg_ty.hasRuntimeBits(zcu)) return .void;
@@ -4580,7 +4591,7 @@ const LowerCtx = struct {
             if (arg_ty.zigTypeTag(zcu) == .float) {
                 if (self.isA64F80(arg_ty)) {
                     // `Select.zig:12150` lowers `f80` as `u80` in an even-aligned GP pair.
-                    if ((self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
+                    try self.alignA64GpPair();
                     if (self.arg_gp_left >= 2) {
                         self.arg_gp_left -= 2;
                         const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
@@ -4626,7 +4637,7 @@ const LowerCtx = struct {
             }
             if (self.is128Int(arg_ty)) {
                 const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                if (nat_align == 16 and (self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
+                if (nat_align == 16) try self.alignA64GpPair();
                 if (self.arg_gp_left >= 2) {
                     self.arg_gp_left -= 2;
                     const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
@@ -4670,7 +4681,7 @@ const LowerCtx = struct {
         if (arg_ty.zigTypeTag(zcu) == .float) {
             if (self.isA64F80(arg_ty)) {
                 // `Select.zig:12150` lowers `f80` as `u80` in an even-aligned GP pair.
-                if ((self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
+                try self.alignA64GpPair();
                 if (self.arg_gp_left >= 2) {
                     self.arg_gp_left -= 2;
                     const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
@@ -4767,8 +4778,8 @@ const LowerCtx = struct {
         if (self.is128Int(arg_ty)) {
             if (self.isAarch64()) {
                 const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                // Fail closed on odd `ngrn` so `isel.zig` sequential GP param mapping never drifts from C.8.
-                if (nat_align == 16 and (self.arg_gp_left & 1) == 1) return self.fail("a64_arg_i128_odd_align");
+                // Align odd `ngrn` with a dummy entry block param so `isel.zig` sequential GP mapping matches C.8.
+                if (nat_align == 16) try self.alignA64GpPair();
                 if (self.arg_gp_left >= 2) {
                     self.arg_gp_left -= 2;
                     const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
@@ -4808,7 +4819,7 @@ const LowerCtx = struct {
                 }
                 if (abi_size > self.target.ptrBytes()) {
                     const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                    if (nat_align == 16 and (self.arg_gp_left & 1) == 1) self.arg_gp_left -= 1;
+                    if (nat_align == 16) try self.alignA64GpPair();
                     if (self.arg_gp_left >= 2) {
                         self.arg_gp_left -= 2;
                         const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);

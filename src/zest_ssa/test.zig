@@ -17933,3 +17933,121 @@ test "Phase 26 AArch64: odd-width pair load/store and byte_swap (u72, u80, u120,
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 27 AArch64: C.8 odd-ngrn padding param aligns GP pair to even register pair" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const A64Op = a64_isel.A64Op;
+
+    // Case 1: 1 prior GP arg (x0), 1 unused .i64 pad (x1), 16B GP pair (x2, x3).
+    {
+        var f = Func.init("p27_c8_odd_ngrn_x2_x3", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .auto;
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, .i64);
+        const pad = try f.addBlockParam(gpa, bb0, .i64);
+        const lo = try f.addBlockParam(gpa, bb0, .i64);
+        const hi = try f.addBlockParam(gpa, bb0, .i64);
+        _ = pad;
+        _ = try f.addJmp(gpa, bb0, bb1, &.{});
+
+        const s0 = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = p0, .b = lo } });
+        const s1 = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = s0, .b = hi } });
+        _ = try f.addRet(gpa, bb1, &.{s1});
+
+        // Verify simplify_cfg preserves the unused entry block padding parameter.
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 4), f.blockConst(ir.BlockId.fromIndex(0)).params.items.len);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var saw_entry_args = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .entry_args) {
+                saw_entry_args = true;
+                try testing.expectEqual(@as(usize, 4), mi.operands.len);
+                const expected = [_]mach.PhysReg{
+                    a64_target.gp.x0,
+                    a64_target.gp.x1,
+                    a64_target.gp.x2,
+                    a64_target.gp.x3,
+                };
+                for (expected, 0..) |exp_reg, idx| {
+                    const vop = isel_res.vfunc.operands.items[mi.operands.start + idx];
+                    try testing.expect(vop.constraint == .fixed and vop.constraint.fixed == exp_reg);
+                    try testing.expectEqual(exp_reg, alloc.operand_regs[mi.operands.start + idx]);
+                }
+            }
+        }
+        try testing.expect(saw_entry_args);
+    }
+
+    // Case 2: 7 prior GP args (x0..x6), 1 unused .i64 pad (x7) -> ngrn == 8, pair spills to stack.
+    {
+        var f = Func.init("p27_c8_odd_ngrn_spill", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .auto;
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        var p0: ir.InstId = .none;
+        for (0..7) |i| {
+            const p = try f.addBlockParam(gpa, bb0, .i64);
+            if (i == 0) p0 = p;
+        }
+        // Padding param consumes x7 so the 16B pair spills to incoming stack offset 0.
+        const pad = try f.addBlockParam(gpa, bb0, .i64);
+        _ = pad;
+
+        const arg_p = try f.appendInst(gpa, bb0, .arg_addr, .ptr, .{ .param_index = 0 });
+        const lo = try f.appendInst(gpa, bb0, .load, .i64, .{
+            .load = .{ .ptr = arg_p, .off = 0, .flags = ir.MemFlags.fromAlign(16) },
+        });
+        const hi = try f.appendInst(gpa, bb0, .load, .i64, .{
+            .load = .{ .ptr = arg_p, .off = 8, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const s0 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = p0, .b = lo } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = s0, .b = hi } });
+        _ = try f.addRet(gpa, bb0, &.{s1});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 8), f.blockConst(ir.BlockId.fromIndex(0)).params.items.len);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var saw_entry_args = false;
+        var saw_arg_addr = false;
+        for (isel_res.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .entry_args) {
+                saw_entry_args = true;
+                try testing.expectEqual(@as(usize, 8), mi.operands.len);
+                const op7 = isel_res.vfunc.operands.items[mi.operands.start + 7];
+                try testing.expect(op7.constraint == .fixed and op7.constraint.fixed == a64_target.gp.x7);
+                try testing.expectEqual(a64_target.gp.x7, alloc.operand_regs[mi.operands.start + 7]);
+            } else if (op == .arg_addr) {
+                saw_arg_addr = true;
+                try testing.expectEqual(@as(u32, 0), mi.payload);
+            }
+        }
+        try testing.expect(saw_entry_args);
+        try testing.expect(saw_arg_addr);
+    }
+}
