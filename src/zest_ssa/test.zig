@@ -22035,3 +22035,100 @@ test "phase 55: odd signed ovf, sqrt f16/f80/f128, log2/exp libcalls, v128 abi" 
         defer alloc.deinit(gpa);
     }
 }
+
+test "phase 56: v128 uav constant load and sparse tag_name binary search" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. AArch64 `v128` constant load from `.rodata` UAV (`.sym_addr` + `.load .v128`).
+    {
+        var f = Func.init("p56_v128_uav_const", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const uav_id = try f.addUav(gpa, 1, 2);
+        const ptr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav_id } });
+        const vec = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{vec});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Non-contiguous `tag_name_large` binary search with 64-bit tags
+    //    (verifies unsigned sorted order, negative signed tags, trap on miss, and no upper-32-bit truncation).
+    {
+        const raw_tags = [_]i64{ 0, 1, 40, 183, -5, -100 };
+        var sorted_tags: [raw_tags.len]u64 = undefined;
+        for (raw_tags, 0..) |v, i| sorted_tags[i] = @bitCast(v);
+        std.mem.sort(u64, &sorted_tags, {}, std.sort.asc(u64));
+
+        var f = Func.init("p56_sparse_tag_bsearch", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const entry_bb = try f.addBlock(gpa);
+        const val_u = try f.addBlockParam(gpa, entry_bb, .i64);
+        const base_ptr = try f.addBlockParam(gpa, entry_bb, .ptr);
+
+        const zero_p = try f.addIconst(gpa, entry_bb, .i64, 0);
+        const len_p = try f.addIconst(gpa, entry_bb, .i64, sorted_tags.len);
+        const one_p = try f.addIconst(gpa, entry_bb, .i64, 1);
+        const tag_sh = try f.addIconst(gpa, entry_bb, .i64, 3);
+
+        const hdr_bb = try f.addBlock(gpa);
+        const lo_p = try f.addBlockParam(gpa, hdr_bb, .i64);
+        const hi_p = try f.addBlockParam(gpa, hdr_bb, .i64);
+        const body_bb = try f.addBlock(gpa);
+        const step_bb = try f.addBlock(gpa);
+        const found_bb = try f.addBlock(gpa);
+        const idx_found = try f.addBlockParam(gpa, found_bb, .i64);
+        const trap_bb = try f.addBlock(gpa);
+
+        _ = try f.addJmp(gpa, entry_bb, hdr_bb, &.{ zero_p, len_p });
+
+        const has_more = try f.appendInst(gpa, hdr_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = lo_p, .b = hi_p } });
+        _ = try f.addBrIf(gpa, hdr_bb, has_more, body_bb, &.{}, trap_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+
+        const span = try f.appendInst(gpa, body_bb, .sub, .i64, .{ .bin = .{ .a = hi_p, .b = lo_p } });
+        const half = try f.appendInst(gpa, body_bb, .shr_u, .i64, .{ .bin = .{ .a = span, .b = one_p } });
+        const mid = try f.appendInst(gpa, body_bb, .add, .i64, .{ .bin = .{ .a = lo_p, .b = half } });
+        const byte_off = try f.appendInst(gpa, body_bb, .shl, .i64, .{ .bin = .{ .a = mid, .b = tag_sh } });
+        const cur_ptr = try f.appendInst(gpa, body_bb, .ptr_add, .ptr, .{ .bin = .{ .a = base_ptr, .b = byte_off } });
+        const cur_val = try f.appendInst(gpa, body_bb, .load, .i64, .{ .load = .{ .ptr = cur_ptr, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const is_eq = try f.appendInst(gpa, body_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = cur_val, .b = val_u } });
+        _ = try f.addBrIf(gpa, body_bb, is_eq, found_bb, &.{mid}, step_bb, &.{});
+
+        const is_lt = try f.appendInst(gpa, step_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = cur_val, .b = val_u } });
+        const mid_p1 = try f.appendInst(gpa, step_bb, .add, .i64, .{ .bin = .{ .a = mid, .b = one_p } });
+        const new_lo = try f.appendInst(gpa, step_bb, .select, .i64, .{ .select = .{ .cond = is_lt, .t = mid_p1, .f = lo_p } });
+        const new_hi = try f.appendInst(gpa, step_bb, .select, .i64, .{ .select = .{ .cond = is_lt, .t = hi_p, .f = mid } });
+        _ = try f.addJmp(gpa, step_bb, hdr_bb, &.{ new_lo, new_hi });
+
+        _ = try f.addRet(gpa, found_bb, &.{idx_found});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const table_ptr: u64 = @intFromPtr(&sorted_tags[0]);
+        for (sorted_tags, 0..) |tag, exp_idx| {
+            const got = eval_mod.evalSsaFunc(&f, &.{ tag, table_ptr });
+            try testing.expectEqual(@as(u64, exp_idx), got.ok);
+        }
+        // Gap, out-of-range, and upper-32-bit alias `(1 << 32) | 40` must all trap.
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ 42, table_ptr }) == .trapped);
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ (@as(u64, 1) << 32) | 40, table_ptr }) == .trapped);
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ @bitCast(@as(i64, -6)), table_ptr }) == .trapped);
+    }
+}

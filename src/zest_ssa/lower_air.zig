@@ -1956,11 +1956,13 @@ const LowerCtx = struct {
                     if (key == .aggregate) {
                         const is_all_zero = switch (key.aggregate.storage) {
                             .repeated_elem => |e| blk: {
+                                if (elem_ty.zigTypeTag(zcu) != .int) break :blk false;
                                 const ev = Value.fromInterned(e);
                                 if (ev.isUndef(zcu)) break :blk false;
                                 break :blk if (signed_elem) ev.toSignedInt(zcu) == 0 else ev.toUnsignedInt(zcu) == 0;
                             },
                             .elems => |elems| blk: {
+                                if (elem_ty.zigTypeTag(zcu) != .int) break :blk false;
                                 for (elems) |e| {
                                     const ev = Value.fromInterned(e);
                                     if (ev.isUndef(zcu)) break :blk false;
@@ -1980,6 +1982,21 @@ const LowerCtx = struct {
                             const id = try self.func.appendInst(self.gpa, self.cur_bb, .vzero, sty, .{ .none = {} });
                             return .{ .scalar = id };
                         }
+                    }
+                    // Materialize non-zero 16-byte SIMD vector constants from a `.rodata` UAV
+                    // via `.sym_addr` + `.load .v128` (endian-exact across all element types and
+                    // aggregate storages: `.repeated_elem`, `.elems`, `.bytes`).
+                    if (sty == .v128 and !val.isUndef(zcu) and ty.abiSize(zcu) == 16) {
+                        const orig_ptr_ty = try self.pt.singleConstPtrType(ty);
+                        const uav_idx = try self.func.addUav(self.gpa, @backingInt(val_ip), @backingInt(orig_ptr_ty.toIntern()));
+                        const uav_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                            .sym = .{ .kind = .uav, .id = uav_idx },
+                        });
+                        const al = ty.abiAlignment(zcu).toByteUnits() orelse 16;
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                            .load = .{ .ptr = uav_ptr, .off = 0, .flags = memFlagsForAlign(al, false) },
+                        });
+                        return .{ .scalar = id };
                     }
                     return self.fail("vec_const");
                 },
@@ -3815,8 +3832,10 @@ const LowerCtx = struct {
                         const sty = self.mapScalarType(tag_ty) orelse return self.fail("tag_name_ty");
                         const sty_bits = sty.bitSize(self.target);
                         const sty_mask: u64 = if (sty_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sty_bits)) - 1;
-                        // Verify dense/contiguous tag values so we can index an O(1) offset table.
+                        // Check whether tag values are dense/contiguous so we can use an O(1) offset table;
+                        // otherwise fall back to a sorted `(tags[], offsets[], blob)` UAV table with O(log N) binary search.
                         var base_bits: u64 = 0;
+                        var is_contiguous = true;
                         if (fvals.len > 0) {
                             if (fvals.len != names.len) return self.fail("tag_name_large");
                             const fv0 = Value.fromInterned(fvals[0]);
@@ -3830,30 +3849,113 @@ const LowerCtx = struct {
                                     @bitCast(fv.toSignedInt(zcu))
                                 else
                                     fv.toUnsignedInt(zcu);
-                                if (cur_bits != base_bits +% @as(u64, i)) return self.fail("tag_name_large");
+                                if (cur_bits != base_bits +% @as(u64, i)) {
+                                    is_contiguous = false;
+                                    break;
+                                }
                             }
                         }
-                        // Build concatenated sentinel-0 string blob + `[names.len + 1]u32` offset table.
+
                         var blob: std.ArrayList(u8) = .empty;
                         defer blob.deinit(self.gpa);
                         const off_elems = try self.gpa.alloc(InternPool.Index, names.len + 1);
                         defer self.gpa.free(off_elems);
-                        var cur_off: u32 = 0;
-                        for (names, 0..) |name_ip, idx| {
-                            const s = name_ip.toSlice(ip);
-                            const off_val = try self.pt.intern(.{ .int = .{
+
+                        var tag_uav: u32 = 0;
+                        var tag_entry_shift: u64 = 0;
+                        var tag_entry_align: u64 = 1;
+
+                        if (is_contiguous) {
+                            var cur_off: u32 = 0;
+                            for (names, 0..) |name_ip, idx| {
+                                const s = name_ip.toSlice(ip);
+                                off_elems[idx] = try self.pt.intern(.{ .int = .{
+                                    .ty = .u32_type,
+                                    .storage = .{ .u64 = cur_off },
+                                } });
+                                try blob.appendSlice(self.gpa, s);
+                                try blob.append(self.gpa, 0);
+                                cur_off = std.math.add(u32, cur_off, @intCast(s.len + 1)) catch return self.fail("tag_name_large");
+                            }
+                            off_elems[names.len] = try self.pt.intern(.{ .int = .{
                                 .ty = .u32_type,
                                 .storage = .{ .u64 = cur_off },
                             } });
-                            off_elems[idx] = off_val;
-                            try blob.appendSlice(self.gpa, s);
-                            try blob.append(self.gpa, 0);
-                            cur_off = std.math.add(u32, cur_off, @intCast(s.len + 1)) catch return self.fail("tag_name_large");
+                        } else {
+                            // Sort entries by canonical unsigned `sty`-width bit pattern so both
+                            // signed and unsigned (and odd-width) enums share a single `.ult` binary search.
+                            const TagNameEntry = struct {
+                                bits: u64,
+                                name_ip: InternPool.NullTerminatedString,
+                                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                                    return a.bits < b.bits;
+                                }
+                            };
+                            const tag_entry_bits: u16 = switch (sty) {
+                                .i8 => 8,
+                                .i16 => 16,
+                                .i32 => 32,
+                                .i64 => 64,
+                                else => return self.fail("tag_name_ty"),
+                            };
+                            tag_entry_shift = switch (sty) {
+                                .i8 => 0,
+                                .i16 => 1,
+                                .i32 => 2,
+                                .i64 => 3,
+                                else => unreachable,
+                            };
+                            tag_entry_align = tag_entry_bits / 8;
+                            const tag_entry_ty = try self.pt.intType(.unsigned, tag_entry_bits);
+
+                            const entries = try self.gpa.alloc(TagNameEntry, names.len);
+                            defer self.gpa.free(entries);
+                            for (names, 0..) |name_ip, i| {
+                                const fv = Value.fromInterned(fvals[i]);
+                                const raw_bits: u64 = if (int_info.signedness == .signed)
+                                    @bitCast(fv.toSignedInt(zcu))
+                                else
+                                    fv.toUnsignedInt(zcu);
+                                entries[i] = .{
+                                    .bits = raw_bits & sty_mask,
+                                    .name_ip = name_ip,
+                                };
+                            }
+                            std.mem.sort(TagNameEntry, entries, {}, TagNameEntry.lessThan);
+
+                            const tag_elems = try self.gpa.alloc(InternPool.Index, names.len);
+                            defer self.gpa.free(tag_elems);
+                            var cur_off: u32 = 0;
+                            for (entries, 0..) |entry, idx| {
+                                tag_elems[idx] = try self.pt.intern(.{ .int = .{
+                                    .ty = tag_entry_ty.toIntern(),
+                                    .storage = .{ .u64 = entry.bits },
+                                } });
+                                const s = entry.name_ip.toSlice(ip);
+                                off_elems[idx] = try self.pt.intern(.{ .int = .{
+                                    .ty = .u32_type,
+                                    .storage = .{ .u64 = cur_off },
+                                } });
+                                try blob.appendSlice(self.gpa, s);
+                                try blob.append(self.gpa, 0);
+                                cur_off = std.math.add(u32, cur_off, @intCast(s.len + 1)) catch return self.fail("tag_name_large");
+                            }
+                            off_elems[names.len] = try self.pt.intern(.{ .int = .{
+                                .ty = .u32_type,
+                                .storage = .{ .u64 = cur_off },
+                            } });
+
+                            const tag_arr_ty = try self.pt.arrayType(.{
+                                .len = names.len,
+                                .child = tag_entry_ty.toIntern(),
+                            });
+                            const tag_ptr_ty = try self.pt.singleConstPtrType(tag_arr_ty);
+                            const tag_arr_val = try self.pt.intern(.{ .aggregate = .{
+                                .ty = tag_arr_ty.toIntern(),
+                                .storage = .{ .elems = tag_elems },
+                            } });
+                            tag_uav = try self.func.addUav(self.gpa, @backingInt(tag_arr_val), @backingInt(tag_ptr_ty.toIntern()));
                         }
-                        off_elems[names.len] = try self.pt.intern(.{ .int = .{
-                            .ty = .u32_type,
-                            .storage = .{ .u64 = cur_off },
-                        } });
 
                         const blob_str = try zcu.intern_pool.getOrPutString(self.gpa, zcu.comp.io, self.pt.tid, blob.items, .maybe_embedded_nulls);
                         const blob_arr_ty = try self.pt.arrayType(.{
@@ -3880,37 +3982,114 @@ const LowerCtx = struct {
 
                         const raw_val = try self.lowerScalarRef(un_op);
                         const val = try self.canonOddIfNeeded(raw_val, tag_ty, sty);
-                        const adj_val = if (base_bits == 0) val else blk_adj: {
-                            const base_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, base_bits & sty_mask);
-                            break :blk_adj try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = val, .b = base_c } });
-                        };
                         const ptr_int_bits = ptr_int_ty.bitSize(self.target);
-                        if (need_tag_safety) {
-                            // Compare before truncating to `ptr_int_ty` so upper bits (e.g. 64-bit
-                            // tags on 32-bit targets) cannot alias into `0..names.len`. Widen to
-                            // at least `ptr_int_ty` so small tags like `u8` with 256 variants do
-                            // not overflow `names.len`.
-                            const cmp_sty = if (sty_bits > ptr_int_bits) sty else ptr_int_ty;
-                            const cmp_val = if (cmp_sty == sty)
+                        // Compare at full `max(sty_bits, ptr_int_bits)` width so upper bits of
+                        // 64-bit tags on 32-bit targets can never truncate/alias into a valid tag.
+                        const cmp_sty = if (sty_bits > ptr_int_bits) sty else ptr_int_ty;
+
+                        const idx_val = if (is_contiguous) blk_idx: {
+                            const adj_val = if (base_bits == 0) val else blk_adj: {
+                                const base_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, base_bits & sty_mask);
+                                break :blk_adj try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = val, .b = base_c } });
+                            };
+                            if (need_tag_safety) {
+                                const cmp_val = if (cmp_sty == sty)
+                                    adj_val
+                                else
+                                    try self.func.appendInst(self.gpa, self.cur_bb, .zext, cmp_sty, .{ .un = .{ .a = adj_val } });
+                                const count_c = try self.func.addIconst(self.gpa, self.cur_bb, cmp_sty, names.len);
+                                const in_range = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                    .icmp = .{ .cond = .ult, .a = cmp_val, .b = count_c },
+                                });
+                                const ok_bb = try self.func.addBlock(self.gpa);
+                                const trap_bb = try self.func.addBlock(self.gpa);
+                                _ = try self.func.addBrIf(self.gpa, self.cur_bb, in_range, ok_bb, &.{}, trap_bb, &.{});
+                                _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+                                self.cur_bb = ok_bb;
+                            }
+                            break :blk_idx if (sty == ptr_int_ty)
                                 adj_val
+                            else if (sty_bits < ptr_int_bits)
+                                try self.func.appendInst(self.gpa, self.cur_bb, .zext, ptr_int_ty, .{ .un = .{ .a = adj_val } })
                             else
-                                try self.func.appendInst(self.gpa, self.cur_bb, .zext, cmp_sty, .{ .un = .{ .a = adj_val } });
-                            const count_c = try self.func.addIconst(self.gpa, self.cur_bb, cmp_sty, names.len);
-                            const in_range = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
-                                .icmp = .{ .cond = .ult, .a = cmp_val, .b = count_c },
+                                try self.func.appendInst(self.gpa, self.cur_bb, .trunc, ptr_int_ty, .{ .un = .{ .a = adj_val } });
+                        } else blk_idx: {
+                            const val_u = if (cmp_sty == sty)
+                                val
+                            else
+                                try self.func.appendInst(self.gpa, self.cur_bb, .zext, cmp_sty, .{ .un = .{ .a = val } });
+                            const tag_base = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                                .sym = .{ .kind = .uav, .id = tag_uav },
                             });
-                            const ok_bb = try self.func.addBlock(self.gpa);
+                            const zero_p = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, 0);
+                            const len_p = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, names.len);
+                            const one_p = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, 1);
+                            const tag_sh = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, tag_entry_shift);
+
+                            const hdr_bb = try self.func.addBlock(self.gpa);
+                            const lo_p = try self.func.addBlockParam(self.gpa, hdr_bb, ptr_int_ty);
+                            const hi_p = try self.func.addBlockParam(self.gpa, hdr_bb, ptr_int_ty);
+                            const body_bb = try self.func.addBlock(self.gpa);
+                            const step_bb = try self.func.addBlock(self.gpa);
+                            const found_bb = try self.func.addBlock(self.gpa);
+                            const idx_found = try self.func.addBlockParam(self.gpa, found_bb, ptr_int_ty);
                             const trap_bb = try self.func.addBlock(self.gpa);
-                            _ = try self.func.addBrIf(self.gpa, self.cur_bb, in_range, ok_bb, &.{}, trap_bb, &.{});
+
+                            _ = try self.func.addJmp(self.gpa, self.cur_bb, hdr_bb, &.{ zero_p, len_p });
+
+                            const has_more = try self.func.appendInst(self.gpa, hdr_bb, .icmp, .i1, .{
+                                .icmp = .{ .cond = .ult, .a = lo_p, .b = hi_p },
+                            });
+                            _ = try self.func.addBrIf(self.gpa, hdr_bb, has_more, body_bb, &.{}, trap_bb, &.{});
                             _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
-                            self.cur_bb = ok_bb;
-                        }
-                        const idx_val = if (sty == ptr_int_ty)
-                            adj_val
-                        else if (sty_bits < ptr_int_bits)
-                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, ptr_int_ty, .{ .un = .{ .a = adj_val } })
-                        else
-                            try self.func.appendInst(self.gpa, self.cur_bb, .trunc, ptr_int_ty, .{ .un = .{ .a = adj_val } });
+
+                            const span = try self.func.appendInst(self.gpa, body_bb, .sub, ptr_int_ty, .{
+                                .bin = .{ .a = hi_p, .b = lo_p },
+                            });
+                            const half = try self.func.appendInst(self.gpa, body_bb, .shr_u, ptr_int_ty, .{
+                                .bin = .{ .a = span, .b = one_p },
+                            });
+                            const mid = try self.func.appendInst(self.gpa, body_bb, .add, ptr_int_ty, .{
+                                .bin = .{ .a = lo_p, .b = half },
+                            });
+                            const byte_off = if (tag_entry_shift == 0)
+                                mid
+                            else
+                                try self.func.appendInst(self.gpa, body_bb, .shl, ptr_int_ty, .{
+                                    .bin = .{ .a = mid, .b = tag_sh },
+                                });
+                            const cur_ptr = try self.func.appendInst(self.gpa, body_bb, .ptr_add, .ptr, .{
+                                .bin = .{ .a = tag_base, .b = byte_off },
+                            });
+                            const cur_raw = try self.func.appendInst(self.gpa, body_bb, .load, sty, .{
+                                .load = .{ .ptr = cur_ptr, .off = 0, .flags = MemFlags.fromAlign(@intCast(tag_entry_align)) },
+                            });
+                            const cur_val = if (cmp_sty == sty)
+                                cur_raw
+                            else
+                                try self.func.appendInst(self.gpa, body_bb, .zext, cmp_sty, .{ .un = .{ .a = cur_raw } });
+                            const is_eq = try self.func.appendInst(self.gpa, body_bb, .icmp, .i1, .{
+                                .icmp = .{ .cond = .eq, .a = cur_val, .b = val_u },
+                            });
+                            _ = try self.func.addBrIf(self.gpa, body_bb, is_eq, found_bb, &.{mid}, step_bb, &.{});
+
+                            const is_lt = try self.func.appendInst(self.gpa, step_bb, .icmp, .i1, .{
+                                .icmp = .{ .cond = .ult, .a = cur_val, .b = val_u },
+                            });
+                            const mid_p1 = try self.func.appendInst(self.gpa, step_bb, .add, ptr_int_ty, .{
+                                .bin = .{ .a = mid, .b = one_p },
+                            });
+                            const new_lo = try self.func.appendInst(self.gpa, step_bb, .select, ptr_int_ty, .{
+                                .select = .{ .cond = is_lt, .t = mid_p1, .f = lo_p },
+                            });
+                            const new_hi = try self.func.appendInst(self.gpa, step_bb, .select, ptr_int_ty, .{
+                                .select = .{ .cond = is_lt, .t = hi_p, .f = mid },
+                            });
+                            _ = try self.func.addJmp(self.gpa, step_bb, hdr_bb, &.{ new_lo, new_hi });
+
+                            self.cur_bb = found_bb;
+                            break :blk_idx idx_found;
+                        };
                         const off_base = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
                             .sym = .{ .kind = .uav, .id = off_uav },
                         });

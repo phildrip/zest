@@ -126,7 +126,7 @@ pub const FrameLayout = struct {
 /// Computes the exact 16-byte (or over-aligned power-of-two) AArch64 stack-frame layout.
 ///
 /// Returns `error.Unsupported` if any slot alignment exceeds 32 KiB, is not a power
-/// of two, or if the worst-case total frame size exceeds 256 KiB.
+/// of two, or if the worst-case total frame size exceeds 16 MiB.
 pub fn compute(
     gpa: Allocator,
     ssa_func: *const ir.Func,
@@ -147,7 +147,7 @@ pub fn compute(
     const spill_offsets = try gpa.alloc(u32, inputs.spill_slots.len);
     errdefer gpa.free(spill_offsets);
 
-    const max_stack_frame: u64 = 262144; // 256 KiB ceiling
+    const max_stack_frame: u64 = 16 * 1024 * 1024; // 16 MiB ceiling (matches emit_mir.zig large sp-adjust path)
     const has_call_stack = ssa_func.call_stack_bytes > 0;
     const call_stack_aligned_u64: u64 = if (has_call_stack)
         std.mem.alignForward(u64, @as(u64, ssa_func.call_stack_bytes), 16)

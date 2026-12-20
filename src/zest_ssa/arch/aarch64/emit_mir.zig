@@ -4830,3 +4830,25 @@ test "AArch64 emitMir: patchBranches relaxes out-of-range b_cond/cbz/cbnz (>i21)
     try testing.expectEqual(Instruction.cbz(.x1, 8), em.body_fwd.items[4]);
     try testing.expectEqual(Instruction.b(@intCast((em.block_starts[1] - 5) * 4)), em.body_fwd.items[5]);
 }
+
+test "AArch64 emitMir: Phase 56 large stack frame (>256 KiB) succeeds" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = ir.Func.init("p56_large_frame", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    _ = try f.addSlot(gpa, .{ .size = 300 * 1024, .alignment = 16 });
+    const bb0 = try f.addBlock(gpa);
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    const slot_used = [_]bool{true};
+    var layout = try frame_layout.compute(gpa, &f, .{
+        .used_callee_saved_gp = 0,
+        .used_callee_saved_fp = 0,
+        .spill_slots = &.{},
+        .slot_used = &slot_used,
+        .has_calls = false,
+    });
+    defer layout.deinit(gpa);
+    try testing.expect(layout.totalStackBytes() >= 300 * 1024 + 16);
+}
