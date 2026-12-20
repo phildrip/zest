@@ -3221,15 +3221,42 @@ const LowerCtx = struct {
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .fsqrt, sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
                 },
-                .log, .log2 => {
+                .log, .log2, .log10 => {
                     if (!self.isAarch64()) return self.fail(@tagName(tag));
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
+                    if (self.isA64F16(ty)) {
+                        const sym_name: [:0]const u8 = switch (tag) {
+                            .log => "logf",
+                            .log2 => "log2f",
+                            .log10 => "log10f",
+                            else => unreachable,
+                        };
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(un_op));
+                        const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                        const res_f32 = try self.func.addCall(self.gpa, self.cur_bb, .f32, .extern_sym, sym_id, 0, &.{a});
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
+                    if (self.isA64F80(ty) or self.isA64F128(ty)) {
+                        const is_f80 = self.isA64F80(ty);
+                        const sym_name: [:0]const u8 = switch (tag) {
+                            .log => if (is_f80) "__logx" else "logf128",
+                            .log2 => if (is_f80) "__log2x" else "log2f128",
+                            .log10 => if (is_f80) "__log10x" else "log10f128",
+                            else => unreachable,
+                        };
+                        const a_val = try self.lowerRef(un_op);
+                        if (a_val != .pair128) return self.fail(@tagName(tag));
+                        self.vals[bi] = try self.emitA64SoftFloatUnLibcall(sym_name, is_f80, a_val.pair128);
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty) orelse return self.fail("log_ty");
                     if (sty != .f32 and sty != .f64) return self.fail("log_non_f32_f64");
                     const sym_name: [:0]const u8 = switch (tag) {
                         .log => if (sty == .f32) "logf" else "log",
                         .log2 => if (sty == .f32) "log2f" else "log2",
+                        .log10 => if (sty == .f32) "log10f" else "log10",
                         else => unreachable,
                     };
                     const a = try self.lowerScalarRef(un_op);
@@ -3358,6 +3385,26 @@ const LowerCtx = struct {
                     const pl_op = datas[bi].pl_op;
                     const bin_op = self.air.extraData(Air.Bin, pl_op.payload).data;
                     const ty = self.air.typeOf(pl_op.operand, ip);
+                    if (self.isA64F16(ty)) {
+                        const a = try self.emitF16ToF32(try self.lowerScalarRef(bin_op.lhs));
+                        const b = try self.emitF16ToF32(try self.lowerScalarRef(bin_op.rhs));
+                        const c = try self.emitF16ToF32(try self.lowerScalarRef(pl_op.operand));
+                        const res_f32 = try self.func.appendInst(self.gpa, self.cur_bb, .fma, .f32, .{
+                            .fma = .{ .a = a, .b = b, .c = c },
+                        });
+                        self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
+                    if (self.isA64F80(ty) or self.isA64F128(ty)) {
+                        const is_f80 = self.isA64F80(ty);
+                        const sym_name: [:0]const u8 = if (is_f80) "__fmax" else "fmaf128";
+                        const a_val = try self.lowerRef(bin_op.lhs);
+                        const b_val = try self.lowerRef(bin_op.rhs);
+                        const c_val = try self.lowerRef(pl_op.operand);
+                        if (a_val != .pair128 or b_val != .pair128 or c_val != .pair128) return self.fail("mul_add_ty");
+                        self.vals[bi] = try self.emitA64SoftFloatTerLibcall(sym_name, is_f80, a_val.pair128, b_val.pair128, c_val.pair128);
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty) orelse return self.fail("mul_add_ty");
                     if (!sty.isFloat()) return self.fail("mul_add_nonfloat");
                     const a = try self.lowerScalarRef(bin_op.lhs);
@@ -8337,6 +8384,36 @@ const LowerCtx = struct {
             .vextract = .{ .a = vr, .elem = .i64, .lane = 1 },
         });
         return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+    }
+
+    /// Lowers ternary `f80`/`f128` fused multiply-add (`mul_add`) on AArch64 to the exact
+    /// `compiler_rt` symbol (`__fmax`/`fmaf128`), honoring `compilerRtFloatAbi` for `.soft`
+    /// (`x0:x1`, `x2:x3`, `x4:x5`) and `.hard` (`q0`, `q1`, `q2`).
+    fn emitA64SoftFloatTerLibcall(
+        self: *LowerCtx,
+        sym_name: [:0]const u8,
+        is_f80: bool,
+        a: @FieldType(LoweredVal, "pair128"),
+        b: @FieldType(LoweredVal, "pair128"),
+        c: @FieldType(LoweredVal, "pair128"),
+    ) LowerError!LoweredVal {
+        const target = self.zcu.getTarget();
+        const is_soft = std.zig.target.compilerRtFloatAbi(target, if (is_f80) 80 else 128) == .soft;
+        if (is_soft) {
+            const is_be = !is_f80 and target.cpu.arch.endian() == .big;
+            const a_hi = if (is_f80) try self.emitMaskF80Hi(a.hi) else a.hi;
+            const b_hi = if (is_f80) try self.emitMaskF80Hi(b.hi) else b.hi;
+            const c_hi = if (is_f80) try self.emitMaskF80Hi(c.hi) else c.hi;
+            const args = if (is_be)
+                [6]InstId{ a_hi, a.lo, b_hi, b.lo, c_hi, c.lo }
+            else
+                [6]InstId{ a.lo, a_hi, b.lo, b_hi, c.lo, c_hi };
+            return self.emitA64SoftFloatPairRet(sym_name, is_f80, &args);
+        }
+        const va = try self.emitPackA64F128Ret(a.lo, a.hi);
+        const vb = try self.emitPackA64F128Ret(b.lo, b.hi);
+        const vc = try self.emitPackA64F128Ret(c.lo, c.hi);
+        return self.emitA64SoftFloatPairRet(sym_name, is_f80, &.{ va, vb, vc });
     }
 
     /// Lowers `fpext`/`fptrunc` when either source or destination is `f80` or `f128` on AArch64

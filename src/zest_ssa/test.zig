@@ -22284,3 +22284,87 @@ test "phase 59: f16 min/max and exp/exp2 libcalls" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "phase 60: log/log2/log10 and fma all float widths" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. AArch64 `log`/`log2`/`log10` extern libcalls (`f32`/`f64`/`f128` hard ABI).
+    inline for (.{
+        .{ .sty = ir.ScalarType.f32, .sym = "logf" },
+        .{ .sty = ir.ScalarType.f64, .sym = "log" },
+        .{ .sty = ir.ScalarType.v128, .sym = "logf128" },
+        .{ .sty = ir.ScalarType.f32, .sym = "log2f" },
+        .{ .sty = ir.ScalarType.f64, .sym = "log2" },
+        .{ .sty = ir.ScalarType.v128, .sym = "log2f128" },
+        .{ .sty = ir.ScalarType.f32, .sym = "log10f" },
+        .{ .sty = ir.ScalarType.f64, .sym = "log10" },
+        .{ .sty = ir.ScalarType.v128, .sym = "log10f128" },
+    }) |tc| {
+        var f = Func.init("p60_log_libcall", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, tc.sty);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, tc.sty);
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        const res = try f.addCall(gpa, bb0, tc.sty, .extern_sym, sym_id, 0, &.{x});
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. AArch64 soft-float ternary `fma` (`__fmax`/`fmaf128` via `x0:x1`, `x2:x3`, `x4:x5`).
+    inline for (.{ "__fmax", "fmaf128" }) |sym| {
+        var f = Func.init("p60_fma_soft", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i64);
+        const a1 = try f.addBlockParam(gpa, bb0, .i64);
+        const b0 = try f.addBlockParam(gpa, bb0, .i64);
+        const b1 = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addBlockParam(gpa, bb0, .i64);
+        const c1 = try f.addBlockParam(gpa, bb0, .i64);
+        const sym_id = try f.addExternSym(gpa, sym);
+        const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a0, a1, b0, b1, c0, c1 });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        const mix = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r0, .b = r1 } });
+        _ = try f.addRet(gpa, bb0, &.{mix});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. AArch64 hard-ABI `fmaf128` (`q0`, `q1`, `q2` -> `q0`).
+    {
+        var f = Func.init("p60_fma_hard", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .v128);
+        const b = try f.addBlockParam(gpa, bb0, .v128);
+        const c = try f.addBlockParam(gpa, bb0, .v128);
+        const sym_id = try f.addExternSym(gpa, "fmaf128");
+        const res = try f.addCall(gpa, bb0, .v128, .extern_sym, sym_id, 0, &.{ a, b, c });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
