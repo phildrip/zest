@@ -362,7 +362,8 @@ const LowerCtx = struct {
     }
 
     /// Returns the bit width (`65..128`) if `ty` is a wide integer/enum lowered as a `(lo, hi)` `i64` pair.
-    /// For `65..127`-bit integers (including `u65` from `std.math.ceilPowerOfTwoPromote` and `i96`/`u96`),
+    /// For `65..127`-bit integers (including `u65` from `std.math.ceilPowerOfTwoPromote`, `i96`/`u96`,
+    /// and `packed struct`/`packed union` types such as `compiler_rt.f80.Repr` / `f128.Repr`),
     /// `hi` is kept canonically sign- or zero-extended from its low `bits - 64` bits so comparisons,
     /// bitwise ops, shifts, and wrapping/checked add/sub share the exact 128-bit logic.
     fn pairIntBits(self: *const LowerCtx, ty: Type) ?u16 {
@@ -370,6 +371,10 @@ const LowerCtx = struct {
         const bits: u16 = switch (ty.zigTypeTag(zcu)) {
             .int => ty.intInfo(zcu).bits,
             .@"enum" => Type.fromInterned(zcu.intern_pool.loadEnumType(ty.toIntern()).int_tag_type).intInfo(zcu).bits,
+            .@"struct", .@"union" => if (ty.containerLayout(zcu) == .@"packed")
+                ty.backingIntType(zcu).intInfo(zcu).bits
+            else
+                return null,
             else => return null,
         };
         return if (bits >= 65 and bits <= 128) bits else null;
@@ -387,6 +392,10 @@ const LowerCtx = struct {
         if (bits == 96) {
             const h32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
             return self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+        }
+        if (bits == 80) {
+            const h16 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi } });
+            return self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = h16 } });
         }
         std.debug.assert(bits > 64 and bits < 128);
         const hi_bits: u6 = @intCast(bits - 64);
@@ -1197,6 +1206,14 @@ const LowerCtx = struct {
                     const ext_op: ir.Opcode = if (self.isSignedIntType(ty)) .sext else .zext;
                     break :blk try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = hi32 } });
                 }
+                if (bits == 80) {
+                    // Load only the 2 defined bytes [8..10] so uninitialized padding [10..16] is never read.
+                    const hi16 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = hi_off, .flags = hi_flags },
+                    });
+                    const ext_op: ir.Opcode = if (self.isSignedIntType(ty)) .sext else .zext;
+                    break :blk try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = hi16 } });
+                }
                 const hi_bytes: u64 = (@as(u64, bits - 64) + 7) / 8;
                 const raw_hi = try self.emitLoadBytesToU64(ptr_id, hi_off, hi_bytes, hi_flags);
                 break :blk try self.canonPairHi(raw_hi, bits, self.isSignedIntType(ty));
@@ -1295,6 +1312,11 @@ const LowerCtx = struct {
                         const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
                         _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                             .store = .{ .ptr = ptr_id, .val = hi32, .off = hi_off, .flags = hi_flags },
+                        });
+                    } else if (bits == 80) {
+                        const hi16 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi } });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = ptr_id, .val = hi16, .off = hi_off, .flags = hi_flags },
                         });
                     } else {
                         const hi_bytes: u64 = (@as(u64, bits - 64) + 7) / 8;
@@ -1657,13 +1679,18 @@ const LowerCtx = struct {
         }
 
         if (self.is128Int(ty)) {
-            if (val.isUndef(zcu)) {
+            const raw_val = switch (ip.indexToKey(val.toIntern())) {
+                .enum_tag => val.backingInt(zcu),
+                .bitpack => |bp| Value.fromInterned(bp.backing_int_val),
+                else => val,
+            };
+            if (raw_val.isUndef(zcu)) {
                 const lo = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .i64, .{ .none = {} });
                 const hi = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .i64, .{ .none = {} });
                 return .{ .pair128 = .{ .lo = lo, .hi = hi } };
             }
             var space: Value.BigIntSpace = undefined;
-            const bi_val = val.toBigInt(&space, zcu);
+            const bi_val = raw_val.toBigInt(&space, zcu);
             var bytes: [16]u8 = @splat(0);
             bi_val.writeTwosComplement(&bytes, .little);
             const lo_bits = std.mem.readInt(u64, bytes[0..8], .little);
@@ -5222,15 +5249,33 @@ const LowerCtx = struct {
     fn lowerAggFieldVal(self: *LowerCtx, agg_ty: Type, agg_val: LoweredVal, field_idx: u32, field_ty: Type) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (agg_ty.zigTypeTag(zcu) == .@"struct" and agg_ty.containerLayout(zcu) == .@"packed") {
-            // Packed struct: extract bitfield from scalar backing integer!
-            if (agg_val != .scalar) return self.fail("afv_packed_nonscalar");
             const loaded = zcu.typeToPackedStruct(agg_ty) orelse return self.fail("afv_packed_load");
             const bit_off = zcu.structPackedFieldBitOffset(loaded, field_idx);
-            const back_id = agg_val.scalar;
-            const back_sty = self.func.instConst(back_id).ty;
             const dst_sty = self.mapScalarType(field_ty) orelse return self.fail("afv_packed_dst");
             if (!dst_sty.isInt()) return self.fail("afv_packed_nonint");
-            const shifted = if (bit_off == 0) back_id else blk: {
+            const back_id, const back_sty = switch (agg_val) {
+                .scalar => |id| .{ id, self.func.instConst(id).ty },
+                .pair128 => |p| blk: {
+                    if (bit_off >= 128) return self.fail("afv_packed_bit_off");
+                    const shifted_lo = if (bit_off == 0)
+                        p.lo
+                    else if (bit_off == 64)
+                        p.hi
+                    else if (bit_off < 64) sblk: {
+                        const rsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off);
+                        const lsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64 - bit_off);
+                        const lo_part = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = p.lo, .b = rsh } });
+                        const hi_part = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = p.hi, .b = lsh } });
+                        break :sblk try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = lo_part, .b = hi_part } });
+                    } else sblk: {
+                        const rsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off - 64);
+                        break :sblk try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = p.hi, .b = rsh } });
+                    };
+                    break :blk .{ shifted_lo, ScalarType.i64 };
+                },
+                else => return self.fail("afv_packed_nonscalar"),
+            };
+            const shifted = if (agg_val == .pair128 or bit_off == 0) back_id else blk: {
                 const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, back_sty, bit_off);
                 break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, back_sty, .{ .bin = .{ .a = back_id, .b = sh_c } });
             };
@@ -5330,8 +5375,58 @@ const LowerCtx = struct {
                 const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[payload..][0..field_count]);
                 if (agg_ty.containerLayout(zcu) == .@"packed") {
                     const back_ty = agg_ty.backingIntType(zcu);
-                    const back_sty = self.mapScalarType(back_ty) orelse return self.fail("agg_init_packed_ty");
                     const loaded = zcu.typeToPackedStruct(agg_ty) orelse return self.fail("agg_init_packed_load");
+                    if (self.pairIntBits(back_ty)) |pbits| {
+                        var acc_lo = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                        var acc_hi = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                        for (elems, 0..) |elem_ref, fi| {
+                            if (agg_ty.structFieldIsComptime(fi, zcu)) continue;
+                            const fty = agg_ty.fieldType(fi, zcu);
+                            if (!fty.hasRuntimeBits(zcu)) continue;
+                            const bit_off = zcu.structPackedFieldBitOffset(loaded, @intCast(fi));
+                            if (bit_off >= 128) return self.fail("agg_init_packed_bit_off");
+                            var fv = try self.lowerScalarRef(elem_ref);
+                            const fsty = self.func.instConst(fv).ty;
+                            if (fsty == .ptr) {
+                                fv = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, self.ptrIntTy(), .{ .un = .{ .a = fv } });
+                            }
+                            const cur_sty = self.func.instConst(fv).ty;
+                            if (!cur_sty.isInt()) return self.fail("agg_init_packed_field");
+                            const widened = if (cur_sty == .i64)
+                                fv
+                            else if (cur_sty.bitSize(self.target) < 64)
+                                try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = fv } })
+                            else
+                                try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i64, .{ .un = .{ .a = fv } });
+                            const fbits = fty.bitSize(zcu);
+                            if (fbits > 64) return self.fail("agg_init_packed_field");
+                            const masked = if (fbits < 64) blk: {
+                                const m = try self.func.addIconst(self.gpa, self.cur_bb, .i64, (@as(u64, 1) << @intCast(fbits)) - 1);
+                                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = widened, .b = m } });
+                            } else widened;
+                            if (bit_off == 0) {
+                                acc_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_lo, .b = masked } });
+                            } else if (bit_off == 64) {
+                                acc_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = masked } });
+                            } else if (bit_off < 64) {
+                                const lsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off);
+                                const lo_part = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = masked, .b = lsh } });
+                                acc_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_lo, .b = lo_part } });
+                                if (bit_off + fbits > 64) {
+                                    const rsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64 - bit_off);
+                                    const hi_part = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = masked, .b = rsh } });
+                                    acc_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = hi_part } });
+                                }
+                            } else {
+                                const lsh = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off - 64);
+                                const hi_part = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = masked, .b = lsh } });
+                                acc_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = acc_hi, .b = hi_part } });
+                            }
+                        }
+                        acc_hi = try self.canonPairHi(acc_hi, pbits, self.isSignedIntType(agg_ty));
+                        return .{ .pair128 = .{ .lo = acc_lo, .hi = acc_hi } };
+                    }
+                    const back_sty = self.mapScalarType(back_ty) orelse return self.fail("agg_init_packed_ty");
                     var acc = try self.func.addIconst(self.gpa, self.cur_bb, back_sty, 0);
                     for (elems, 0..) |elem_ref, fi| {
                         if (agg_ty.structFieldIsComptime(fi, zcu)) continue;
