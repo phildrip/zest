@@ -3256,12 +3256,17 @@ const LowerCtx = struct {
                     const id = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{a});
                     self.vals[bi] = .{ .scalar = id };
                 },
-                .sin, .cos => {
+                .sin, .cos, .tan => {
                     if (!self.isAarch64()) return self.fail(@tagName(tag));
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
                     if (self.isA64F16(ty)) {
-                        const sym_name: [:0]const u8 = if (tag == .sin) "sinf" else "cosf";
+                        const sym_name: [:0]const u8 = switch (tag) {
+                            .sin => "sinf",
+                            .cos => "cosf",
+                            .tan => "tanf",
+                            else => unreachable,
+                        };
                         const a = try self.emitF16ToF32(try self.lowerScalarRef(un_op));
                         const sym_id = try self.func.addExternSym(self.gpa, sym_name);
                         const res_f32 = try self.func.addCall(self.gpa, self.cur_bb, .f32, .extern_sym, sym_id, 0, &.{a});
@@ -3273,6 +3278,7 @@ const LowerCtx = struct {
                         const sym_name: [:0]const u8 = switch (tag) {
                             .sin => if (is_f80) "__sinx" else "sinf128",
                             .cos => if (is_f80) "__cosx" else "cosf128",
+                            .tan => if (is_f80) "__tanx" else "tanf128",
                             else => unreachable,
                         };
                         const a_val = try self.lowerRef(un_op);
@@ -3285,6 +3291,7 @@ const LowerCtx = struct {
                     const sym_name: [:0]const u8 = switch (tag) {
                         .sin => if (sty == .f32) "sinf" else "sin",
                         .cos => if (sty == .f32) "cosf" else "cos",
+                        .tan => if (sty == .f32) "tanf" else "tan",
                         else => unreachable,
                     };
                     const a = try self.lowerScalarRef(un_op);

@@ -22197,3 +22197,32 @@ test "phase 57: sin/cos libcalls and AArch64 vmovemask selection" {
         try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
     }
 }
+
+test "phase 58: tan libcalls" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // AArch64 `tan` extern libcalls (`f32`/`f64`/`f128`).
+    inline for (.{
+        .{ .sty = ir.ScalarType.f32, .sym = "tanf" },
+        .{ .sty = ir.ScalarType.f64, .sym = "tan" },
+        .{ .sty = ir.ScalarType.v128, .sym = "tanf128" },
+    }) |tc| {
+        var f = Func.init("p58_tan_libcall", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, tc.sty);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, tc.sty);
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        const res = try f.addCall(gpa, bb0, tc.sty, .extern_sym, sym_id, 0, &.{x});
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
