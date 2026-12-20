@@ -2997,6 +2997,18 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .scalar = try self.lowerCmp128(tag, lhs_ty, bin.lhs, bin.rhs) };
                         continue;
                     }
+                    if (self.isA64F128(lhs_ty)) {
+                        self.vals[bi] = .{ .scalar = try self.lowerCmpSoftF128(tag, bin.lhs, bin.rhs) };
+                        continue;
+                    }
+                    if (self.isA64F80(lhs_ty)) {
+                        self.vals[bi] = .{ .scalar = try self.lowerCmpSoftF80(tag, bin.lhs, bin.rhs) };
+                        continue;
+                    }
+                    if (self.isA64F16(lhs_ty)) {
+                        self.vals[bi] = .{ .scalar = try self.lowerCmpSoftF16(tag, bin.lhs, bin.rhs) };
+                        continue;
+                    }
                     if (lhs_ty.zigTypeTag(zcu) == .optional and
                         !self.isSupportedPtrLikeOptional(lhs_ty) and
                         !self.isErrSetOptional(lhs_ty))
@@ -6444,6 +6456,220 @@ const LowerCtx = struct {
             },
             else => unreachable,
         }
+    }
+
+    /// Emits branchless, zero-libcall IEEE-754 comparison for soft-float types
+    /// (`f16`, `f80`, `f128`) given pre-decomposed NaN/zero/sign flags (`.i1`) and
+    /// unsigned magnitude ordering (`.i1`). Sharing this logic guarantees identical
+    /// signed-zero and NaN semantics across all three formats and keeps `compiler_rt`
+    /// free of recursive soft-float libcalls.
+    fn emitSoftFloatCmp(
+        self: *LowerCtx,
+        tag: Air.Inst.Tag,
+        a_nan: InstId,
+        b_nan: InstId,
+        a_zero: InstId,
+        b_zero: InstId,
+        a_sign: InstId,
+        b_sign: InstId,
+        mag_eq: InstId,
+        mag_lt: InstId,
+        mag_gt: InstId,
+    ) LowerError!InstId {
+        const one = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 1);
+        const either_nan = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = a_nan, .b = b_nan } });
+        const no_nan = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = either_nan, .b = one } });
+        const both_zero = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = a_zero, .b = b_zero } });
+        const same_sign = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_sign, .b = b_sign } });
+        const diff_sign = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a_sign, .b = b_sign } });
+
+        const emitEq = struct {
+            fn f(ctx: *LowerCtx, no_nan_: InstId, both_zero_: InstId, same_sign_: InstId, mag_eq_: InstId) LowerError!InstId {
+                const same_bits = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = mag_eq_, .b = same_sign_ } });
+                const raw_eq = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = both_zero_, .b = same_bits } });
+                return ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = no_nan_, .b = raw_eq } });
+            }
+        }.f;
+
+        const emitOrd = struct {
+            fn f(
+                ctx: *LowerCtx,
+                no_nan_: InstId,
+                both_zero_: InstId,
+                diff_sign_: InstId,
+                one_: InstId,
+                first_sign: InstId,
+                first_mag_lt: InstId,
+                first_mag_gt: InstId,
+            ) LowerError!InstId {
+                // With matching signs: positive values compare `|a| < |b|`, negative
+                // values reverse to `|a| > |b|`. With differing signs (and not both zero),
+                // `first < second` iff `first` is negative.
+                const not_both_zero = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = both_zero_, .b = one_ } });
+                const ordered = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = no_nan_, .b = not_both_zero } });
+                const same_sign_lt = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .select, .i1, .{
+                    .select = .{ .cond = first_sign, .t = first_mag_gt, .f = first_mag_lt },
+                });
+                const raw_lt = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .select, .i1, .{
+                    .select = .{ .cond = diff_sign_, .t = first_sign, .f = same_sign_lt },
+                });
+                return ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = ordered, .b = raw_lt } });
+            }
+        }.f;
+
+        return switch (tag) {
+            .cmp_eq, .cmp_eq_optimized => emitEq(self, no_nan, both_zero, same_sign, mag_eq),
+            .cmp_neq, .cmp_neq_optimized => blk: {
+                const eq = try emitEq(self, no_nan, both_zero, same_sign, mag_eq);
+                break :blk self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = eq, .b = one } });
+            },
+            .cmp_lt, .cmp_lt_optimized => emitOrd(self, no_nan, both_zero, diff_sign, one, a_sign, mag_lt, mag_gt),
+            .cmp_lte, .cmp_lte_optimized => blk: {
+                const lt = try emitOrd(self, no_nan, both_zero, diff_sign, one, a_sign, mag_lt, mag_gt);
+                const eq = try emitEq(self, no_nan, both_zero, same_sign, mag_eq);
+                break :blk self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = lt, .b = eq } });
+            },
+            .cmp_gt, .cmp_gt_optimized => emitOrd(self, no_nan, both_zero, diff_sign, one, b_sign, mag_gt, mag_lt),
+            .cmp_gte, .cmp_gte_optimized => blk: {
+                const gt = try emitOrd(self, no_nan, both_zero, diff_sign, one, b_sign, mag_gt, mag_lt);
+                const eq = try emitEq(self, no_nan, both_zero, same_sign, mag_eq);
+                break :blk self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = gt, .b = eq } });
+            },
+            else => unreachable,
+        };
+    }
+
+    /// Computes unsigned `(hi, lo)` magnitude relations (`mag_eq`, `mag_lt`, `mag_gt`)
+    /// for decomposed `f128`/`f80` pairs.
+    fn emitPairMagCmp(
+        self: *LowerCtx,
+        a_hi: InstId,
+        a_lo: InstId,
+        b_hi: InstId,
+        b_lo: InstId,
+    ) LowerError!struct { eq: InstId, lt: InstId, gt: InstId } {
+        const hi_eq = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_hi, .b = b_hi } });
+        const lo_eq = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_lo, .b = b_lo } });
+        const mag_eq = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = hi_eq, .b = lo_eq } });
+        const hi_lt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_hi, .b = b_hi } });
+        const lo_lt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+        const mag_lt = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i1, .{ .select = .{ .cond = hi_eq, .t = lo_lt, .f = hi_lt } });
+        const hi_gt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = a_hi, .b = b_hi } });
+        const lo_gt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = a_lo, .b = b_lo } });
+        const mag_gt = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i1, .{ .select = .{ .cond = hi_eq, .t = lo_gt, .f = hi_gt } });
+        return .{ .eq = mag_eq, .lt = mag_lt, .gt = mag_gt };
+    }
+
+    /// Lowers AArch64 `f128` comparisons via branchless integer operations on `(lo, hi)`.
+    fn lowerCmpSoftF128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!InstId {
+        const a = try self.lowerPair128Ref(lhs_ref);
+        const b = try self.lowerPair128Ref(rhs_ref);
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+        const abs_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+        const mant_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x0000_FFFF_FFFF_FFFF);
+        const exp_inf = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x7FFF);
+        const sh_sign = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+        const sh_exp = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 48);
+
+        const decompose = struct {
+            fn f(
+                ctx: *LowerCtx,
+                lo: InstId,
+                hi: InstId,
+                zero_: InstId,
+                abs_mask_: InstId,
+                mant_mask_: InstId,
+                exp_inf_: InstId,
+                sh_sign_: InstId,
+                sh_exp_: InstId,
+            ) LowerError!struct { abs_hi: InstId, sign: InstId, is_nan: InstId, is_zero: InstId } {
+                const sign_bit = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = hi, .b = sh_sign_ } });
+                const sign = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sign_bit, .b = zero_ } });
+                const abs_hi = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = abs_mask_ } });
+                const exp = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = abs_hi, .b = sh_exp_ } });
+                const mant_hi = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = abs_hi, .b = mant_mask_ } });
+                const mant_any = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = mant_hi, .b = lo } });
+                const is_exp_inf = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_inf_ } });
+                const has_mant = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = mant_any, .b = zero_ } });
+                const is_nan = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_mant } });
+                const abs_or_lo = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = abs_hi, .b = lo } });
+                const is_zero = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = abs_or_lo, .b = zero_ } });
+                return .{ .abs_hi = abs_hi, .sign = sign, .is_nan = is_nan, .is_zero = is_zero };
+            }
+        }.f;
+
+        const da = try decompose(self, a.lo, a.hi, zero, abs_mask, mant_mask, exp_inf, sh_sign, sh_exp);
+        const db = try decompose(self, b.lo, b.hi, zero, abs_mask, mant_mask, exp_inf, sh_sign, sh_exp);
+        const mag = try self.emitPairMagCmp(da.abs_hi, a.lo, db.abs_hi, b.lo);
+        return self.emitSoftFloatCmp(tag, da.is_nan, db.is_nan, da.is_zero, db.is_zero, da.sign, db.sign, mag.eq, mag.lt, mag.gt);
+    }
+
+    /// Lowers AArch64 `f80` comparisons via branchless integer operations on `(mant, exp_sign)`.
+    /// Masks `hi` to 16 bits so any junk upper 48 bits in the container register cannot affect
+    /// sign, exponent, zero, or NaN classification.
+    fn lowerCmpSoftF80(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!InstId {
+        const a = try self.lowerPair128Ref(lhs_ref);
+        const b = try self.lowerPair128Ref(rhs_ref);
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+        const es_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0xFFFF);
+        const exp_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x7FFF);
+        const frac_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+        const sh_sign = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 15);
+
+        const decompose = struct {
+            fn f(
+                ctx: *LowerCtx,
+                mant: InstId,
+                hi: InstId,
+                zero_: InstId,
+                es_mask_: InstId,
+                exp_mask_: InstId,
+                frac_mask_: InstId,
+                sh_sign_: InstId,
+            ) LowerError!struct { exp: InstId, sign: InstId, is_nan: InstId, is_zero: InstId } {
+                const es = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = es_mask_ } });
+                const sign_bit = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = es, .b = sh_sign_ } });
+                const sign = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sign_bit, .b = zero_ } });
+                const exp = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = es, .b = exp_mask_ } });
+                const frac = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = mant, .b = frac_mask_ } });
+                const is_exp_inf = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_mask_ } });
+                const has_frac = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = frac, .b = zero_ } });
+                const is_nan = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_frac } });
+                const exp_or_mant = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = exp, .b = mant } });
+                const is_zero = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp_or_mant, .b = zero_ } });
+                return .{ .exp = exp, .sign = sign, .is_nan = is_nan, .is_zero = is_zero };
+            }
+        }.f;
+
+        const da = try decompose(self, a.lo, a.hi, zero, es_mask, exp_mask, frac_mask, sh_sign);
+        const db = try decompose(self, b.lo, b.hi, zero, es_mask, exp_mask, frac_mask, sh_sign);
+        const mag = try self.emitPairMagCmp(da.exp, a.lo, db.exp, b.lo);
+        return self.emitSoftFloatCmp(tag, da.is_nan, db.is_nan, da.is_zero, db.is_zero, da.sign, db.sign, mag.eq, mag.lt, mag.gt);
+    }
+
+    /// Lowers AArch64 `f16` comparisons via branchless 16-bit integer operations.
+    fn lowerCmpSoftF16(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!InstId {
+        const a = try self.lowerScalarRef(lhs_ref);
+        const b = try self.lowerScalarRef(rhs_ref);
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i16, 0);
+        const abs_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i16, 0x7FFF);
+        const inf_bits = try self.func.addIconst(self.gpa, self.cur_bb, .i16, 0x7C00);
+        const sh_sign = try self.func.addIconst(self.gpa, self.cur_bb, .i16, 15);
+
+        const a_sign_bit = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i16, .{ .bin = .{ .a = a, .b = sh_sign } });
+        const b_sign_bit = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i16, .{ .bin = .{ .a = b, .b = sh_sign } });
+        const a_sign = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a_sign_bit, .b = zero } });
+        const b_sign = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b_sign_bit, .b = zero } });
+        const a_abs = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i16, .{ .bin = .{ .a = a, .b = abs_mask } });
+        const b_abs = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i16, .{ .bin = .{ .a = b, .b = abs_mask } });
+        const a_nan = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = a_abs, .b = inf_bits } });
+        const b_nan = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = b_abs, .b = inf_bits } });
+        const a_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_abs, .b = zero } });
+        const b_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = b_abs, .b = zero } });
+        const mag_eq = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_abs, .b = b_abs } });
+        const mag_lt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_abs, .b = b_abs } });
+        const mag_gt = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = a_abs, .b = b_abs } });
+        return self.emitSoftFloatCmp(tag, a_nan, b_nan, a_zero, b_zero, a_sign, b_sign, mag_eq, mag_lt, mag_gt);
     }
 
     fn lowerWithOverflow(self: *LowerCtx, tag: Air.Inst.Tag, res_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
