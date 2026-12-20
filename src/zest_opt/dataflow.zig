@@ -540,7 +540,193 @@ pub fn runDataflowPass(
     return eliminated_any_alloc or opt.folded_branches.count() > 0 or opt.any_semantic_change;
 }
 
-const KnownMap = std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref);
+/// Hash map with O(delta) scoped save/restore via a LIFO undo log.
+///
+/// Why: `forwardBody` visits nested `.block`, `.dbg_inline_block`, `.loop`,
+/// `.cond_br`, `.switch_br`, `.loop_switch_br`, `.try`, and `.try_ptr` scopes.
+/// Previously every child scope cloned all 8 dataflow maps (`O(state * nesting * branches)`),
+/// allocating and copying hundreds of entries even when a branch touched only a few.
+///
+/// How: While `scope_depth > 0`, every mutation (`put`, `remove`, `clearRetainingCapacity`)
+/// pushes `{ key, prev }` onto `undo` before mutating `map`. `save()` records the current
+/// undo length and increments `scope_depth`; `restore(mark)` replays `undo[mark..]` in
+/// strict LIFO order (including entries evicted by `clearRetainingCapacity`) and decrements
+/// `scope_depth`. When `scope_depth == 0`, mutations go straight to `map` with zero undo cost.
+///
+/// Error safety: `undo.ensureUnusedCapacity` always runs *before* mutating `map`, so an OOM
+/// leaves both `map` and `undo` consistent. `restore` never allocates; if tombstone buildup
+/// drives `map.available` to 0 on a re-insertion, it calls `rehash` in place and recomputes
+/// `available` from `(capacity * default_max_load_percentage) / 100 - size` (guaranteed >= 1
+/// because capacity never shrinks on `remove` or `clearRetainingCapacity`).
+fn ScopedMap(comptime K: type, comptime V: type) type {
+    return struct {
+        const Self = @This();
+        const Map = std.AutoHashMapUnmanaged(K, V);
+        pub const UndoEntry = struct {
+            key: K,
+            prev: ?V,
+        };
+
+        map: Map = .empty,
+        undo: std.ArrayListUnmanaged(UndoEntry) = .empty,
+        scope_depth: u32 = 0,
+
+        pub const empty: Self = .{};
+
+        pub fn count(self: *const Self) u32 {
+            return self.map.count();
+        }
+
+        pub fn get(self: *const Self, key: K) ?V {
+            return self.map.get(key);
+        }
+
+        pub fn contains(self: *const Self, key: K) bool {
+            return self.map.contains(key);
+        }
+
+        pub fn iterator(self: *const Self) Map.Iterator {
+            return self.map.iterator();
+        }
+
+        pub fn keyIterator(self: *const Self) Map.KeyIterator {
+            return self.map.keyIterator();
+        }
+
+        pub fn valueIterator(self: *const Self) Map.ValueIterator {
+            return self.map.valueIterator();
+        }
+
+        pub fn put(self: *Self, gpa: Allocator, key: K, val: V) Allocator.Error!void {
+            if (self.scope_depth > 0) {
+                try self.undo.ensureUnusedCapacity(gpa, 1);
+                const gop = try self.map.getOrPut(gpa, key);
+                if (gop.found_existing) {
+                    if (std.meta.eql(gop.value_ptr.*, val)) return;
+                    self.undo.appendAssumeCapacity(.{ .key = key, .prev = gop.value_ptr.* });
+                } else {
+                    self.undo.appendAssumeCapacity(.{ .key = key, .prev = null });
+                }
+                gop.value_ptr.* = val;
+            } else {
+                try self.map.put(gpa, key, val);
+            }
+        }
+
+        pub fn remove(self: *Self, gpa: Allocator, key: K) Allocator.Error!void {
+            if (self.scope_depth > 0) {
+                try self.undo.ensureUnusedCapacity(gpa, 1);
+                if (self.map.fetchRemove(key)) |kv| {
+                    self.undo.appendAssumeCapacity(.{ .key = kv.key, .prev = kv.value });
+                }
+            } else {
+                _ = self.map.remove(key);
+            }
+        }
+
+        pub fn clearRetainingCapacity(self: *Self, gpa: Allocator) Allocator.Error!void {
+            if (self.map.count() == 0) return;
+            if (self.scope_depth > 0) {
+                try self.undo.ensureUnusedCapacity(gpa, self.map.count());
+                var it = self.map.iterator();
+                while (it.next()) |kv| {
+                    self.undo.appendAssumeCapacity(.{ .key = kv.key_ptr.*, .prev = kv.value_ptr.* });
+                }
+            }
+            self.map.clearRetainingCapacity();
+        }
+
+        pub fn save(self: *Self) usize {
+            self.scope_depth += 1;
+            return self.undo.items.len;
+        }
+
+        pub fn restore(self: *Self, mark: usize) void {
+            std.debug.assert(self.scope_depth > 0);
+            self.scope_depth -= 1;
+            while (self.undo.items.len > mark) {
+                const entry = self.undo.pop().?;
+                if (entry.prev) |prev| {
+                    if (self.map.getPtr(entry.key)) |vp| {
+                        vp.* = prev;
+                    } else {
+                        if (self.map.available == 0) {
+                            self.map.rehash(std.hash_map.AutoContext(K){});
+                            const max_load = (@as(usize, self.map.capacity()) * std.hash_map.default_max_load_percentage) / 100;
+                            self.map.available = @intCast(max_load - self.map.count());
+                        }
+                        self.map.putAssumeCapacityNoClobber(entry.key, prev);
+                    }
+                } else {
+                    _ = self.map.remove(entry.key);
+                }
+            }
+        }
+
+        pub fn deinit(self: *Self, gpa: Allocator) void {
+            self.map.deinit(gpa);
+            self.undo.deinit(gpa);
+        }
+    };
+}
+
+/// Bundled undo-log marks for all 8 scoped dataflow maps entered by `forwardBody`.
+const ScopeMarks = struct {
+    known: usize,
+    field_known: usize,
+    agg_field_known: usize,
+    mem_loads_loads: usize,
+    mem_loads_addr_loads: usize,
+    mem_loads_cond_loads: usize,
+    range_allocs: usize,
+    range_fields: usize,
+
+    fn save(
+        known: *KnownMap,
+        field_known: *FieldKnownMap,
+        agg_field_known: *AggFieldKnownMap,
+        mem_loads: *MemCseState,
+        ranges: *RangeState,
+    ) ScopeMarks {
+        return .{
+            .known = known.save(),
+            .field_known = field_known.save(),
+            .agg_field_known = agg_field_known.save(),
+            .mem_loads_loads = mem_loads.loads.save(),
+            .mem_loads_addr_loads = mem_loads.addr_loads.save(),
+            .mem_loads_cond_loads = mem_loads.cond_loads.save(),
+            .range_allocs = ranges.allocs.save(),
+            .range_fields = ranges.fields.save(),
+        };
+    }
+
+    fn restore(
+        self: ScopeMarks,
+        known: *KnownMap,
+        last_store: *LastStoreMap,
+        field_known: *FieldKnownMap,
+        field_last_store: *FieldLastStoreMap,
+        agg_field_known: *AggFieldKnownMap,
+        mem_loads: *MemCseState,
+        ranges: *RangeState,
+    ) void {
+        known.restore(self.known);
+        field_known.restore(self.field_known);
+        agg_field_known.restore(self.agg_field_known);
+        mem_loads.loads.restore(self.mem_loads_loads);
+        mem_loads.addr_loads.restore(self.mem_loads_addr_loads);
+        mem_loads.cond_loads.restore(self.mem_loads_cond_loads);
+        mem_loads.last_mem_store = null;
+        ranges.allocs.restore(self.range_allocs);
+        ranges.fields.restore(self.range_fields);
+        // Child scopes always enter with empty `last_store` / `field_last_store` and
+        // never propagate intra-block DSE stores back to the enclosing scope.
+        last_store.clearRetainingCapacity();
+        field_last_store.clearRetainingCapacity();
+    }
+};
+
+const KnownMap = ScopedMap(Air.Inst.Index, Air.Inst.Ref);
 const LastStoreMap = std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index);
 
 const FieldKey = struct {
@@ -551,7 +737,7 @@ const FieldKey = struct {
     /// into an array field via `ptr_elem_ptr` / `ptr_elem_val` (e.g. `MultiArrayList.Slice.ptrs[0]`).
     elem: ?u32 = null,
 };
-const FieldKnownMap = std.AutoHashMapUnmanaged(FieldKey, Air.Inst.Ref);
+const FieldKnownMap = ScopedMap(FieldKey, Air.Inst.Ref);
 const FieldLastStoreMap = std.AutoHashMapUnmanaged(FieldKey, Air.Inst.Index);
 
 const AggFieldKey = union(enum) {
@@ -562,7 +748,7 @@ const AggFieldKey = union(enum) {
     bit_cast: struct { operand: Air.Inst.Index, ty: InternPool.Index },
     int_cast: struct { operand: Air.Inst.Index, ty: InternPool.Index },
 };
-const AggFieldKnownMap = std.AutoHashMapUnmanaged(AggFieldKey, Air.Inst.Ref);
+const AggFieldKnownMap = ScopedMap(AggFieldKey, Air.Inst.Ref);
 const PendingAggFieldVal = struct {
     kind: enum { agg_field, slice_ptr, slice_len } = .agg_field,
     load_inst: Air.Inst.Index,
@@ -1895,7 +2081,13 @@ fn removeBaseFromFieldMap(
     while (it.next()) |k| {
         if (k.base == base) try to_remove.append(gpa, k.*);
     }
-    for (to_remove.items) |k| _ = map.remove(k);
+    for (to_remove.items) |k| {
+        if (comptime @hasDecl(@TypeOf(map.*), "save")) {
+            try map.remove(gpa, k);
+        } else {
+            _ = map.remove(k);
+        }
+    }
 }
 
 fn invalidateNonConstZestParams(opt: *const DataflowCtx, field_known: anytype) Allocator.Error!void {
@@ -1908,7 +2100,13 @@ fn invalidateNonConstZestParams(opt: *const DataflowCtx, field_known: anytype) A
             if (!is_const) try to_remove.append(opt.gpa, k.*);
         }
     }
-    for (to_remove.items) |k| _ = field_known.remove(k);
+    for (to_remove.items) |k| {
+        if (comptime @hasDecl(@TypeOf(field_known.*), "save")) {
+            try field_known.remove(opt.gpa, k);
+        } else {
+            _ = field_known.remove(k);
+        }
+    }
 }
 
 fn removeFieldFromFieldMap(
@@ -1924,7 +2122,13 @@ fn removeFieldFromFieldMap(
     while (it.next()) |k| {
         if (k.base == base and k.field == field) try to_remove.append(gpa, k.*);
     }
-    for (to_remove.items) |k| _ = map.remove(k);
+    for (to_remove.items) |k| {
+        if (comptime @hasDecl(@TypeOf(map.*), "save")) {
+            try map.remove(gpa, k);
+        } else {
+            _ = map.remove(k);
+        }
+    }
 }
 
 fn applyScopeFieldMods(
@@ -1941,11 +2145,11 @@ fn applyScopeFieldMods(
             try removeBaseFromFieldMap(opt.gpa, field_known, fk.base);
         } else if (fk.elem == null) {
             try removeFieldFromFieldMap(opt.gpa, field_known, fk.base, fk.field.?);
-            _ = field_known.remove(.{ .base = fk.base, .field = null });
+            try field_known.remove(opt.gpa, .{ .base = fk.base, .field = null });
         } else {
-            _ = field_known.remove(fk);
-            _ = field_known.remove(.{ .base = fk.base, .field = fk.field, .elem = null });
-            _ = field_known.remove(.{ .base = fk.base, .field = null });
+            try field_known.remove(opt.gpa, fk);
+            try field_known.remove(opt.gpa, .{ .base = fk.base, .field = fk.field, .elem = null });
+            try field_known.remove(opt.gpa, .{ .base = fk.base, .field = null });
         }
     }
 }
@@ -2033,14 +2237,14 @@ const MemLoadKey = struct {
     field: ?u32,
     ty: InternPool.Index,
 };
-const MemLoadMap = std.AutoHashMapUnmanaged(MemLoadKey, Air.Inst.Ref);
+const MemLoadMap = ScopedMap(MemLoadKey, Air.Inst.Ref);
 
 const AddrLoadKey = struct {
     base: Air.Inst.Ref,
     elem: ?Air.Inst.Ref,
     size: u8, // 1, 2, 4, or 8 bytes
 };
-const AddrLoadMap = std.AutoHashMapUnmanaged(AddrLoadKey, Air.Inst.Ref);
+const AddrLoadMap = ScopedMap(AddrLoadKey, Air.Inst.Ref);
 
 const CondLoadKind = enum { is_null, is_zero };
 const CondLoadKey = struct {
@@ -2052,7 +2256,7 @@ const CondLoadKey = struct {
     load_byte_off: i64,
     val_ty: InternPool.Index,
 };
-const CondLoadMap = std.AutoHashMapUnmanaged(CondLoadKey, Air.Inst.Ref);
+const CondLoadMap = ScopedMap(CondLoadKey, Air.Inst.Ref);
 
 const LastMemStore = struct {
     key: AddrLoadKey,
@@ -2065,19 +2269,10 @@ const MemCseState = struct {
     cond_loads: CondLoadMap = .empty,
     last_mem_store: ?LastMemStore = null,
 
-    fn clone(self: *const MemCseState, gpa: Allocator) Allocator.Error!MemCseState {
-        var loads = try self.loads.clone(gpa);
-        errdefer loads.deinit(gpa);
-        var addr_loads = try self.addr_loads.clone(gpa);
-        errdefer addr_loads.deinit(gpa);
-        const cond_loads = try self.cond_loads.clone(gpa);
-        return .{ .loads = loads, .addr_loads = addr_loads, .cond_loads = cond_loads, .last_mem_store = null };
-    }
-
-    fn clearRetainingCapacity(self: *MemCseState) void {
-        self.loads.clearRetainingCapacity();
-        self.addr_loads.clearRetainingCapacity();
-        self.cond_loads.clearRetainingCapacity();
+    fn clearRetainingCapacity(self: *MemCseState, gpa: Allocator) Allocator.Error!void {
+        try self.loads.clearRetainingCapacity(gpa);
+        try self.addr_loads.clearRetainingCapacity(gpa);
+        try self.cond_loads.clearRetainingCapacity(gpa);
         self.last_mem_store = null;
     }
 
@@ -2633,17 +2828,12 @@ const IntRange = struct {
 
 const AllocRangeMap = std.AutoHashMapUnmanaged(Air.Inst.Index, IntRange);
 const FieldRangeMap = std.AutoHashMapUnmanaged(FieldKey, IntRange);
+const ScopedAllocRangeMap = ScopedMap(Air.Inst.Index, IntRange);
+const ScopedFieldRangeMap = ScopedMap(FieldKey, IntRange);
 
 const RangeState = struct {
-    allocs: AllocRangeMap = .empty,
-    fields: FieldRangeMap = .empty,
-
-    fn clone(self: *const RangeState, gpa: Allocator) Allocator.Error!RangeState {
-        var allocs = try self.allocs.clone(gpa);
-        errdefer allocs.deinit(gpa);
-        const fields = try self.fields.clone(gpa);
-        return .{ .allocs = allocs, .fields = fields };
-    }
+    allocs: ScopedAllocRangeMap = .empty,
+    fields: ScopedFieldRangeMap = .empty,
 
     fn deinit(self: *RangeState, gpa: Allocator) void {
         self.allocs.deinit(gpa);
@@ -2906,9 +3096,9 @@ fn forwardBody(
                             // A non-interned RHS folded to `undefined` mid-pass: keep this
                             // `store_safe` alive so `0xaa` poison bytes are written, and never
                             // forward unpoisoned `.undef` or eliminate this alloc as write-only!
-                            _ = known.remove(alloc_idx);
+                            try known.remove(opt.gpa, alloc_idx);
                             _ = last_store.remove(alloc_idx);
-                            _ = ranges.allocs.remove(alloc_idx);
+                            try ranges.allocs.remove(opt.gpa, alloc_idx);
                             opt.remaining_loads[@backingInt(alloc_idx)] +|= 1;
                             continue;
                         }
@@ -2923,7 +3113,7 @@ fn forwardBody(
                         if (opt.getUnsignedIntRange(bin.rhs)) |r| {
                             try ranges.allocs.put(opt.gpa, alloc_idx, r);
                         } else {
-                            _ = ranges.allocs.remove(alloc_idx);
+                            try ranges.allocs.remove(opt.gpa, alloc_idx);
                         }
                         continue;
                     }
@@ -2945,9 +3135,9 @@ fn forwardBody(
                         }
                     } else if (tf.key.elem == null) {
                         // Whole-field store: invalidate whole-object cache and any element sub-keys of this field.
-                        _ = field_known.remove(.{ .base = tf.key.base, .field = null });
+                        try field_known.remove(opt.gpa, .{ .base = tf.key.base, .field = null });
                         try removeFieldFromFieldMap(opt.gpa, field_known, tf.key.base, tf.key.field.?);
-                        _ = ranges.fields.remove(.{ .base = tf.key.base, .field = null });
+                        try ranges.fields.remove(opt.gpa, .{ .base = tf.key.base, .field = null });
                         try removeFieldFromFieldMap(opt.gpa, &ranges.fields, tf.key.base, tf.key.field.?);
                         if (tf.is_local_alloc) {
                             _ = field_last_store.remove(.{ .base = tf.key.base, .field = null });
@@ -2971,10 +3161,10 @@ fn forwardBody(
                         }
                     } else {
                         // Specific array-element store inside a field: invalidate whole-object and whole-field caches.
-                        _ = field_known.remove(.{ .base = tf.key.base, .field = null });
-                        _ = field_known.remove(.{ .base = tf.key.base, .field = tf.key.field, .elem = null });
-                        _ = ranges.fields.remove(.{ .base = tf.key.base, .field = null });
-                        _ = ranges.fields.remove(.{ .base = tf.key.base, .field = tf.key.field, .elem = null });
+                        try field_known.remove(opt.gpa, .{ .base = tf.key.base, .field = null });
+                        try field_known.remove(opt.gpa, .{ .base = tf.key.base, .field = tf.key.field, .elem = null });
+                        try ranges.fields.remove(opt.gpa, .{ .base = tf.key.base, .field = null });
+                        try ranges.fields.remove(opt.gpa, .{ .base = tf.key.base, .field = tf.key.field, .elem = null });
                         if (tf.is_local_alloc) {
                             _ = field_last_store.remove(.{ .base = tf.key.base, .field = null });
                             _ = field_last_store.remove(.{ .base = tf.key.base, .field = tf.key.field, .elem = null });
@@ -2993,21 +3183,21 @@ fn forwardBody(
                             if (opt.getUnsignedIntRange(bin.rhs)) |r| {
                                 try ranges.fields.put(opt.gpa, tf.key, r);
                             } else {
-                                _ = ranges.fields.remove(tf.key);
+                                try ranges.fields.remove(opt.gpa, tf.key);
                             }
                         } else {
-                            _ = field_known.remove(tf.key);
-                            _ = ranges.fields.remove(tf.key);
+                            try field_known.remove(opt.gpa, tf.key);
+                            try ranges.fields.remove(opt.gpa, tf.key);
                         }
                     }
-                    mem_loads.clearRetainingCapacity();
+                    try mem_loads.clearRetainingCapacity(opt.gpa);
                 } else {
                     // Store to an unknown pointer: conservatively invalidate mutable Zest `.arg` caches.
                     // (`*const T` Zest params and non-escaped local struct `.alloc`s remain valid!)
                     try opt.invalidateNonConstZestParams(field_known);
                     try opt.invalidateNonConstZestParams(&ranges.fields);
                     const prev_store = mem_loads.last_mem_store;
-                    mem_loads.clearRetainingCapacity();
+                    try mem_loads.clearRetainingCapacity(opt.gpa);
 
                     // General store-to-load forwarding & same-pointer intra-block DSE (LLVM EarlyCSE):
                     // e.g. `Metadata.fill` writing `self.used = 1; self.fingerprint = fp;` back-to-back.
@@ -3539,7 +3729,7 @@ fn forwardBody(
                 }
                 try opt.invalidateNonConstZestParams(field_known);
                 try opt.invalidateNonConstZestParams(&ranges.fields);
-                mem_loads.clearRetainingCapacity();
+                try mem_loads.clearRetainingCapacity(opt.gpa);
             },
             .call,
             .call_always_tail,
@@ -3565,7 +3755,7 @@ fn forwardBody(
             => {
                 try opt.invalidateNonConstZestParams(field_known);
                 try opt.invalidateNonConstZestParams(&ranges.fields);
-                mem_loads.clearRetainingCapacity();
+                try mem_loads.clearRetainingCapacity(opt.gpa);
             },
             .block => {
                 const blk_body = opt.air.unwrapBlock(inst).body;
@@ -3607,33 +3797,21 @@ fn forwardBody(
                     exit_state.deinit(opt.gpa);
                 }
                 try opt.block_exits.put(opt.gpa, inst, &exit_state);
-                var child_known = try known.clone(opt.gpa);
-                defer child_known.deinit(opt.gpa);
-                var child_last: LastStoreMap = .empty;
-                defer child_last.deinit(opt.gpa);
-                var child_fknown = try field_known.clone(opt.gpa);
-                defer child_fknown.deinit(opt.gpa);
-                var child_flast: FieldLastStoreMap = .empty;
-                defer child_flast.deinit(opt.gpa);
-                var child_afknown = try agg_field_known.clone(opt.gpa);
-                defer child_afknown.deinit(opt.gpa);
-                var child_ml = try mem_loads.clone(opt.gpa);
-                defer child_ml.deinit(opt.gpa);
-                var child_ranges = try ranges.clone(opt.gpa);
-                defer child_ranges.deinit(opt.gpa);
                 {
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                     const saved_base = opt.active_tails_base;
                     opt.active_tails_base = opt.active_tails.items.len;
                     defer opt.active_tails_base = saved_base;
-                    _ = try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
+                    _ = try opt.forwardBody(blk_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
                 if (try opt.tryFlattenEarlyExitBlock(inst, blk_body, body[bi + 1 ..])) {
                     return true;
                 }
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| {
-                        _ = known.remove(m);
-                        _ = ranges.allocs.remove(m);
+                        try known.remove(opt.gpa, m);
+                        try ranges.allocs.remove(opt.gpa, m);
                     }
                 }
                 try opt.applyScopeFieldMods(inst, field_known);
@@ -3652,7 +3830,7 @@ fn forwardBody(
                     }
                 }
                 if (opt.field_mods_in_scope.get(inst)) |fmods| {
-                    if (fmods.has_unknown_write or fmods.keys.items.len > 0) mem_loads.clearRetainingCapacity();
+                    if (fmods.has_unknown_write or fmods.keys.items.len > 0) try mem_loads.clearRetainingCapacity(opt.gpa);
                 }
                 if (opt.matchPureCondLoadBlock(inst, blk_body)) |clm| {
                     if (mem_loads.cond_loads.get(clm.key)) |cached_val| {
@@ -3703,33 +3881,21 @@ fn forwardBody(
                     exit_state.deinit(opt.gpa);
                 }
                 try opt.block_exits.put(opt.gpa, inst, &exit_state);
-                var child_known = try known.clone(opt.gpa);
-                defer child_known.deinit(opt.gpa);
-                var child_last: LastStoreMap = .empty;
-                defer child_last.deinit(opt.gpa);
-                var child_fknown = try field_known.clone(opt.gpa);
-                defer child_fknown.deinit(opt.gpa);
-                var child_flast: FieldLastStoreMap = .empty;
-                defer child_flast.deinit(opt.gpa);
-                var child_afknown = try agg_field_known.clone(opt.gpa);
-                defer child_afknown.deinit(opt.gpa);
-                var child_ml = try mem_loads.clone(opt.gpa);
-                defer child_ml.deinit(opt.gpa);
-                var child_ranges = try ranges.clone(opt.gpa);
-                defer child_ranges.deinit(opt.gpa);
                 {
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                     const saved_base = opt.active_tails_base;
                     opt.active_tails_base = opt.active_tails.items.len;
                     defer opt.active_tails_base = saved_base;
-                    _ = try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
+                    _ = try opt.forwardBody(blk_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
                 if (opt.flatten_dbg_inline and try opt.tryFlattenEarlyExitBlock(inst, blk_body, body[bi + 1 ..])) {
                     return true;
                 }
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| {
-                        _ = known.remove(m);
-                        _ = ranges.allocs.remove(m);
+                        try known.remove(opt.gpa, m);
+                        try ranges.allocs.remove(opt.gpa, m);
                     }
                 }
                 try opt.applyScopeFieldMods(inst, field_known);
@@ -3748,7 +3914,7 @@ fn forwardBody(
                     }
                 }
                 if (opt.field_mods_in_scope.get(inst)) |fmods| {
-                    if (fmods.has_unknown_write or fmods.keys.items.len > 0) mem_loads.clearRetainingCapacity();
+                    if (fmods.has_unknown_write or fmods.keys.items.len > 0) try mem_loads.clearRetainingCapacity(opt.gpa);
                 }
                 if (opt.matchPureCondLoadBlock(inst, blk_body)) |clm| {
                     if (mem_loads.cond_loads.get(clm.key)) |cached_val| {
@@ -3766,36 +3932,24 @@ fn forwardBody(
                 mem_loads.last_mem_store = null;
                 const loop_has_mem_write: bool = opt.loop_backedge_mem_write.get(inst) orelse true;
                 if (loop_has_mem_write) {
-                    mem_loads.clearRetainingCapacity();
+                    try mem_loads.clearRetainingCapacity(opt.gpa);
                 }
                 // Invalidate any alloc or tracked field modified inside the loop before entering!
                 // Loop-invariant allocs & fields (e.g. `kf.q`, `kf.r`) KEEP their known values!
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| {
-                        _ = known.remove(m);
-                        _ = ranges.allocs.remove(m);
+                        try known.remove(opt.gpa, m);
+                        try ranges.allocs.remove(opt.gpa, m);
                     }
                 }
                 try opt.applyScopeFieldMods(inst, field_known);
                 try opt.applyScopeFieldMods(inst, &ranges.fields);
-                var child_known = try known.clone(opt.gpa);
-                defer child_known.deinit(opt.gpa);
-                var child_last: LastStoreMap = .empty;
-                defer child_last.deinit(opt.gpa);
-                var child_fknown = try field_known.clone(opt.gpa);
-                defer child_fknown.deinit(opt.gpa);
-                var child_flast: FieldLastStoreMap = .empty;
-                defer child_flast.deinit(opt.gpa);
-                var child_afknown = try agg_field_known.clone(opt.gpa);
-                defer child_afknown.deinit(opt.gpa);
-                var child_ml = if (loop_has_mem_write) MemCseState{} else try mem_loads.clone(opt.gpa);
-                defer child_ml.deinit(opt.gpa);
-                var child_ranges = try ranges.clone(opt.gpa);
-                defer child_ranges.deinit(opt.gpa);
+                const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 const saved_base = opt.active_tails_base;
                 opt.active_tails_base = opt.active_tails.items.len;
                 defer opt.active_tails_base = saved_base;
-                _ = try opt.forwardBody(opt.air.unwrapBlock(inst).body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
+                _ = try opt.forwardBody(opt.air.unwrapBlock(inst).body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
             },
             .cond_br => {
                 const cb = opt.air.unwrapCondBr(inst);
@@ -3830,40 +3984,16 @@ fn forwardBody(
                 if (opt.isTrivialExitBody(cb.then_body)) {
                     try opt.forwardTrivialBody(cb.then_body);
                 } else {
-                    var then_known = try known.clone(opt.gpa);
-                    defer then_known.deinit(opt.gpa);
-                    var then_last: LastStoreMap = .empty;
-                    defer then_last.deinit(opt.gpa);
-                    var then_fknown = try field_known.clone(opt.gpa);
-                    defer then_fknown.deinit(opt.gpa);
-                    var then_flast: FieldLastStoreMap = .empty;
-                    defer then_flast.deinit(opt.gpa);
-                    var then_afknown = try agg_field_known.clone(opt.gpa);
-                    defer then_afknown.deinit(opt.gpa);
-                    var then_ml = try mem_loads.clone(opt.gpa);
-                    defer then_ml.deinit(opt.gpa);
-                    var then_ranges = try ranges.clone(opt.gpa);
-                    defer then_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(cb.then_body, &then_known, &then_last, &then_fknown, &then_flast, &then_afknown, &then_ml, &then_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(cb.then_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
                 if (opt.isTrivialExitBody(cb.else_body)) {
                     try opt.forwardTrivialBody(cb.else_body);
                 } else {
-                    var else_known = try known.clone(opt.gpa);
-                    defer else_known.deinit(opt.gpa);
-                    var else_last: LastStoreMap = .empty;
-                    defer else_last.deinit(opt.gpa);
-                    var else_fknown = try field_known.clone(opt.gpa);
-                    defer else_fknown.deinit(opt.gpa);
-                    var else_flast: FieldLastStoreMap = .empty;
-                    defer else_flast.deinit(opt.gpa);
-                    var else_afknown = try agg_field_known.clone(opt.gpa);
-                    defer else_afknown.deinit(opt.gpa);
-                    var else_ml = try mem_loads.clone(opt.gpa);
-                    defer else_ml.deinit(opt.gpa);
-                    var else_ranges = try ranges.clone(opt.gpa);
-                    defer else_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(cb.else_body, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(cb.else_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
             },
             .switch_br => {
@@ -3901,49 +4031,25 @@ fn forwardBody(
                 defer opt.active_tails_base = saved_base;
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
-                    var case_known = try known.clone(opt.gpa);
-                    defer case_known.deinit(opt.gpa);
-                    var case_last: LastStoreMap = .empty;
-                    defer case_last.deinit(opt.gpa);
-                    var case_fknown = try field_known.clone(opt.gpa);
-                    defer case_fknown.deinit(opt.gpa);
-                    var case_flast: FieldLastStoreMap = .empty;
-                    defer case_flast.deinit(opt.gpa);
-                    var case_afknown = try agg_field_known.clone(opt.gpa);
-                    defer case_afknown.deinit(opt.gpa);
-                    var case_ml = try mem_loads.clone(opt.gpa);
-                    defer case_ml.deinit(opt.gpa);
-                    var case_ranges = try ranges.clone(opt.gpa);
-                    defer case_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown, &case_ml, &case_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(case.body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
                 const eb = it.elseBody();
                 if (eb.len > 0) {
-                    var else_known = try known.clone(opt.gpa);
-                    defer else_known.deinit(opt.gpa);
-                    var else_last: LastStoreMap = .empty;
-                    defer else_last.deinit(opt.gpa);
-                    var else_fknown = try field_known.clone(opt.gpa);
-                    defer else_fknown.deinit(opt.gpa);
-                    var else_flast: FieldLastStoreMap = .empty;
-                    defer else_flast.deinit(opt.gpa);
-                    var else_afknown = try agg_field_known.clone(opt.gpa);
-                    defer else_afknown.deinit(opt.gpa);
-                    var else_ml = try mem_loads.clone(opt.gpa);
-                    defer else_ml.deinit(opt.gpa);
-                    var else_ranges = try ranges.clone(opt.gpa);
-                    defer else_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(eb, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
             },
             .loop_switch_br => {
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
-                mem_loads.clearRetainingCapacity();
+                try mem_loads.clearRetainingCapacity(opt.gpa);
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| {
-                        _ = known.remove(m);
-                        _ = ranges.allocs.remove(m);
+                        try known.remove(opt.gpa, m);
+                        try ranges.allocs.remove(opt.gpa, m);
                     }
                 }
                 try opt.applyScopeFieldMods(inst, field_known);
@@ -3954,39 +4060,15 @@ fn forwardBody(
                 const sw = opt.air.unwrapSwitch(inst);
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
-                    var case_known = try known.clone(opt.gpa);
-                    defer case_known.deinit(opt.gpa);
-                    var case_last: LastStoreMap = .empty;
-                    defer case_last.deinit(opt.gpa);
-                    var case_fknown = try field_known.clone(opt.gpa);
-                    defer case_fknown.deinit(opt.gpa);
-                    var case_flast: FieldLastStoreMap = .empty;
-                    defer case_flast.deinit(opt.gpa);
-                    var case_afknown = try agg_field_known.clone(opt.gpa);
-                    defer case_afknown.deinit(opt.gpa);
-                    var case_ml: MemCseState = .{};
-                    defer case_ml.deinit(opt.gpa);
-                    var case_ranges = try ranges.clone(opt.gpa);
-                    defer case_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown, &case_ml, &case_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(case.body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
                 const eb = it.elseBody();
                 if (eb.len > 0) {
-                    var else_known = try known.clone(opt.gpa);
-                    defer else_known.deinit(opt.gpa);
-                    var else_last: LastStoreMap = .empty;
-                    defer else_last.deinit(opt.gpa);
-                    var else_fknown = try field_known.clone(opt.gpa);
-                    defer else_fknown.deinit(opt.gpa);
-                    var else_flast: FieldLastStoreMap = .empty;
-                    defer else_flast.deinit(opt.gpa);
-                    var else_afknown = try agg_field_known.clone(opt.gpa);
-                    defer else_afknown.deinit(opt.gpa);
-                    var else_ml: MemCseState = .{};
-                    defer else_ml.deinit(opt.gpa);
-                    var else_ranges = try ranges.clone(opt.gpa);
-                    defer else_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(eb, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
             },
             .@"try", .try_cold => {
@@ -4061,21 +4143,9 @@ fn forwardBody(
                 if (opt.isTrivialExitBody(try_else)) {
                     try opt.forwardTrivialBody(try_else);
                 } else {
-                    var else_known = try known.clone(opt.gpa);
-                    defer else_known.deinit(opt.gpa);
-                    var else_last: LastStoreMap = .empty;
-                    defer else_last.deinit(opt.gpa);
-                    var else_fknown = try field_known.clone(opt.gpa);
-                    defer else_fknown.deinit(opt.gpa);
-                    var else_flast: FieldLastStoreMap = .empty;
-                    defer else_flast.deinit(opt.gpa);
-                    var else_afknown = try agg_field_known.clone(opt.gpa);
-                    defer else_afknown.deinit(opt.gpa);
-                    var else_ml = try mem_loads.clone(opt.gpa);
-                    defer else_ml.deinit(opt.gpa);
-                    var else_ranges = try ranges.clone(opt.gpa);
-                    defer else_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(try_else, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(try_else, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
                 // Fallthrough after `try` keeps `known` / `field_known` intact (else_body never breaks out).
             },
@@ -4090,21 +4160,9 @@ fn forwardBody(
                 if (opt.isTrivialExitBody(try_ptr_else)) {
                     try opt.forwardTrivialBody(try_ptr_else);
                 } else {
-                    var else_known = try known.clone(opt.gpa);
-                    defer else_known.deinit(opt.gpa);
-                    var else_last: LastStoreMap = .empty;
-                    defer else_last.deinit(opt.gpa);
-                    var else_fknown = try field_known.clone(opt.gpa);
-                    defer else_fknown.deinit(opt.gpa);
-                    var else_flast: FieldLastStoreMap = .empty;
-                    defer else_flast.deinit(opt.gpa);
-                    var else_afknown = try agg_field_known.clone(opt.gpa);
-                    defer else_afknown.deinit(opt.gpa);
-                    var else_ml = try mem_loads.clone(opt.gpa);
-                    defer else_ml.deinit(opt.gpa);
-                    var else_ranges = try ranges.clone(opt.gpa);
-                    defer else_ranges.deinit(opt.gpa);
-                    _ = try opt.forwardBody(try_ptr_else, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    const marks = ScopeMarks.save(known, field_known, agg_field_known, mem_loads, ranges);
+                    defer marks.restore(known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    _ = try opt.forwardBody(try_ptr_else, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                 }
             },
             .br => {
@@ -5426,4 +5484,104 @@ fn hasBrTargeting(
         }
     }
     return false;
+}
+
+test "ScopedMap undo save/restore semantics" {
+    const gpa = std.testing.allocator;
+    var m: ScopedMap(u32, u64) = .empty;
+    defer m.deinit(gpa);
+
+    // Top-level puts (scope_depth == 0) do not grow the undo log.
+    try m.put(gpa, 1, 100);
+    try m.put(gpa, 2, 200);
+    try m.put(gpa, 3, 300);
+    try std.testing.expectEqual(@as(usize, 0), m.undo.items.len);
+
+    // Nested scope: put new, overwrite existing, overwrite same value, remove existing, remove absent.
+    {
+        const s1 = m.save();
+        try m.put(gpa, 4, 400);
+        try m.put(gpa, 1, 101);
+        const len_before_noop = m.undo.items.len;
+        try m.put(gpa, 2, 200); // unchanged value: no undo entry
+        try std.testing.expectEqual(len_before_noop, m.undo.items.len);
+        try m.remove(gpa, 3);
+        try m.remove(gpa, 999); // absent key: no undo entry
+        try std.testing.expectEqual(len_before_noop + 1, m.undo.items.len);
+
+        // Inner scope clears map and re-populates different keys.
+        {
+            const s2 = m.save();
+            try m.clearRetainingCapacity(gpa);
+            try std.testing.expectEqual(@as(u32, 0), m.count());
+            try m.put(gpa, 10, 1000);
+            try m.put(gpa, 1, 999);
+            m.restore(s2);
+        }
+
+        // After s2 restore, s1 state must be intact.
+        try std.testing.expectEqual(@as(u32, 3), m.count());
+        try std.testing.expectEqual(@as(?u64, 101), m.get(1));
+        try std.testing.expectEqual(@as(?u64, 200), m.get(2));
+        try std.testing.expectEqual(@as(?u64, null), m.get(3));
+        try std.testing.expectEqual(@as(?u64, 400), m.get(4));
+        try std.testing.expectEqual(@as(?u64, null), m.get(10));
+
+        m.restore(s1);
+    }
+
+    // After s1 restore, top-level state must be intact and undo buffer empty.
+    try std.testing.expectEqual(@as(u32, 3), m.count());
+    try std.testing.expectEqual(@as(?u64, 100), m.get(1));
+    try std.testing.expectEqual(@as(?u64, 200), m.get(2));
+    try std.testing.expectEqual(@as(?u64, 300), m.get(3));
+    try std.testing.expectEqual(@as(?u64, null), m.get(4));
+    try std.testing.expectEqual(@as(usize, 0), m.undo.items.len);
+}
+
+test "ScopedMap tombstone rehash on repeated remove/restore at full load" {
+    const gpa = std.testing.allocator;
+    var m: ScopedMap(u32, u32) = .empty;
+    defer m.deinit(gpa);
+
+    // Fill map to drive `available` to 0 (default capacity 8, max load 80% = 6).
+    for (0..6) |i| {
+        try m.put(gpa, @intCast(i), @intCast(i * 10));
+    }
+
+    // Repeatedly remove and restore more times than capacity to trigger tombstone exhaustion.
+    for (0..32) |_| {
+        const mark = m.save();
+        try m.remove(gpa, 0);
+        try m.remove(gpa, 1);
+        try m.put(gpa, 0, 999);
+        try m.remove(gpa, 0);
+        m.restore(mark);
+        try std.testing.expectEqual(@as(u32, 6), m.count());
+        for (0..6) |i| {
+            try std.testing.expectEqual(@as(?u32, @intCast(i * 10)), m.get(@intCast(i)));
+        }
+    }
+}
+
+test "ScopedMap OOM safety leaves map consistent on restore" {
+    var base: ScopedMap(u32, u32) = .empty;
+    defer base.deinit(std.testing.allocator);
+    try base.put(std.testing.allocator, 1, 10);
+    try base.put(std.testing.allocator, 2, 20);
+    try base.put(std.testing.allocator, 3, 30);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const fa = failing.allocator();
+    const mark = base.save();
+    // Allocating undo buffer fails before mutating `base.map`.
+    try std.testing.expectError(error.OutOfMemory, base.put(fa, 1, 99));
+    try std.testing.expectError(error.OutOfMemory, base.remove(fa, 2));
+    try std.testing.expectError(error.OutOfMemory, base.clearRetainingCapacity(fa));
+    base.restore(mark);
+
+    try std.testing.expectEqual(@as(u32, 3), base.count());
+    try std.testing.expectEqual(@as(?u32, 10), base.get(1));
+    try std.testing.expectEqual(@as(?u32, 20), base.get(2));
+    try std.testing.expectEqual(@as(?u32, 30), base.get(3));
 }
