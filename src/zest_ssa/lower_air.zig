@@ -4402,7 +4402,31 @@ const LowerCtx = struct {
                         const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
                         return self.unpackGpPairToMem(lo, hi, arg_ty);
                     }
-                    if (self.arg_gp_left == 1) return self.fail("a64_arg_pair_split");
+                    if (self.arg_gp_left == 1) {
+                        // Upstream `Select.zig:12463` (`CallAbiIterator.integers`) splits `<=8B`-aligned
+                        // `9..16B` non-HFA `.auto` aggregates across `x7` (part 0, 8B) and `[sp + alignForward(nsaa, 8)]`
+                        // (part 1, `hi_size = abi_size - 8`), advancing `nsaa` by `hi_size` (diverging from AAPCS64 C.9).
+                        // Match that convention on `.auto` so ZestSSA stays ABI-compatible with internal Zig calls,
+                        // while keeping C / `aarch64_aapcs*` fail-closed.
+                        if (self.func.abi_cc != .auto) return self.fail("a64_arg_pair_split");
+                        self.arg_gp_left = 0;
+                        const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                        const hi_size = abi_size - 8;
+                        const aligned = std.mem.alignForward(u64, self.arg_stack_off, 8);
+                        const end = std.math.add(u64, aligned, hi_size) catch return self.fail("arg_stack_ovf");
+                        if (end > std.math.maxInt(i32) - 64) return self.fail("arg_stack_huge");
+                        self.arg_stack_off = @intCast(end);
+                        const hi_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = @intCast(aligned) });
+                        const slot_align = @min(@max(nat_align, 8), 16);
+                        const slot_ptr = try self.allocTempSlot(abi_size, slot_align);
+                        const slot_flags = memFlagsForAlign(slot_align, false);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = slot_ptr, .val = lo, .off = 0, .flags = slot_flags },
+                        });
+                        const hi_dst = try self.emitPtrAddConst(slot_ptr, 8);
+                        try self.emitCopyBytes(hi_dst, hi_ptr, hi_size, subFlags(slot_flags, 8), memFlagsForAlign(8, false));
+                        return .{ .mem = .{ .ptr = slot_ptr, .ty = arg_ty } };
+                    }
                     const off = try self.allocIncomingStackArg(arg_ty);
                     const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
                     return .{ .mem = .{ .ptr = ptr_id, .ty = arg_ty } };
@@ -6317,7 +6341,32 @@ const LowerCtx = struct {
                     try reg_args.append(self.gpa, pair.hi);
                     continue;
                 }
-                if (gp_left == 1) return self.fail("call_a64_pair_split");
+                if (gp_left == 1) {
+                    // Match upstream `Select.zig:12463` (`CallAbiIterator.integers`) on `.auto` calls:
+                    // part 0 (8B) goes in `x7`, part 1 (`hi_size = abi_size - 8`) goes at
+                    // `[sp + alignForward(nsaa, 8)]`, advancing `nsaa` by `hi_size`.
+                    // Keep C / `aarch64_aapcs*` fail-closed.
+                    if (fn_info.cc != .auto) return self.fail("call_a64_pair_split");
+                    if (ea.val != .mem) return self.fail("call_a64_pair_val");
+                    gp_left = 0;
+                    const src_ptr = ea.val.mem.ptr;
+                    const src_flags = memFlagsForAlign(nat_align, false);
+                    const lo = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                        .load = .{ .ptr = src_ptr, .off = 0, .flags = src_flags },
+                    });
+                    try reg_args.append(self.gpa, lo);
+                    const hi_size = arg_ty.abiSize(zcu) - 8;
+                    stack_off = std.mem.alignForward(u64, stack_off, 8);
+                    max_stack_align = @max(max_stack_align, 8);
+                    if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                    const hi_dst = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                        .param_index = @intCast(stack_off),
+                    });
+                    const hi_src = try self.emitPtrAddConst(src_ptr, 8);
+                    try self.emitCopyBytes(hi_dst, hi_src, hi_size, memFlagsForAlign(8, false), subFlags(src_flags, 8));
+                    stack_off = std.math.add(u64, stack_off, hi_size) catch return self.fail("call_stack_end_ovf");
+                    continue;
+                }
             } else if (self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) <= self.target.ptrBytes()) {
                 if (gp_left >= 1) {
                     gp_left -= 1;

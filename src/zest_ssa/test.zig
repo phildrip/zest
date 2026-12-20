@@ -16164,3 +16164,184 @@ test "Phase 14 AArch64: odd-width unsigned add_safe and sub_safe (u7, u13, u45)"
         }
     }
 }
+
+test "Phase 15 AArch64: auto pair split across x7 and stack" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const A64Op = a64_isel.A64Op;
+
+    const emitChunkedCopy = struct {
+        fn run(
+            f: *Func,
+            alloc_gpa: std.mem.Allocator,
+            bb: ir.BlockId,
+            dst_ptr: ir.InstId,
+            src_ptr: ir.InstId,
+            size: u64,
+            dst_align: u8,
+            src_align: u8,
+        ) !struct { bytes: u64, last_val: ir.InstId } {
+            var off: u64 = 0;
+            var last_val: ir.InstId = undefined;
+            while (off < size) {
+                const rem = size - off;
+                const chunk: u64, const sty: ir.ScalarType = if (rem >= 8)
+                    .{ 8, .i64 }
+                else if (rem >= 4)
+                    .{ 4, .i32 }
+                else if (rem >= 2)
+                    .{ 2, .i16 }
+                else
+                    .{ 1, .i8 };
+                const off_i32: i32 = @intCast(off);
+                const v = try f.appendInst(alloc_gpa, bb, .load, sty, .{
+                    .load = .{ .ptr = src_ptr, .off = off_i32, .flags = ir.MemFlags.fromAlign(src_align) },
+                });
+                _ = try f.appendInst(alloc_gpa, bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = v, .off = off_i32, .flags = ir.MemFlags.fromAlign(dst_align) },
+                });
+                last_val = v;
+                off += chunk;
+            }
+            return .{ .bytes = off, .last_val = last_val };
+        }
+    }.run;
+
+    // Cover every split aggregate size 9..16 (hi_size = 1..8), including odd byte counts.
+    var abi_size: u64 = 9;
+    while (abi_size <= 16) : (abi_size += 1) {
+        const hi_size: u64 = abi_size - 8;
+
+        // Callee shape: x0..x6 (7 GP params), x7 (part 0, 8B),
+        // arg_addr(0) (part 1, `hi_size` bytes copied strictly within `abi_size`).
+        var callee = Func.init("p15_pair_split_callee", t64);
+        defer callee.deinit(gpa);
+        callee.abi_cc = .auto;
+        try callee.addRetType(gpa, .i64);
+        const bb = try callee.addBlock(gpa);
+        var i: usize = 0;
+        while (i < 7) : (i += 1) {
+            _ = try callee.addBlockParam(gpa, bb, .i64);
+        }
+        const lo = try callee.addBlockParam(gpa, bb, .i64);
+        const hi_ptr = try callee.appendInst(gpa, bb, .arg_addr, .ptr, .{ .param_index = 0 });
+        const slot = try callee.addSlot(gpa, .{ .size = @intCast(abi_size), .alignment = 8 });
+        const slot_ptr = try callee.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try callee.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = slot_ptr, .val = lo, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const eight = try callee.addIconst(gpa, bb, .i64, 8);
+        const hi_dst = try callee.appendInst(gpa, bb, .ptr_add, .ptr, .{
+            .bin = .{ .a = slot_ptr, .b = eight },
+        });
+        const callee_copy = try emitChunkedCopy(&callee, gpa, bb, hi_dst, hi_ptr, hi_size, 1, 1);
+        try testing.expectEqual(hi_size, callee_copy.bytes);
+
+        const ret_lo = try callee.appendInst(gpa, bb, .load, .i64, .{
+            .load = .{ .ptr = slot_ptr, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const tail_sty = callee.instPtr(callee_copy.last_val).ty;
+        const ret_hi = try callee.appendInst(gpa, bb, .load, tail_sty, .{
+            .load = .{ .ptr = hi_dst, .off = @intCast(hi_size - (switch (tail_sty) {
+                .i64 => @as(u64, 8),
+                .i32 => 4,
+                .i16 => 2,
+                .i8 => 1,
+                else => unreachable,
+            })), .flags = ir.MemFlags.fromAlign(1) },
+        });
+        const ret_hi64 = if (tail_sty == .i64)
+            ret_hi
+        else
+            try callee.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = ret_hi } });
+        const sum = try callee.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = ret_lo, .b = ret_hi64 } });
+        _ = try callee.addRet(gpa, bb, &.{sum});
+        try verify_mod.verify(gpa, &callee);
+
+        var callee_cfg = try Cfg.compute(gpa, &callee);
+        defer callee_cfg.deinit(gpa);
+        var callee_mir = try a64_isel.select(gpa, &callee, &callee_cfg, .{});
+        defer callee_mir.deinit(gpa);
+        var callee_alloc = try regalloc.allocate(gpa, &callee_mir.vfunc);
+        defer callee_alloc.deinit(gpa);
+
+        // Assert ISel + regalloc actually bind param 7 (`lo`) to x7 and incoming part 1 to offset 0.
+        var saw_entry_args = false;
+        var saw_arg_addr = false;
+        for (callee_mir.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .entry_args) {
+                saw_entry_args = true;
+                try testing.expectEqual(@as(usize, 8), mi.operands.len);
+                const op7 = callee_mir.vfunc.operands.items[mi.operands.start + 7];
+                try testing.expect(op7.constraint == .fixed and op7.constraint.fixed == a64_target.gp.x7);
+                try testing.expectEqual(a64_target.gp.x7, callee_alloc.operand_regs[mi.operands.start + 7]);
+            } else if (op == .arg_addr) {
+                saw_arg_addr = true;
+                try testing.expectEqual(@as(u32, 0), mi.payload);
+            }
+        }
+        try testing.expect(saw_entry_args);
+        try testing.expect(saw_arg_addr);
+
+        // Caller shape: passes x0..x6 + split part 0 in x7 + part 1 (`hi_size` bytes)
+        // at `call_arg_addr(0)`.
+        var caller = Func.init("p15_pair_split_caller", t64);
+        defer caller.deinit(gpa);
+        caller.abi_cc = .auto;
+        try caller.addRetType(gpa, .i64);
+        const cbb = try caller.addBlock(gpa);
+        const src_slot = try caller.addSlot(gpa, .{ .size = @intCast(abi_size), .alignment = 8 });
+        const src_ptr = try caller.appendInst(gpa, cbb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = src_slot, .off = 0 } });
+        const lo_val = try caller.appendInst(gpa, cbb, .load, .i64, .{
+            .load = .{ .ptr = src_ptr, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const hi_dst_arg = try caller.appendInst(gpa, cbb, .call_arg_addr, .ptr, .{ .param_index = 0 });
+        const c_eight = try caller.addIconst(gpa, cbb, .i64, 8);
+        const hi_src = try caller.appendInst(gpa, cbb, .ptr_add, .ptr, .{
+            .bin = .{ .a = src_ptr, .b = c_eight },
+        });
+        const caller_copy = try emitChunkedCopy(&caller, gpa, cbb, hi_dst_arg, hi_src, hi_size, 1, 1);
+        try testing.expectEqual(hi_size, caller_copy.bytes);
+
+        var call_args: [8]ir.InstId = undefined;
+        for (0..7) |k| call_args[k] = try caller.addIconst(gpa, cbb, .i64, k);
+        call_args[7] = lo_val;
+        const res = try caller.addCall(gpa, cbb, .i64, .nav, 1, 0, &call_args);
+        caller.call_stack_bytes = @intCast(hi_size);
+        caller.call_stack_align = 8;
+        _ = try caller.addRet(gpa, cbb, &.{res});
+        try verify_mod.verify(gpa, &caller);
+
+        var caller_cfg = try Cfg.compute(gpa, &caller);
+        defer caller_cfg.deinit(gpa);
+        var caller_mir = try a64_isel.select(gpa, &caller, &caller_cfg, .{});
+        defer caller_mir.deinit(gpa);
+        var caller_alloc = try regalloc.allocate(gpa, &caller_mir.vfunc);
+        defer caller_alloc.deinit(gpa);
+
+        // Assert ISel + regalloc actually pass arg 7 (`lo`) in x7 and outgoing part 1 at offset 0.
+        var saw_call_arg_addr = false;
+        var saw_call = false;
+        for (caller_mir.vfunc.insts.items) |mi| {
+            const op: A64Op = @fromBackingInt(@intCast(mi.arch_op));
+            if (op == .call_arg_addr) {
+                saw_call_arg_addr = true;
+                try testing.expectEqual(@as(u32, 0), mi.payload);
+            } else if (op == .call_direct) {
+                saw_call = true;
+                var fixed_x7_uses: usize = 0;
+                for (0..mi.operands.len) |oi| {
+                    const oper = caller_mir.vfunc.operands.items[mi.operands.start + oi];
+                    if (oper.kind == .use and oper.constraint == .fixed and oper.constraint.fixed == a64_target.gp.x7) {
+                        try testing.expectEqual(a64_target.gp.x7, caller_alloc.operand_regs[mi.operands.start + oi]);
+                        fixed_x7_uses += 1;
+                    }
+                }
+                try testing.expectEqual(@as(usize, 1), fixed_x7_uses);
+            }
+        }
+        try testing.expect(saw_call_arg_addr);
+        try testing.expect(saw_call);
+    }
+}
