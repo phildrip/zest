@@ -21592,3 +21592,98 @@ test "Phase 52: aarch64 f16/f80/f128 float mod and 65..128-bit int/float convers
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 53: aarch64 f16 fp_pair return, odd-width int_from_float, and i128 AAPCS64 call_cc" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. 2-element `f16` HFA pair return (`Complex(f16)` / `Modf(f16)`) in `v0, v1`
+    //    packed as `.v128` via `vsplat(.i16)` and unpacked via `vextract(.i16, 0)`.
+    {
+        var f = Func.init("p53_f16_fp_pair_ret", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const h0 = try f.addBlockParam(gpa, bb0, .i16);
+        const h1 = try f.addBlockParam(gpa, bb0, .i16);
+        const v0 = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .a = h0, .elem = .i16 } });
+        const v1 = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .a = h1, .elem = .i16 } });
+        const r0 = try f.addCall(gpa, bb0, .v128, .nav, 1, 0, &.{ v0, v1 });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .v128, .{ .un = .{ .a = r0 } });
+        const o0 = try f.appendInst(gpa, bb0, .vextract, .i16, .{ .vextract = .{ .a = r0, .elem = .i16, .lane = 0 } });
+        const o1 = try f.appendInst(gpa, bb0, .vextract, .i16, .{ .vextract = .{ .a = r1, .elem = .i16, .lane = 0 } });
+        const p0 = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .a = o0, .elem = .i16 } });
+        const p1 = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .a = o1, .elem = .i16 } });
+        _ = try f.addRet(gpa, bb0, &.{ p0, p1 });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Odd-width `float_to_int_{s,u}` (e.g. `u11`/`i12`/`u24`/`i25`/`u53`/`i54`) canonicalized
+    //    via shift/mask into container `.i16`/`.i32`/`.i64`.
+    inline for (.{
+        .{ .src = ir.ScalarType.f32, .dst = ir.ScalarType.i16, .signed = false, .bits = @as(u64, 11) },
+        .{ .src = ir.ScalarType.f32, .dst = ir.ScalarType.i16, .signed = true, .bits = @as(u64, 12) },
+        .{ .src = ir.ScalarType.f32, .dst = ir.ScalarType.i32, .signed = false, .bits = @as(u64, 24) },
+        .{ .src = ir.ScalarType.f32, .dst = ir.ScalarType.i32, .signed = true, .bits = @as(u64, 25) },
+        .{ .src = ir.ScalarType.f64, .dst = ir.ScalarType.i64, .signed = false, .bits = @as(u64, 53) },
+        .{ .src = ir.ScalarType.f64, .dst = ir.ScalarType.i64, .signed = true, .bits = @as(u64, 54) },
+    }) |tc| {
+        var f = Func.init("p53_i2f_odd", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, tc.dst);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, tc.src);
+        const raw = try f.appendInst(gpa, bb0, if (tc.signed) .float_to_int_s else .float_to_int_u, tc.dst, .{ .un = .{ .a = x } });
+        const out = if (tc.signed) blk: {
+            const sh: u64 = tc.dst.bitSize(t64) - tc.bits;
+            const shc = try f.addIconst(gpa, bb0, tc.dst, sh);
+            const l = try f.appendInst(gpa, bb0, .shl, tc.dst, .{ .bin = .{ .a = raw, .b = shc } });
+            break :blk try f.appendInst(gpa, bb0, .shr_s, tc.dst, .{ .bin = .{ .a = l, .b = shc } });
+        } else blk: {
+            const mask: u64 = (@as(u64, 1) << @intCast(tc.bits)) - 1;
+            const mc = try f.addIconst(gpa, bb0, tc.dst, mask);
+            break :blk try f.appendInst(gpa, bb0, .bit_and, tc.dst, .{ .bin = .{ .a = raw, .b = mc } });
+        };
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. `compiler_rt.int.__divmodti4` style AAPCS64 C call passing/returning `i128` pairs.
+    {
+        var f = Func.init("p53_divmodti4", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const r0 = try f.addCall(gpa, bb0, .i64, .nav, 2, 0, &.{ a_lo, a_hi, b_lo, b_hi });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        _ = try f.addRet(gpa, bb0, &.{ r0, r1 });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

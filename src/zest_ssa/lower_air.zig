@@ -812,11 +812,14 @@ const LowerCtx = struct {
     }
 
     /// Returns scalar type and element byte stride for a 2-element AArch64 float HFA
-    /// (`f32`, `f64`, or `f128` pairs such as `Modf(f64)` or `Complex(f128)`), returned in `v0, v1`.
+    /// (`f16`, `f32`, `f64`, or `f128` pairs such as `Complex(f16)`, `Modf(f64)`, or
+    /// `Complex(f128)`), returned in `v0, v1`. `f16` elements are carried as `.v128`
+    /// (`vsplat(.i16)` / `vextract(.i16, 0)`) matching Ph49's `f16` HFA arg convention.
     fn a64FloatHfaPair(self: *const LowerCtx, ty: Type) ?struct { sty: ScalarType, elem_bytes: i32 } {
         const hfa = self.a64FloatHfa(ty) orelse return null;
         if (hfa.count != 2) return null;
         const sty: ScalarType = switch (hfa.base) {
+            .half => .v128,
             .single => .f32,
             .double => .f64,
             .quad => .v128,
@@ -4343,7 +4346,6 @@ const LowerCtx = struct {
                             continue;
                         }
                     }
-                    if (self.oddUnsignedBits(ty_op.ty) != null or self.oddSignedBits(ty_op.ty) != null) return self.fail("i2f_odd");
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail(if (is_safe_conv) "int_from_float_safe" else "i2f_dst");
                     if (!dst_sty.isInt()) return self.fail(if (is_safe_conv) "int_from_float_safe" else "i2f_nonint");
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
@@ -4393,13 +4395,15 @@ const LowerCtx = struct {
                         _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
                         self.cur_bb = ok_bb;
                         const op: ir.Opcode = if (signed) .float_to_int_s else .float_to_int_u;
-                        const id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = f_val } });
+                        const raw_id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = f_val } });
+                        const id = try self.canonOddIfNeeded(raw_id, ty_op.ty, dst_sty);
                         self.vals[bi] = .{ .scalar = id };
                         continue;
                     }
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const op: ir.Opcode = if (self.isSignedIntType(ty_op.ty)) .float_to_int_s else .float_to_int_u;
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
+                    const raw_id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
+                    const id = try self.canonOddIfNeeded(raw_id, ty_op.ty, dst_sty);
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .fpext, .fptrunc => {
@@ -6009,13 +6013,25 @@ const LowerCtx = struct {
                     break :blk v.mem.ptr;
                 };
                 const flags = memFlagsForAlign(@min(ret_ty.abiAlignment(zcu).toByteUnits() orelse 1, @as(u64, @intCast(hp.elem_bytes))), false);
-                const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
-                    .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                });
-                const v1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
-                    .load = .{ .ptr = ptr_id, .off = hp.elem_bytes, .flags = flags },
-                });
-                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
+                if (hp.elem_bytes == 2) {
+                    const h0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    const h1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = 2, .flags = flags },
+                    });
+                    const v0 = try self.emitPackA64F16Ret(h0);
+                    const v1 = try self.emitPackA64F16Ret(h1);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
+                } else {
+                    const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    const v1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
+                        .load = .{ .ptr = ptr_id, .off = hp.elem_bytes, .flags = flags },
+                    });
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
+                }
             },
             .sret => {
                 assert(self.sret_ptr != .none);
@@ -6095,13 +6111,25 @@ const LowerCtx = struct {
                 const hp = self.a64FloatHfaPair(ret_ty) orelse return self.fail("ret_fp_pair");
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
                 const flags = try self.memFlagsForPtr(ptr_ty);
-                const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
-                    .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                });
-                const v1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
-                    .load = .{ .ptr = ptr_id, .off = hp.elem_bytes, .flags = flags },
-                });
-                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
+                if (hp.elem_bytes == 2) {
+                    const h0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    const h1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = 2, .flags = flags },
+                    });
+                    const v0 = try self.emitPackA64F16Ret(h0);
+                    const v1 = try self.emitPackA64F16Ret(h1);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
+                } else {
+                    const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    const v1 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hp.sty, .{
+                        .load = .{ .ptr = ptr_id, .off = hp.elem_bytes, .flags = flags },
+                    });
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ v0, v1 });
+                }
             },
             .gp_agg => {
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
@@ -7802,14 +7830,14 @@ const LowerCtx = struct {
         const dst_info = dst_ty.intInfo(self.zcu);
         const dst_bits = dst_info.bits;
         const signed = dst_info.signedness == .signed;
-        const is_odd = self.oddUnsignedBits(dst_ty) != null or self.oddSignedBits(dst_ty) != null;
 
         if (self.isA64F16(src_ty)) {
-            if (dst_bits <= 64 and !is_odd) {
+            if (dst_bits <= 64) {
                 const dst_sty = self.mapScalarType(dst_ty) orelse return null;
                 const f = try self.emitF16ToF32(try self.lowerScalarRef(operand));
                 const op: ir.Opcode = if (signed) .float_to_int_s else .float_to_int_u;
-                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = f } }) };
+                const raw = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = f } });
+                return .{ .scalar = try self.canonOddIfNeeded(raw, dst_ty, dst_sty) };
             }
             if (dst_bits > 64 and dst_bits <= 128) {
                 const vh = try self.emitPackA64F16Ret(try self.lowerScalarRef(operand));
@@ -7846,7 +7874,7 @@ const LowerCtx = struct {
             }
             const args = args_buf[0..arg_count];
 
-            if (dst_bits <= 32 and !is_odd) {
+            if (dst_bits <= 32) {
                 const dst_sty = self.mapScalarType(dst_ty) orelse return null;
                 const sym_name: [:0]const u8 = if (is_f80)
                     (if (signed) "__fixxfsi" else "__fixunsxfsi")
@@ -7854,10 +7882,10 @@ const LowerCtx = struct {
                     (if (signed) "__fixtfsi" else "__fixunstfsi");
                 const sym_id = try self.func.addExternSym(self.gpa, sym_name);
                 const r = try self.func.addCall(self.gpa, self.cur_bb, .i32, .extern_sym, sym_id, 0, args);
-                if (dst_sty == .i32) return .{ .scalar = r };
-                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = r } }) };
+                const raw = if (dst_sty == .i32) r else try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = r } });
+                return .{ .scalar = try self.canonOddIfNeeded(raw, dst_ty, dst_sty) };
             }
-            if (dst_bits <= 64 and !is_odd) {
+            if (dst_bits <= 64) {
                 const dst_sty = self.mapScalarType(dst_ty) orelse return null;
                 const sym_name: [:0]const u8 = if (is_f80)
                     (if (signed) "__fixxfdi" else "__fixunsxfdi")
@@ -7865,8 +7893,8 @@ const LowerCtx = struct {
                     (if (signed) "__fixtfdi" else "__fixunstfdi");
                 const sym_id = try self.func.addExternSym(self.gpa, sym_name);
                 const r = try self.func.addCall(self.gpa, self.cur_bb, .i64, .extern_sym, sym_id, 0, args);
-                if (dst_sty == .i64) return .{ .scalar = r };
-                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = r } }) };
+                const raw = if (dst_sty == .i64) r else try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = r } });
+                return .{ .scalar = try self.canonOddIfNeeded(raw, dst_ty, dst_sty) };
             }
             if (dst_bits > 64 and dst_bits <= 128) {
                 const sym_name: [:0]const u8 = if (is_f80)
@@ -9365,7 +9393,7 @@ const LowerCtx = struct {
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_abi");
-        if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar and !(is_aapcs64_call and ret_abi == .gp_pair and self.isA64F80(ret_ty))) return self.fail("call_cc");
+        if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar and !(is_aapcs64_call and ret_abi == .gp_pair and (self.isA64F80(ret_ty) or self.is128Int(ret_ty)))) return self.fail("call_cc");
         const is_darwin_sub32_ret = fn_info.cc == .aarch64_aapcs_darwin and ret_abi == .scalar and self.isSub32IntScalar(ret_ty);
 
         var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
@@ -9408,7 +9436,7 @@ const LowerCtx = struct {
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
             if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
             const is_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
-            if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
+            if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null and !(is_aapcs64_call and self.is128Int(arg_ty))) return self.fail("call_cc");
             if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
             if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and
                 !self.isAarch64F128PairHfa(arg_ty) and
@@ -9846,12 +9874,27 @@ const LowerCtx = struct {
                 });
                 const slot = try self.allocSlotForType(ret_ty);
                 const flags = memFlagsForAlign(@min(ret_ty.abiAlignment(zcu).toByteUnits() orelse 1, @as(u64, @intCast(hp.elem_bytes))), false);
-                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                    .store = .{ .ptr = slot, .val = call_id, .off = 0, .flags = flags },
-                });
-                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                    .store = .{ .ptr = slot, .val = v1_id, .off = hp.elem_bytes, .flags = flags },
-                });
+                if (hp.elem_bytes == 2) {
+                    const h0 = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
+                        .vextract = .{ .a = call_id, .elem = .i16, .lane = 0 },
+                    });
+                    const h1 = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
+                        .vextract = .{ .a = v1_id, .elem = .i16, .lane = 0 },
+                    });
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot, .val = h0, .off = 0, .flags = flags },
+                    });
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot, .val = h1, .off = 2, .flags = flags },
+                    });
+                } else {
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot, .val = call_id, .off = 0, .flags = flags },
+                    });
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot, .val = v1_id, .off = hp.elem_bytes, .flags = flags },
+                    });
+                }
                 self.vals[bi] = .{ .mem = .{ .ptr = slot, .ty = ret_ty } };
             },
             .sret => {

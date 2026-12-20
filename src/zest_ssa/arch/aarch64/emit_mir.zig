@@ -2680,7 +2680,122 @@ const Emitter = struct {
     // Branch patching & Mir finalization
     // ------------------------------------------------------------------------
 
+    /// Patches all recorded branch fixups in `body_fwd`, relaxing any out-of-range
+    /// conditional/compare branches (`b.cond`, `cbz`, `cbnz` exceeding ±1 MiB `i21`)
+    /// into an inverted short skip (`+8`) over an unconditional `b` (±128 MiB `i28`).
+    /// Remaps `block_starts`, `fixups`, and all forward reloc indices in O(N) per pass.
     fn patchBranches(self: *Emitter) EmitError!void {
+        const gpa = self.gpa;
+
+        // Fast path: if every branch already fits in its native encoding, patch in place
+        // with zero allocations.
+        const initial_body_len: i64 = @intCast(self.body_fwd.items.len);
+        var needs_relax = false;
+        for (self.fixups.items) |fx| {
+            const target_idx: i64 = switch (fx.target) {
+                .block => |mb| @intCast(self.block_starts[mb.index()]),
+                .epilogue => initial_body_len,
+            };
+            const delta_bytes: i64 = (target_idx - @as(i64, fx.inst_idx)) * 4;
+            switch (fx.kind) {
+                .b => {},
+                .b_cond, .cbz, .cbnz => {
+                    if (delta_bytes < std.math.minInt(i21) or delta_bytes > std.math.maxInt(i21)) {
+                        needs_relax = true;
+                        break;
+                    }
+                },
+            }
+        }
+
+        if (needs_relax) {
+            // Fixed-point relaxation: each conditional branch can be relaxed to `.b` at most
+            // once, so the loop always terminates even if shifting pushes another branch over i21.
+            while (true) {
+                const old_len = self.body_fwd.items.len;
+                const old_len_i64: i64 = @intCast(old_len);
+                const relax_flags = try gpa.alloc(bool, self.fixups.items.len);
+                defer gpa.free(relax_flags);
+                @memset(relax_flags, false);
+
+                var relax_count: usize = 0;
+                for (self.fixups.items, 0..) |fx, fi| {
+                    const target_idx: i64 = switch (fx.target) {
+                        .block => |mb| @intCast(self.block_starts[mb.index()]),
+                        .epilogue => old_len_i64,
+                    };
+                    const delta_bytes: i64 = (target_idx - @as(i64, fx.inst_idx)) * 4;
+                    switch (fx.kind) {
+                        .b => {},
+                        .b_cond, .cbz, .cbnz => {
+                            if (delta_bytes < std.math.minInt(i21) or delta_bytes > std.math.maxInt(i21)) {
+                                relax_flags[fi] = true;
+                                relax_count += 1;
+                            }
+                        },
+                    }
+                }
+                if (relax_count == 0) break;
+
+                // Mark which instruction indices get an inserted `b target` slot right after them.
+                const insert_after = try gpa.alloc(bool, old_len);
+                defer gpa.free(insert_after);
+                @memset(insert_after, false);
+                for (self.fixups.items, 0..) |fx, fi| {
+                    if (relax_flags[fi]) insert_after[fx.inst_idx] = true;
+                }
+
+                // Prefix sum mapping old instruction index -> new instruction index.
+                const new_idx = try gpa.alloc(u32, old_len);
+                defer gpa.free(new_idx);
+                var running: u32 = 0;
+                for (0..old_len) |i| {
+                    new_idx[i] = running;
+                    running += 1;
+                    if (insert_after[i]) running += 1;
+                }
+                const new_len: u32 = running;
+
+                var new_body: std.ArrayListUnmanaged(Instruction) = .empty;
+                errdefer new_body.deinit(gpa);
+                try new_body.ensureTotalCapacityPrecise(gpa, new_len);
+                for (0..old_len) |i| {
+                    new_body.appendAssumeCapacity(self.body_fwd.items[i]);
+                    if (insert_after[i]) {
+                        new_body.appendAssumeCapacity(.b(0));
+                    }
+                }
+
+                // Rewrite relaxed branches to inverted short skip (`+8`) over the inserted `b`.
+                for (self.fixups.items, 0..) |*fx, fi| {
+                    const mapped = new_idx[fx.inst_idx];
+                    if (relax_flags[fi]) {
+                        new_body.items[mapped] = switch (fx.kind) {
+                            .b_cond => .@"b."(invertCond(fx.cond), 8),
+                            .cbz => .cbnz(fx.reg, 8),
+                            .cbnz => .cbz(fx.reg, 8),
+                            .b => unreachable,
+                        };
+                        fx.inst_idx = mapped + 1;
+                        fx.kind = .b;
+                    } else {
+                        fx.inst_idx = mapped;
+                    }
+                }
+
+                for (self.block_starts) |*bs| {
+                    bs.* = if (bs.* == old_len) new_len else new_idx[bs.*];
+                }
+                for (self.nav_relocs_fwd.items) |*r| r.fwd_idx = new_idx[r.fwd_idx];
+                for (self.uav_relocs_fwd.items) |*r| r.fwd_idx = new_idx[r.fwd_idx];
+                for (self.lazy_relocs_fwd.items) |*r| r.fwd_idx = new_idx[r.fwd_idx];
+                for (self.global_relocs_fwd.items) |*r| r.fwd_idx = new_idx[r.fwd_idx];
+
+                self.body_fwd.deinit(gpa);
+                self.body_fwd = new_body;
+            }
+        }
+
         const body_len: i64 = @intCast(self.body_fwd.items.len);
         for (self.fixups.items) |fx| {
             const target_idx: i64 = switch (fx.target) {
@@ -4647,4 +4762,71 @@ test "AArch64 emitMir: bit_reverse emits rbit (and ubfm lsr for i8/i16)" {
         try testing.expect(found_rbit);
         if (c.expect_shift != null) try testing.expect(found_shift);
     }
+}
+
+test "AArch64 emitMir: patchBranches relaxes out-of-range b_cond/cbz/cbnz (>i21) and shifts relocs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var dummy_func = ir.Func.init("p53_branch_relax", .{});
+    defer dummy_func.deinit(gpa);
+    var dummy_isel: IselResult = .{
+        .vfunc = mach.VFunc.init(gpa),
+    };
+    defer dummy_isel.deinit(gpa);
+    var dummy_alloc: regalloc.AllocResult = .{
+        .vreg_locs = &.{},
+        .num_spill_slots = 0,
+        .clobbered_callee_saved = .{},
+    };
+    var dummy_layout: frame_layout.FrameLayout = .{
+        .has_frame = false,
+        .frame_size = 0,
+        .slot_offsets = &.{},
+        .spill_base = 0,
+        .saved_gp_count = 0,
+        .saved_fp_count = 0,
+        .saved_gp_base = 0,
+        .saved_fp_base = 0,
+        .realigned_align = 0,
+    };
+
+    var em: Emitter = .{
+        .gpa = gpa,
+        .ip = null,
+        .ssa_func = &dummy_func,
+        .isel = &dummy_isel,
+        .alloc = &dummy_alloc,
+        .layout = &dummy_layout,
+    };
+    defer em.deinit();
+
+    // Layout: [0] b_cond eq -> block 1, [1] cbz x0 -> block 1, [2] cbnz x1 -> block 1,
+    // [3] dummy reloc marker, [4..262150] nops (exceeds i21 = ±1 MiB), [262150] block 1 ret.
+    const nop_count: usize = 262_146;
+    em.block_starts = try gpa.alloc(u32, 2);
+    em.block_starts[0] = 0;
+    try em.emitBranch(.b_cond, .eq, .xzr, .{ .block = @fromBackingInt(@as(u32, 1)) });
+    try em.emitBranch(.cbz, .al, .x0, .{ .block = @fromBackingInt(@as(u32, 1)) });
+    try em.emitBranch(.cbnz, .al, .x1, .{ .block = @fromBackingInt(@as(u32, 1)) });
+    try em.global_relocs_fwd.append(gpa, .{ .fwd_idx = @intCast(em.body_fwd.items.len), .name = "sym" });
+    try em.emit(.nop());
+    try em.body_fwd.appendNTimes(gpa, .nop(), nop_count);
+    em.block_starts[1] = @intCast(em.body_fwd.items.len);
+    try em.emit(.ret(null));
+
+    try em.patchBranches();
+
+    // 3 relaxed branches add 3 instructions: block 1 shifts by +3, reloc marker shifts by +3.
+    try testing.expectEqual(@as(u32, 4 + nop_count + 3), em.block_starts[1]);
+    try testing.expectEqual(@as(u32, 6), em.global_relocs_fwd.items[0].fwd_idx);
+    // [0] b.ne +8, [1] b target
+    try testing.expectEqual(Instruction.@"b."(.ne, 8), em.body_fwd.items[0]);
+    try testing.expectEqual(Instruction.b(@intCast((em.block_starts[1] - 1) * 4)), em.body_fwd.items[1]);
+    // [2] cbnz x0, +8, [3] b target
+    try testing.expectEqual(Instruction.cbnz(.x0, 8), em.body_fwd.items[2]);
+    try testing.expectEqual(Instruction.b(@intCast((em.block_starts[1] - 3) * 4)), em.body_fwd.items[3]);
+    // [4] cbz x1, +8, [5] b target
+    try testing.expectEqual(Instruction.cbz(.x1, 8), em.body_fwd.items[4]);
+    try testing.expectEqual(Instruction.b(@intCast((em.block_starts[1] - 5) * 4)), em.body_fwd.items[5]);
 }
