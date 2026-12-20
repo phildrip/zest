@@ -2640,7 +2640,11 @@ const LowerCtx = struct {
                     try self.emitStoreVal(ptr_id, 0, val_ty, rhs, flags, is_safe);
                     self.vals[bi] = .void;
                 },
-                .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release => {
+                .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release, .atomic_store_seq_cst => {
+                    // On AArch64, `stlr` / `ldar` are RCsc primitives that provide sequential
+                    // consistency directly. Non-AArch64 targets stay fail-closed until they emit
+                    // a full fence/`xchg`.
+                    if (tag == .atomic_store_seq_cst and !self.isAarch64()) return self.fail("atomic_store_seq_cst");
                     const bin = datas[bi].bin_op;
                     const ptr_ty = self.air.typeOf(bin.lhs, ip);
                     const val_ty = self.air.typeOf(bin.rhs, ip);
@@ -2840,7 +2844,7 @@ const LowerCtx = struct {
                     if (self.oddUnsignedBits(val_ty) != null or self.oddSignedBits(val_ty) != null) return self.fail("cmpxchg_odd");
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("cmpxchg_ty");
                     switch (sty) {
-                        .i8, .i16, .i32, .i64, .ptr => {},
+                        .i1, .i8, .i16, .i32, .i64, .ptr => {},
                         else => return self.fail("cmpxchg_sty"),
                     }
                     var flags = try self.memFlagsForPtr(ptr_ty);
@@ -2849,18 +2853,34 @@ const LowerCtx = struct {
                     const ptr_id = try self.lowerScalarRef(extra.ptr);
                     const exp_id = try self.lowerScalarRef(extra.expected_value);
                     const new_id = try self.lowerScalarRef(extra.new_value);
-                    const old = try self.func.appendInst(self.gpa, self.cur_bb, .atomic_cmpxchg, sty, .{
+                    // Lower atomic `bool`/`enum(u1)` cmpxchg via a 1-byte `.i8` `atomic_cmpxchg`,
+                    // comparing the raw `.i8` result against zero-extended `expected` so any
+                    // non-canonical byte in memory still reports failure.
+                    const cmpxchg_sty: ScalarType = if (sty == .i1) .i8 else sty;
+                    const exp_cmp = if (sty == .i1)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = exp_id } })
+                    else
+                        exp_id;
+                    const new_cmp = if (sty == .i1)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = new_id } })
+                    else
+                        new_id;
+                    const old_cmp = try self.func.appendInst(self.gpa, self.cur_bb, .atomic_cmpxchg, cmpxchg_sty, .{
                         .atomic_cmpxchg = .{
                             .is_weak = (tag == .cmpxchg_weak),
                             .flags = flags,
                             .ptr = ptr_id,
-                            .expected = exp_id,
-                            .new_val = new_id,
+                            .expected = exp_cmp,
+                            .new_val = new_cmp,
                         },
                     });
+                    const old = if (sty == .i1)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i1, .{ .un = .{ .a = old_cmp } })
+                    else
+                        old_cmp;
                     if (opt_ty.optionalReprIsPayload(zcu)) {
                         const ok = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
-                            .icmp = .{ .cond = .eq, .a = old, .b = exp_id },
+                            .icmp = .{ .cond = .eq, .a = old_cmp, .b = exp_cmp },
                         });
                         const zero = if (sty == .ptr) blk: {
                             const zero_int = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
@@ -2880,7 +2900,7 @@ const LowerCtx = struct {
                         const child_size = val_ty.abiSize(zcu);
                         if (child_size > std.math.maxInt(i32)) return self.fail("cmpxchg_opt_off");
                         const failed = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
-                            .icmp = .{ .cond = .ne, .a = old, .b = exp_id },
+                            .icmp = .{ .cond = .ne, .a = old_cmp, .b = exp_cmp },
                         });
                         const tag_u8 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = failed } });
                         _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
@@ -3452,6 +3472,39 @@ const LowerCtx = struct {
                         const op: ir.Opcode = if (tag == .min) .fmin else .fmax;
                         const res_f32 = try self.func.appendInst(self.gpa, self.cur_bb, op, .f32, .{ .bin = .{ .a = a, .b = b } });
                         self.vals[bi] = .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+                        continue;
+                    }
+                    if (self.pairIntBits(ty)) |bits| {
+                        const a = try self.lowerPair128Ref(bin.lhs);
+                        const b = try self.lowerPair128Ref(bin.rhs);
+                        const signed = self.isSignedIntType(ty);
+                        const a_hi = try self.canonPairHi(a.hi, bits, signed);
+                        const b_hi = try self.canonPairHi(b.hi, bits, signed);
+                        const hi_eq = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = .eq, .a = a_hi, .b = b_hi },
+                        });
+                        const hi_cond: ICmpCond = if (tag == .min)
+                            (if (signed) .slt else .ult)
+                        else
+                            (if (signed) .sgt else .ugt);
+                        const lo_cond: ICmpCond = if (tag == .min) .ult else .ugt;
+                        const hi_win = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = hi_cond, .a = a_hi, .b = b_hi },
+                        });
+                        // Lower 64-bit lane is always compared unsigned for two's-complement pairs.
+                        const lo_win = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = lo_cond, .a = a.lo, .b = b.lo },
+                        });
+                        const take_a = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i1, .{
+                            .select = .{ .cond = hi_eq, .t = lo_win, .f = hi_win },
+                        });
+                        const r_lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{
+                            .select = .{ .cond = take_a, .t = a.lo, .f = b.lo },
+                        });
+                        const r_hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{
+                            .select = .{ .cond = take_a, .t = a_hi, .f = b_hi },
+                        });
+                        self.vals[bi] = .{ .pair128 = .{ .lo = r_lo, .hi = r_hi } };
                         continue;
                     }
                     const sty = self.mapScalarType(ty) orelse return self.fail("minmax_ty");
@@ -7397,14 +7450,14 @@ const LowerCtx = struct {
                 const out = try self.func.emitPairDivModConstU32(self.gpa, self.cur_bb, a.lo, a.hi, bits, signed, kind, d);
                 return .{ .pair128 = .{ .lo = out.lo, .hi = out.hi } };
             }
-            if (self.isAarch64() and (kind == .trunc or kind == .rem)) {
+            if (self.isAarch64() and (kind == .trunc or kind == .rem or kind == .mod)) {
                 const a = try self.lowerPair128Ref(lhs_ref);
                 const b = try self.lowerPair128Ref(rhs_ref);
                 const signed = self.isSignedIntType(ty);
                 const is_be = self.target.endian == .big;
                 const sym_name: [:0]const u8 = switch (kind) {
                     .trunc => if (signed) "__divti3" else "__udivti3",
-                    .rem => if (signed) "__modti3" else "__umodti3",
+                    .rem, .mod => if (signed) "__modti3" else "__umodti3",
                     else => unreachable,
                 };
                 const sym_id = try self.func.addExternSym(self.gpa, sym_name);
@@ -7420,10 +7473,51 @@ const LowerCtx = struct {
                 const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
                     .un = .{ .a = r0 },
                 });
-                return if (is_be)
-                    .{ .pair128 = .{ .lo = r1, .hi = r0 } }
-                else
-                    .{ .pair128 = .{ .lo = r0, .hi = r1 } };
+                const rem_lo = if (is_be) r1 else r0;
+                const rem_hi = if (is_be) r0 else r1;
+                if (kind == .mod and signed) {
+                    // Convert truncated remainder `r` from `__modti3` into floored modulo:
+                    // if `r != 0` and `r` has the opposite sign of `b`, return `r + b`.
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                    const r_any = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{
+                        .bin = .{ .a = rem_lo, .b = rem_hi },
+                    });
+                    const r_nz = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                        .icmp = .{ .cond = .ne, .a = r_any, .b = zero },
+                    });
+                    const sign_diff = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{
+                        .bin = .{ .a = rem_hi, .b = b_hi },
+                    });
+                    const opp_sign = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                        .icmp = .{ .cond = .slt, .a = sign_diff, .b = zero },
+                    });
+                    const need_adj = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{
+                        .bin = .{ .a = r_nz, .b = opp_sign },
+                    });
+                    const adj_lo = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{
+                        .bin = .{ .a = rem_lo, .b = b.lo },
+                    });
+                    const carry = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                        .icmp = .{ .cond = .ult, .a = adj_lo, .b = rem_lo },
+                    });
+                    const carry_i64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{
+                        .un = .{ .a = carry },
+                    });
+                    const adj_hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{
+                        .bin = .{ .a = rem_hi, .b = b_hi },
+                    });
+                    const adj_hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{
+                        .bin = .{ .a = adj_hi0, .b = carry_i64 },
+                    });
+                    const out_lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{
+                        .select = .{ .cond = need_adj, .t = adj_lo, .f = rem_lo },
+                    });
+                    const out_hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{
+                        .select = .{ .cond = need_adj, .t = adj_hi, .f = rem_hi },
+                    });
+                    return .{ .pair128 = .{ .lo = out_lo, .hi = out_hi } };
+                }
+                return .{ .pair128 = .{ .lo = rem_lo, .hi = rem_hi } };
             }
             return self.fail(fail_reason);
         }
@@ -9025,9 +9119,183 @@ const LowerCtx = struct {
         return self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = res } });
     }
 
+    /// Computes the two's-complement negation of a 128-bit `(lo, hi)` pair.
+    fn emitPairNeg128(self: *LowerCtx, lo: InstId, hi: InstId) LowerError!struct { lo: InstId, hi: InstId } {
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+        const one = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 1);
+        const inv_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, .i64, .{ .un = .{ .a = lo } });
+        const inv_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, .i64, .{ .un = .{ .a = hi } });
+        const neg_lo = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = inv_lo, .b = one } });
+        const carry = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = .eq, .a = neg_lo, .b = zero },
+        });
+        const carry_i64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = carry } });
+        const neg_hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = inv_hi, .b = carry_i64 } });
+        return .{ .lo = neg_lo, .hi = neg_hi };
+    }
+
+    /// Computes the exact unsigned 128-bit product `(lo, hi)` and overflow bit for two
+    /// 64-bit limb pairs. Overflow fires if any term contributes at or above bit 128.
+    fn emitPairMulU128WithOvf(
+        self: *LowerCtx,
+        a_lo: InstId,
+        a_hi: InstId,
+        b_lo: InstId,
+        b_hi: InstId,
+    ) LowerError!struct { lo: InstId, hi: InstId, ovf: InstId } {
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+        const p_lo = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+        const p00_hi = try self.func.appendInst(self.gpa, self.cur_bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+        const p01_lo = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a_lo, .b = b_hi } });
+        const p01_hi = try self.func.appendInst(self.gpa, self.cur_bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a_lo, .b = b_hi } });
+        const p10_lo = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a_hi, .b = b_lo } });
+        const p10_hi = try self.func.appendInst(self.gpa, self.cur_bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a_hi, .b = b_lo } });
+        const t1 = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = p00_hi, .b = p01_lo } });
+        const c1 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = t1, .b = p00_hi } });
+        const p_hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = t1, .b = p10_lo } });
+        const c2 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_hi, .b = t1 } });
+        const a_hi_nz = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a_hi, .b = zero } });
+        const b_hi_nz = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b_hi, .b = zero } });
+        const both_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = a_hi_nz, .b = b_hi_nz } });
+        const p01_ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p01_hi, .b = zero } });
+        const p10_ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p10_hi, .b = zero } });
+        var ovf = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = both_hi, .b = c1 } });
+        ovf = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = ovf, .b = c2 } });
+        ovf = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = ovf, .b = p01_ovf } });
+        ovf = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = ovf, .b = p10_ovf } });
+        return .{ .lo = p_lo, .hi = p_hi, .ovf = ovf };
+    }
+
+    /// Lowers `add_with_overflow` / `sub_with_overflow` / `mul_with_overflow` for
+    /// `65..128`-bit integer pairs, storing the resulting `{ int, u1 }` tuple in a stack slot.
+    fn lowerPairWithOverflow(
+        self: *LowerCtx,
+        tag: Air.Inst.Tag,
+        res_ty: Type,
+        lhs_ty: Type,
+        bits: u16,
+        lhs_ref: Air.Inst.Ref,
+        rhs_ref: Air.Inst.Ref,
+    ) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        if (tag != .add_with_overflow and tag != .sub_with_overflow and tag != .mul_with_overflow) {
+            return self.fail("ovf_pair_op");
+        }
+        const signed = self.isSignedIntType(lhs_ty);
+        const a_raw = try self.lowerPair128Ref(lhs_ref);
+        const b_raw = try self.lowerPair128Ref(rhs_ref);
+        const a_lo = a_raw.lo;
+        const b_lo = b_raw.lo;
+        const a_hi = try self.canonPairHi(a_raw.hi, bits, signed);
+        const b_hi = try self.canonPairHi(b_raw.hi, bits, signed);
+
+        const res_lo: InstId, const res_hi: InstId, const ovf: InstId = switch (tag) {
+            .add_with_overflow => blk: {
+                const sum_lo = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+                const carry1 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = sum_lo, .b = a_lo } });
+                const carry_i64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = carry1 } });
+                const hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+                const r_hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry_i64 } });
+                const ovf_full: InstId = if (!signed) o: {
+                    const c_hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi0, .b = a_hi } });
+                    const c_hi1 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = r_hi, .b = hi0 } });
+                    break :o try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = c_hi0, .b = c_hi1 } });
+                } else o: {
+                    const xa = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = r_hi, .b = a_hi } });
+                    const xb = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = r_hi, .b = b_hi } });
+                    const both = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = xa, .b = xb } });
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                    break :o try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                const canon_hi = try self.canonPairHi(r_hi, bits, signed);
+                const o: InstId = if (bits == 128)
+                    ovf_full
+                else
+                    try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r_hi, .b = canon_hi } });
+                break :blk .{ sum_lo, canon_hi, o };
+            },
+            .sub_with_overflow => blk: {
+                const borrow1 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+                const borrow_i64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = borrow1 } });
+                const diff_lo = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = a_lo, .b = b_lo } });
+                const hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+                const r_hi = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow_i64 } });
+                const ovf_full: InstId = if (!signed) o: {
+                    const b_hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_hi, .b = b_hi } });
+                    const b_hi1 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi0, .b = borrow_i64 } });
+                    break :o try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = b_hi0, .b = b_hi1 } });
+                } else o: {
+                    const xab = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = a_hi, .b = b_hi } });
+                    const xad = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = a_hi, .b = r_hi } });
+                    const both = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = xab, .b = xad } });
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                    break :o try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                const canon_hi = try self.canonPairHi(r_hi, bits, signed);
+                const o: InstId = if (bits == 128 or !signed)
+                    ovf_full
+                else
+                    try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r_hi, .b = canon_hi } });
+                break :blk .{ diff_lo, canon_hi, o };
+            },
+            .mul_with_overflow => blk: {
+                if (!signed) {
+                    const m = try self.emitPairMulU128WithOvf(a_lo, a_hi, b_lo, b_hi);
+                    const canon_hi = try self.canonPairHi(m.hi, bits, false);
+                    const o: InstId = if (bits == 128) m.ovf else o_odd: {
+                        const hi_trunc = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = m.hi, .b = canon_hi } });
+                        break :o_odd try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = m.ovf, .b = hi_trunc } });
+                    };
+                    break :blk .{ m.lo, canon_hi, o };
+                }
+                const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                const neg_a = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a_hi, .b = zero } });
+                const neg_b = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = b_hi, .b = zero } });
+                const neg_res = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = neg_a, .b = neg_b } });
+                const na = try self.emitPairNeg128(a_lo, a_hi);
+                const nb = try self.emitPairNeg128(b_lo, b_hi);
+                const abs_a_lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = neg_a, .t = na.lo, .f = a_lo } });
+                const abs_a_hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = neg_a, .t = na.hi, .f = a_hi } });
+                const abs_b_lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = neg_b, .t = nb.lo, .f = b_lo } });
+                const abs_b_hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = neg_b, .t = nb.hi, .f = b_hi } });
+                const m = try self.emitPairMulU128WithOvf(abs_a_lo, abs_a_hi, abs_b_lo, abs_b_hi);
+                const nm = try self.emitPairNeg128(m.lo, m.hi);
+                const p_lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = neg_res, .t = nm.lo, .f = m.lo } });
+                const p_hi_raw = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = neg_res, .t = nm.hi, .f = m.hi } });
+                const p_hi = try self.canonPairHi(p_hi_raw, bits, true);
+                const hi_bits: u16 = bits - 64;
+                const sign_hi_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, @as(u64, 1) << @intCast(hi_bits - 1));
+                const ovf_pos = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = m.hi, .b = sign_hi_c } });
+                const gt_sign = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = m.hi, .b = sign_hi_c } });
+                const eq_sign = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = m.hi, .b = sign_hi_c } });
+                const lo_nz = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = m.lo, .b = zero } });
+                const eq_and_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = eq_sign, .b = lo_nz } });
+                const ovf_neg = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = gt_sign, .b = eq_and_lo } });
+                const ovf_sign = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i1, .{ .select = .{ .cond = neg_res, .t = ovf_neg, .f = ovf_pos } });
+                const o = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = m.ovf, .b = ovf_sign } });
+                break :blk .{ p_lo, p_hi, o };
+            },
+            else => unreachable,
+        };
+
+        const slot_ptr = try self.allocSlotForType(res_ty);
+        const al = res_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        const flags = memFlagsForAlign(al, false);
+        const off0 = res_ty.structFieldOffset(0, zcu);
+        const off1 = res_ty.structFieldOffset(1, zcu);
+        try self.emitStoreVal(slot_ptr, @intCast(off0), lhs_ty, .{ .pair128 = .{ .lo = res_lo, .hi = res_hi } }, subFlags(flags, off0), false);
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = slot_ptr, .val = ovf, .off = @intCast(off1), .flags = subFlags(flags, off1) },
+        });
+        return .{ .mem = .{ .ptr = slot_ptr, .ty = res_ty } };
+    }
+
     fn lowerWithOverflow(self: *LowerCtx, tag: Air.Inst.Tag, res_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
         const zcu = self.zcu;
         const lhs_ty = self.air.typeOf(lhs_ref, self.ip);
+        if (self.pairIntBits(lhs_ty)) |bits| {
+            return self.lowerPairWithOverflow(tag, res_ty, lhs_ty, bits, lhs_ref, rhs_ref);
+        }
         const sty = self.mapScalarType(lhs_ty) orelse return self.fail("ovf_ty");
         if (!sty.isInt() or sty == .i1) return self.fail("ovf_nonint");
         const signed = self.isSignedIntType(lhs_ty);
