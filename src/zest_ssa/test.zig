@@ -16509,3 +16509,162 @@ test "Phase 16 AArch64: memmove and slice_ty" {
         try testing.expect(saw_ret);
     }
 }
+
+test "Phase 17 AArch64: dynamic 96/128-bit shifts (shift128_dyn)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Mirror the exact branchless sequence emitted by `lower_air.zig:lowerShift128`.
+    const Helper = struct {
+        fn build(
+            alloc_gpa: std.mem.Allocator,
+            name: []const u8,
+            target_cfg: ir.TargetConfig,
+            is_left: bool,
+            signed: bool,
+            is96: bool,
+        ) !Func {
+            var f = Func.init(name, target_cfg);
+            errdefer f.deinit(alloc_gpa);
+            try f.addRetType(alloc_gpa, .i64);
+            const bb0 = try f.addBlock(alloc_gpa);
+            const a_lo = try f.addBlockParam(alloc_gpa, bb0, .i64);
+            const a_hi = try f.addBlockParam(alloc_gpa, bb0, .i64);
+            const sh = try f.addBlockParam(alloc_gpa, bb0, .i64);
+            const want_hi = try f.addBlockParam(alloc_gpa, bb0, .i1);
+
+            const zero = try f.addIconst(alloc_gpa, bb0, .i64, 0);
+            const one = try f.addIconst(alloc_gpa, bb0, .i64, 1);
+            const c63 = try f.addIconst(alloc_gpa, bb0, .i64, 63);
+            const c64 = try f.addIconst(alloc_gpa, bb0, .i64, 64);
+
+            const sh64 = try f.appendInst(alloc_gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = sh, .b = c63 } });
+            const inv = try f.appendInst(alloc_gpa, bb0, .sub, .i64, .{ .bin = .{ .a = c63, .b = sh64 } });
+            const is_zero = try f.appendInst(alloc_gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sh64, .b = zero } });
+            const is_big = try f.appendInst(alloc_gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = sh, .b = c64 } });
+
+            const lo, const hi = if (is_left) blk: {
+                const lo_small = try f.appendInst(alloc_gpa, bb0, .shl, .i64, .{ .bin = .{ .a = a_lo, .b = sh64 } });
+                const lo_shr1 = try f.appendInst(alloc_gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = a_lo, .b = one } });
+                const carry_raw = try f.appendInst(alloc_gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = lo_shr1, .b = inv } });
+                const carry = try f.appendInst(alloc_gpa, bb0, .select, .i64, .{ .select = .{ .cond = is_zero, .t = zero, .f = carry_raw } });
+                const hi_shift = try f.appendInst(alloc_gpa, bb0, .shl, .i64, .{ .bin = .{ .a = a_hi, .b = sh64 } });
+                const hi_small = try f.appendInst(alloc_gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = hi_shift, .b = carry } });
+                const lo_res = try f.appendInst(alloc_gpa, bb0, .select, .i64, .{ .select = .{ .cond = is_big, .t = zero, .f = lo_small } });
+                const raw_hi = try f.appendInst(alloc_gpa, bb0, .select, .i64, .{ .select = .{ .cond = is_big, .t = lo_small, .f = hi_small } });
+                const hi_res = if (is96) canon: {
+                    const h32 = try f.appendInst(alloc_gpa, bb0, .trunc, .i32, .{ .un = .{ .a = raw_hi } });
+                    break :canon try f.appendInst(alloc_gpa, bb0, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+                } else raw_hi;
+                break :blk .{ lo_res, hi_res };
+            } else blk: {
+                const shr_op: ir.Opcode = if (signed) .shr_s else .shr_u;
+                const hi_in = if (is96) canon: {
+                    const h32 = try f.appendInst(alloc_gpa, bb0, .trunc, .i32, .{ .un = .{ .a = a_hi } });
+                    break :canon try f.appendInst(alloc_gpa, bb0, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+                } else a_hi;
+                const sign_fill = if (signed)
+                    try f.appendInst(alloc_gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = hi_in, .b = c63 } })
+                else
+                    zero;
+                const hi_small = try f.appendInst(alloc_gpa, bb0, shr_op, .i64, .{ .bin = .{ .a = hi_in, .b = sh64 } });
+                const hi_shl1 = try f.appendInst(alloc_gpa, bb0, .shl, .i64, .{ .bin = .{ .a = hi_in, .b = one } });
+                const carry_raw = try f.appendInst(alloc_gpa, bb0, .shl, .i64, .{ .bin = .{ .a = hi_shl1, .b = inv } });
+                const carry = try f.appendInst(alloc_gpa, bb0, .select, .i64, .{ .select = .{ .cond = is_zero, .t = zero, .f = carry_raw } });
+                const lo_shift = try f.appendInst(alloc_gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = a_lo, .b = sh64 } });
+                const lo_small = try f.appendInst(alloc_gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = lo_shift, .b = carry } });
+                const lo_res = try f.appendInst(alloc_gpa, bb0, .select, .i64, .{ .select = .{ .cond = is_big, .t = hi_small, .f = lo_small } });
+                const hi_res = try f.appendInst(alloc_gpa, bb0, .select, .i64, .{ .select = .{ .cond = is_big, .t = sign_fill, .f = hi_small } });
+                break :blk .{ lo_res, hi_res };
+            };
+
+            const out = try f.appendInst(alloc_gpa, bb0, .select, .i64, .{ .select = .{ .cond = want_hi, .t = hi, .f = lo } });
+            _ = try f.addRet(alloc_gpa, bb0, &.{out});
+            return f;
+        }
+    };
+
+    const shifts_128 = [_]u7{ 0, 1, 7, 63, 64, 65, 127 };
+    const shifts_96 = [_]u7{ 0, 1, 31, 63, 64, 65, 95 };
+
+    // 1. u128 / i128: shl, shr_u, shr_s (including MSB-set and negative inputs).
+    const v128_hi_msb: u128 = 0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF;
+    const v128_neg: i128 = @bitCast(v128_hi_msb);
+    inline for (.{
+        .{ "p17_u128_shl", true, false },
+        .{ "p17_i128_shl", true, true },
+        .{ "p17_u128_shr", false, false },
+        .{ "p17_i128_shr", false, true },
+    }) |spec| {
+        var f = try Helper.build(gpa, spec[0], t64, spec[1], spec[2], false);
+        defer f.deinit(gpa);
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const in_lo: u64 = @truncate(v128_hi_msb);
+        const in_hi: u64 = @truncate(v128_hi_msb >> 64);
+        for (shifts_128) |sh| {
+            const exp: u128 = if (spec[1])
+                v128_hi_msb << sh
+            else if (spec[2])
+                @bitCast(v128_neg >> sh)
+            else
+                v128_hi_msb >> sh;
+            const exp_lo: u64 = @truncate(exp);
+            const exp_hi: u64 = @truncate(exp >> 64);
+            try testing.expectEqual(exp_lo, evalSsaFunc(&f, &.{ in_lo, in_hi, sh, 0 }).ok);
+            try testing.expectEqual(exp_hi, evalSsaFunc(&f, &.{ in_lo, in_hi, sh, 1 }).ok);
+        }
+    }
+
+    // 2. u96 / i96: shl, shr_u, shr_s with upper-32-bit canonicalization checks on `hi`.
+    //    Feed non-canonical junk bits into upper 32 bits of `a_hi` to verify right shifts canonicalize input too.
+    const v96_raw: u96 = 0xDEADBEEF_01234567_89ABCDEF;
+    const v96_neg: i96 = @bitCast(v96_raw);
+    const raw_lo: u64 = @truncate(v96_raw);
+    const raw_hi_junk: u64 = (@as(u64, 0xCAFE_BABE) << 32) | @as(u64, @truncate(v96_raw >> 64));
+    inline for (.{
+        .{ "p17_u96_shl", true, false },
+        .{ "p17_i96_shl", true, true },
+        .{ "p17_u96_shr", false, false },
+        .{ "p17_i96_shr", false, true },
+    }) |spec| {
+        var f = try Helper.build(gpa, spec[0], t64, spec[1], spec[2], true);
+        defer f.deinit(gpa);
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        for (shifts_96) |sh| {
+            const exp_lo: u64, const exp_hi: u64 = if (spec[1]) blk: {
+                const r: u96 = v96_raw << sh;
+                const h32: u32 = @truncate(r >> 64);
+                const h64: u64 = if (spec[2]) @bitCast(@as(i64, @as(i32, @bitCast(h32)))) else h32;
+                break :blk .{ @truncate(r), h64 };
+            } else if (spec[2]) blk: {
+                const r: i96 = v96_neg >> sh;
+                const ru: u96 = @bitCast(r);
+                const h32: u32 = @truncate(ru >> 64);
+                const h64: u64 = @bitCast(@as(i64, @as(i32, @bitCast(h32))));
+                break :blk .{ @truncate(ru), h64 };
+            } else blk: {
+                const r: u96 = v96_raw >> sh;
+                break :blk .{ @truncate(r), @truncate(r >> 64) };
+            };
+            const in_hi = if (spec[1]) (@as(u64, @truncate(v96_raw >> 64))) else raw_hi_junk;
+            try testing.expectEqual(exp_lo, evalSsaFunc(&f, &.{ raw_lo, in_hi, sh, 0 }).ok);
+            try testing.expectEqual(exp_hi, evalSsaFunc(&f, &.{ raw_lo, in_hi, sh, 1 }).ok);
+        }
+    }
+}

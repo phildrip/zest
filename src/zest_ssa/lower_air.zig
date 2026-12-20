@@ -5530,7 +5530,52 @@ const LowerCtx = struct {
                 }
             }
         }
-        return self.fail("shift128_dyn");
+        // Branchless dynamic 96/128-bit shift with every lane shift strictly in 0..63.
+        // Splitting the cross-lane carry as `(x >> 1) >> (63 - sh64)` (or `<<`) guarded by
+        // `select(sh64 == 0, 0, ...)` avoids the `64 - sh64 == 64` modulo-64 wrap bug on
+        // AArch64 and x86_64 hardware shift instructions.
+        const rhs_ty = self.air.typeOf(rhs_ref, self.ip);
+        const raw_sh = try self.lowerShiftAmount(rhs_ref, .i64);
+        const sh = try self.maskOddIfNeeded(raw_sh, rhs_ty, .i64);
+
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+        const one = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 1);
+        const c63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+        const c64 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64);
+
+        const sh64 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = sh, .b = c63 } });
+        const inv = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = c63, .b = sh64 } });
+        const is_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sh64, .b = zero } });
+        const is_big = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = sh, .b = c64 } });
+
+        if (tag == .shl or tag == .shl_exact) {
+            const lo_small = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.lo, .b = sh64 } });
+            const lo_shr1 = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = a.lo, .b = one } });
+            const carry_raw = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = lo_shr1, .b = inv } });
+            const carry = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_zero, .t = zero, .f = carry_raw } });
+            const hi_shift = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.hi, .b = sh64 } });
+            const hi_small = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = hi_shift, .b = carry } });
+            const lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = zero, .f = lo_small } });
+            const raw_hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = lo_small, .f = hi_small } });
+            const hi = if (is96) try self.canonPair96Hi(raw_hi, signed) else raw_hi;
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        } else {
+            const shr_op: ir.Opcode = if (signed) .shr_s else .shr_u;
+            const a_hi = if (is96) try self.canonPair96Hi(a.hi, signed) else a.hi;
+            const sign_fill = if (signed)
+                try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = a_hi, .b = c63 } })
+            else
+                zero;
+            const hi_small = try self.func.appendInst(self.gpa, self.cur_bb, shr_op, .i64, .{ .bin = .{ .a = a_hi, .b = sh64 } });
+            const hi_shl1 = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a_hi, .b = one } });
+            const carry_raw = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = hi_shl1, .b = inv } });
+            const carry = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_zero, .t = zero, .f = carry_raw } });
+            const lo_shift = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = a.lo, .b = sh64 } });
+            const lo_small = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = lo_shift, .b = carry } });
+            const lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = hi_small, .f = lo_small } });
+            const hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = is_big, .t = sign_fill, .f = hi_small } });
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        }
     }
 
     fn lowerCmp128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!InstId {
