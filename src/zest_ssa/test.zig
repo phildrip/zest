@@ -21687,3 +21687,220 @@ test "Phase 53: aarch64 f16 fp_pair return, odd-width int_from_float, and i128 A
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 54: aarch64 odd_signed_arith, soft-float f80/f128 min/max, wide vec elem, and log libcalls" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Odd-width signed wrapping add/sub/mul canonicalized via `(x << sh) >>s sh`.
+    inline for (.{
+        .{ .sty = ir.ScalarType.i8, .bits = @as(u64, 3), .op = ir.Opcode.add, .a = @as(u64, 3), .b = @as(u64, 1), .want = @as(u64, @as(u8, @bitCast(@as(i8, -4)))) },
+        .{ .sty = ir.ScalarType.i8, .bits = @as(u64, 3), .op = ir.Opcode.sub, .a = @as(u64, @as(u8, @bitCast(@as(i8, -4)))), .b = @as(u64, 1), .want = @as(u64, 3) },
+        .{ .sty = ir.ScalarType.i8, .bits = @as(u64, 3), .op = ir.Opcode.mul, .a = @as(u64, @as(u8, @bitCast(@as(i8, -3)))), .b = @as(u64, 2), .want = @as(u64, 2) },
+        .{ .sty = ir.ScalarType.i8, .bits = @as(u64, 7), .op = ir.Opcode.add, .a = @as(u64, 63), .b = @as(u64, 1), .want = @as(u64, @as(u8, @bitCast(@as(i8, -64)))) },
+        .{ .sty = ir.ScalarType.i8, .bits = @as(u64, 7), .op = ir.Opcode.sub, .a = @as(u64, @as(u8, @bitCast(@as(i8, -64)))), .b = @as(u64, 1), .want = @as(u64, 63) },
+        .{ .sty = ir.ScalarType.i16, .bits = @as(u64, 12), .op = ir.Opcode.add, .a = @as(u64, 2047), .b = @as(u64, 1), .want = @as(u64, @as(u16, @bitCast(@as(i16, -2048)))) },
+        .{ .sty = ir.ScalarType.i32, .bits = @as(u64, 25), .op = ir.Opcode.add, .a = @as(u64, 0x00FF_FFFF), .b = @as(u64, 1), .want = @as(u64, @as(u32, @bitCast(@as(i32, -16_777_216)))) },
+        .{ .sty = ir.ScalarType.i64, .bits = @as(u64, 54), .op = ir.Opcode.add, .a = (@as(u64, 1) << 53) - 1, .b = @as(u64, 1), .want = @as(u64, @bitCast(-(@as(i64, 1) << 53))) },
+    }) |tc| {
+        var f = Func.init("p54_odd_signed_arith", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, tc.sty);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, tc.sty);
+        const b = try f.addBlockParam(gpa, bb0, tc.sty);
+        const raw = try f.appendInst(gpa, bb0, tc.op, tc.sty, .{ .bin = .{ .a = a, .b = b } });
+        const sh: u64 = tc.sty.bitSize(t64) - tc.bits;
+        const shc = try f.addIconst(gpa, bb0, tc.sty, sh);
+        const l = try f.appendInst(gpa, bb0, .shl, tc.sty, .{ .bin = .{ .a = raw, .b = shc } });
+        const canon = try f.appendInst(gpa, bb0, .shr_s, tc.sty, .{ .bin = .{ .a = l, .b = shc } });
+        _ = try f.addRet(gpa, bb0, &.{canon});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const got = eval_mod.evalSsaFunc(&f, &.{ tc.a, tc.b }).ok;
+        try testing.expectEqual(tc.want, got);
+    }
+
+    // 2. Soft-float `f80`/`f128` `@min`/`@max` predicate truth table (NaN, ±0.0, dirty f80 hi).
+    inline for (.{ true, false }) |is_f80| {
+        inline for (.{ true, false }) |is_min| {
+            var f = Func.init("p54_soft_minmax_pick", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, .i1);
+            const bb0 = try f.addBlock(gpa);
+            const a_lo = try f.addBlockParam(gpa, bb0, .i64);
+            const a_hi = try f.addBlockParam(gpa, bb0, .i64);
+            const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+            const b_hi = try f.addBlockParam(gpa, bb0, .i64);
+
+            const zero = try f.addIconst(gpa, bb0, .i64, 0);
+            const exp_inf = try f.addIconst(gpa, bb0, .i64, 0x7FFF);
+            const one = try f.addIconst(gpa, bb0, .i1, 1);
+
+            const helper = struct {
+                fn decomp(
+                    func: *Func,
+                    al: std.mem.Allocator,
+                    bb: ir.BlockId,
+                    is_f80_arg: bool,
+                    lo: ir.InstId,
+                    hi: ir.InstId,
+                    zero_: ir.InstId,
+                    exp_inf_: ir.InstId,
+                ) !struct { mag_hi: ir.InstId, sign: ir.InstId, is_nan: ir.InstId, is_zero: ir.InstId } {
+                    if (is_f80_arg) {
+                        const es_mask = try func.addIconst(al, bb, .i64, 0xFFFF);
+                        const frac_mask = try func.addIconst(al, bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+                        const sh_sign = try func.addIconst(al, bb, .i64, 15);
+                        const es = try func.appendInst(al, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = es_mask } });
+                        const sbit = try func.appendInst(al, bb, .shr_u, .i64, .{ .bin = .{ .a = es, .b = sh_sign } });
+                        const sign = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sbit, .b = zero_ } });
+                        const exp = try func.appendInst(al, bb, .bit_and, .i64, .{ .bin = .{ .a = es, .b = exp_inf_ } });
+                        const frac = try func.appendInst(al, bb, .bit_and, .i64, .{ .bin = .{ .a = lo, .b = frac_mask } });
+                        const is_exp_inf = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_inf_ } });
+                        const has_frac = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = frac, .b = zero_ } });
+                        const is_nan = try func.appendInst(al, bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_frac } });
+                        const exp_or_mant = try func.appendInst(al, bb, .bit_or, .i64, .{ .bin = .{ .a = exp, .b = lo } });
+                        const is_zero = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp_or_mant, .b = zero_ } });
+                        return .{ .mag_hi = exp, .sign = sign, .is_nan = is_nan, .is_zero = is_zero };
+                    }
+                    const abs_mask = try func.addIconst(al, bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+                    const mant_mask = try func.addIconst(al, bb, .i64, 0x0000_FFFF_FFFF_FFFF);
+                    const sh_sign = try func.addIconst(al, bb, .i64, 63);
+                    const sh_exp = try func.addIconst(al, bb, .i64, 48);
+                    const sbit = try func.appendInst(al, bb, .shr_u, .i64, .{ .bin = .{ .a = hi, .b = sh_sign } });
+                    const sign = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sbit, .b = zero_ } });
+                    const abs_hi = try func.appendInst(al, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = abs_mask } });
+                    const exp = try func.appendInst(al, bb, .shr_u, .i64, .{ .bin = .{ .a = abs_hi, .b = sh_exp } });
+                    const mant_hi = try func.appendInst(al, bb, .bit_and, .i64, .{ .bin = .{ .a = abs_hi, .b = mant_mask } });
+                    const mant_any = try func.appendInst(al, bb, .bit_or, .i64, .{ .bin = .{ .a = mant_hi, .b = lo } });
+                    const is_exp_inf = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_inf_ } });
+                    const has_mant = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = mant_any, .b = zero_ } });
+                    const is_nan = try func.appendInst(al, bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_mant } });
+                    const abs_or = try func.appendInst(al, bb, .bit_or, .i64, .{ .bin = .{ .a = abs_hi, .b = lo } });
+                    const is_zero = try func.appendInst(al, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = abs_or, .b = zero_ } });
+                    return .{ .mag_hi = abs_hi, .sign = sign, .is_nan = is_nan, .is_zero = is_zero };
+                }
+            }.decomp;
+
+            const da = try helper(&f, gpa, bb0, is_f80, a_lo, a_hi, zero, exp_inf);
+            const db = try helper(&f, gpa, bb0, is_f80, b_lo, b_hi, zero, exp_inf);
+            const hi_eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = da.mag_hi, .b = db.mag_hi } });
+            const hi_lt = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = da.mag_hi, .b = db.mag_hi } });
+            const lo_lt = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a_lo, .b = b_lo } });
+            const mag_lt = try f.appendInst(gpa, bb0, .select, .i1, .{ .select = .{ .cond = hi_eq, .t = lo_lt, .f = hi_lt } });
+            const hi_gt = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = da.mag_hi, .b = db.mag_hi } });
+            const lo_gt = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = a_lo, .b = b_lo } });
+            const mag_gt = try f.appendInst(gpa, bb0, .select, .i1, .{ .select = .{ .cond = hi_eq, .t = lo_gt, .f = hi_gt } });
+
+            const either_nan = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = da.is_nan, .b = db.is_nan } });
+            const no_nan = try f.appendInst(gpa, bb0, .bit_xor, .i1, .{ .bin = .{ .a = either_nan, .b = one } });
+            const both_zero = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = da.is_zero, .b = db.is_zero } });
+            const diff_sign = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = da.sign, .b = db.sign } });
+            const not_both_zero = try f.appendInst(gpa, bb0, .bit_xor, .i1, .{ .bin = .{ .a = both_zero, .b = one } });
+            const ordered = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = no_nan, .b = not_both_zero } });
+            const first_sign = if (is_min) da.sign else db.sign;
+            const first_lt = if (is_min) mag_lt else mag_gt;
+            const first_gt = if (is_min) mag_gt else mag_lt;
+            const same_sign_lt = try f.appendInst(gpa, bb0, .select, .i1, .{ .select = .{ .cond = first_sign, .t = first_gt, .f = first_lt } });
+            const raw_ord = try f.appendInst(gpa, bb0, .select, .i1, .{ .select = .{ .cond = diff_sign, .t = first_sign, .f = same_sign_lt } });
+            const ord_pick = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = ordered, .b = raw_ord } });
+            const zero_pick_a = if (is_min) da.sign else db.sign;
+            const ord_or_zero = try f.appendInst(gpa, bb0, .select, .i1, .{ .select = .{ .cond = both_zero, .t = zero_pick_a, .f = ord_pick } });
+            const a_not_nan = try f.appendInst(gpa, bb0, .bit_xor, .i1, .{ .bin = .{ .a = da.is_nan, .b = one } });
+            const b_nan_or_ord = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = db.is_nan, .b = ord_or_zero } });
+            const pick_a = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = a_not_nan, .b = b_nan_or_ord } });
+            _ = try f.addRet(gpa, bb0, &.{pick_a});
+
+            try verify_mod.verify(gpa, &f);
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+
+            const pos_one: [2]u64 = if (is_f80) .{ 0x8000_0000_0000_0000, 0x3FFF } else .{ 0, 0x3FFF_0000_0000_0000 };
+            const neg_one: [2]u64 = if (is_f80) .{ 0x8000_0000_0000_0000, 0xBFFF } else .{ 0, 0xBFFF_0000_0000_0000 };
+            const pos_zero: [2]u64 = .{ 0, 0 };
+            const neg_zero: [2]u64 = if (is_f80) .{ 0, 0x8000 } else .{ 0, 0x8000_0000_0000_0000 };
+            const qnan: [2]u64 = if (is_f80) .{ 0xC000_0000_0000_0000, 0x7FFF } else .{ 0, 0x7FFF_8000_0000_0000 };
+            const neg_one_dirty: [2]u64 = if (is_f80) .{ neg_one[0], 0xDEAD_BEEF_0000_BFFF } else neg_one;
+
+            // Ordered comparison
+            try testing.expectEqual(@as(u64, if (is_min) 1 else 0), eval_mod.evalSsaFunc(&f, &.{ neg_one[0], neg_one[1], pos_one[0], pos_one[1] }).ok);
+            try testing.expectEqual(@as(u64, if (is_min) 0 else 1), eval_mod.evalSsaFunc(&f, &.{ pos_one[0], pos_one[1], neg_one[0], neg_one[1] }).ok);
+            // NaN returns the non-NaN operand
+            try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ qnan[0], qnan[1], pos_one[0], pos_one[1] }).ok);
+            try testing.expectEqual(@as(u64, 1), eval_mod.evalSsaFunc(&f, &.{ pos_one[0], pos_one[1], qnan[0], qnan[1] }).ok);
+            try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ qnan[0], qnan[1], qnan[0], qnan[1] }).ok);
+            // Signed zeros: @min picks -0.0, @max picks +0.0
+            try testing.expectEqual(@as(u64, if (is_min) 1 else 0), eval_mod.evalSsaFunc(&f, &.{ neg_zero[0], neg_zero[1], pos_zero[0], pos_zero[1] }).ok);
+            try testing.expectEqual(@as(u64, if (is_min) 0 else 1), eval_mod.evalSsaFunc(&f, &.{ pos_zero[0], pos_zero[1], neg_zero[0], neg_zero[1] }).ok);
+            // Dirty upper bits on f80 hi limb must not flip sign or trigger NaN
+            try testing.expectEqual(@as(u64, if (is_min) 1 else 0), eval_mod.evalSsaFunc(&f, &.{ neg_one_dirty[0], neg_one_dirty[1], pos_one[0], pos_one[1] }).ok);
+        }
+    }
+
+    // 3. Wide integer vector element load (`@Vector(6, u64)` stack slot + scaled index + load).
+    {
+        var f = Func.init("p54_wide_vec_elem_load", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const slot = try f.addSlot(gpa, .{ .size = 48, .alignment = 8 });
+        const base_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        inline for (0..6) |i| {
+            const v = try f.addIconst(gpa, bb0, .i64, (@as(u64, i) + 1) * 0x101);
+            _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = base_ptr, .val = v, .off = @intCast(i * 8), .flags = .{ .align_log2 = 3 } } });
+        }
+        const scale = try f.addIconst(gpa, bb0, .i64, 8);
+        const scaled = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = idx, .b = scale } });
+        const elem_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base_ptr, .b = scaled } });
+        const loaded = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = elem_ptr, .off = 0, .flags = .{ .align_log2 = 3 } } });
+        _ = try f.addRet(gpa, bb0, &.{loaded});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        for (0..6) |i| {
+            try testing.expectEqual((@as(u64, i) + 1) * 0x101, eval_mod.evalSsaFunc(&f, &.{@as(u64, i)}).ok);
+        }
+    }
+
+    // 4. AArch64 `logf` / `log` extern libcalls.
+    inline for (.{
+        .{ .sty = ir.ScalarType.f32, .sym = "logf" },
+        .{ .sty = ir.ScalarType.f64, .sym = "log" },
+    }) |tc| {
+        var f = Func.init("p54_log_libcall", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, tc.sty);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, tc.sty);
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        const res = try f.addCall(gpa, bb0, tc.sty, .extern_sym, sym_id, 0, &.{x});
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
