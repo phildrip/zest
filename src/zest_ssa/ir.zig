@@ -499,6 +499,7 @@ pub const Opcode = enum(u8) {
     gpu_subgroup, // subgroup reduction / broadcast_first collective
     gpu_atomic, // global or workgroup-shared atomic RMW returning previous value
     atomic_rmw, // CPU atomic RMW returning previous value (lowered via LL/SC on AArch64)
+    atomic_cmpxchg, // CPU atomic compare-and-exchange returning observed value (strong LL/SC on AArch64)
 
     // Calls
     call,
@@ -539,6 +540,7 @@ pub const Opcode = enum(u8) {
             .gpu_subgroup,
             .gpu_atomic,
             .atomic_rmw,
+            .atomic_cmpxchg,
             .jmp,
             .br_if,
             .br_table,
@@ -617,6 +619,7 @@ pub const InstData = union {
     gpu_subgroup: struct { op: GpuSubgroupOp, a: InstId },
     gpu_atomic: struct { op: GpuAtomicOp, flags: MemFlags, ptr: InstId, val: InstId },
     atomic_rmw: struct { op: AtomicRmwOp, flags: MemFlags, ptr: InstId, val: InstId },
+    atomic_cmpxchg: struct { is_weak: bool, flags: MemFlags, ptr: InstId, expected: InstId, new_val: InstId },
     jmp: struct { target: BlockId, args: ExtraRange },
     br_if: struct { cond: InstId, payload: u32 },
     br_table: struct { val: InstId, payload: u32 },
@@ -1033,6 +1036,11 @@ pub const Func = struct {
             .atomic_rmw => {
                 try cb(ctx, inst.data.atomic_rmw.ptr);
                 try cb(ctx, inst.data.atomic_rmw.val);
+            },
+            .atomic_cmpxchg => {
+                try cb(ctx, inst.data.atomic_cmpxchg.ptr);
+                try cb(ctx, inst.data.atomic_cmpxchg.expected);
+                try cb(ctx, inst.data.atomic_cmpxchg.new_val);
             },
             .neg,
             .bit_not,

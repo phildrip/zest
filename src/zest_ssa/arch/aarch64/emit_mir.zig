@@ -1258,6 +1258,54 @@ const Emitter = struct {
                 try self.emit(.cbnz(.w16, loop_delta));
             },
 
+            .atomic_cmpxchg => {
+                const cx = self.isel.atomic_cmpxchg_ops.items[vi.payload];
+                const dst_pr = pregs[0];
+                const ptr_pr = pregs[1];
+                const exp_pr = pregs[2];
+                const new_pr = pregs[3];
+                // ISel fixes `dst=x0, ptr=x1, expected=x2, new_val=x3`; assert distinctness so retries
+                // never clobber live inputs and `stlxr` status `w16` never aliases `Rt` or `Rn`.
+                assert(dst_pr != ptr_pr and dst_pr != exp_pr and dst_pr != new_pr);
+                assert(ptr_pr != exp_pr and ptr_pr != new_pr and exp_pr != new_pr);
+                const bs = a64_isel.scalarByteSize(cx.ty).?;
+                const sz = sizeBitsForBytes(bs);
+                const dst_enc: u32 = regEnc(gpX(dst_pr));
+                const ptr_enc: u32 = regEnc(gpX(ptr_pr));
+                const new_enc: u32 = regEnc(gpX(new_pr));
+                const old_r = gpForBytes(dst_pr, bs);
+                const zr: Register = if (bs == 8) .xzr else .wzr;
+
+                // `ldaxrb`/`ldaxrh` zero-extend into `w0`; zero-extend `expected` once outside the loop
+                // so dirty upper bits on subword values can never trigger a spurious mismatch.
+                const exp_cmp_r: Register = if (bs == 1 or bs == 2) blk: {
+                    const imms: u6 = if (bs == 1) 7 else 15;
+                    try self.emit(.ubfm(scratchW(), gpW(exp_pr), .{ .immr = 0, .imms = imms, .N = .word }));
+                    break :blk scratchW();
+                } else gpForBytes(exp_pr, bs);
+
+                // Emit a strong LL/SC loop for both `cmpxchg_strong` and `cmpxchg_weak`:
+                // guarantees `old == expected` iff the exchange succeeded with zero spurious-failure edge cases.
+                const loop_idx = self.body_fwd.items.len;
+                const ldaxr_word: u32 = (sz << 30) | 0x085f_fc00 | (ptr_enc << 5) | dst_enc;
+                try self.emit(@bitCast(ldaxr_word));
+                try self.emit(.subs(zr, old_r, .{ .register = exp_cmp_r }));
+                const b_ne_idx = self.body_fwd.items.len;
+                try self.emit(.@"b."(.ne, 0));
+                const stlxr_word: u32 = (sz << 30) | 0x0800_fc00 | (@as(u32, 16) << 16) | (ptr_enc << 5) | new_enc;
+                try self.emit(@bitCast(stlxr_word));
+                const loop_delta: i21 = @intCast(-@as(i64, @intCast(self.body_fwd.items.len - loop_idx)) * 4);
+                try self.emit(.cbnz(.w16, loop_delta));
+                const b_done_idx = self.body_fwd.items.len;
+                try self.emit(.b(0));
+                const fail_idx = self.body_fwd.items.len;
+                try self.emit(.clrex(0b1111));
+                const done_idx = self.body_fwd.items.len;
+
+                self.body_fwd.items[b_ne_idx] = .@"b."(.ne, @intCast((fail_idx - b_ne_idx) * 4));
+                self.body_fwd.items[b_done_idx] = .b(@intCast((done_idx - b_done_idx) * 4));
+            },
+
             .add => {
                 const bs = vf.vregInfo(vops[0].vreg).byte_size;
                 try self.emit(.add(gpForBytes(pregs[0], bs), gpForBytes(pregs[1], bs), .{ .register = gpForBytes(pregs[2], bs) }));
@@ -3626,5 +3674,98 @@ test "AArch64 emitMir: atomic_rmw LL/SC and atomic load/store (ldar/stlr)" {
         }
         try testing.expect(saw_ldar);
         try testing.expect(saw_stlr);
+    }
+}
+
+test "AArch64 emitMir: atomic_cmpxchg LL/SC (ldaxr/stlxr/clrex)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const sizes = [_]struct { sty: ScalarType, size_bits: u32, expect_ubfm: bool, imms: u6 }{
+        .{ .sty = .i8, .size_bits = 0, .expect_ubfm = true, .imms = 7 },
+        .{ .sty = .i16, .size_bits = 1, .expect_ubfm = true, .imms = 15 },
+        .{ .sty = .i32, .size_bits = 2, .expect_ubfm = false, .imms = 0 },
+        .{ .sty = .i64, .size_bits = 3, .expect_ubfm = false, .imms = 0 },
+    };
+
+    for (sizes) |sc| {
+        for ([_]bool{ false, true }) |is_weak| {
+            var f = ir.Func.init("t_a64_atomic_cmpxchg", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sc.sty);
+            const bb0 = try f.addBlock(gpa);
+            const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+            const expected = try f.addBlockParam(gpa, bb0, sc.sty);
+            const new_val = try f.addBlockParam(gpa, bb0, sc.sty);
+            var flags = ir.MemFlags.fromAlign(sc.sty.byteSize(t64));
+            flags.is_atomic = true;
+            const old = try f.appendInst(gpa, bb0, .atomic_cmpxchg, sc.sty, .{
+                .atomic_cmpxchg = .{
+                    .is_weak = is_weak,
+                    .flags = flags,
+                    .ptr = ptr,
+                    .expected = expected,
+                    .new_val = new_val,
+                },
+            });
+            _ = try f.addRet(gpa, bb0, &.{old});
+
+            var e = try emitTestFunc(gpa, &f);
+            defer {
+                e.mir.deinit(gpa);
+                e.alloc.deinit(gpa);
+                e.isel.deinit(gpa);
+            }
+
+            const expect_ldaxr = (sc.size_bits << 30) | 0x085f_fc00;
+            const expect_stlxr = (sc.size_bits << 30) | 0x0800_fc00;
+            const clrex_word = instWord(.clrex(0b1111));
+            const bne_16 = instWord(.@"b."(.ne, 16));
+            const cbnz_neg16 = instWord(.cbnz(.w16, -16));
+            const b_8 = instWord(.b(8));
+
+            var ldaxr_idx: ?usize = null;
+            var stlxr_idx: ?usize = null;
+            var clrex_idx: ?usize = null;
+            var saw_ubfm = false;
+            const expect_ubfm = if (sc.expect_ubfm) instWord(.ubfm(.w17, .w2, .{ .immr = 0, .imms = sc.imms, .N = .word })) else 0;
+
+            for (e.mir.body, 0..) |inst, idx| {
+                const w = instWord(inst);
+                if (sc.expect_ubfm and w == expect_ubfm) saw_ubfm = true;
+                if ((w & 0xffff_fc00) == expect_ldaxr) {
+                    ldaxr_idx = idx;
+                    // Verify `ldaxr x0, [x1]` (Rt=0, Rn=1).
+                    try testing.expectEqual(@as(u32, 0), w & 0x1f);
+                    try testing.expectEqual(@as(u32, 1), (w >> 5) & 0x1f);
+                }
+                if ((w & 0xffe0_fc00) == expect_stlxr) {
+                    stlxr_idx = idx;
+                    const rs = (w >> 16) & 0x1f;
+                    const rn = (w >> 5) & 0x1f;
+                    const rt = w & 0x1f;
+                    // Verify `stlxr w16, x3, [x1]` and ARMv8-A `Rs != Rt`, `Rs != Rn`.
+                    try testing.expectEqual(@as(u32, 16), rs);
+                    try testing.expectEqual(@as(u32, 1), rn);
+                    try testing.expectEqual(@as(u32, 3), rt);
+                    try testing.expect(rs != rt and rs != rn);
+                }
+                if (w == clrex_word) clrex_idx = idx;
+            }
+
+            try testing.expect(ldaxr_idx != null);
+            try testing.expect(stlxr_idx != null);
+            try testing.expect(clrex_idx != null);
+            if (sc.expect_ubfm) try testing.expect(saw_ubfm);
+
+            const l = ldaxr_idx.?;
+            // Exact instruction layout & branch offsets:
+            // l+0: ldaxr, l+1: subs, l+2: b.ne +16, l+3: stlxr, l+4: cbnz w16, -16, l+5: b +8, l+6: clrex #15
+            try testing.expectEqual(l + 3, stlxr_idx.?);
+            try testing.expectEqual(l + 6, clrex_idx.?);
+            try testing.expectEqual(bne_16, instWord(e.mir.body[l + 2]));
+            try testing.expectEqual(cbnz_neg16, instWord(e.mir.body[l + 4]));
+            try testing.expectEqual(b_8, instWord(e.mir.body[l + 5]));
+        }
     }
 }

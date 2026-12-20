@@ -2889,6 +2889,11 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.atomic_rmw.ptr = replaceId(map, inst.data.atomic_rmw.ptr);
             inst.data.atomic_rmw.val = replaceId(map, inst.data.atomic_rmw.val);
         },
+        .atomic_cmpxchg => {
+            inst.data.atomic_cmpxchg.ptr = replaceId(map, inst.data.atomic_cmpxchg.ptr);
+            inst.data.atomic_cmpxchg.expected = replaceId(map, inst.data.atomic_cmpxchg.expected);
+            inst.data.atomic_cmpxchg.new_val = replaceId(map, inst.data.atomic_cmpxchg.new_val);
+        },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);
             inst.data.select.t = replaceId(map, inst.data.select.t);

@@ -346,7 +346,7 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
                     vals[iid.index()] = base;
                 },
-                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .trap, .unreach => return .trapped,
+                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
                 else => unreachable,
             }
         }

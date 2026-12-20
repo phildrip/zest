@@ -390,6 +390,15 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll("], ");
             try writeInstId(w, at.val);
         },
+        .atomic_cmpxchg => {
+            const cx = inst.data.atomic_cmpxchg;
+            try w.print(" {s} [", .{if (cx.is_weak) "weak" else "strong"});
+            try writeInstId(w, cx.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, cx.expected);
+            try w.writeAll(", ");
+            try writeInstId(w, cx.new_val);
+        },
         .call => {
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });
             try writeArgList(w, func.extraInsts(inst.data.call.args));

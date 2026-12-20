@@ -503,6 +503,13 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.atomic_rmw.ptr));
                 hashU32(&h, @backingInt(inst.data.atomic_rmw.val));
             },
+            .atomic_cmpxchg => {
+                hashU8(&h, @intFromBool(inst.data.atomic_cmpxchg.is_weak));
+                hashU16(&h, @bitCast(inst.data.atomic_cmpxchg.flags));
+                hashU32(&h, @backingInt(inst.data.atomic_cmpxchg.ptr));
+                hashU32(&h, @backingInt(inst.data.atomic_cmpxchg.expected));
+                hashU32(&h, @backingInt(inst.data.atomic_cmpxchg.new_val));
+            },
             .call => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
                 const normalized_id: u32 = switch (inst.data.call.sym_kind) {

@@ -128,7 +128,7 @@ fn intrinsicUniformity(inst: *const Inst) Uniformity {
             => .divergent,
         },
         .gpu_subgroup => .subgroup_uniform,
-        .gpu_atomic, .atomic_rmw, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
+        .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
         .load => switch (inst.data.load.flags.addr_space) {
             .push_constant => .grid_uniform,
             .global, .shared, .generic, .private => .divergent,

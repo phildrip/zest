@@ -87,6 +87,10 @@ pub const A64Op = enum(u16) {
     /// Atomic read-modify-write via ARMv8-A `ldaxr`/`stlxr` loop (`payload` = index into `atomic_rmw_ops`).
     /// Operands are fixed (`dst=x0, ptr=x1, val=x2`) so `dst` never aliases `ptr` or `val` across retries.
     atomic_rmw,
+    /// Atomic compare-and-exchange via ARMv8-A strong `ldaxr`/`stlxr`/`clrex` loop
+    /// (`payload` = index into `atomic_cmpxchg_ops`).
+    /// Operands are fixed (`dst=x0, ptr=x1, expected=x2, new_val=x3`) so retries never clobber inputs.
+    atomic_cmpxchg,
 
     // Integer arithmetic & bitwise (3-address: ops = [def, lhs, rhs] or [def, src])
     add,
@@ -209,6 +213,12 @@ pub const AtomicRmwPayload = struct {
     flags: MemFlags,
 };
 
+pub const AtomicCmpxchgPayload = struct {
+    is_weak: bool,
+    ty: ScalarType,
+    flags: MemFlags,
+};
+
 pub const CmpPayload = struct {
     cond: ICmpCond,
     ty: ScalarType,
@@ -294,6 +304,7 @@ pub const IselResult = struct {
     syms: std.ArrayListUnmanaged(SymPayload) = .empty,
     mem_ops: std.ArrayListUnmanaged(MemPayload) = .empty,
     atomic_rmw_ops: std.ArrayListUnmanaged(AtomicRmwPayload) = .empty,
+    atomic_cmpxchg_ops: std.ArrayListUnmanaged(AtomicCmpxchgPayload) = .empty,
     cmps: std.ArrayListUnmanaged(CmpPayload) = .empty,
     cmp_imms: std.ArrayListUnmanaged(CmpImmPayload) = .empty,
     fcmps: std.ArrayListUnmanaged(FCmpPayload) = .empty,
@@ -320,6 +331,7 @@ pub const IselResult = struct {
         self.syms.deinit(gpa);
         self.mem_ops.deinit(gpa);
         self.atomic_rmw_ops.deinit(gpa);
+        self.atomic_cmpxchg_ops.deinit(gpa);
         self.cmps.deinit(gpa);
         self.cmp_imms.deinit(gpa);
         self.fcmps.deinit(gpa);
@@ -783,6 +795,34 @@ const Ctx = struct {
                     .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },
                     .{ .vreg = ptr_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x1 } },
                     .{ .vreg = val_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x2 } },
+                }, .{});
+                vf.insts.items[vid.index()].payload = idx;
+            },
+
+            .atomic_cmpxchg => {
+                const cx = inst.data.atomic_cmpxchg;
+                switch (inst.ty) {
+                    .i8, .i16, .i32, .i64 => {},
+                    else => return error.Unsupported,
+                }
+                if (!cx.flags.is_atomic) return error.Unsupported;
+                if (cx.flags.alignment() < inst.ty.byteSize(self.func.target)) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const ptr_vr = try self.useVReg(cx.ptr);
+                const exp_vr = try self.useVReg(cx.expected);
+                const new_vr = try self.useVReg(cx.new_val);
+                const idx: u32 = @intCast(self.out.atomic_cmpxchg_ops.items.len);
+                try self.out.atomic_cmpxchg_ops.append(gpa, .{
+                    .is_weak = cx.is_weak,
+                    .ty = inst.ty,
+                    .flags = cx.flags,
+                });
+                // Fix `dst=x0, ptr=x1, expected=x2, new_val=x3` so `ldaxr` never clobbers inputs across retries.
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.atomic_cmpxchg), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },
+                    .{ .vreg = ptr_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x1 } },
+                    .{ .vreg = exp_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x2 } },
+                    .{ .vreg = new_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x3 } },
                 }, .{});
                 vf.insts.items[vid.index()].payload = idx;
             },
@@ -1729,6 +1769,11 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
         .atomic_rmw => {
             counts[inst.data.atomic_rmw.ptr.index()] += 1;
             counts[inst.data.atomic_rmw.val.index()] += 1;
+        },
+        .atomic_cmpxchg => {
+            counts[inst.data.atomic_cmpxchg.ptr.index()] += 1;
+            counts[inst.data.atomic_cmpxchg.expected.index()] += 1;
+            counts[inst.data.atomic_cmpxchg.new_val.index()] += 1;
         },
     }
 }

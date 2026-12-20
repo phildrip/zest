@@ -15208,3 +15208,125 @@ test "aarch64 atomic_rmw IR verify and scalar mul_safe overflow" {
         try testing.expect(eval_mod.evalSsaFunc(&f, &.{ std.math.maxInt(i64), 2 }) == .trapped);
     }
 }
+
+test "aarch64 atomic_cmpxchg IR verify and isel" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64 };
+
+    const sizes = [_]ir.ScalarType{ .i8, .i16, .i32, .i64 };
+    const weak_flags = [_]bool{ false, true };
+    for (sizes) |sty| {
+        for (weak_flags) |is_weak| {
+            var f = Func.init("a64_atomic_cmpxchg_op", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sty);
+            const bb = try f.addBlock(gpa);
+            const ptr = try f.addBlockParam(gpa, bb, .ptr);
+            const expected = try f.addBlockParam(gpa, bb, sty);
+            const new_val = try f.addBlockParam(gpa, bb, sty);
+            var flags = ir.MemFlags.fromAlign(sty.byteSize(t64));
+            flags.is_atomic = true;
+            const old = try f.appendInst(gpa, bb, .atomic_cmpxchg, sty, .{
+                .atomic_cmpxchg = .{
+                    .is_weak = is_weak,
+                    .flags = flags,
+                    .ptr = ptr,
+                    .expected = expected,
+                    .new_val = new_val,
+                },
+            });
+            _ = try f.addRet(gpa, bb, &.{old});
+            try verify_mod.verify(gpa, &f);
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer ir_mir.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // Reject under-aligned atomic_cmpxchg in verify.
+    {
+        var f = Func.init("a64_atomic_cmpxchg_unaligned", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const expected = try f.addBlockParam(gpa, bb, .i32);
+        const new_val = try f.addBlockParam(gpa, bb, .i32);
+        var flags = ir.MemFlags.fromAlign(2);
+        flags.is_atomic = true;
+        const old = try f.appendInst(gpa, bb, .atomic_cmpxchg, .i32, .{
+            .atomic_cmpxchg = .{
+                .is_weak = false,
+                .flags = flags,
+                .ptr = ptr,
+                .expected = expected,
+                .new_val = new_val,
+            },
+        });
+        _ = try f.addRet(gpa, bb, &.{old});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+
+    // Reject non-atomic flag on atomic_cmpxchg in verify.
+    {
+        var f = Func.init("a64_atomic_cmpxchg_nonatomic", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb, .ptr);
+        const expected = try f.addBlockParam(gpa, bb, .i32);
+        const new_val = try f.addBlockParam(gpa, bb, .i32);
+        const flags = ir.MemFlags.fromAlign(4);
+        const old = try f.appendInst(gpa, bb, .atomic_cmpxchg, .i32, .{
+            .atomic_cmpxchg = .{
+                .is_weak = true,
+                .flags = flags,
+                .ptr = ptr,
+                .expected = expected,
+                .new_val = new_val,
+            },
+        });
+        _ = try f.addRet(gpa, bb, &.{old});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+
+    // Verify func_cache key distinguishes `is_weak` and operands cleanly.
+    {
+        var f1 = Func.init("a64_cmpxchg_key", t64);
+        defer f1.deinit(gpa);
+        try f1.addRetType(gpa, .i32);
+        const bb1 = try f1.addBlock(gpa);
+        const p1 = try f1.addBlockParam(gpa, bb1, .ptr);
+        const e1 = try f1.addBlockParam(gpa, bb1, .i32);
+        const n1 = try f1.addBlockParam(gpa, bb1, .i32);
+        var fl = ir.MemFlags.fromAlign(4);
+        fl.is_atomic = true;
+        const o1 = try f1.appendInst(gpa, bb1, .atomic_cmpxchg, .i32, .{
+            .atomic_cmpxchg = .{ .is_weak = false, .flags = fl, .ptr = p1, .expected = e1, .new_val = n1 },
+        });
+        _ = try f1.addRet(gpa, bb1, &.{o1});
+
+        var f2 = Func.init("a64_cmpxchg_key", t64);
+        defer f2.deinit(gpa);
+        try f2.addRetType(gpa, .i32);
+        const bb2 = try f2.addBlock(gpa);
+        const p2 = try f2.addBlockParam(gpa, bb2, .ptr);
+        const e2 = try f2.addBlockParam(gpa, bb2, .i32);
+        const n2 = try f2.addBlockParam(gpa, bb2, .i32);
+        const o2 = try f2.appendInst(gpa, bb2, .atomic_cmpxchg, .i32, .{
+            .atomic_cmpxchg = .{ .is_weak = true, .flags = fl, .ptr = p2, .expected = e2, .new_val = n2 },
+        });
+        _ = try f2.addRet(gpa, bb2, &.{o2});
+
+        const cfg = defaultTestCacheConfig();
+        var k1 = try func_cache.computeKey(gpa, &f1, cfg);
+        defer k1.deinit(gpa);
+        var k2 = try func_cache.computeKey(gpa, &f2, cfg);
+        defer k2.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k1.digest, &k2.digest));
+    }
+}

@@ -2348,6 +2348,79 @@ const LowerCtx = struct {
                     });
                     self.vals[bi] = .{ .scalar = old };
                 },
+                .cmpxchg_weak, .cmpxchg_strong => {
+                    if (!self.isAarch64()) return self.fail("cmpxchg");
+                    const ty_pl = datas[bi].ty_pl;
+                    const extra = self.air.extraData(Air.Cmpxchg, ty_pl.payload).data;
+                    const ptr_ty = self.air.typeOf(extra.ptr, ip);
+                    const opt_ty = self.air.typeOfIndex(inst, ip);
+                    if (opt_ty.zigTypeTag(zcu) != .optional) return self.fail("cmpxchg_res_ty");
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("cmpxchg_ptr");
+                    const val_ty = ptr_ty.childType(zcu);
+                    if (!val_ty.hasRuntimeBits(zcu)) {
+                        // Zero-sized cmpxchg always succeeds and returns `null`.
+                        // Non-payload optionals (`?void` / `?struct {}`) are stored as `.mem`
+                        // with a 1-byte `is_non_null` flag at offset 0.
+                        if (opt_ty.optionalReprIsPayload(zcu)) return self.fail("cmpxchg_zst");
+                        const slot_ptr = try self.allocSlotForType(opt_ty);
+                        const al = opt_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        const opt_flags = memFlagsForAlign(al, false);
+                        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i8, 0);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = slot_ptr, .val = zero, .off = 0, .flags = opt_flags },
+                        });
+                        self.vals[bi] = .{ .mem = .{ .ptr = slot_ptr, .ty = opt_ty } };
+                        continue;
+                    }
+                    if (self.oddUnsignedBits(val_ty) != null) return self.fail("cmpxchg_odd");
+                    const sty = self.mapScalarType(val_ty) orelse return self.fail("cmpxchg_ty");
+                    switch (sty) {
+                        .i8, .i16, .i32, .i64 => {},
+                        else => return self.fail("cmpxchg_sty"),
+                    }
+                    var flags = try self.memFlagsForPtr(ptr_ty);
+                    if (flags.alignment() < sty.byteSize(self.target)) return self.fail("cmpxchg_align");
+                    flags.is_atomic = true;
+                    const ptr_id = try self.lowerScalarRef(extra.ptr);
+                    const exp_id = try self.lowerScalarRef(extra.expected_value);
+                    const new_id = try self.lowerScalarRef(extra.new_value);
+                    const old = try self.func.appendInst(self.gpa, self.cur_bb, .atomic_cmpxchg, sty, .{
+                        .atomic_cmpxchg = .{
+                            .is_weak = (tag == .cmpxchg_weak),
+                            .flags = flags,
+                            .ptr = ptr_id,
+                            .expected = exp_id,
+                            .new_val = new_id,
+                        },
+                    });
+                    if (opt_ty.optionalReprIsPayload(zcu)) {
+                        const ok = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = .eq, .a = old, .b = exp_id },
+                        });
+                        const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                        const res = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{
+                            .select = .{ .cond = ok, .t = zero, .f = old },
+                        });
+                        self.vals[bi] = .{ .scalar = res };
+                    } else {
+                        const slot_ptr = try self.allocSlotForType(opt_ty);
+                        const al = opt_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        const opt_flags = memFlagsForAlign(al, false);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = slot_ptr, .val = old, .off = 0, .flags = opt_flags },
+                        });
+                        const child_size = val_ty.abiSize(zcu);
+                        if (child_size > std.math.maxInt(i32)) return self.fail("cmpxchg_opt_off");
+                        const failed = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = .ne, .a = old, .b = exp_id },
+                        });
+                        const tag_u8 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = failed } });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = slot_ptr, .val = tag_u8, .off = @intCast(child_size), .flags = subFlags(opt_flags, child_size) },
+                        });
+                        self.vals[bi] = .{ .mem = .{ .ptr = slot_ptr, .ty = opt_ty } };
+                    }
+                },
                 .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
                     const ty_pl = datas[bi].ty_pl;
                     const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
