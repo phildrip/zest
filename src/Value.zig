@@ -771,32 +771,178 @@ pub fn eql(a: Value, b: Value, ty: Type, zcu: *Zcu) bool {
     return a.toIntern() == b.toIntern();
 }
 
-pub fn canMutateComptimeVarState(val: Value, zcu: *Zcu) bool {
-    return switch (zcu.intern_pool.indexToKey(val.toIntern())) {
+/// Returns whether `val` or any value transitively referenced through it can
+/// mutate comptime variable state.
+///
+/// Values in `InternPool` can form a DAG (via `uav` pointers and shared
+/// aggregates), so a naive recursive walk takes exponential time on diamond
+/// graphs. This avoids both recursion overflow and redundant revisits using:
+/// 1. A zero-allocation fast loop that follows single-child wrappers directly
+///    (up to `fast_chain_limit` steps to guard against unexpected cycles).
+/// 2. An iterative DFS with an inline open-addressed visited filter (zero heap
+///    allocations for small graphs) that spills to `std.AutoHashMapUnmanaged`
+///    for large graphs, guaranteeing O(|V| + |E|) traversal time.
+///
+/// Returns `error.OutOfMemory` if expanding the visited set or DFS stack fails;
+/// callers must propagate OOM rather than treating a failure as `true` (which
+/// would violate diagnostic callers' invariants in `notePathToComptimeAllocPtrInner`).
+pub fn canMutateComptimeVarState(val: Value, zcu: *Zcu) Allocator.Error!bool {
+    return canMutateComptimeVarStateImpl(val.toIntern(), zcu.comp.gpa, &zcu.intern_pool);
+}
+
+const CanMutateVisited = struct {
+    /// Inline power-of-two open-addressed table for zero-heap deduplication on
+    /// small graphs. `InternPool.Index.none` is the empty sentinel because
+    /// `.none` is never a valid value node key.
+    inline_slots: [inline_cap]InternPool.Index = @splat(.none),
+    inline_count: usize = 0,
+    /// Heap-backed fallback once `inline_count` reaches `inline_max_load` (75%).
+    heap: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty,
+    using_heap: bool = false,
+
+    const inline_cap = 128;
+    const inline_mask = inline_cap - 1;
+    const inline_max_load = 96;
+
+    fn deinit(self: *CanMutateVisited, gpa: Allocator) void {
+        if (self.using_heap) self.heap.deinit(gpa);
+    }
+
+    /// Returns `true` if `idx` was newly inserted, `false` if already present.
+    /// Returns `error.OutOfMemory` only when spilling to or growing `heap` fails.
+    fn insert(self: *CanMutateVisited, gpa: Allocator, idx: InternPool.Index) Allocator.Error!bool {
+        if (idx == .none) return false;
+        if (!self.using_heap) {
+            // Knuth multiplicative hash spreads sequential InternPool indices.
+            var slot: usize = (@intFromEnum(idx) *% 0x9e3779b1) >> 25;
+            while (true) : (slot = (slot + 1) & inline_mask) {
+                const existing = self.inline_slots[slot];
+                if (existing == idx) return false;
+                if (existing == .none) {
+                    if (self.inline_count >= inline_max_load) {
+                        try self.spillToHeap(gpa, idx);
+                        return true;
+                    }
+                    self.inline_slots[slot] = idx;
+                    self.inline_count += 1;
+                    return true;
+                }
+            }
+        }
+        const gop = try self.heap.getOrPut(gpa, idx);
+        return !gop.found_existing;
+    }
+
+    fn spillToHeap(self: *CanMutateVisited, gpa: Allocator, extra: InternPool.Index) Allocator.Error!void {
+        var heap: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty;
+        errdefer heap.deinit(gpa);
+        try heap.ensureTotalCapacity(gpa, @intCast(self.inline_count + 1));
+        for (self.inline_slots) |slot| {
+            if (slot != .none) heap.putAssumeCapacityNoClobber(slot, {});
+        }
+        heap.putAssumeCapacityNoClobber(extra, {});
+        self.heap = heap;
+        self.using_heap = true;
+    }
+};
+
+fn canMutateComptimeVarStateStep(key: InternPool.Key) union(enum) {
+    found_true,
+    found_false,
+    next: InternPool.Index,
+    elems: []const InternPool.Index,
+} {
+    return switch (key) {
         .error_union => |error_union| switch (error_union.val) {
-            .err_name => false,
-            .payload => |payload| Value.fromInterned(payload).canMutateComptimeVarState(zcu),
+            .err_name => .found_false,
+            .payload => |payload| .{ .next = payload },
         },
         .ptr => |ptr| switch (ptr.base_addr) {
-            .nav => false, // The value of a Nav can never reference a comptime alloc.
-            .int => false,
-            .comptime_alloc => true, // A comptime alloc is either mutable or references comptime-mutable memory.
-            .comptime_field => true, // Comptime field pointers are comptime-mutable, albeit only to the "correct" value.
-            .eu_payload, .opt_payload => |base| Value.fromInterned(base).canMutateComptimeVarState(zcu),
-            .uav => |uav| Value.fromInterned(uav.val).canMutateComptimeVarState(zcu),
-            .arr_elem, .field => |base_index| Value.fromInterned(base_index.base).canMutateComptimeVarState(zcu),
+            .nav => .found_false, // The value of a Nav can never reference a comptime alloc.
+            .int => .found_false,
+            .comptime_alloc => .found_true, // A comptime alloc is either mutable or references comptime-mutable memory.
+            .comptime_field => .found_true, // Comptime field pointers are comptime-mutable, albeit only to the "correct" value.
+            .eu_payload, .opt_payload => |base| .{ .next = base },
+            .uav => |uav| .{ .next = uav.val },
+            .arr_elem, .field => |base_index| .{ .next = base_index.base },
         },
-        .slice => |slice| return Value.fromInterned(slice.ptr).canMutateComptimeVarState(zcu),
+        .slice => |slice| .{ .next = slice.ptr },
         .opt => |opt| switch (opt.val) {
-            .none => false,
-            else => |payload| Value.fromInterned(payload).canMutateComptimeVarState(zcu),
+            .none => .found_false,
+            else => |payload| .{ .next = payload },
         },
-        .aggregate => |aggregate| for (aggregate.storage.values()) |elem| {
-            if (Value.fromInterned(elem).canMutateComptimeVarState(zcu)) break true;
-        } else false,
-        .un => |un| Value.fromInterned(un.val).canMutateComptimeVarState(zcu),
-        else => false,
+        .aggregate => |aggregate| switch (aggregate.storage) {
+            .bytes => .found_false,
+            .repeated_elem => |elem| .{ .next = elem },
+            .elems => |elems| switch (elems.len) {
+                0 => .found_false,
+                1 => .{ .next = elems[0] },
+                else => .{ .elems = elems },
+            },
+        },
+        .un => |un| .{ .next = un.val },
+        else => .found_false,
     };
+}
+
+fn canMutateComptimeVarStateImpl(root: InternPool.Index, gpa: Allocator, ctx: anytype) Allocator.Error!bool {
+    const fast_chain_limit = 64;
+    var cur = root;
+    var fast_steps: usize = 0;
+
+    // Fast path: follow single-child wrapper chains with zero stack/hash overhead.
+    while (fast_steps < fast_chain_limit) : (fast_steps += 1) {
+        switch (canMutateComptimeVarStateStep(ctx.indexToKey(cur))) {
+            .found_true => return true,
+            .found_false => return false,
+            .next => |next| cur = next,
+            .elems => break,
+        }
+    }
+
+    // Full DAG path: iterative DFS with visited deduplication.
+    var visited: CanMutateVisited = .{};
+    defer visited.deinit(gpa);
+
+    var stack_buf: [64]InternPool.Index = undefined;
+    var stack_len: usize = 0;
+    var heap_stack: std.ArrayList(InternPool.Index) = .empty;
+    defer heap_stack.deinit(gpa);
+
+    _ = try visited.insert(gpa, cur);
+
+    while (true) {
+        switch (canMutateComptimeVarStateStep(ctx.indexToKey(cur))) {
+            .found_true => return true,
+            .found_false => {},
+            .next => |next| {
+                const is_new = try visited.insert(gpa, next);
+                if (is_new) {
+                    cur = next;
+                    continue;
+                }
+            },
+            .elems => |elems| {
+                for (elems) |elem| {
+                    const is_new = try visited.insert(gpa, elem);
+                    if (!is_new) continue;
+                    if (stack_len < stack_buf.len) {
+                        stack_buf[stack_len] = elem;
+                        stack_len += 1;
+                    } else {
+                        try heap_stack.append(gpa, elem);
+                    }
+                }
+            },
+        }
+
+        cur = if (heap_stack.items.len != 0)
+            heap_stack.pop().?
+        else if (stack_len != 0) blk: {
+            stack_len -= 1;
+            break :blk stack_buf[stack_len];
+        } else return false;
+    }
 }
 
 /// Gets the `Nav` referenced by this pointer.  If the pointer does not point
@@ -2702,4 +2848,95 @@ pub fn intFitsInType(
             else => unreachable,
         },
     }
+}
+
+test "canMutateComptimeVarStateImpl handles deep diamond DAGs, cycles, and heap spill" {
+    const MockIp = struct {
+        keys: []const InternPool.Key,
+
+        fn indexToKey(self: *const @This(), idx: InternPool.Index) InternPool.Key {
+            return self.keys[@intFromEnum(idx)];
+        }
+    };
+
+    const leaf_const: InternPool.Key = .{ .ptr = .{
+        .ty = .none,
+        .base_addr = .{ .int = {} },
+        .byte_offset = 0,
+    } };
+    const leaf_comptime_alloc: InternPool.Key = .{ .ptr = .{
+        .ty = .none,
+        .base_addr = .{ .comptime_alloc = @enumFromInt(0) },
+        .byte_offset = 0,
+    } };
+
+    // 1. Depth-40 diamond DAG (2^40 paths without deduplication) -> false.
+    const depth = 40;
+    var pair_storage: [depth][2]InternPool.Index = undefined;
+    var dag_keys: [depth + 1]InternPool.Key = undefined;
+    dag_keys[0] = leaf_const;
+    for (0..depth) |i| {
+        const child: InternPool.Index = @enumFromInt(i);
+        pair_storage[i] = .{ child, child };
+        dag_keys[i + 1] = .{ .aggregate = .{
+            .ty = .none,
+            .storage = .{ .elems = &pair_storage[i] },
+        } };
+    }
+    const mock_false: MockIp = .{ .keys = &dag_keys };
+    try std.testing.expect(!try canMutateComptimeVarStateImpl(@enumFromInt(depth), std.testing.allocator, &mock_false));
+
+    // 2. Same depth-40 diamond DAG with a comptime_alloc at the bottom -> true.
+    dag_keys[0] = leaf_comptime_alloc;
+    const mock_true: MockIp = .{ .keys = &dag_keys };
+    try std.testing.expect(try canMutateComptimeVarStateImpl(@enumFromInt(depth), std.testing.allocator, &mock_true));
+
+    // 3. Large flat fan-out (> inline_max_load = 96) triggers heap spill cleanly.
+    const wide_count = 150;
+    var wide_elems: [wide_count]InternPool.Index = undefined;
+    var wide_keys: [wide_count + 1]InternPool.Key = undefined;
+    for (0..wide_count) |i| {
+        wide_keys[i] = leaf_const;
+        wide_elems[i] = @enumFromInt(i);
+    }
+    wide_keys[wide_count] = .{ .aggregate = .{
+        .ty = .none,
+        .storage = .{ .elems = &wide_elems },
+    } };
+    const mock_wide: MockIp = .{ .keys = &wide_keys };
+    try std.testing.expect(!try canMutateComptimeVarStateImpl(@enumFromInt(wide_count), std.testing.allocator, &mock_wide));
+
+    // Putting a comptime_alloc at the tail is still detected after heap spill.
+    wide_keys[wide_count - 1] = leaf_comptime_alloc;
+    try std.testing.expect(try canMutateComptimeVarStateImpl(@enumFromInt(wide_count), std.testing.allocator, &mock_wide));
+
+    // Putting a comptime_alloc at index 0 forces draining heap_stack back into stack_buf.
+    wide_keys[wide_count - 1] = leaf_const;
+    wide_keys[0] = leaf_comptime_alloc;
+    try std.testing.expect(try canMutateComptimeVarStateImpl(@enumFromInt(wide_count), std.testing.allocator, &mock_wide));
+
+    // 4. Single-child cycle terminates cleanly with false (via fast_chain_limit -> visited).
+    var cycle_keys: [2]InternPool.Key = undefined;
+    cycle_keys[0] = .{ .opt = .{ .ty = .none, .val = @enumFromInt(1) } };
+    cycle_keys[1] = .{ .slice = .{ .ty = .none, .ptr = @enumFromInt(0), .len = .none } };
+    const mock_cycle: MockIp = .{ .keys = &cycle_keys };
+    try std.testing.expect(!try canMutateComptimeVarStateImpl(@enumFromInt(0), std.testing.allocator, &mock_cycle));
+
+    // 5. fast_chain_limit (64) boundary: 64-step single-child chain into a .elems node.
+    const chain_len = 64;
+    var chain_pair: [2]InternPool.Index = .{ @enumFromInt(chain_len + 1), @enumFromInt(chain_len + 1) };
+    var chain_keys: [chain_len + 2]InternPool.Key = undefined;
+    for (0..chain_len) |i| {
+        chain_keys[i] = .{ .opt = .{ .ty = .none, .val = @enumFromInt(i + 1) } };
+    }
+    chain_keys[chain_len] = .{ .aggregate = .{
+        .ty = .none,
+        .storage = .{ .elems = &chain_pair },
+    } };
+    chain_keys[chain_len + 1] = leaf_const;
+    const mock_chain: MockIp = .{ .keys = &chain_keys };
+    try std.testing.expect(!try canMutateComptimeVarStateImpl(@enumFromInt(0), std.testing.allocator, &mock_chain));
+
+    chain_keys[chain_len + 1] = leaf_comptime_alloc;
+    try std.testing.expect(try canMutateComptimeVarStateImpl(@enumFromInt(0), std.testing.allocator, &mock_chain));
 }

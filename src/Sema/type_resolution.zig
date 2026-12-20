@@ -726,7 +726,7 @@ fn resolveStructDefaultsInner(
         };
         const coerced = try sema.coerce(block, field_ty, uncoerced, default_val_src);
         const default_val = try sema.resolveConstValue(block, default_val_src, coerced, null);
-        if (default_val.canMutateComptimeVarState(zcu)) {
+        if (try default_val.canMutateComptimeVarState(zcu)) {
             const field_name = struct_obj.field_names.get(ip)[zir_field.idx];
             return sema.failWithContainsReferenceToComptimeVar(block, default_val_src, field_name, "field default value", default_val);
         }

@@ -2308,7 +2308,7 @@ pub fn resolveFinalDeclValue(
 ) CompileError!Value {
     const zcu = sema.pt.zcu;
     const val = try sema.resolveConstValue(block, src, air_ref, .{ .simple = .container_var_init });
-    if (val.canMutateComptimeVarState(zcu)) {
+    if (try val.canMutateComptimeVarState(zcu)) {
         const ip = &zcu.intern_pool;
         const nav = ip.getNav(sema.owner.unwrap().nav_val);
         return sema.failWithContainsReferenceToComptimeVar(block, src, nav.name, "global variable", val);
@@ -2903,7 +2903,7 @@ fn zirTupleDecl(
                 const uncoerced_field_init = sema.resolveInst(zir_field_init);
                 const coerced_field_init = try sema.coerce(block, field_type, uncoerced_field_init, init_src);
                 const field_init_val = try sema.resolveConstDefinedValue(block, init_src, coerced_field_init, .{ .simple = .tuple_field_default_value });
-                if (field_init_val.canMutateComptimeVarState(zcu)) {
+                if (try field_init_val.canMutateComptimeVarState(zcu)) {
                     const field_name = try zcu.intern_pool.getOrPutStringFmt(gpa, io, pt.tid, "{d}", .{field_index}, .no_embedded_nulls);
                     return sema.failWithContainsReferenceToComptimeVar(block, init_src, field_name, "field default value", field_init_val);
                 }
@@ -2981,7 +2981,7 @@ fn getCaptures(
                 const loaded_val = try sema.pointerDeref(block, type_src, ptr_val, sema.typeOf(ptr_ref)) orelse {
                     break :capture .wrap(.{ .runtime = sema.typeOf(ptr_ref).childType(zcu).toIntern() });
                 };
-                if (loaded_val.canMutateComptimeVarState(zcu)) {
+                if (try loaded_val.canMutateComptimeVarState(zcu)) {
                     const field_name = try ip.getOrPutString(gpa, io, pt.tid, zir_name_slice, .no_embedded_nulls);
                     return sema.failWithContainsReferenceToComptimeVar(block, type_src, field_name, "captured value", loaded_val);
                 }
@@ -2990,7 +2990,7 @@ fn getCaptures(
             .instruction => |inst| capture: {
                 const air_ref = sema.resolveInst(inst.toRef());
                 if (sema.resolveValue(air_ref)) |val| {
-                    if (val.canMutateComptimeVarState(zcu)) {
+                    if (try val.canMutateComptimeVarState(zcu)) {
                         const field_name = try ip.getOrPutString(gpa, io, pt.tid, zir_name_slice, .no_embedded_nulls);
                         return sema.failWithContainsReferenceToComptimeVar(block, type_src, field_name, "captured value", val);
                     }
@@ -3440,7 +3440,7 @@ fn zirMakePtrConst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
         const alloc_index = ptr.base_addr.comptime_alloc;
         const ct_alloc = sema.getComptimeAlloc(alloc_index);
         const interned = try ct_alloc.val.intern(pt, sema.arena);
-        if (interned.canMutateComptimeVarState(zcu)) {
+        if (try interned.canMutateComptimeVarState(zcu)) {
             // Preserve the comptime alloc, just make the pointer const.
             ct_alloc.val = .{ .interned = interned.toIntern() };
             ct_alloc.is_const = true;
@@ -3781,7 +3781,7 @@ fn finishResolveComptimeKnownAllocPtr(
         sema.air_instructions.set(@backingInt(store_inst), nop_inst);
     }
 
-    if (Value.fromInterned(result_val).canMutateComptimeVarState(zcu)) {
+    if (try Value.fromInterned(result_val).canMutateComptimeVarState(zcu)) {
         const alloc_index = existing_comptime_alloc orelse a: {
             const idx = try sema.newComptimeAlloc(block, .unneeded, alloc_ty.childType(zcu), alloc_ty.ptrAlignment(zcu));
             const alloc = sema.getComptimeAlloc(idx);
@@ -4911,7 +4911,7 @@ fn storeToInferredAllocComptime(
         },
     });
     if (operand_ty.classify(zcu) == .one_possible_value or
-        (iac.is_const and !operand_val.canMutateComptimeVarState(zcu)))
+        (iac.is_const and !(try operand_val.canMutateComptimeVarState(zcu))))
     {
         iac.ptr = try pt.intern(.{ .ptr = .{
             .ty = alloc_ty.toIntern(),
@@ -5929,7 +5929,7 @@ fn addDbgVar(
     if (val_ty.comptimeOnly(zcu)) return;
     if (!val_ty.hasRuntimeBits(zcu)) return;
     if (sema.resolveValue(operand)) |operand_val| {
-        if (operand_val.canMutateComptimeVarState(zcu)) return;
+        if (try operand_val.canMutateComptimeVarState(zcu)) return;
     }
 
     // To ensure the lexical scoping is known to backends, this alloc must be
@@ -7249,7 +7249,7 @@ fn analyzeCall(
         if (!block.isComptime()) break :m false;
         for (args) |a| {
             const val = sema.resolveValue(a).?;
-            if (val.canMutateComptimeVarState(zcu)) break :m false;
+            if (try val.canMutateComptimeVarState(zcu)) break :m false;
         }
         break :m true;
     };
@@ -7441,7 +7441,7 @@ fn analyzeCall(
 
     if (block.isComptime()) {
         const result_val = sema.resolveValue(maybe_opv).?;
-        if (want_memoize and sema.allow_memoize and !result_val.canMutateComptimeVarState(zcu)) {
+        if (want_memoize and sema.allow_memoize and !(try result_val.canMutateComptimeVarState(zcu))) {
             _ = try pt.intern(.{ .memoized_call = .{
                 .func = func_val.?.toIntern(),
                 .arg_values = memoized_arg_values,
@@ -7610,7 +7610,7 @@ fn zirArrayTypeSentinel(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compil
     const uncasted_sentinel = sema.resolveInst(extra.sentinel);
     const sentinel = try sema.coerce(block, elem_type, uncasted_sentinel, sentinel_src);
     const sentinel_val = try sema.resolveConstDefinedValue(block, sentinel_src, sentinel, .{ .simple = .array_sentinel });
-    if (sentinel_val.canMutateComptimeVarState(zcu)) {
+    if (try sentinel_val.canMutateComptimeVarState(zcu)) {
         const sentinel_name = try ip.getOrPutString(gpa, io, pt.tid, "sentinel", .no_embedded_nulls);
         return sema.failWithContainsReferenceToComptimeVar(block, sentinel_src, sentinel_name, "sentinel", sentinel_val);
     }
@@ -15453,7 +15453,7 @@ fn zirAsm(
                 const inst = sema.resolveInst(output.data.operand);
                 arg.* = inst;
 
-                if (!sema.checkRuntimeValue(inst)) {
+                if (!try sema.checkRuntimeValue(inst)) {
                     const output_name = try ip.getOrPutString(gpa, io, pt.tid, name, .no_embedded_nulls);
                     return sema.failWithContainsReferenceToComptimeVar(block, output_src, output_name, "assembly output", .fromInterned(inst.toInterned().?));
                 }
@@ -15556,7 +15556,7 @@ fn zirAsm(
 
         const uncasted_arg = sema.resolveInst(input.data.operand);
         const name = sema.code.nullTerminatedString(input.data.name);
-        if (!sema.checkRuntimeValue(uncasted_arg)) {
+        if (!try sema.checkRuntimeValue(uncasted_arg)) {
             const input_name = try ip.getOrPutString(gpa, io, pt.tid, name, .no_embedded_nulls);
             return sema.failWithContainsReferenceToComptimeVar(block, input_src, input_name, "assembly input", .fromInterned(uncasted_arg.toInterned().?));
         }
@@ -18545,7 +18545,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
         const coerced = try sema.coerce(block, elem_ty, sema.resolveInst(ref), sentinel_src);
         const val = try sema.resolveConstDefinedValue(block, sentinel_src, coerced, .{ .simple = .pointer_sentinel });
         try checkSentinelType(sema, block, sentinel_src, elem_ty);
-        if (val.canMutateComptimeVarState(zcu)) {
+        if (try val.canMutateComptimeVarState(zcu)) {
             const sentinel_name = try ip.getOrPutString(gpa, io, pt.tid, "sentinel", .no_embedded_nulls);
             return sema.failWithContainsReferenceToComptimeVar(block, sentinel_src, sentinel_name, "sentinel", val);
         }
@@ -19259,7 +19259,7 @@ fn structInitAnon(
     const values_no_comptime = if (!any_values) values else blk: {
         const new_values = try sema.arena.alloc(InternPool.Index, types.len);
         for (values, new_values) |val, *new_val| {
-            if (val != .none and Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
+            if (val != .none and try Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
                 new_val.* = .none;
             } else new_val.* = val;
         }
@@ -19579,7 +19579,7 @@ fn arrayInitAnon(
     const values_no_comptime = if (!any_comptime) values else blk: {
         const new_values = try sema.arena.alloc(InternPool.Index, operands.len);
         for (values, new_values) |val, *new_val| {
-            if (val != .none and Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
+            if (val != .none and try Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
                 new_val.* = .none;
             } else new_val.* = val;
         }
@@ -20191,7 +20191,7 @@ fn zirReifyPointer(
             .one, .c => return sema.fail(block, sentinel_src, "sentinels are only allowed on slices and unknown-length pointers", .{}),
         }
         try checkSentinelType(sema, block, sentinel_src, elem_ty);
-        if (sentinel.canMutateComptimeVarState(zcu)) {
+        if (try sentinel.canMutateComptimeVarState(zcu)) {
             const sentinel_name = try ip.getOrPutString(gpa, io, pt.tid, "sentinel", .no_embedded_nulls);
             return sema.failWithContainsReferenceToComptimeVar(block, sentinel_src, sentinel_name, "sentinel", sentinel);
         }
@@ -20478,7 +20478,7 @@ fn zirReifyStruct(
                 field_attrs_src,
                 .{ .simple = .struct_field_default_value },
             );
-            if (deref_val.canMutateComptimeVarState(zcu)) {
+            if (try deref_val.canMutateComptimeVarState(zcu)) {
                 return sema.failWithContainsReferenceToComptimeVar(block, field_attrs_src, field_name, "field default value", deref_val);
             }
             any_field_defaults = true;
@@ -34764,13 +34764,13 @@ fn isComptimeMutablePtr(sema: *Sema, val: Value) bool {
     };
 }
 
-fn checkRuntimeValue(sema: *Sema, ptr: Air.Inst.Ref) bool {
+fn checkRuntimeValue(sema: *Sema, ptr: Air.Inst.Ref) Allocator.Error!bool {
     const val = ptr.toInterned() orelse return true;
-    return !Value.fromInterned(val).canMutateComptimeVarState(sema.pt.zcu);
+    return !(try Value.fromInterned(val).canMutateComptimeVarState(sema.pt.zcu));
 }
 
 fn validateRuntimeValue(sema: *Sema, block: *Block, val_src: LazySrcLoc, val: Air.Inst.Ref) CompileError!void {
-    if (sema.checkRuntimeValue(val)) return;
+    if (try sema.checkRuntimeValue(val)) return;
     return sema.failWithOwnedErrorMsg(block, msg: {
         const pt = sema.pt;
         const zcu = pt.zcu;
@@ -34904,7 +34904,7 @@ fn notePathToComptimeAllocPtrInner(sema: *Sema, val: Value, path: *std.ArrayList
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const arena = sema.arena;
-    assert(val.canMutateComptimeVarState(zcu));
+    assert(try val.canMutateComptimeVarState(zcu));
     switch (ip.indexToKey(val.toIntern())) {
         .ptr => return val,
         .error_union => |eu| {
@@ -34934,7 +34934,7 @@ fn notePathToComptimeAllocPtrInner(sema: *Sema, val: Value, path: *std.ArrayList
                 .bytes => unreachable,
                 .repeated_elem => |elem| .{ elem, 0 },
                 .elems => |elems| for (elems, 0..) |elem, elem_idx| {
-                    if (Value.fromInterned(elem).canMutateComptimeVarState(zcu)) {
+                    if (try Value.fromInterned(elem).canMutateComptimeVarState(zcu)) {
                         break .{ elem, elem_idx };
                     }
                 } else unreachable,
