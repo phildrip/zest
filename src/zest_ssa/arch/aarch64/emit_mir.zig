@@ -392,6 +392,27 @@ const Emitter = struct {
         try list.append(gpa, .add(dst, .sp, .{ .extended_register = .{ .register = scratchX(), .extend = .{ .uxtx = 0 } } }));
     }
 
+    fn emitAddFpOffsetTo(list: *std.ArrayListUnmanaged(Instruction), gpa: Allocator, dst: Register, offset: u32) Allocator.Error!void {
+        if (offset <= 4095) {
+            try list.append(gpa, .add(dst, .fp, .{ .immediate = @intCast(offset) }));
+            return;
+        }
+        try emitMovImmTo(list, gpa, scratchX(), offset);
+        try list.append(gpa, .add(dst, .fp, .{ .register = scratchX() }));
+    }
+
+    /// Encodes the 64-bit AArch64 logical immediate bitmask `~(@as(u64, alignment) - 1)`
+    /// for any power-of-two `alignment` in `2..2^63` (used to align `sp` down).
+    fn alignDownBitmask(alignment: u32) Instruction.DataProcessingImmediate.Bitmask {
+        assert(alignment >= 2 and std.math.isPowerOfTwo(alignment));
+        const k: u6 = @intCast(@ctz(alignment));
+        return .{
+            .N = .doubleword,
+            .imms = 63 - k,
+            .immr = @intCast(64 - @as(u7, k)),
+        };
+    }
+
     fn emitSavePair(list: *std.ArrayListUnmanaged(Instruction), gpa: Allocator, r1: Register, r2: Register, sp_off: u32) Allocator.Error!void {
         if (sp_off <= 504 and (sp_off % 8 == 0)) {
             try list.append(gpa, .stp(r1, r2, .{ .signed_offset = .{ .base = .sp, .offset = @intCast(sp_off) } }));
@@ -448,12 +469,30 @@ const Emitter = struct {
         if (!self.layout.has_frame) return;
         const gpa = self.gpa;
 
-        // 1. Allocate 16-byte aligned stack frame.
-        try emitSpAdjust(&self.prologue_fwd, gpa, true, self.layout.total_frame_bytes);
+        if (self.layout.isRealigned()) {
+            // 1. Save frame record `{x29, x30}` at `[entry_sp - 16]` and anchor `x29` there
+            //    so unwinders and `arg_addr` (`[x29 + 16 + off]`) stay invariant across
+            //    dynamic `sp` realignment.
+            try self.emitPro(.stp(.fp, .lr, .{ .pre_index = .{ .base = .sp, .index = -16 } }));
+            try self.emitPro(.add(.fp, .sp, .{ .immediate = 0 }));
 
-        // 2. Save frame record `{x29, x30}` at `[sp + fp_record_offset]` and point `x29` to it.
-        try emitSavePair(&self.prologue_fwd, gpa, .fp, .lr, self.layout.fp_record_offset);
-        try emitAddSpOffsetTo(&self.prologue_fwd, gpa, .fp, self.layout.fp_record_offset);
+            // 2. Reserve `total_frame_bytes` and align `sp` down to `stack_align` (always a
+            //    power of two >= 32, so `sp` stays 16-byte aligned and never overlaps `{x29, x30}`).
+            if (self.layout.total_frame_bytes <= 4095) {
+                try self.emitPro(.sub(scratchX(), .sp, .{ .immediate = @intCast(self.layout.total_frame_bytes) }));
+            } else {
+                try emitMovImmTo(&self.prologue_fwd, gpa, scratchX(), self.layout.total_frame_bytes);
+                try self.emitPro(.sub(scratchX(), .sp, .{ .extended_register = .{ .register = scratchX(), .extend = .{ .uxtx = 0 } } }));
+            }
+            try self.emitPro(.@"and"(.sp, scratchX(), .{ .immediate = alignDownBitmask(self.layout.stack_align) }));
+        } else {
+            // 1. Allocate 16-byte aligned stack frame.
+            try emitSpAdjust(&self.prologue_fwd, gpa, true, self.layout.total_frame_bytes);
+
+            // 2. Save frame record `{x29, x30}` at `[sp + fp_record_offset]` and point `x29` to it.
+            try emitSavePair(&self.prologue_fwd, gpa, .fp, .lr, self.layout.fp_record_offset);
+            try emitAddSpOffsetTo(&self.prologue_fwd, gpa, .fp, self.layout.fp_record_offset);
+        }
 
         // 3. Save callee-saved GP registers (`x19..x28`) in pairs.
         var gp_buf: [16]PhysReg = undefined;
@@ -504,8 +543,13 @@ const Emitter = struct {
             }
 
             // 3. Restore frame record `{x29, x30}` and deallocate frame.
-            try emitLoadPair(&self.epilogue_fwd, gpa, .fp, .lr, self.layout.fp_record_offset);
-            try emitSpAdjust(&self.epilogue_fwd, gpa, false, self.layout.total_frame_bytes);
+            if (self.layout.isRealigned()) {
+                try self.emitEpi(.add(.sp, .fp, .{ .immediate = 0 }));
+                try self.emitEpi(.ldp(.fp, .lr, .{ .post_index = .{ .base = .sp, .index = 16 } }));
+            } else {
+                try emitLoadPair(&self.epilogue_fwd, gpa, .fp, .lr, self.layout.fp_record_offset);
+                try emitSpAdjust(&self.epilogue_fwd, gpa, false, self.layout.total_frame_bytes);
+            }
         }
         try self.emitEpi(.ret(.lr));
     }
@@ -731,8 +775,13 @@ const Emitter = struct {
                 try emitAddSpOffsetTo(&self.body_fwd, self.gpa, gpX(dst), off);
             },
             .arg_addr => {
-                const off = try self.layout.incomingArgOffset(vi.payload);
-                try emitAddSpOffsetTo(&self.body_fwd, self.gpa, gpX(dst), off);
+                if (self.layout.isRealigned()) {
+                    const off = try self.layout.incomingArgFpOffset(vi.payload);
+                    try emitAddFpOffsetTo(&self.body_fwd, self.gpa, gpX(dst), off);
+                } else {
+                    const off = try self.layout.incomingArgOffset(vi.payload);
+                    try emitAddSpOffsetTo(&self.body_fwd, self.gpa, gpX(dst), off);
+                }
             },
             .call_arg_addr => {
                 try emitAddSpOffsetTo(&self.body_fwd, self.gpa, gpX(dst), vi.payload);
@@ -4233,5 +4282,81 @@ test "AArch64 emitMir: asm_barrier, a64_isb, a64_xpaclri, a64_capture_context" {
         try testing.expectEqual(instWord(.str(.x17, .{ .unsigned_offset = .{ .base = .x0, .offset = 0x0f8 } })), instWord(bodyFwdAt(&e.mir, 17)));
         try testing.expectEqual(@as(u32, 0x10000011), instWord(bodyFwdAt(&e.mir, 18))); // adr x17, #0
         try testing.expectEqual(instWord(.str(.x17, .{ .unsigned_offset = .{ .base = .x0, .offset = 0x100 } })), instWord(bodyFwdAt(&e.mir, 19)));
+    }
+}
+
+test "AArch64 emitMir: Phase 22 over-aligned stack slots (32B and 64B) realign sp and restore from x29" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    const aligns = [_]u16{ 32, 64 };
+    for (aligns) |al| {
+        var f = ir.Func.init("p22_overalign", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb = try f.addBlock(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = al, .alignment = al });
+        const addr = try f.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.addRet(gpa, bb, &.{addr});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+            e.cfg.deinit(gpa);
+        }
+
+        // Prologue: stp x29, x30, [sp, #-16]!; add x29, sp, #0; sub x17, sp, #frame; and sp, x17, #-al
+        const pro = e.mir.prologue;
+        try testing.expectEqual(@as(usize, 4), pro.len);
+        try testing.expectEqual(instWord(.stp(.fp, .lr, .{ .pre_index = .{ .base = .sp, .index = -16 } })), instWord(pro[0]));
+        try testing.expectEqual(instWord(.add(.fp, .sp, .{ .immediate = 0 })), instWord(pro[1]));
+        try testing.expectEqual(instWord(.sub(.x17, .sp, .{ .immediate = @intCast(al) })), instWord(pro[2]));
+        try testing.expectEqual(instWord(.@"and"(.sp, .x17, .{ .immediate = Emitter.alignDownBitmask(al) })), instWord(pro[3]));
+
+        // Epilogue (stored reversed in Mir): add sp, x29, #0; ldp x29, x30, [sp], #16; ret
+        const epi = e.mir.epilogue;
+        try testing.expectEqual(@as(usize, 3), epi.len);
+        try testing.expectEqual(instWord(.add(.sp, .fp, .{ .immediate = 0 })), instWord(epi[epi.len - 1]));
+        try testing.expectEqual(instWord(.ldp(.fp, .lr, .{ .post_index = .{ .base = .sp, .index = 16 } })), instWord(epi[epi.len - 2]));
+        try testing.expectEqual(instWord(.ret(.lr)), instWord(epi[epi.len - 3]));
+
+        // Verify `stack_addr` emits `add x0, sp, #0` (slot_offset == 0, a multiple of `al`).
+        try testing.expectEqual(@as(usize, 1), e.mir.body.len);
+        try testing.expectEqual(instWord(.add(.x0, .sp, .{ .immediate = 0 })), instWord(bodyFwdAt(&e.mir, 0)));
+    }
+
+    // Over-aligned frame with an incoming stack argument addresses it from `x29` (`[x29 + 16 + off]`), not `sp`.
+    {
+        var f = ir.Func.init("p22_overalign_arg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 32 });
+        _ = try f.appendInst(gpa, bb, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const arg_ptr = try f.appendInst(gpa, bb, .arg_addr, .ptr, .{ .arg_addr = 8 });
+        const val = try f.appendInst(gpa, bb, .load, .i64, .{ .load = .{ .ptr = arg_ptr, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb, &.{val});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+            e.cfg.deinit(gpa);
+        }
+
+        // Body must contain `add xR, x29, #24` (`16 + 8`).
+        var found_fp_arg = false;
+        for (0..e.mir.body.len) |i| {
+            const w = instWord(bodyFwdAt(&e.mir, i));
+            // ADD (immediate) 64-bit: 0x91000000 | (imm12 << 10) | (Rn << 5) | Rd, Rn = 29, imm12 = 24
+            if ((w & 0xffff_ffe0) == (0x9100_0000 | (@as(u32, 24) << 10) | (@as(u32, 29) << 5))) {
+                found_fp_arg = true;
+            }
+        }
+        try testing.expect(found_fp_arg);
     }
 }

@@ -863,7 +863,7 @@ const LowerCtx = struct {
         const zcu = self.zcu;
         const size = ty.abiSize(zcu);
         const align_bytes = ty.abiAlignment(zcu).toByteUnits() orelse 1;
-        const max_align: u64 = if (self.mapVectorType(ty) != null) 32 else 16;
+        const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(ty) != null) 32 else 16;
         if (align_bytes > max_align) return self.fail("slot_align_gt16");
         return self.allocTempSlot(size, align_bytes);
     }
@@ -2137,7 +2137,7 @@ const LowerCtx = struct {
                     } else {
                         const size = child_ty.abiSize(zcu);
                         if (size > 262144) return self.fail("alloc_size_huge");
-                        const max_align: u64 = if (self.mapVectorType(child_ty) != null) 32 else 16;
+                        const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(child_ty) != null) 32 else 16;
                         if (align_bytes > max_align) return self.fail("alloc_align_gt16");
                         const slot = try self.func.addSlot(self.gpa, .{
                             .size = @intCast(size),
@@ -5255,7 +5255,7 @@ const LowerCtx = struct {
             const src_align = src_ty.abiAlignment(zcu).toByteUnits() orelse 1;
             const dst_align = dst_ty.abiAlignment(zcu).toByteUnits() orelse 1;
             const slot_align = @max(src_align, dst_align);
-            const max_align: u64 = if (self.mapVectorType(src_ty) != null or self.mapVectorType(dst_ty) != null) 32 else 16;
+            const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(src_ty) != null or self.mapVectorType(dst_ty) != null) 32 else 16;
             if (slot_align > max_align) return self.fail("slot_align_gt16");
 
             const slot_size = @max(src_size, dst_size);

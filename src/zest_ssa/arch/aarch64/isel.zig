@@ -676,7 +676,8 @@ const Ctx = struct {
 
             .stack_addr => {
                 const slot_idx = inst.data.slot_off.slot.index();
-                if (self.func.slots.items[slot_idx].alignment > 16) return error.Unsupported;
+                const slot_align = self.func.slots.items[slot_idx].alignment;
+                if (slot_align > 32768 or (slot_align != 0 and !std.math.isPowerOfTwo(slot_align))) return error.Unsupported;
                 self.out.slot_used[slot_idx] = true;
                 const dst = try self.defVReg(iid);
                 const idx: u32 = @intCast(self.out.slot_addrs.items.len);

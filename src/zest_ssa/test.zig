@@ -12261,11 +12261,25 @@ test "AArch64 Wave A1: frame_layout enforces 16-byte alignment and non-overlappi
         try testing.expectEqual(layout.total_frame_bytes + 8, try layout.incomingArgOffset(8));
     }
 
-    // 3. Over-aligned (>16B) stack slot cleanly returns error.Unsupported.
+    // 3. Over-aligned (>16B) stack slot triggers dynamic realignment; >32 KiB or non-power-of-two returns error.Unsupported.
     {
         var f = Func.init("a64_overalign", .{ .ptr_bits = 64, .endian = .little });
         defer f.deinit(gpa);
         _ = try f.addSlot(gpa, .{ .size = 32, .alignment = 32 });
+        var layout = try a64_frame_layout.compute(gpa, &f, .{});
+        defer layout.deinit(gpa);
+        try testing.expect(layout.has_frame);
+        try testing.expect(layout.isRealigned());
+        try testing.expectEqual(@as(u32, 32), layout.stack_align);
+        try testing.expectEqual(@as(u32, 0), layout.slot_offsets[0] % 32);
+        try testing.expectEqual(@as(u32, 0), layout.total_frame_bytes % 16);
+        try testing.expectEqual(@as(u32, 16 + 8), try layout.incomingArgFpOffset(8));
+        try testing.expectEqual(layout.total_frame_bytes + 32, layout.totalStackBytes());
+    }
+    {
+        var f = Func.init("a64_overalign_nonpow2", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.slots.append(gpa, .{ .size = 48, .alignment = 48 });
         try testing.expectError(error.Unsupported, a64_frame_layout.compute(gpa, &f, .{}));
     }
 }
