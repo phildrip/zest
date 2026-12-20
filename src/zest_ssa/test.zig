@@ -21385,3 +21385,210 @@ test "Phase 51: aarch64 clz/ctz on i1 and odd-unsigned div_ceil/div_floor/mod" {
         try testing.expect(eval_mod.evalSsaFunc(&f, &.{@as(u64, 1) << 32}).eql(.trapped));
     }
 }
+
+test "Phase 52: aarch64 f16/f80/f128 float mod and 65..128-bit int/float conversions" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. f32 mod (used by f16/f32 mod lowering): fmodf + ordered sign fixup.
+    {
+        var f = Func.init("p52_f32_mod", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f32);
+        const bb0 = try f.addBlock(gpa);
+        const a_f32 = try f.addBlockParam(gpa, bb0, .f32);
+        const b_f32 = try f.addBlockParam(gpa, bb0, .f32);
+        const sym_id = try f.addExternSym(gpa, "fmodf");
+        const rem = try f.addCall(gpa, bb0, .f32, .extern_sym, sym_id, 0, &.{ a_f32, b_f32 });
+        const zero = try f.addFconst(gpa, bb0, .f32, 0);
+        const rem_lt = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = rem, .b = zero } });
+        const rem_gt = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = rem, .b = zero } });
+        const b_lt = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = b_f32, .b = zero } });
+        const b_gt = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = b_f32, .b = zero } });
+        const adj1 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = rem_lt, .b = b_gt } });
+        const adj2 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = rem_gt, .b = b_lt } });
+        const adj = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = adj1, .b = adj2 } });
+        const rem_plus_b = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = rem, .b = b_f32 } });
+        const res_f32 = try f.appendInst(gpa, bb0, .select, .f32, .{ .select = .{ .cond = adj, .t = rem_plus_b, .f = rem } });
+        _ = try f.addRet(gpa, bb0, &.{res_f32});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. f80 / f128 mod sign-fixup predicate: exact truth table on zero, NaN, signs,
+    //    and unmasked upper garbage bits in f80 hi limb.
+    inline for (.{ true, false }) |is_f80| {
+        var f = Func.init(if (is_f80) "p52_f80_mod_adj" else "p52_f128_mod_adj", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const r_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const r_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb0, .i64);
+
+        const zero = try f.addIconst(gpa, bb0, .i64, 0);
+        const exp_inf = try f.addIconst(gpa, bb0, .i64, 0x7FFF);
+        const one = try f.addIconst(gpa, bb0, .i1, 1);
+
+        const helper = struct {
+            fn classify(
+                func: *Func,
+                a: std.mem.Allocator,
+                bb: ir.BlockId,
+                is_f80_arg: bool,
+                lo: ir.InstId,
+                hi: ir.InstId,
+                zero_: ir.InstId,
+                exp_inf_: ir.InstId,
+            ) !struct { active: ir.InstId, sign: ir.InstId } {
+                if (is_f80_arg) {
+                    const es_mask = try func.addIconst(a, bb, .i64, 0xFFFF);
+                    const frac_mask = try func.addIconst(a, bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+                    const sh_sign = try func.addIconst(a, bb, .i64, 15);
+                    const es = try func.appendInst(a, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = es_mask } });
+                    const exp = try func.appendInst(a, bb, .bit_and, .i64, .{ .bin = .{ .a = es, .b = exp_inf_ } });
+                    const frac = try func.appendInst(a, bb, .bit_and, .i64, .{ .bin = .{ .a = lo, .b = frac_mask } });
+                    const sbit = try func.appendInst(a, bb, .shr_u, .i64, .{ .bin = .{ .a = es, .b = sh_sign } });
+                    const sign = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sbit, .b = zero_ } });
+                    const is_exp_inf = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_inf_ } });
+                    const has_frac = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = frac, .b = zero_ } });
+                    const is_nan = try func.appendInst(a, bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_frac } });
+                    const exp_or_mant = try func.appendInst(a, bb, .bit_or, .i64, .{ .bin = .{ .a = exp, .b = lo } });
+                    const is_zero = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp_or_mant, .b = zero_ } });
+                    const inactive = try func.appendInst(a, bb, .bit_or, .i1, .{ .bin = .{ .a = is_nan, .b = is_zero } });
+                    const active = try func.appendInst(a, bb, .bit_xor, .i1, .{ .bin = .{ .a = inactive, .b = try func.addIconst(a, bb, .i1, 1) } });
+                    return .{ .active = active, .sign = sign };
+                }
+                const abs_mask = try func.addIconst(a, bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+                const mant_mask = try func.addIconst(a, bb, .i64, 0x0000_FFFF_FFFF_FFFF);
+                const sh_sign = try func.addIconst(a, bb, .i64, 63);
+                const sh_exp = try func.addIconst(a, bb, .i64, 48);
+                const abs_hi = try func.appendInst(a, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = abs_mask } });
+                const exp = try func.appendInst(a, bb, .shr_u, .i64, .{ .bin = .{ .a = abs_hi, .b = sh_exp } });
+                const mant_hi = try func.appendInst(a, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = mant_mask } });
+                const mant_or = try func.appendInst(a, bb, .bit_or, .i64, .{ .bin = .{ .a = mant_hi, .b = lo } });
+                const sbit = try func.appendInst(a, bb, .shr_u, .i64, .{ .bin = .{ .a = hi, .b = sh_sign } });
+                const sign = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sbit, .b = zero_ } });
+                const is_exp_inf = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_inf_ } });
+                const has_mant = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = mant_or, .b = zero_ } });
+                const is_nan = try func.appendInst(a, bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_mant } });
+                const abs_or = try func.appendInst(a, bb, .bit_or, .i64, .{ .bin = .{ .a = abs_hi, .b = lo } });
+                const is_zero = try func.appendInst(a, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = abs_or, .b = zero_ } });
+                const inactive = try func.appendInst(a, bb, .bit_or, .i1, .{ .bin = .{ .a = is_nan, .b = is_zero } });
+                const active = try func.appendInst(a, bb, .bit_xor, .i1, .{ .bin = .{ .a = inactive, .b = try func.addIconst(a, bb, .i1, 1) } });
+                return .{ .active = active, .sign = sign };
+            }
+        }.classify;
+
+        const dr = try helper(&f, gpa, bb0, is_f80, r_lo, r_hi, zero, exp_inf);
+        const db = try helper(&f, gpa, bb0, is_f80, b_lo, b_hi, zero, exp_inf);
+        const both_active = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = dr.active, .b = db.active } });
+        const opp_sign = try f.appendInst(gpa, bb0, .bit_xor, .i1, .{ .bin = .{ .a = dr.sign, .b = db.sign } });
+        const adj = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = both_active, .b = opp_sign } });
+        _ = one;
+        _ = try f.addRet(gpa, bb0, &.{adj});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const pos_one: [2]u64 = if (is_f80) .{ 0x8000_0000_0000_0000, 0x3FFF } else .{ 0, 0x3FFF_0000_0000_0000 };
+        const neg_one: [2]u64 = if (is_f80) .{ 0x8000_0000_0000_0000, 0xBFFF } else .{ 0, 0xBFFF_0000_0000_0000 };
+        const pos_zero: [2]u64 = .{ 0, 0 };
+        const neg_zero: [2]u64 = if (is_f80) .{ 0, 0x8000 } else .{ 0, 0x8000_0000_0000_0000 };
+        const qnan: [2]u64 = if (is_f80) .{ 0xC000_0000_0000_0000, 0x7FFF } else .{ 0, 0x7FFF_8000_0000_0000 };
+        const pos_one_dirty: [2]u64 = if (is_f80) .{ pos_one[0], 0xDEAD_BEEF_0000_3FFF } else pos_one;
+
+        // Same signs -> 0; opposite signs -> 1; zero or NaN -> 0.
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ pos_one[0], pos_one[1], pos_one[0], pos_one[1] }).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ neg_one[0], neg_one[1], neg_one[0], neg_one[1] }).ok);
+        try testing.expectEqual(@as(u64, 1), eval_mod.evalSsaFunc(&f, &.{ pos_one[0], pos_one[1], neg_one[0], neg_one[1] }).ok);
+        try testing.expectEqual(@as(u64, 1), eval_mod.evalSsaFunc(&f, &.{ neg_one[0], neg_one[1], pos_one[0], pos_one[1] }).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ pos_zero[0], pos_zero[1], neg_one[0], neg_one[1] }).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ neg_zero[0], neg_zero[1], pos_one[0], pos_one[1] }).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ neg_one[0], neg_one[1], pos_zero[0], pos_zero[1] }).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ qnan[0], qnan[1], neg_one[0], neg_one[1] }).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ neg_one[0], neg_one[1], qnan[0], qnan[1] }).ok);
+        // Dirty upper bits on f80 hi limb must not flip sign or trigger NaN.
+        try testing.expectEqual(@as(u64, 1), eval_mod.evalSsaFunc(&f, &.{ pos_one_dirty[0], pos_one_dirty[1], neg_one[0], neg_one[1] }).ok);
+    }
+
+    // 3. 65..128-bit float_from_int and int_from_float libcall shapes with canonPairHi on i96/u96.
+    inline for (.{
+        .{ .sym = "__floattihf", .ret_v128 = true, .signed = true },
+        .{ .sym = "__floatuntihf", .ret_v128 = true, .signed = false },
+        .{ .sym = "__floattitf", .ret_v128 = false, .signed = true },
+        .{ .sym = "__floatuntixf", .ret_v128 = false, .signed = false },
+    }) |tc| {
+        var f = Func.init("p52_f2i_sub128", t64);
+        defer f.deinit(gpa);
+        if (tc.ret_v128) {
+            try f.addRetType(gpa, .i16);
+        } else {
+            try f.addRetType(gpa, .i64);
+            try f.addRetType(gpa, .i64);
+        }
+        const bb0 = try f.addBlock(gpa);
+        const lo = try f.addBlockParam(gpa, bb0, .i64);
+        const raw_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const h32 = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = raw_hi } });
+        const hi = try f.appendInst(gpa, bb0, if (tc.signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        if (tc.ret_v128) {
+            const vr = try f.addCall(gpa, bb0, .v128, .extern_sym, sym_id, 0, &.{ lo, hi });
+            const h = try f.appendInst(gpa, bb0, .vextract, .i16, .{ .vextract = .{ .a = vr, .elem = .i16, .lane = 0 } });
+            _ = try f.addRet(gpa, bb0, &.{h});
+        } else {
+            const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ lo, hi });
+            const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+            _ = try f.addRet(gpa, bb0, &.{ r0, r1 });
+        }
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    inline for (.{
+        .{ .sym = "__fixsfti", .arg_ty = ir.ScalarType.f32, .signed = true },
+        .{ .sym = "__fixunssfti", .arg_ty = ir.ScalarType.f32, .signed = false },
+        .{ .sym = "__fixdfti", .arg_ty = ir.ScalarType.f64, .signed = true },
+        .{ .sym = "__fixunsdfti", .arg_ty = ir.ScalarType.f64, .signed = false },
+    }) |tc| {
+        var f = Func.init("p52_i2f_sub128", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, tc.arg_ty);
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{x});
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        const h32 = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = r1 } });
+        const hi = try f.appendInst(gpa, bb0, if (tc.signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+        _ = try f.addRet(gpa, bb0, &.{ r0, hi });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}

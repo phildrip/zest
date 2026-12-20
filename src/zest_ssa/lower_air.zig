@@ -6965,6 +6965,21 @@ const LowerCtx = struct {
             }
             return self.fail(fail_reason);
         }
+        if (self.isAarch64() and (tag == .mod or tag == .mod_optimized)) {
+            if (self.isA64F16(ty)) {
+                const a_f32 = try self.emitF16ToF32(try self.lowerScalarRef(lhs_ref));
+                const b_f32 = try self.emitF16ToF32(try self.lowerScalarRef(rhs_ref));
+                const res_f32 = try self.emitA64FloatMod(.f32, a_f32, b_f32);
+                return .{ .scalar = try self.emitFloatToF16(res_f32, .f32) };
+            }
+            if (self.isA64F80(ty) or self.isA64F128(ty)) {
+                const is_f80 = self.isA64F80(ty);
+                const a_val = try self.lowerRef(lhs_ref);
+                const b_val = try self.lowerRef(rhs_ref);
+                if (a_val != .pair128 or b_val != .pair128) return self.fail("mod");
+                return try self.emitA64SoftFloatMod(is_f80, a_val.pair128, b_val.pair128);
+            }
+        }
         const sty = self.mapScalarType(ty) orelse return self.fail(fail_reason);
         if (sty.isFloat()) {
             const a = try self.lowerScalarRef(lhs_ref);
@@ -6977,25 +6992,7 @@ const LowerCtx = struct {
                 .div_ceil, .div_ceil_optimized => self.fail("div_ceil"),
                 .mod, .mod_optimized => blk: {
                     if (!self.isAarch64() or (sty != .f32 and sty != .f64)) return self.fail("mod");
-                    const sym_name: [:0]const u8 = if (sty == .f32) "fmodf" else "fmod";
-                    const sym_id = try self.func.addExternSym(self.gpa, sym_name);
-                    const rem = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{ a, b });
-                    // Ordered comparisons keep NaN and ±0.0 untouched: adjust only when
-                    // `rem` and `b` are strictly nonzero with opposite signs.
-                    const zero = try self.func.addFconst(self.gpa, self.cur_bb, sty, 0);
-                    const rem_lt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = rem, .b = zero } });
-                    const rem_gt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = rem, .b = zero } });
-                    const b_lt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = b, .b = zero } });
-                    const b_gt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = b, .b = zero } });
-                    const adj1 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = rem_lt, .b = b_gt } });
-                    const adj2 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = rem_gt, .b = b_lt } });
-                    const adj = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = adj1, .b = adj2 } });
-                    const rem_plus_b = try self.func.appendInst(self.gpa, self.cur_bb, .fadd, sty, .{ .bin = .{ .a = rem, .b = b } });
-                    break :blk .{
-                        .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{
-                            .select = .{ .cond = adj, .t = rem_plus_b, .f = rem },
-                        }),
-                    };
+                    break :blk .{ .scalar = try self.emitA64FloatMod(sty, a, b) };
                 },
                 else => self.fail("div_float_trunc"),
             };
@@ -7559,13 +7556,115 @@ const LowerCtx = struct {
         return self.emitA64SoftFloatPairRet(sym_name, is_f80, &.{va});
     }
 
+    /// Computes IEEE-754 `@mod(a, b)` for `f32`/`f64` on AArch64 via `fmodf`/`fmod` plus
+    /// an ordered-comparison sign fixup that leaves NaN and `±0.0` untouched.
+    fn emitA64FloatMod(self: *LowerCtx, sty: ScalarType, a: InstId, b: InstId) LowerError!InstId {
+        std.debug.assert(sty == .f32 or sty == .f64);
+        const sym_name: [:0]const u8 = if (sty == .f32) "fmodf" else "fmod";
+        const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+        const rem = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{ a, b });
+        // Ordered comparisons keep NaN and ±0.0 untouched: adjust only when
+        // `rem` and `b` are strictly nonzero with opposite signs.
+        const zero = try self.func.addFconst(self.gpa, self.cur_bb, sty, 0);
+        const rem_lt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = rem, .b = zero } });
+        const rem_gt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = rem, .b = zero } });
+        const b_lt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = b, .b = zero } });
+        const b_gt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = b, .b = zero } });
+        const adj1 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = rem_lt, .b = b_gt } });
+        const adj2 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = rem_gt, .b = b_lt } });
+        const adj = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = adj1, .b = adj2 } });
+        const rem_plus_b = try self.func.appendInst(self.gpa, self.cur_bb, .fadd, sty, .{ .bin = .{ .a = rem, .b = b } });
+        return self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{
+            .select = .{ .cond = adj, .t = rem_plus_b, .f = rem },
+        });
+    }
+
+    /// Computes IEEE-754 `@mod(a, b)` for soft-float `f80`/`f128` on AArch64 via
+    /// `__fmodx`/`fmodf128` and `__addxf3`/`__addtf3`. Uses exact bit-level NaN/zero/sign
+    /// checks matching `lowerCmpSoftF80`/`lowerCmpSoftF128` so NaN and `±0.0` are untouched
+    /// and unmasked upper bits in `f80.hi` cannot affect the adjustment predicate.
+    fn emitA64SoftFloatMod(
+        self: *LowerCtx,
+        is_f80: bool,
+        a: @FieldType(LoweredVal, "pair128"),
+        b: @FieldType(LoweredVal, "pair128"),
+    ) LowerError!LoweredVal {
+        const fmod_sym: [:0]const u8 = if (is_f80) "__fmodx" else "fmodf128";
+        const add_sym: [:0]const u8 = if (is_f80) "__addxf3" else "__addtf3";
+        const rem_val = try self.emitA64SoftFloatBinLibcall(fmod_sym, is_f80, a, b);
+        const rem = rem_val.pair128;
+        const rem_plus_b = (try self.emitA64SoftFloatBinLibcall(add_sym, is_f80, rem, b)).pair128;
+
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+        const exp_inf = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x7FFF);
+        const one_i1 = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 1);
+
+        const classify = struct {
+            fn f(
+                ctx: *LowerCtx,
+                is_f80_arg: bool,
+                lo: InstId,
+                hi: InstId,
+                zero_: InstId,
+                exp_inf_: InstId,
+                one_i1_: InstId,
+            ) LowerError!struct { active: InstId, sign: InstId } {
+                if (is_f80_arg) {
+                    const es_mask = try ctx.func.addIconst(ctx.gpa, ctx.cur_bb, .i64, 0xFFFF);
+                    const frac_mask = try ctx.func.addIconst(ctx.gpa, ctx.cur_bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+                    const sh_sign = try ctx.func.addIconst(ctx.gpa, ctx.cur_bb, .i64, 15);
+                    const es = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = es_mask } });
+                    const exp = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = es, .b = exp_inf_ } });
+                    const frac = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = lo, .b = frac_mask } });
+                    const sbit = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = es, .b = sh_sign } });
+                    const sign = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sbit, .b = zero_ } });
+                    const is_exp_inf = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_inf_ } });
+                    const has_frac = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = frac, .b = zero_ } });
+                    const is_nan = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_frac } });
+                    const exp_or_mant = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = exp, .b = lo } });
+                    const is_zero = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp_or_mant, .b = zero_ } });
+                    const inactive = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = is_nan, .b = is_zero } });
+                    const active = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = inactive, .b = one_i1_ } });
+                    return .{ .active = active, .sign = sign };
+                }
+                const abs_mask = try ctx.func.addIconst(ctx.gpa, ctx.cur_bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+                const mant_mask = try ctx.func.addIconst(ctx.gpa, ctx.cur_bb, .i64, 0x0000_FFFF_FFFF_FFFF);
+                const sh_sign = try ctx.func.addIconst(ctx.gpa, ctx.cur_bb, .i64, 63);
+                const sh_exp = try ctx.func.addIconst(ctx.gpa, ctx.cur_bb, .i64, 48);
+                const abs_hi = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = abs_mask } });
+                const exp = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = abs_hi, .b = sh_exp } });
+                const mant_hi = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = mant_mask } });
+                const mant_or = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = mant_hi, .b = lo } });
+                const sbit = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = hi, .b = sh_sign } });
+                const sign = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = sbit, .b = zero_ } });
+                const is_exp_inf = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = exp, .b = exp_inf_ } });
+                const has_mant = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = mant_or, .b = zero_ } });
+                const is_nan = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = is_exp_inf, .b = has_mant } });
+                const abs_or = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = abs_hi, .b = lo } });
+                const is_zero = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = abs_or, .b = zero_ } });
+                const inactive = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = is_nan, .b = is_zero } });
+                const active = try ctx.func.appendInst(ctx.gpa, ctx.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = inactive, .b = one_i1_ } });
+                return .{ .active = active, .sign = sign };
+            }
+        }.f;
+
+        const dr = try classify(self, is_f80, rem.lo, rem.hi, zero, exp_inf, one_i1);
+        const db = try classify(self, is_f80, b.lo, b.hi, zero, exp_inf, one_i1);
+        const both_active = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = dr.active, .b = db.active } });
+        const opp_sign = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i1, .{ .bin = .{ .a = dr.sign, .b = db.sign } });
+        const adj = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = both_active, .b = opp_sign } });
+        const out_lo = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = adj, .t = rem_plus_b.lo, .f = rem.lo } });
+        const out_hi = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{ .select = .{ .cond = adj, .t = rem_plus_b.hi, .f = rem.hi } });
+        return .{ .pair128 = .{ .lo = out_lo, .hi = out_hi } };
+    }
+
     /// Lowers `float_from_int` on AArch64 when the destination is `f16`/`f80`/`f128` or the
-    /// source is `i128`/`u128`. Returns `null` to fall back to the generic scalar path.
+    /// source is a `65..128`-bit integer pair. Returns `null` to fall back to the generic scalar path.
     ///
     /// For `f16` with `<= 53`-bit integer sources, converts via `.f64` and `emitFloatToF16(.f64)`
     /// because `f64` represents every `<= 53`-bit integer exactly (zero double rounding, zero
-    /// libcalls). Larger integers and `f80`/`f128` destinations call the matching `compiler_rt`
-    /// `__float*` builtin.
+    /// libcalls). Larger integers (canonicalized to 128 bits via `canonPairHi` when `65..127`-bit)
+    /// and `f80`/`f128` destinations call the matching `compiler_rt` `__float*` builtin.
     fn emitA64FloatFromInt(
         self: *LowerCtx,
         src_ty: Type,
@@ -7605,12 +7704,13 @@ const LowerCtx = struct {
                 });
                 return .{ .scalar = h };
             }
-            if (src_bits == 128) {
+            if (src_bits > 64 and src_bits <= 128) {
                 const sym_name: [:0]const u8 = if (signed) "__floattihf" else "__floatuntihf";
                 const sym_id = try self.func.addExternSym(self.gpa, sym_name);
                 const v = try self.lowerRef(operand);
                 if (v != .pair128) return self.fail("f2i_src");
-                const args = if (is_be) [2]InstId{ v.pair128.hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, v.pair128.hi };
+                const hi = try self.canonPairHi(v.pair128.hi, src_bits, signed);
+                const args = if (is_be) [2]InstId{ hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, hi };
                 const vr = try self.func.addCall(self.gpa, self.cur_bb, .v128, .extern_sym, sym_id, 0, &args);
                 const h = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
                     .vextract = .{ .a = vr, .elem = .i16, .lane = 0 },
@@ -7650,10 +7750,11 @@ const LowerCtx = struct {
                     (if (signed) "__floatditf" else "__floatunditf");
                 return try self.emitA64SoftFloatPairRet(sym_name, is_f80, &.{a});
             }
-            if (src_bits == 128) {
+            if (src_bits > 64 and src_bits <= 128) {
                 const v = try self.lowerRef(operand);
                 if (v != .pair128) return self.fail("f2i_src");
-                const args = if (is_be) [2]InstId{ v.pair128.hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, v.pair128.hi };
+                const hi = try self.canonPairHi(v.pair128.hi, src_bits, signed);
+                const args = if (is_be) [2]InstId{ hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, hi };
                 const sym_name: [:0]const u8 = if (is_f80)
                     (if (signed) "__floattixf" else "__floatuntixf")
                 else
@@ -7663,12 +7764,13 @@ const LowerCtx = struct {
             return null;
         }
 
-        if (src_bits == 128) {
+        if (src_bits > 64 and src_bits <= 128) {
             const dst_sty = self.mapScalarType(dst_ty) orelse return null;
             if (dst_sty != .f32 and dst_sty != .f64) return null;
             const v = try self.lowerRef(operand);
             if (v != .pair128) return self.fail("f2i_src");
-            const args = if (is_be) [2]InstId{ v.pair128.hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, v.pair128.hi };
+            const hi = try self.canonPairHi(v.pair128.hi, src_bits, signed);
+            const args = if (is_be) [2]InstId{ hi, v.pair128.lo } else [2]InstId{ v.pair128.lo, hi };
             const sym_name: [:0]const u8 = if (dst_sty == .f32)
                 (if (signed) "__floattisf" else "__floatuntisf")
             else
@@ -7680,12 +7782,13 @@ const LowerCtx = struct {
     }
 
     /// Lowers `int_from_float` / `int_from_float_optimized` on AArch64 when the source is
-    /// `f16`/`f80`/`f128` or the destination is `i128`/`u128`. Returns `null` to fall back to
-    /// the generic scalar path.
+    /// `f16`/`f80`/`f128` or the destination is a `65..128`-bit integer pair. Returns `null`
+    /// to fall back to the generic scalar path.
     ///
     /// For `f16` -> `<= 64`-bit integers, widens via `emitF16ToF32` (exact for all `f16`
     /// values) and uses hardware `fcvtzs`/`fcvtzu`. All other combinations call the matching
-    /// `compiler_rt` `__fix*` builtin.
+    /// `compiler_rt` `__fix*` builtin, canonicalizing the upper limb via `canonPairHi` when
+    /// `dst_bits` is `65..127`.
     fn emitA64IntFromFloat(
         self: *LowerCtx,
         src_ty: Type,
@@ -7708,7 +7811,7 @@ const LowerCtx = struct {
                 const op: ir.Opcode = if (signed) .float_to_int_s else .float_to_int_u;
                 return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = f } }) };
             }
-            if (dst_bits == 128) {
+            if (dst_bits > 64 and dst_bits <= 128) {
                 const vh = try self.emitPackA64F16Ret(try self.lowerScalarRef(operand));
                 const sym_name: [:0]const u8 = if (signed) "__fixhfti" else "__fixunshfti";
                 const sym_id = try self.func.addExternSym(self.gpa, sym_name);
@@ -7716,10 +7819,9 @@ const LowerCtx = struct {
                 const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
                     .un = .{ .a = r0 },
                 });
-                return if (is_be)
-                    .{ .pair128 = .{ .lo = r1, .hi = r0 } }
-                else
-                    .{ .pair128 = .{ .lo = r0, .hi = r1 } };
+                const lo = if (is_be) r1 else r0;
+                const hi = try self.canonPairHi(if (is_be) r0 else r1, dst_bits, signed);
+                return .{ .pair128 = .{ .lo = lo, .hi = hi } };
             }
             return null;
         }
@@ -7766,7 +7868,7 @@ const LowerCtx = struct {
                 if (dst_sty == .i64) return .{ .scalar = r };
                 return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = r } }) };
             }
-            if (dst_bits == 128) {
+            if (dst_bits > 64 and dst_bits <= 128) {
                 const sym_name: [:0]const u8 = if (is_f80)
                     (if (signed) "__fixxfti" else "__fixunsxfti")
                 else
@@ -7776,15 +7878,14 @@ const LowerCtx = struct {
                 const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
                     .un = .{ .a = r0 },
                 });
-                return if (is_be)
-                    .{ .pair128 = .{ .lo = r1, .hi = r0 } }
-                else
-                    .{ .pair128 = .{ .lo = r0, .hi = r1 } };
+                const lo = if (is_be) r1 else r0;
+                const hi = try self.canonPairHi(if (is_be) r0 else r1, dst_bits, signed);
+                return .{ .pair128 = .{ .lo = lo, .hi = hi } };
             }
             return null;
         }
 
-        if (dst_bits == 128) {
+        if (dst_bits > 64 and dst_bits <= 128) {
             const src_sty = self.mapScalarType(src_ty) orelse return null;
             if (src_sty != .f32 and src_sty != .f64) return null;
             const a = try self.lowerScalarRef(operand);
@@ -7797,10 +7898,9 @@ const LowerCtx = struct {
             const r1 = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
                 .un = .{ .a = r0 },
             });
-            return if (is_be)
-                .{ .pair128 = .{ .lo = r1, .hi = r0 } }
-            else
-                .{ .pair128 = .{ .lo = r0, .hi = r1 } };
+            const lo = if (is_be) r1 else r0;
+            const hi = try self.canonPairHi(if (is_be) r0 else r1, dst_bits, signed);
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
         return null;
     }
