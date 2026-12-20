@@ -21151,3 +21151,166 @@ test "Phase 49 AArch64: f16 and f128 HFA params and bool atomic_rmw lowering" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 50: aarch64 slice split, 128-bit div/mod libcalls, f64/f32 fp_pair return, and int_from_float_safe bounds check" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. AArch64 slice split across `x7` (ptr) + stack `[sp + 0]` (len) on callee & caller.
+    {
+        var f = Func.init("p50_slice_split", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        var gps: [8]ir.InstId = undefined;
+        for (0..8) |i| {
+            gps[i] = try f.addBlockParam(gpa, bb0, if (i == 7) .ptr else .i64);
+        }
+        const len_addr = try f.appendInst(gpa, bb0, .arg_addr, .ptr, .{ .param_index = 0 });
+        const len_val = try f.appendInst(gpa, bb0, .load, .i64, .{
+            .load = .{ .ptr = len_addr, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const out_len_addr = try f.appendInst(gpa, bb0, .call_arg_addr, .ptr, .{ .param_index = 0 });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = out_len_addr, .val = len_val, .off = 0, .flags = ir.MemFlags.fromAlign(8) },
+        });
+        const cres = try f.addCall(gpa, bb0, .i64, .nav, 1, 0, &gps);
+        _ = try f.addRet(gpa, bb0, &.{cres});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Non-constant 128-bit div/rem libcalls (`__divti3`, `__udivti3`, `__modti3`, `__umodti3`).
+    inline for (.{ "__divti3", "__udivti3", "__modti3", "__umodti3" }) |sym_name| {
+        var f = Func.init("p50_i128_divmod", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const a_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const b_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const sym_id = try f.addExternSym(gpa, sym_name);
+        const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a_lo, a_hi, b_lo, b_hi });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        _ = try f.addRet(gpa, bb0, &.{ r0, r1 });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. 2-element `f32`/`f64` HFA pair return (`Modf(f32)`, `Modf(f64)`) in `v0, v1`.
+    inline for (.{ ir.ScalarType.f32, ir.ScalarType.f64 }) |fty| {
+        var f = Func.init("p50_fp_pair_ret", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, fty);
+        try f.addRetType(gpa, fty);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, fty);
+        const r0 = try f.addCall(gpa, bb0, fty, .nav, 2, 0, &.{x});
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, fty, .{ .un = .{ .a = r0 } });
+        _ = try f.addRet(gpa, bb0, &.{ r0, r1 });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 4. `int_from_float_safe` exact range check (`x >= -2^63 && x < 2^63`) + trap branch.
+    {
+        var f = Func.init("p50_i2f_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        const trap_bb = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .f64);
+        const lo_c = try f.addFconst(gpa, bb0, .f64, @bitCast(@as(f64, -9223372036854775808.0)));
+        const hi_c = try f.addFconst(gpa, bb0, .f64, @bitCast(@as(f64, 9223372036854775808.0)));
+        const lo_ok = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .oge, .a = x, .b = lo_c } });
+        const hi_ok = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = x, .b = hi_c } });
+        const ok = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = lo_ok, .b = hi_ok } });
+        _ = try f.addBrIf(gpa, bb0, ok, ok_bb, &.{}, trap_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        const iv = try f.appendInst(gpa, ok_bb, .float_to_int_s, .i64, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, ok_bb, &.{iv});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 5. Sub-128-bit pair (`i96`/`u96` sext/zext and `i127`/`u127` shl+shr_s / bit_and)
+    //    canonicalizes `a.hi`/`b.hi` via `canonPairHi` semantics before `__*divti3`/`__*modti3`.
+    inline for (.{
+        .{ .sym = "__divti3", .bits = @as(u16, 96), .signed = true },
+        .{ .sym = "__udivti3", .bits = @as(u16, 96), .signed = false },
+        .{ .sym = "__modti3", .bits = @as(u16, 127), .signed = true },
+        .{ .sym = "__umodti3", .bits = @as(u16, 127), .signed = false },
+    }) |tc| {
+        var f = Func.init("p50_sub128_canon_divmod", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const raw_a_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const b_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const raw_b_hi = try f.addBlockParam(gpa, bb0, .i64);
+
+        const a_hi = if (tc.bits == 96) blk: {
+            const h32 = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = raw_a_hi } });
+            break :blk try f.appendInst(gpa, bb0, if (tc.signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+        } else if (!tc.signed) blk: {
+            const mask_c = try f.addIconst(gpa, bb0, .i64, (@as(u64, 1) << (tc.bits - 64)) - 1);
+            break :blk try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = raw_a_hi, .b = mask_c } });
+        } else blk: {
+            const sh_c = try f.addIconst(gpa, bb0, .i64, 128 - tc.bits);
+            const shl_v = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = raw_a_hi, .b = sh_c } });
+            break :blk try f.appendInst(gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = shl_v, .b = sh_c } });
+        };
+        const b_hi = if (tc.bits == 96) blk: {
+            const h32 = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = raw_b_hi } });
+            break :blk try f.appendInst(gpa, bb0, if (tc.signed) .sext else .zext, .i64, .{ .un = .{ .a = h32 } });
+        } else if (!tc.signed) blk: {
+            const mask_c = try f.addIconst(gpa, bb0, .i64, (@as(u64, 1) << (tc.bits - 64)) - 1);
+            break :blk try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = raw_b_hi, .b = mask_c } });
+        } else blk: {
+            const sh_c = try f.addIconst(gpa, bb0, .i64, 128 - tc.bits);
+            const shl_v = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = raw_b_hi, .b = sh_c } });
+            break :blk try f.appendInst(gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = shl_v, .b = sh_c } });
+        };
+        const sym_id = try f.addExternSym(gpa, tc.sym);
+        const r0 = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ a_lo, a_hi, b_lo, b_hi });
+        const r1 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = r0 } });
+        _ = try f.addRet(gpa, bb0, &.{ r0, r1 });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
