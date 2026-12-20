@@ -18866,3 +18866,246 @@ test "Phase 31 AArch64: soft-float f128/f80 IEEE-754 comparisons" {
         }
     }
 }
+
+test "Phase 32 AArch64: pair clz/ctz/popcount (u80, u96, u128) and soft-float abs/neg (f16, f80, f128)" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Pair clz / ctz / popcount for u80, u96, u128.
+    const BitCase = struct { lo: u64, hi: u64, clz: u64, ctz: u64, pop: u64 };
+    const WidthSpec = struct { bits: u16, hi_mask: u64, junk_hi: u64, cases: []const BitCase };
+
+    const u80_cases = [_]BitCase{
+        .{ .lo = 0, .hi = 0, .clz = 80, .ctz = 80, .pop = 0 },
+        .{ .lo = 1, .hi = 0, .clz = 79, .ctz = 0, .pop = 1 },
+        .{ .lo = @as(u64, 1) << 63, .hi = 0, .clz = 16, .ctz = 63, .pop = 1 },
+        .{ .lo = 0, .hi = 1, .clz = 15, .ctz = 64, .pop = 1 },
+        .{ .lo = 0, .hi = @as(u64, 1) << 15, .clz = 0, .ctz = 79, .pop = 1 },
+        .{ .lo = 0xA5A5_0000_0000_F0F0, .hi = 0x55AA, .clz = 1, .ctz = 4, .pop = 24 },
+        .{ .lo = ~@as(u64, 0), .hi = 0xFFFF, .clz = 0, .ctz = 0, .pop = 80 },
+    };
+    const u96_cases = [_]BitCase{
+        .{ .lo = 0, .hi = 0, .clz = 96, .ctz = 96, .pop = 0 },
+        .{ .lo = 1, .hi = 0, .clz = 95, .ctz = 0, .pop = 1 },
+        .{ .lo = @as(u64, 1) << 63, .hi = 0, .clz = 32, .ctz = 63, .pop = 1 },
+        .{ .lo = 0, .hi = 1, .clz = 31, .ctz = 64, .pop = 1 },
+        .{ .lo = 0, .hi = @as(u64, 1) << 31, .clz = 0, .ctz = 95, .pop = 1 },
+        .{ .lo = 0x0F0F_0F0F_0000_0000, .hi = 0x00FF_1234, .clz = 8, .ctz = 32, .pop = 29 },
+        .{ .lo = ~@as(u64, 0), .hi = 0xFFFF_FFFF, .clz = 0, .ctz = 0, .pop = 96 },
+    };
+    const u128_cases = [_]BitCase{
+        .{ .lo = 0, .hi = 0, .clz = 128, .ctz = 128, .pop = 0 },
+        .{ .lo = 1, .hi = 0, .clz = 127, .ctz = 0, .pop = 1 },
+        .{ .lo = @as(u64, 1) << 63, .hi = 0, .clz = 64, .ctz = 63, .pop = 1 },
+        .{ .lo = 0, .hi = 1, .clz = 63, .ctz = 64, .pop = 1 },
+        .{ .lo = 0, .hi = @as(u64, 1) << 63, .clz = 0, .ctz = 127, .pop = 1 },
+        .{ .lo = 0x00FF_00FF_0000_0008, .hi = 0x0001_0000_0000_0001, .clz = 15, .ctz = 3, .pop = 19 },
+        .{ .lo = ~@as(u64, 0), .hi = ~@as(u64, 0), .clz = 0, .ctz = 0, .pop = 128 },
+    };
+
+    const specs = [_]WidthSpec{
+        .{ .bits = 80, .hi_mask = 0xFFFF, .junk_hi = 0xDEAD_BEEF_CAFE_0000, .cases = &u80_cases },
+        .{ .bits = 96, .hi_mask = 0xFFFF_FFFF, .junk_hi = 0xFEED_FACE_0000_0000, .cases = &u96_cases },
+        .{ .bits = 128, .hi_mask = ~@as(u64, 0), .junk_hi = 0, .cases = &u128_cases },
+    };
+
+    for (specs) |spec| {
+        for ([_]ir.Opcode{ .clz, .ctz, .popcnt }) |op| {
+            var f = Func.init("p32_pair_bitcnt", t64);
+            defer f.deinit(gpa);
+            f.abi_cc = .aapcs64;
+            try f.addRetType(gpa, .i8);
+
+            const bb0 = try f.addBlock(gpa);
+            const lo = try f.addBlockParam(gpa, bb0, .i64);
+            const raw_hi = try f.addBlockParam(gpa, bb0, .i64);
+
+            // Mirror `lower_air.zig` unsigned canonicalization + pair bit-count sequence.
+            const hi = if (spec.bits == 128) raw_hi else blk: {
+                const mask_c = try f.addIconst(gpa, bb0, .i64, spec.hi_mask);
+                break :blk try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = raw_hi, .b = mask_c } });
+            };
+
+            const raw: ir.InstId = switch (op) {
+                .clz => blk: {
+                    const zero = try f.addIconst(gpa, bb0, .i64, 0);
+                    const c64 = try f.addIconst(gpa, bb0, .i64, 64);
+                    const hi_clz = try f.appendInst(gpa, bb0, .clz, .i64, .{ .un = .{ .a = hi } });
+                    const lo_clz = try f.appendInst(gpa, bb0, .clz, .i64, .{ .un = .{ .a = lo } });
+                    const lo_plus_64 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = lo_clz, .b = c64 } });
+                    const hi_zero = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = hi, .b = zero } });
+                    const clz128 = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = hi_zero, .t = lo_plus_64, .f = hi_clz } });
+                    if (spec.bits == 128) break :blk clz128;
+                    const pad_c = try f.addIconst(gpa, bb0, .i64, 128 - @as(u64, spec.bits));
+                    break :blk try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = clz128, .b = pad_c } });
+                },
+                .ctz => blk: {
+                    const zero = try f.addIconst(gpa, bb0, .i64, 0);
+                    const c64 = try f.addIconst(gpa, bb0, .i64, 64);
+                    const lo_ctz = try f.appendInst(gpa, bb0, .ctz, .i64, .{ .un = .{ .a = lo } });
+                    const hi_ctz = try f.appendInst(gpa, bb0, .ctz, .i64, .{ .un = .{ .a = hi } });
+                    const hi_plus_64 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = hi_ctz, .b = c64 } });
+                    const lo_zero = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = lo, .b = zero } });
+                    const ctz128 = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = lo_zero, .t = hi_plus_64, .f = lo_ctz } });
+                    if (spec.bits == 128) break :blk ctz128;
+                    const hi_zero = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = hi, .b = zero } });
+                    const both_zero = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = lo_zero, .b = hi_zero } });
+                    const bits_c = try f.addIconst(gpa, bb0, .i64, @as(u64, spec.bits));
+                    break :blk try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = both_zero, .t = bits_c, .f = ctz128 } });
+                },
+                .popcnt => blk: {
+                    const lo_pop = try f.appendInst(gpa, bb0, .popcnt, .i64, .{ .un = .{ .a = lo } });
+                    const hi_pop = try f.appendInst(gpa, bb0, .popcnt, .i64, .{ .un = .{ .a = hi } });
+                    break :blk try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = lo_pop, .b = hi_pop } });
+                },
+                else => unreachable,
+            };
+
+            const out = try f.appendInst(gpa, bb0, .trunc, .i8, .{ .un = .{ .a = raw } });
+            _ = try f.addRet(gpa, bb0, &.{out});
+
+            try verify_mod.verify(gpa, &f);
+            for (spec.cases) |c| {
+                const expected: u64 = switch (op) {
+                    .clz => c.clz,
+                    .ctz => c.ctz,
+                    .popcnt => c.pop,
+                    else => unreachable,
+                };
+                try testing.expect(EvalResult.eql(.{ .ok = expected }, evalSsaFunc(&f, &.{ c.lo, c.hi | spec.junk_hi })));
+            }
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // 2. Soft-float abs/neg on f16.
+    {
+        const F16Case = struct { in: u16, abs_exp: u16, neg_exp: u16 };
+        const cases = [_]F16Case{
+            .{ .in = 0x3C00, .abs_exp = 0x3C00, .neg_exp = 0xBC00 }, // +1.0
+            .{ .in = 0xBC00, .abs_exp = 0x3C00, .neg_exp = 0x3C00 }, // -1.0
+            .{ .in = 0x0000, .abs_exp = 0x0000, .neg_exp = 0x8000 }, // +0.0
+            .{ .in = 0x8000, .abs_exp = 0x0000, .neg_exp = 0x0000 }, // -0.0
+            .{ .in = 0x7C00, .abs_exp = 0x7C00, .neg_exp = 0xFC00 }, // +inf
+            .{ .in = 0xFC00, .abs_exp = 0x7C00, .neg_exp = 0x7C00 }, // -inf
+            .{ .in = 0xFEAB, .abs_exp = 0x7EAB, .neg_exp = 0x7EAB }, // -qNaN (payload 0x2AB preserved)
+        };
+        for ([_]bool{ true, false }) |is_abs| {
+            var f = Func.init(if (is_abs) "p32_f16_abs" else "p32_f16_neg", t64);
+            defer f.deinit(gpa);
+            f.abi_cc = .aapcs64;
+            try f.addRetType(gpa, .i16);
+            const bb0 = try f.addBlock(gpa);
+            const a = try f.addBlockParam(gpa, bb0, .i16);
+            const mask = try f.addIconst(gpa, bb0, .i16, if (is_abs) 0x7FFF else 0x8000);
+            const op: ir.Opcode = if (is_abs) .bit_and else .bit_xor;
+            const out = try f.appendInst(gpa, bb0, op, .i16, .{ .bin = .{ .a = a, .b = mask } });
+            _ = try f.addRet(gpa, bb0, &.{out});
+            try verify_mod.verify(gpa, &f);
+            for (cases) |c| {
+                const exp: u64 = if (is_abs) c.abs_exp else c.neg_exp;
+                try testing.expect(EvalResult.eql(.{ .ok = exp }, evalSsaFunc(&f, &.{c.in})));
+            }
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // 3. Soft-float abs/neg on f80 (with junk upper 48 bits in hi).
+    {
+        const junk: u64 = 0xDEAD_BEEF_CAFE_0000;
+        const F80Case = struct { lo: u64, hi: u64, abs_hi: u64, neg_hi: u64 };
+        const cases = [_]F80Case{
+            .{ .lo = 0x8000_0000_0000_0000, .hi = junk | 0x3FFF, .abs_hi = 0x3FFF, .neg_hi = 0xBFFF }, // +1.0
+            .{ .lo = 0x8000_0000_0000_0000, .hi = junk | 0xBFFF, .abs_hi = 0x3FFF, .neg_hi = 0x3FFF }, // -1.0
+            .{ .lo = 0, .hi = junk | 0x0000, .abs_hi = 0x0000, .neg_hi = 0x8000 }, // +0.0
+            .{ .lo = 0, .hi = junk | 0x8000, .abs_hi = 0x0000, .neg_hi = 0x0000 }, // -0.0
+            .{ .lo = 0x8000_0000_0000_0000, .hi = junk | 0x7FFF, .abs_hi = 0x7FFF, .neg_hi = 0xFFFF }, // +inf
+            .{ .lo = 0xC000_1234_5678_9ABC, .hi = junk | 0xFFFF, .abs_hi = 0x7FFF, .neg_hi = 0x7FFF }, // -qNaN (payload preserved)
+        };
+        for ([_]bool{ true, false }) |is_abs| {
+            var f = Func.init(if (is_abs) "p32_f80_abs" else "p32_f80_neg", t64);
+            defer f.deinit(gpa);
+            f.abi_cc = .aapcs64;
+            try f.addRetType(gpa, .i64);
+            const bb0 = try f.addBlock(gpa);
+            const lo = try f.addBlockParam(gpa, bb0, .i64);
+            const hi = try f.addBlockParam(gpa, bb0, .i64);
+            const out_hi = if (is_abs) blk: {
+                const m = try f.addIconst(gpa, bb0, .i64, 0x7FFF);
+                break :blk try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = m } });
+            } else blk: {
+                const hi_m = try f.addIconst(gpa, bb0, .i64, 0xFFFF);
+                const hi16 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = hi_m } });
+                const s_m = try f.addIconst(gpa, bb0, .i64, 0x8000);
+                break :blk try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = hi16, .b = s_m } });
+            };
+            // Return hi directly in evaluator test while keeping lo live for pair ISel coverage.
+            const zero = try f.addIconst(gpa, bb0, .i64, 0);
+            const lo_keep = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = lo, .b = zero } });
+            const out = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = out_hi, .b = lo_keep } });
+            _ = try f.addRet(gpa, bb0, &.{out});
+            try verify_mod.verify(gpa, &f);
+            for (cases) |c| {
+                const exp = if (is_abs) c.abs_hi else c.neg_hi;
+                try testing.expect(EvalResult.eql(.{ .ok = exp }, evalSsaFunc(&f, &.{ c.lo, c.hi })));
+            }
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // 4. Soft-float abs/neg on f128.
+    {
+        const F128Case = struct { lo: u64, hi: u64, abs_hi: u64, neg_hi: u64 };
+        const cases = [_]F128Case{
+            .{ .lo = 0, .hi = 0x3FFF_0000_0000_0000, .abs_hi = 0x3FFF_0000_0000_0000, .neg_hi = 0xBFFF_0000_0000_0000 }, // +1.0
+            .{ .lo = 0, .hi = 0xBFFF_0000_0000_0000, .abs_hi = 0x3FFF_0000_0000_0000, .neg_hi = 0x3FFF_0000_0000_0000 }, // -1.0
+            .{ .lo = 0, .hi = 0x0000_0000_0000_0000, .abs_hi = 0x0000_0000_0000_0000, .neg_hi = 0x8000_0000_0000_0000 }, // +0.0
+            .{ .lo = 0, .hi = 0x8000_0000_0000_0000, .abs_hi = 0x0000_0000_0000_0000, .neg_hi = 0x0000_0000_0000_0000 }, // -0.0
+            .{ .lo = 0, .hi = 0x7FFF_0000_0000_0000, .abs_hi = 0x7FFF_0000_0000_0000, .neg_hi = 0xFFFF_0000_0000_0000 }, // +inf
+            .{ .lo = 0x1234_5678_9ABC_DEF0, .hi = 0xFFFF_8000_0000_0001, .abs_hi = 0x7FFF_8000_0000_0001, .neg_hi = 0x7FFF_8000_0000_0001 }, // -qNaN
+        };
+        for ([_]bool{ true, false }) |is_abs| {
+            var f = Func.init(if (is_abs) "p32_f128_abs" else "p32_f128_neg", t64);
+            defer f.deinit(gpa);
+            f.abi_cc = .aapcs64;
+            try f.addRetType(gpa, .i64);
+            const bb0 = try f.addBlock(gpa);
+            const lo = try f.addBlockParam(gpa, bb0, .i64);
+            const hi = try f.addBlockParam(gpa, bb0, .i64);
+            const mask = try f.addIconst(gpa, bb0, .i64, if (is_abs) 0x7FFF_FFFF_FFFF_FFFF else 0x8000_0000_0000_0000);
+            const op: ir.Opcode = if (is_abs) .bit_and else .bit_xor;
+            const out_hi = try f.appendInst(gpa, bb0, op, .i64, .{ .bin = .{ .a = hi, .b = mask } });
+            const zero = try f.addIconst(gpa, bb0, .i64, 0);
+            const lo_keep = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = lo, .b = zero } });
+            const out = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = out_hi, .b = lo_keep } });
+            _ = try f.addRet(gpa, bb0, &.{out});
+            try verify_mod.verify(gpa, &f);
+            for (cases) |c| {
+                const exp = if (is_abs) c.abs_hi else c.neg_hi;
+                try testing.expect(EvalResult.eql(.{ .ok = exp }, evalSsaFunc(&f, &.{ c.lo, c.hi })));
+            }
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+}

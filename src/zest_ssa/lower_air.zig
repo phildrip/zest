@@ -2773,6 +2773,29 @@ const LowerCtx = struct {
                 .neg, .neg_optimized => {
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
+                    if (self.isA64F16(ty)) {
+                        const a = try self.lowerScalarRef(un_op);
+                        const sign_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i16, 0x8000);
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i16, .{ .bin = .{ .a = a, .b = sign_mask } });
+                        self.vals[bi] = .{ .scalar = id };
+                        continue;
+                    }
+                    if (self.isA64F80(ty)) {
+                        const p = try self.lowerPair128Ref(un_op);
+                        const hi_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0xFFFF);
+                        const hi16 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = p.hi, .b = hi_mask } });
+                        const sign_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x8000);
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = hi16, .b = sign_mask } });
+                        self.vals[bi] = .{ .pair128 = .{ .lo = p.lo, .hi = hi } };
+                        continue;
+                    }
+                    if (self.isA64F128(ty)) {
+                        const p = try self.lowerPair128Ref(un_op);
+                        const sign_mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x8000_0000_0000_0000);
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = p.hi, .b = sign_mask } });
+                        self.vals[bi] = .{ .pair128 = .{ .lo = p.lo, .hi = hi } };
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty) orelse return self.fail("neg_ty");
                     const a = try self.lowerScalarRef(un_op);
                     const op: ir.Opcode = if (sty.isFloat()) .fneg else if (sty.isInt()) .neg else return self.fail("neg_op");
@@ -2785,6 +2808,27 @@ const LowerCtx = struct {
                 },
                 .abs => {
                     const ty_op = datas[bi].ty_op;
+                    if (self.isA64F16(ty_op.ty)) {
+                        const a = try self.lowerScalarRef(ty_op.operand);
+                        const mask = try self.func.addIconst(self.gpa, self.cur_bb, .i16, 0x7FFF);
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i16, .{ .bin = .{ .a = a, .b = mask } });
+                        self.vals[bi] = .{ .scalar = id };
+                        continue;
+                    }
+                    if (self.isA64F80(ty_op.ty)) {
+                        const p = try self.lowerPair128Ref(ty_op.operand);
+                        const mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x7FFF);
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = p.hi, .b = mask } });
+                        self.vals[bi] = .{ .pair128 = .{ .lo = p.lo, .hi = hi } };
+                        continue;
+                    }
+                    if (self.isA64F128(ty_op.ty)) {
+                        const p = try self.lowerPair128Ref(ty_op.operand);
+                        const mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0x7FFF_FFFF_FFFF_FFFF);
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = p.hi, .b = mask } });
+                        self.vals[bi] = .{ .pair128 = .{ .lo = p.lo, .hi = hi } };
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty_op.ty) orelse return self.fail("abs_ty");
                     if (sty.isFloat()) {
                         const a = try self.lowerScalarRef(ty_op.operand);
@@ -2898,9 +2942,73 @@ const LowerCtx = struct {
                 .clz, .ctz, .popcount => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
-                    const src_sty = self.mapScalarType(src_ty) orelse return self.fail("bitcnt_src");
                     const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("bitcnt_dst");
-                    if (!src_sty.isInt() or !dst_sty.isInt()) return self.fail("bitcnt_nonint");
+                    if (!dst_sty.isInt()) return self.fail("bitcnt_nonint");
+                    if (self.pairIntBits(src_ty)) |bits| {
+                        const p = try self.lowerPair128Ref(ty_op.operand);
+                        // Always zero-extend unused upper bits for bit-count ops so signed
+                        // `i65..i127` inspect only their `bits`-wide raw bit pattern.
+                        const hi = try self.canonPairHi(p.hi, bits, false);
+                        const raw: InstId = switch (tag) {
+                            .clz => blk: {
+                                const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                                const sixty_four = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64);
+                                const hi_clz = try self.func.appendInst(self.gpa, self.cur_bb, .clz, .i64, .{ .un = .{ .a = hi } });
+                                const lo_clz = try self.func.appendInst(self.gpa, self.cur_bb, .clz, .i64, .{ .un = .{ .a = p.lo } });
+                                const lo_plus_64 = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = lo_clz, .b = sixty_four } });
+                                const hi_is_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                    .icmp = .{ .cond = .eq, .a = hi, .b = zero },
+                                });
+                                const clz128 = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{
+                                    .select = .{ .cond = hi_is_zero, .t = lo_plus_64, .f = hi_clz },
+                                });
+                                if (bits == 128) break :blk clz128;
+                                const pad: u64 = 128 - @as(u64, bits);
+                                const pad_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, pad);
+                                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = clz128, .b = pad_c } });
+                            },
+                            .ctz => blk: {
+                                const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                                const sixty_four = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64);
+                                const lo_ctz = try self.func.appendInst(self.gpa, self.cur_bb, .ctz, .i64, .{ .un = .{ .a = p.lo } });
+                                const hi_ctz = try self.func.appendInst(self.gpa, self.cur_bb, .ctz, .i64, .{ .un = .{ .a = hi } });
+                                const hi_plus_64 = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = hi_ctz, .b = sixty_four } });
+                                const lo_is_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                    .icmp = .{ .cond = .eq, .a = p.lo, .b = zero },
+                                });
+                                const ctz128 = try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{
+                                    .select = .{ .cond = lo_is_zero, .t = hi_plus_64, .f = lo_ctz },
+                                });
+                                if (bits == 128) break :blk ctz128;
+                                const hi_is_zero = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                    .icmp = .{ .cond = .eq, .a = hi, .b = zero },
+                                });
+                                const both_zero = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{
+                                    .bin = .{ .a = lo_is_zero, .b = hi_is_zero },
+                                });
+                                const bits_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, @as(u64, bits));
+                                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .select, .i64, .{
+                                    .select = .{ .cond = both_zero, .t = bits_c, .f = ctz128 },
+                                });
+                            },
+                            .popcount => blk: {
+                                const lo_pop = try self.func.appendInst(self.gpa, self.cur_bb, .popcnt, .i64, .{ .un = .{ .a = p.lo } });
+                                const hi_pop = try self.func.appendInst(self.gpa, self.cur_bb, .popcnt, .i64, .{ .un = .{ .a = hi } });
+                                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = lo_pop, .b = hi_pop } });
+                            },
+                            else => unreachable,
+                        };
+                        const res = if (dst_sty == .i64)
+                            raw
+                        else if (dst_sty.bitSize(self.target) < 64)
+                            try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = raw } })
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, dst_sty, .{ .un = .{ .a = raw } });
+                        self.vals[bi] = .{ .scalar = res };
+                        continue;
+                    }
+                    const src_sty = self.mapScalarType(src_ty) orelse return self.fail("bitcnt_src");
+                    if (!src_sty.isInt()) return self.fail("bitcnt_nonint");
                     const raw_a = try self.lowerScalarRef(ty_op.operand);
                     if (self.oddSignedBits(src_ty) != null) return self.fail("odd_signed_bitcnt");
                     const odd_bits = self.oddUnsignedBits(src_ty);
