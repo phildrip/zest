@@ -1747,7 +1747,7 @@ const Emitter = struct {
                 ));
             },
 
-            .fneg, .fabs, .fsqrt => {
+            .fneg, .fabs, .fsqrt, .frintm, .frintp, .frintz, .frinta, .frintn => {
                 const bs = vf.vregInfo(vops[0].vreg).byte_size;
                 const fd = fpForBytes(pregs[0], bs);
                 const fn_r = fpForBytes(pregs[1], bs);
@@ -1755,6 +1755,11 @@ const Emitter = struct {
                     .fneg => .fneg(fd, fn_r),
                     .fabs => .fabs(fd, fn_r),
                     .fsqrt => .fsqrt(fd, fn_r),
+                    .frintm => .frintm(fd, fn_r),
+                    .frintp => .frintp(fd, fn_r),
+                    .frintz => .frintz(fd, fn_r),
+                    .frinta => .frinta(fd, fn_r),
+                    .frintn => .frintn(fd, fn_r),
                     else => unreachable,
                 });
             },
@@ -4445,4 +4450,53 @@ test "AArch64 emitMir: Phase 25 lazy_sym emits paired ADRP+ADD lazy_relocs" {
     const w_add = instWord(e.mir.body[r1.reloc.label]);
     try testing.expectEqual(@as(u32, 0x9000_0000), w_adrp & 0x9f00_0000);
     try testing.expectEqual(@as(u32, 0x9100_0000), w_add & 0xffc0_0000);
+}
+
+test "AArch64 emitMir: Phase 33 frintm/frintp/frintz/frinta/frintn encodings for f32 and f64" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{};
+    const RoundCase = struct {
+        op: ir.Opcode,
+        f32_word: u32,
+        f64_word: u32,
+    };
+    const cases = [_]RoundCase{
+        .{ .op = .ffloor, .f32_word = 0x1E25_4000, .f64_word = 0x1E65_4000 }, // frintm
+        .{ .op = .fceil, .f32_word = 0x1E24_C000, .f64_word = 0x1E64_C000 }, // frintp
+        .{ .op = .ftrunc, .f32_word = 0x1E25_C000, .f64_word = 0x1E65_C000 }, // frintz
+        .{ .op = .fround, .f32_word = 0x1E26_4000, .f64_word = 0x1E66_4000 }, // frinta
+        .{ .op = .fround_even, .f32_word = 0x1E24_4000, .f64_word = 0x1E64_4000 }, // frintn
+    };
+    for (cases) |c| {
+        for ([_]ir.ScalarType{ .f32, .f64 }) |fty| {
+            var f = ir.Func.init("p33_frint", t64);
+            defer f.deinit(gpa);
+            f.abi_cc = .aapcs64;
+            try f.addRetType(gpa, fty);
+            const bb = try f.addBlock(gpa);
+            const x = try f.addBlockParam(gpa, bb, fty);
+            const r = try f.appendInst(gpa, bb, c.op, fty, .{ .un = .{ .a = x } });
+            _ = try f.addRet(gpa, bb, &.{r});
+
+            var e = try emitTestFunc(gpa, &f);
+            defer {
+                e.mir.deinit(gpa);
+                e.alloc.deinit(gpa);
+                e.isel.deinit(gpa);
+                e.cfg.deinit(gpa);
+            }
+
+            const expected = if (fty == .f32) c.f32_word else c.f64_word;
+            var found = false;
+            for (e.mir.body) |inst| {
+                const w = instWord(inst);
+                if ((w & 0xFFFF_FC00) == expected) {
+                    found = true;
+                    break;
+                }
+            }
+            try testing.expect(found);
+        }
+    }
 }

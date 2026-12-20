@@ -486,7 +486,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.bin.a).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.bin.b).ty != inst.ty) return error.TypeMismatch;
         },
-        .fneg, .fabs, .fsqrt, .fexp => {
+        .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp => {
             if (!inst.ty.isFloat()) return error.TypeMismatch;
             if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
         },

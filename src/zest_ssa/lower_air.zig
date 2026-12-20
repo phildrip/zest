@@ -2829,6 +2829,30 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .pair128 = .{ .lo = p.lo, .hi = hi } };
                         continue;
                     }
+                    if (self.pairIntBits(ty_op.ty)) |dst_bits| {
+                        const src_ty = self.air.typeOf(ty_op.operand, ip);
+                        const src_bits = self.pairIntBits(src_ty) orelse return self.fail("abs_src_ty");
+                        if (src_bits != dst_bits or !self.isSignedIntType(src_ty) or self.isSignedIntType(ty_op.ty)) {
+                            return self.fail("abs_int_mismatch");
+                        }
+                        const p = try self.lowerPair128Ref(ty_op.operand);
+                        const hi = try self.canonPairHi(p.hi, src_bits, true);
+                        const sh63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+                        const sign = try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = hi, .b = sh63 } });
+                        const inv_lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = p.lo, .b = sign } });
+                        const inv_hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i64, .{ .bin = .{ .a = hi, .b = sign } });
+                        const one = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 1);
+                        const carry_in = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = sign, .b = one } });
+                        const res_lo = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = inv_lo, .b = carry_in } });
+                        const carry_out = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = .ult, .a = res_lo, .b = inv_lo },
+                        });
+                        const carry_i64 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = carry_out } });
+                        const raw_res_hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = inv_hi, .b = carry_i64 } });
+                        const res_hi = try self.canonPairHi(raw_res_hi, dst_bits, false);
+                        self.vals[bi] = .{ .pair128 = .{ .lo = res_lo, .hi = res_hi } };
+                        continue;
+                    }
                     const sty = self.mapScalarType(ty_op.ty) orelse return self.fail("abs_ty");
                     if (sty.isFloat()) {
                         const a = try self.lowerScalarRef(ty_op.operand);
@@ -2850,6 +2874,23 @@ const LowerCtx = struct {
                         });
                         self.vals[bi] = .{ .scalar = res };
                     } else return self.fail("abs_unsup");
+                },
+                .floor, .ceil, .trunc_float, .round => {
+                    if (!self.isAarch64()) return self.fail(@tagName(tag));
+                    const un_op = datas[bi].un_op;
+                    const ty = self.air.typeOf(un_op, ip);
+                    const sty = self.mapScalarType(ty) orelse return self.fail(@tagName(tag));
+                    if (sty != .f32 and sty != .f64) return self.fail(@tagName(tag));
+                    const a = try self.lowerScalarRef(un_op);
+                    const op: ir.Opcode = switch (tag) {
+                        .floor => .ffloor,
+                        .ceil => .fceil,
+                        .trunc_float => .ftrunc,
+                        .round => .fround,
+                        else => unreachable,
+                    };
+                    const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .un = .{ .a = a } });
+                    self.vals[bi] = .{ .scalar = id };
                 },
                 .sqrt => {
                     const un_op = datas[bi].un_op;

@@ -145,6 +145,11 @@ pub const A64Op = enum(u16) {
     fneg,
     fabs,
     fsqrt,
+    frintm,
+    frintp,
+    frintz,
+    frinta,
+    frintn,
     fmin,
     fmax,
 
@@ -1102,13 +1107,18 @@ const Ctx = struct {
                 }, .{ .flags = .{ .is_hoistable = true } });
             },
 
-            .fneg, .fabs, .fsqrt => {
+            .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even => {
                 const dst = try self.defVReg(iid);
                 const src = try self.useVReg(inst.data.un.a);
                 const op: A64Op = switch (inst.op) {
                     .fneg => .fneg,
                     .fabs => .fabs,
                     .fsqrt => .fsqrt,
+                    .ffloor => .frintm,
+                    .fceil => .frintp,
+                    .ftrunc => .frintz,
+                    .fround => .frinta,
+                    .fround_even => .frintn,
                     else => unreachable,
                 };
                 _ = try vf.appendInst(gpa, mb, @backingInt(op), &.{
@@ -1752,7 +1762,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },
-        .clz, .ctz, .popcnt, .bswap, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .fneg, .fabs, .fsqrt, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+        .clz, .ctz, .popcnt, .bswap, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
             counts[inst.data.un.a.index()] += 1;
         },
         .fma => {

@@ -19109,3 +19109,132 @@ test "Phase 32 AArch64: pair clz/ctz/popcount (u80, u96, u128) and soft-float ab
         }
     }
 }
+
+test "Phase 33 AArch64: pair i128/i80 abs and f32/f64 rounding" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{};
+
+    // 1. Branchless two's-complement pair abs for i128 -> u128.
+    {
+        const PairCase = struct { lo: u64, hi: u64, exp_lo: u64, exp_hi: u64 };
+        const cases = [_]PairCase{
+            .{ .lo = 0, .hi = 0, .exp_lo = 0, .exp_hi = 0 }, // 0
+            .{ .lo = 1, .hi = 0, .exp_lo = 1, .exp_hi = 0 }, // 1
+            .{ .lo = 0xFFFF_FFFF_FFFF_FFFF, .hi = 0xFFFF_FFFF_FFFF_FFFF, .exp_lo = 1, .exp_hi = 0 }, // -1
+            .{ .lo = 0, .hi = 0xFFFF_FFFF_FFFF_FFFF, .exp_lo = 0, .exp_hi = 1 }, // -(1<<64)
+            .{ .lo = 0, .hi = 0x8000_0000_0000_0000, .exp_lo = 0, .exp_hi = 0x8000_0000_0000_0000 }, // i128_min
+        };
+        for ([_]bool{ false, true }) |ret_hi| {
+            var f = Func.init(if (ret_hi) "p33_i128_abs_hi" else "p33_i128_abs_lo", t64);
+            defer f.deinit(gpa);
+            f.abi_cc = .aapcs64;
+            try f.addRetType(gpa, .i64);
+            const bb0 = try f.addBlock(gpa);
+            const lo = try f.addBlockParam(gpa, bb0, .i64);
+            const hi = try f.addBlockParam(gpa, bb0, .i64);
+            const sh63 = try f.addIconst(gpa, bb0, .i64, 63);
+            const sign = try f.appendInst(gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = hi, .b = sh63 } });
+            const inv_lo = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = lo, .b = sign } });
+            const inv_hi = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = hi, .b = sign } });
+            const one = try f.addIconst(gpa, bb0, .i64, 1);
+            const carry_in = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = sign, .b = one } });
+            const res_lo = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = inv_lo, .b = carry_in } });
+            const carry_out = try f.appendInst(gpa, bb0, .icmp, .i1, .{
+                .icmp = .{ .cond = .ult, .a = res_lo, .b = inv_lo },
+            });
+            const carry_i64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = carry_out } });
+            const res_hi = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = inv_hi, .b = carry_i64 } });
+            _ = try f.addRet(gpa, bb0, &.{if (ret_hi) res_hi else res_lo});
+            try verify_mod.verify(gpa, &f);
+            for (cases) |c| {
+                const exp = if (ret_hi) c.exp_hi else c.exp_lo;
+                try testing.expect(EvalResult.eql(.{ .ok = exp }, evalSsaFunc(&f, &.{ c.lo, c.hi })));
+            }
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // 2. Pair abs for i80_min with junk upper bits in hi lane.
+    {
+        for ([_]bool{ false, true }) |ret_hi| {
+            var f = Func.init(if (ret_hi) "p33_i80_abs_hi" else "p33_i80_abs_lo", t64);
+            defer f.deinit(gpa);
+            f.abi_cc = .aapcs64;
+            try f.addRetType(gpa, .i64);
+            const bb0 = try f.addBlock(gpa);
+            const lo = try f.addBlockParam(gpa, bb0, .i64);
+            const raw_hi = try f.addBlockParam(gpa, bb0, .i64);
+            const hi16 = try f.appendInst(gpa, bb0, .trunc, .i16, .{ .un = .{ .a = raw_hi } });
+            const hi = try f.appendInst(gpa, bb0, .sext, .i64, .{ .un = .{ .a = hi16 } });
+            const sh63 = try f.addIconst(gpa, bb0, .i64, 63);
+            const sign = try f.appendInst(gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = hi, .b = sh63 } });
+            const inv_lo = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = lo, .b = sign } });
+            const inv_hi = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = hi, .b = sign } });
+            const one = try f.addIconst(gpa, bb0, .i64, 1);
+            const carry_in = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = sign, .b = one } });
+            const res_lo = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = inv_lo, .b = carry_in } });
+            const carry_out = try f.appendInst(gpa, bb0, .icmp, .i1, .{
+                .icmp = .{ .cond = .ult, .a = res_lo, .b = inv_lo },
+            });
+            const carry_i64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = carry_out } });
+            const raw_res_hi = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = inv_hi, .b = carry_i64 } });
+            const res_hi16 = try f.appendInst(gpa, bb0, .trunc, .i16, .{ .un = .{ .a = raw_res_hi } });
+            const res_hi = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = res_hi16 } });
+            _ = try f.addRet(gpa, bb0, &.{if (ret_hi) res_hi else res_lo});
+            try verify_mod.verify(gpa, &f);
+            // i80_min with junk upper bits: 0xDEAD_BEEF_CAFE_8000 -> |i80_min| = (0, 0x8000).
+            const exp: u64 = if (ret_hi) 0x8000 else 0;
+            try testing.expect(EvalResult.eql(.{ .ok = exp }, evalSsaFunc(&f, &.{ 0, 0xDEAD_BEEF_CAFE_8000 })));
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // 3. AArch64 ISel + regalloc for f32/f64 rounding opcodes -> frintm/p/z/a/n.
+    {
+        const ops = [_]struct { ir_op: ir.Opcode, a64_op: a64_isel.A64Op }{
+            .{ .ir_op = .ffloor, .a64_op = .frintm },
+            .{ .ir_op = .fceil, .a64_op = .frintp },
+            .{ .ir_op = .ftrunc, .a64_op = .frintz },
+            .{ .ir_op = .fround, .a64_op = .frinta },
+            .{ .ir_op = .fround_even, .a64_op = .frintn },
+        };
+        for (ops) |entry| {
+            for ([_]ir.ScalarType{ .f32, .f64 }) |fty| {
+                var f = Func.init("p33_round", t64);
+                defer f.deinit(gpa);
+                f.abi_cc = .aapcs64;
+                try f.addRetType(gpa, fty);
+                const bb0 = try f.addBlock(gpa);
+                const x = try f.addBlockParam(gpa, bb0, fty);
+                const r = try f.appendInst(gpa, bb0, entry.ir_op, fty, .{ .un = .{ .a = x } });
+                _ = try f.addRet(gpa, bb0, &.{r});
+                try verify_mod.verify(gpa, &f);
+
+                var cfg = try Cfg.compute(gpa, &f);
+                defer cfg.deinit(gpa);
+                var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+                defer isel_res.deinit(gpa);
+                var saw_op = false;
+                for (isel_res.vfunc.insts.items) |mi| {
+                    if (mi.arch_op == @backingInt(entry.a64_op)) {
+                        saw_op = true;
+                        break;
+                    }
+                }
+                try testing.expect(saw_op);
+                var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+                defer alloc.deinit(gpa);
+            }
+        }
+    }
+}
