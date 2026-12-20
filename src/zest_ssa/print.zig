@@ -290,6 +290,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,

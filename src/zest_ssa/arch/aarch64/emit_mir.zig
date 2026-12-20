@@ -1700,6 +1700,24 @@ const Emitter = struct {
                 }
             },
 
+            .bit_reverse => {
+                const ty: ScalarType = @fromBackingInt(@as(u8, @intCast(vi.payload)));
+                switch (ty) {
+                    .i64, .ptr => try self.emit(.rbit(gpX(pregs[0]), gpX(pregs[1]))),
+                    .i32 => try self.emit(.rbit(gpW(pregs[0]), gpW(pregs[1]))),
+                    .i16 => {
+                        try self.emit(.rbit(gpW(pregs[0]), gpW(pregs[1])));
+                        try self.emit(.ubfm(gpW(pregs[0]), gpW(pregs[0]), .{ .immr = 16, .imms = 31, .N = .word }));
+                    },
+                    .i8 => {
+                        try self.emit(.rbit(gpW(pregs[0]), gpW(pregs[1])));
+                        try self.emit(.ubfm(gpW(pregs[0]), gpW(pregs[0]), .{ .immr = 24, .imms = 31, .N = .word }));
+                    },
+                    .i1 => try self.emit(.ubfm(gpW(pregs[0]), gpW(pregs[1]), .{ .immr = 0, .imms = 0, .N = .word })),
+                    else => return error.Unsupported,
+                }
+            },
+
             .neg => {
                 const ty: ScalarType = @fromBackingInt(@as(u8, @intCast(vi.payload)));
                 const bs = vf.vregInfo(vops[0].vreg).byte_size;
@@ -4564,4 +4582,59 @@ test "AArch64 emitMir: extern_sym call_direct emits Mir.Reloc.Global with revers
     try testing.expect(gr.reloc.label < e.mir.body.len);
     // `bl #0` opcode is 0x9400_0000.
     try testing.expectEqual(@as(u32, 0x9400_0000), instWord(e.mir.body[gr.reloc.label]));
+}
+
+test "AArch64 emitMir: bit_reverse emits rbit (and ubfm lsr for i8/i16)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{};
+
+    const Case = struct {
+        sty: ScalarType,
+        expect_rbit_mask: u32,
+        expect_rbit_val: u32,
+        expect_shift: ?u32,
+    };
+    // AArch64 encodings:
+    // - `rbit wD, wN`: 0x5ac00000 (mask 0xfffffc00)
+    // - `rbit xD, xN`: 0xdac00000 (mask 0xfffffc00)
+    // - `ubfm wD, wN, #16, #31` (`lsr wD, wN, #16`): 0x53107c00 (mask 0xfffffc00)
+    // - `ubfm wD, wN, #24, #31` (`lsr wD, wN, #24`): 0x53187c00 (mask 0xfffffc00)
+    const cases = [_]Case{
+        .{ .sty = .i64, .expect_rbit_mask = 0xffff_fc00, .expect_rbit_val = 0xdac0_0000, .expect_shift = null },
+        .{ .sty = .i32, .expect_rbit_mask = 0xffff_fc00, .expect_rbit_val = 0x5ac0_0000, .expect_shift = null },
+        .{ .sty = .i16, .expect_rbit_mask = 0xffff_fc00, .expect_rbit_val = 0x5ac0_0000, .expect_shift = 0x5310_7c00 },
+        .{ .sty = .i8, .expect_rbit_mask = 0xffff_fc00, .expect_rbit_val = 0x5ac0_0000, .expect_shift = 0x5318_7c00 },
+    };
+
+    for (cases) |c| {
+        var f = ir.Func.init("p49_emit_bit_reverse", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .aapcs64;
+        try f.addRetType(gpa, c.sty);
+        const bb = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb, c.sty);
+        const r = try f.appendInst(gpa, bb, .bit_reverse, c.sty, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb, &.{r});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+            e.cfg.deinit(gpa);
+        }
+
+        var found_rbit = false;
+        var found_shift = false;
+        for (e.mir.body) |inst| {
+            const w = instWord(inst);
+            if ((w & c.expect_rbit_mask) == c.expect_rbit_val) found_rbit = true;
+            if (c.expect_shift) |sh| {
+                if ((w & 0xffff_fc00) == sh) found_shift = true;
+            }
+        }
+        try testing.expect(found_rbit);
+        if (c.expect_shift != null) try testing.expect(found_shift);
+    }
 }

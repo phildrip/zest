@@ -461,6 +461,7 @@ pub const Opcode = enum(u8) {
     ctz,
     popcnt,
     bswap,
+    bit_reverse,
     neg,
     bit_not,
 
@@ -1471,6 +1472,7 @@ pub const Func = struct {
             .ctz,
             .popcnt,
             .bswap,
+            .bit_reverse,
             .vmovemask,
             .fneg,
             .fabs,

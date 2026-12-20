@@ -481,7 +481,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.bin.a).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.bin.b).ty != inst.ty) return error.TypeMismatch;
         },
-        .neg, .bit_not, .clz, .ctz, .popcnt, .bswap => {
+        .neg, .bit_not, .clz, .ctz, .popcnt, .bswap, .bit_reverse => {
             if (!inst.ty.isInt()) return error.TypeMismatch;
             if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
         },

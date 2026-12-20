@@ -727,15 +727,15 @@ const LowerCtx = struct {
     }
 
     const A64FloatHfa = struct {
-        scalar_ty: ScalarType,
+        base: a64_target.HfaBase,
         elem_bytes: u64,
         count: u8,
     };
 
-    /// Strict recursive base-type classifier for `.auto` AArch64 `f32`/`f64` HFAs.
+    /// Strict recursive base-type classifier for `.auto` AArch64 `f16`/`f32`/`f64`/`f128` HFAs.
     /// Unlike `aarch64HfaBaseType` (which mirrors `Select.zig`'s leading-non-float quirk
-    /// to fail closed safely), this returns `null` on ANY non-`f32`/`f64` runtime field so
-    /// mixed structs like `{ i32, f64 }`, `f16` aggregates, `f128` arrays, packed structs,
+    /// to fail closed safely), this returns `null` on ANY non-float runtime field so
+    /// mixed structs like `{ i32, f64 }`, `f80` aggregates, packed structs,
     /// custom-aligned fields, and unions stay fail-closed.
     fn aarch64StrictFloatHfaBase(zcu: *Zcu, initial_ty: InternPool.Index, depth: u8) ?a64_target.HfaBase {
         if (depth >= 16) return null;
@@ -748,10 +748,13 @@ const LowerCtx = struct {
                 continue :type_key ip.indexToKey(ty);
             },
             .simple_type => |simple_type| switch (simple_type) {
+                .f16 => .half,
                 .f32 => .single,
                 .f64 => .double,
+                .f128 => .quad,
                 .c_longdouble => switch (zcu.getTarget().cTypeBitSize(.longdouble).?) {
                     64 => .double,
+                    128 => .quad,
                     else => null,
                 },
                 else => null,
@@ -784,8 +787,9 @@ const LowerCtx = struct {
         };
     }
 
-    /// Classifies a non-packed AArch64 `.auto` 1..4-element `f32`/`f64` HFA (e.g. `[2]f64`,
-    /// `[3]f32`, `struct { x: f64, y: f64 }`) whose ABI size is exactly `count * elem_bytes`.
+    /// Classifies a non-packed AArch64 `.auto` 1..4-element `f16`/`f32`/`f64`/`f128` HFA
+    /// (e.g. `struct { f16 }`, `struct { f128 }`, `[2]f64`, `[3]f32`, `struct { x: f64, y: f64 }`)
+    /// whose ABI size is exactly `count * elem_bytes`.
     fn a64FloatHfa(self: *const LowerCtx, ty: Type) ?A64FloatHfa {
         const zcu = self.zcu;
         if (!self.isAarch64() or !ty.hasRuntimeBits(zcu)) return null;
@@ -793,16 +797,18 @@ const LowerCtx = struct {
         if (tag != .array and tag != .@"struct") return null;
         if (tag == .@"struct" and ty.containerLayout(zcu) == .@"packed") return null;
         const base = aarch64StrictFloatHfaBase(zcu, ty.toIntern(), 0) orelse return null;
-        const scalar_ty: ScalarType, const elem_bytes: u64 = switch (base) {
-            .single => .{ .f32, 4 },
-            .double => .{ .f64, 8 },
+        const elem_bytes: u64 = switch (base) {
+            .half => 2,
+            .single => 4,
+            .double => 8,
+            .quad => 16,
             else => return null,
         };
         const abi_size = ty.abiSize(zcu);
         if (abi_size == 0 or abi_size % elem_bytes != 0) return null;
         const count = abi_size / elem_bytes;
         if (count < 1 or count > 4) return null;
-        return .{ .scalar_ty = scalar_ty, .elem_bytes = elem_bytes, .count = @intCast(count) };
+        return .{ .base = base, .elem_bytes = elem_bytes, .count = @intCast(count) };
     }
 
     /// Darwin ARM64 C ABI (`.aarch64_aapcs_darwin`) requires callers to sign/zero-extend
@@ -2687,6 +2693,12 @@ const LowerCtx = struct {
                     if (self.oddUnsignedBits(val_ty) != null or self.oddSignedBits(val_ty) != null) return self.fail("atomic_rmw_odd");
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_rmw_ty");
                     switch (sty) {
+                        .i1 => switch (extra.op()) {
+                            // `bool` in memory is 1 byte (`0`/`1`); only operations closed on `{0, 1}`
+                            // can safely execute as 8-bit LL/SC without writing non-canonical bytes.
+                            .Xchg, .And, .Or, .Xor => {},
+                            else => return self.fail("atomic_rmw_sty"),
+                        },
                         .i8, .i16, .i32, .i64 => {},
                         .ptr => if (extra.op() != .Xchg) return self.fail("atomic_rmw_ptr_op"),
                         else => return self.fail("atomic_rmw_sty"),
@@ -2708,10 +2720,19 @@ const LowerCtx = struct {
                     };
                     const ptr_id = try self.lowerScalarRef(pl_op.operand);
                     const val_id = try self.lowerScalarRef(extra.operand);
-                    const old = try self.func.appendInst(self.gpa, self.cur_bb, .atomic_rmw, sty, .{
-                        .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr_id, .val = val_id },
-                    });
-                    self.vals[bi] = .{ .scalar = old };
+                    if (sty == .i1) {
+                        const val_i8 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = val_id } });
+                        const old_i8 = try self.func.appendInst(self.gpa, self.cur_bb, .atomic_rmw, .i8, .{
+                            .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr_id, .val = val_i8 },
+                        });
+                        const old_i1 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i1, .{ .un = .{ .a = old_i8 } });
+                        self.vals[bi] = .{ .scalar = old_i1 };
+                    } else {
+                        const old = try self.func.appendInst(self.gpa, self.cur_bb, .atomic_rmw, sty, .{
+                            .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr_id, .val = val_id },
+                        });
+                        self.vals[bi] = .{ .scalar = old };
+                    }
                 },
                 .cmpxchg_weak, .cmpxchg_strong => {
                     if (!self.isAarch64()) return self.fail("cmpxchg");
@@ -3313,6 +3334,33 @@ const LowerCtx = struct {
                         const shift_amt = sty.bitSize(self.target) - ob;
                         const sh = try self.func.addIconst(self.gpa, self.cur_bb, sty, shift_amt);
                         id = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, sty, .{ .bin = .{ .a = id, .b = sh } });
+                    }
+                    self.vals[bi] = .{ .scalar = id };
+                },
+                .bit_reverse => {
+                    if (!self.isAarch64()) return self.fail("bit_reverse");
+                    const ty_op = datas[bi].ty_op;
+                    const ty = ty_op.ty;
+                    const sty = self.mapScalarType(ty) orelse return self.fail("bit_reverse_ty");
+                    if (!sty.isInt()) return self.fail("bit_reverse_nonint");
+                    const a = try self.lowerScalarRef(ty_op.operand);
+                    var id = try self.func.appendInst(self.gpa, self.cur_bb, .bit_reverse, sty, .{ .un = .{ .a = a } });
+                    if (self.oddUnsignedBits(ty)) |ob| {
+                        // Reversing the container moves `[0..ob)` to `[sty_bits - ob .. sty_bits)`;
+                        // logical right-shift restores them to `[0..ob)` with zeroed upper bits.
+                        const shift_amt = sty.bitSize(self.target) - ob;
+                        if (shift_amt != 0) {
+                            const sh = try self.func.addIconst(self.gpa, self.cur_bb, sty, shift_amt);
+                            id = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, sty, .{ .bin = .{ .a = id, .b = sh } });
+                        }
+                    } else if (self.oddSignedBits(ty)) |ob| {
+                        // Reversing the container puts original bit 0 (the new sign bit) at `sty_bits - 1`;
+                        // arithmetic right-shift moves `[0..ob)` into place and sign-extends the container.
+                        const shift_amt = sty.bitSize(self.target) - ob;
+                        if (shift_amt != 0) {
+                            const sh = try self.func.addIconst(self.gpa, self.cur_bb, sty, shift_amt);
+                            id = try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, sty, .{ .bin = .{ .a = id, .b = sh } });
+                        }
                     }
                     self.vals[bi] = .{ .scalar = id };
                 },
@@ -5435,7 +5483,13 @@ const LowerCtx = struct {
                                 const slot = try self.allocSlotForType(arg_ty);
                                 const flags = memFlagsForAlign(@min(arg_ty.abiAlignment(zcu).toByteUnits() orelse 1, hfa.elem_bytes), false);
                                 for (0..hfa.count) |i| {
-                                    const v = try self.func.addBlockParam(self.gpa, entry_bb, hfa.scalar_ty);
+                                    const v = switch (hfa.base) {
+                                        .half => try self.emitUnpackA64F16Param(),
+                                        .single => try self.func.addBlockParam(self.gpa, entry_bb, .f32),
+                                        .double => try self.func.addBlockParam(self.gpa, entry_bb, .f64),
+                                        .quad => try self.func.addBlockParam(self.gpa, entry_bb, .v128),
+                                        else => unreachable,
+                                    };
                                     const off: i32 = @intCast(i * hfa.elem_bytes);
                                     _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                                         .store = .{ .ptr = slot, .val = v, .off = off, .flags = flags },
@@ -9072,9 +9126,26 @@ const LowerCtx = struct {
                 const flags = memFlagsForAlign(@min(arg_ty.abiAlignment(zcu).toByteUnits() orelse 1, hfa.elem_bytes), false);
                 for (0..hfa.count) |i| {
                     const off: i32 = @intCast(i * hfa.elem_bytes);
-                    const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, hfa.scalar_ty, .{
-                        .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
-                    });
+                    const v: InstId = switch (hfa.base) {
+                        .half => blk_h: {
+                            const bits = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                                .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
+                            });
+                            break :blk_h try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, .v128, .{
+                                .vsplat = .{ .a = bits, .elem = .i16 },
+                            });
+                        },
+                        .single => try self.func.appendInst(self.gpa, self.cur_bb, .load, .f32, .{
+                            .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
+                        }),
+                        .double => try self.func.appendInst(self.gpa, self.cur_bb, .load, .f64, .{
+                            .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
+                        }),
+                        .quad => try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                            .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
+                        }),
+                        else => unreachable,
+                    };
                     try reg_args.append(self.gpa, v);
                 }
                 continue;

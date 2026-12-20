@@ -201,6 +201,17 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                         else => unreachable,
                     };
                 },
+                .bit_reverse => {
+                    const v = vals[inst.data.un.a.index()];
+                    vals[iid.index()] = switch (bits) {
+                        1 => v & 1,
+                        8 => @bitReverse(@as(u8, @truncate(v))),
+                        16 => @bitReverse(@as(u16, @truncate(v))),
+                        32 => @bitReverse(@as(u32, @truncate(v))),
+                        64 => @bitReverse(v),
+                        else => unreachable,
+                    };
+                },
                 .rotl => {
                     if (inst.ty == .i1) return .trapped;
                     const a = vals[inst.data.bin.a.index()];

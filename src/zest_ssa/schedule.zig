@@ -287,6 +287,7 @@ fn memKind(inst: *const ir.Inst) MemKind {
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fadd,
         .fsub,
         .fmul,

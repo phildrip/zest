@@ -389,6 +389,7 @@ pub fn computeKey(
             .ctz,
             .popcnt,
             .bswap,
+            .bit_reverse,
             .neg,
             .bit_not,
             .asm_barrier,

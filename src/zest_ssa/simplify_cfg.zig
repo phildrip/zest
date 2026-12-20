@@ -2785,6 +2785,7 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,

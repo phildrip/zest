@@ -20993,3 +20993,161 @@ test "p48: signed i1 canonicalization/widening and non-exhaustive tag_name safet
         }
     }
 }
+
+test "Phase 49 AArch64: bit_reverse (i1/i8/i16/i32/i64 and odd widths)" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Exact bit-reversal across all native integer scalar types in SSA eval + AArch64 isel/regalloc.
+    const Case = struct {
+        sty: ir.ScalarType,
+        input: u64,
+        expected: u64,
+    };
+    const cases = [_]Case{
+        .{ .sty = .i1, .input = 0, .expected = 0 },
+        .{ .sty = .i1, .input = 1, .expected = 1 },
+        .{ .sty = .i8, .input = 0b1011_0001, .expected = 0b1000_1101 },
+        .{ .sty = .i16, .input = 0x1234, .expected = @bitReverse(@as(u16, 0x1234)) },
+        .{ .sty = .i32, .input = 0xdead_beef, .expected = @bitReverse(@as(u32, 0xdead_beef)) },
+        .{ .sty = .i64, .input = 0x0123_4567_89ab_cdef, .expected = @bitReverse(@as(u64, 0x0123_4567_89ab_cdef)) },
+    };
+    for (cases) |c| {
+        var f = Func.init("p49_bit_reverse", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, c.sty);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, c.sty);
+        const r = try f.appendInst(gpa, bb0, .bit_reverse, c.sty, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb0, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(c.expected, evalSsaFunc(&f, &.{c.input}).ok);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Odd unsigned width (`u12` in `.i16`): `bit_reverse(.i16, x) >>u 4`.
+    {
+        var f = Func.init("p49_bit_reverse_u12", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i16);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i16);
+        const rev = try f.appendInst(gpa, bb0, .bit_reverse, .i16, .{ .un = .{ .a = x } });
+        const sh = try f.addIconst(gpa, bb0, .i16, 4);
+        const res = try f.appendInst(gpa, bb0, .shr_u, .i16, .{ .bin = .{ .a = rev, .b = sh } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, @bitReverse(@as(u12, 0xabc))), evalSsaFunc(&f, &.{0xabc}).ok);
+        try testing.expectEqual(@as(u64, @bitReverse(@as(u12, 0x001))), evalSsaFunc(&f, &.{0x001}).ok);
+    }
+
+    // 3. Odd signed width (`i12` in `.i16`): `bit_reverse(.i16, x) >>s 4` sign-extends new bit 11.
+    {
+        var f = Func.init("p49_bit_reverse_i12", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i16);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i16);
+        const rev = try f.appendInst(gpa, bb0, .bit_reverse, .i16, .{ .un = .{ .a = x } });
+        const sh = try f.addIconst(gpa, bb0, .i16, 4);
+        const res = try f.appendInst(gpa, bb0, .shr_s, .i16, .{ .bin = .{ .a = rev, .b = sh } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        // Input 0x001 (bit 0 = 1) reverses to bit 11 = 1 -> negative (-2048 = 0xf800 in i16).
+        try testing.expectEqual(@as(u64, 0xf800), evalSsaFunc(&f, &.{0x001}).ok);
+        // Input 0x002 (bit 1 = 1, bit 0 = 0) reverses to bit 10 = 1 -> positive (+1024 = 0x0400).
+        try testing.expectEqual(@as(u64, 0x0400), evalSsaFunc(&f, &.{0x002}).ok);
+    }
+}
+
+test "Phase 49 AArch64: f16 and f128 HFA params and bool atomic_rmw lowering" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. 1-element `f16` HFA param (`struct { f16 }`) arrives in `v0` as `.v128`,
+    //    unpacks via `vextract(.i16, 0)` into a 2-byte stack slot, and forwards via `vsplat(.i16)`.
+    {
+        var f = Func.init("p49_hfa_1xf16", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i16);
+        const bb0 = try f.addBlock(gpa);
+        const vp = try f.addBlockParam(gpa, bb0, .v128);
+        const bits = try f.appendInst(gpa, bb0, .vextract, .i16, .{ .vextract = .{ .a = vp, .elem = .i16, .lane = 0 } });
+        const slot_id = try f.addSlot(gpa, .{ .size = 2, .alignment = 2 });
+        const slot = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot_id, .off = 0 } });
+        const flags = ir.MemFlags.fromAlign(2);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot, .val = bits, .off = 0, .flags = flags } });
+        const reloaded = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = slot, .off = 0, .flags = flags } });
+        const packed_v = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .a = reloaded, .elem = .i16 } });
+        const call_res = try f.addCall(gpa, bb0, .i16, .nav, 1, 0, &.{packed_v});
+        _ = try f.addRet(gpa, bb0, &.{call_res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. 1-element `f128` HFA param (`struct { f128 }`) arrives in `v0` as `.v128`,
+    //    stores 16B to a stack slot, reloads `.v128`, and forwards to a callee in `v0`.
+    {
+        var f = Func.init("p49_hfa_1xf128", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const vp = try f.addBlockParam(gpa, bb0, .v128);
+        const slot_id = try f.addSlot(gpa, .{ .size = 16, .alignment = 16 });
+        const slot = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot_id, .off = 0 } });
+        const flags = ir.MemFlags.fromAlign(16);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = slot, .val = vp, .off = 0, .flags = flags } });
+        const reloaded = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = slot, .off = 0, .flags = flags } });
+        const call_res = try f.addCall(gpa, bb0, .v128, .nav, 2, 0, &.{reloaded});
+        _ = try f.addRet(gpa, bb0, &.{call_res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. `bool` (`.i1`) atomic_rmw lowered via `zext(.i8)` -> `atomic_rmw(.i8)` -> `trunc(.i1)`.
+    inline for (.{ ir.AtomicRmwOp.xchg, ir.AtomicRmwOp.bit_and, ir.AtomicRmwOp.bit_or, ir.AtomicRmwOp.bit_xor }) |op| {
+        var f = Func.init("p49_bool_atomic_rmw", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const bval = try f.addBlockParam(gpa, bb0, .i1);
+        const val8 = try f.appendInst(gpa, bb0, .zext, .i8, .{ .un = .{ .a = bval } });
+        var flags = ir.MemFlags.fromAlign(1);
+        flags.is_atomic = true;
+        const old8 = try f.appendInst(gpa, bb0, .atomic_rmw, .i8, .{
+            .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr, .val = val8 },
+        });
+        const old1 = try f.appendInst(gpa, bb0, .trunc, .i1, .{ .un = .{ .a = old8 } });
+        _ = try f.addRet(gpa, bb0, &.{old1});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
