@@ -811,6 +811,30 @@ const LowerCtx = struct {
         return .{ .base = base, .elem_bytes = elem_bytes, .count = @intCast(count) };
     }
 
+    /// Classifies a non-packed AArch64 `.auto` 1..4-element HFA/HVA using
+    /// `Select.zig`'s exact `CallAbiIterator` rules (`Select.zig:12182-12194`,
+    /// `12232-12240`, `12375-12425`), including `mergeHfaField`'s leading-non-float
+    /// behavior (e.g. `struct { Type.Formatter, f128 }` -> 2x `.quad` in `v0, v1`)
+    /// and `.vector64`/`.vector128` HVAs.
+    ///
+    /// ONLY valid for Zig `.auto` calling convention (never C ABI `is_c_abi`),
+    /// where upstream `Select.zig` splits the aggregate into `count` consecutive
+    /// `elem_bytes`-wide vector register parts (`v0..v7`) via `CallAbiIterator.vectors`.
+    fn a64AutoHfa(self: *const LowerCtx, ty: Type) ?A64FloatHfa {
+        if (self.a64FloatHfa(ty)) |hfa| return hfa;
+        const zcu = self.zcu;
+        if (!self.isAarch64() or !ty.hasRuntimeBits(zcu)) return null;
+        if (ty.zigTypeTag(zcu) != .@"struct") return null;
+        if (ty.containerLayout(zcu) == .@"packed") return null;
+        const base = aarch64HfaBaseType(zcu, ty.toIntern()) orelse return null;
+        const elem_bytes: u64 = @as(u64, 1) << base.log2Size();
+        const abi_size = ty.abiSize(zcu);
+        if (abi_size == 0 or abi_size % elem_bytes != 0) return null;
+        const count = abi_size / elem_bytes;
+        if (count < 1 or count > 4) return null;
+        return .{ .base = base, .elem_bytes = elem_bytes, .count = @intCast(count) };
+    }
+
     /// Returns scalar type and element byte stride for a 2-element AArch64 float HFA
     /// (`f16`, `f32`, `f64`, or `f128` pairs such as `Complex(f16)`, `Modf(f64)`, or
     /// `Complex(f128)`), returned in `v0, v1`. `f16` elements are carried as `.v128`
@@ -6165,7 +6189,7 @@ const LowerCtx = struct {
                         return .{ .mem = .{ .ptr = slot, .ty = arg_ty } };
                     }
                     if (self.func.abi_cc == .auto) {
-                        if (self.a64FloatHfa(arg_ty)) |hfa| {
+                        if (self.a64AutoHfa(arg_ty)) |hfa| {
                             if (self.arg_fp_left >= hfa.count) {
                                 self.arg_fp_left -= hfa.count;
                                 const entry_bb = BlockId.fromIndex(0);
@@ -6175,9 +6199,8 @@ const LowerCtx = struct {
                                     const v = switch (hfa.base) {
                                         .half => try self.emitUnpackA64F16Param(),
                                         .single => try self.func.addBlockParam(self.gpa, entry_bb, .f32),
-                                        .double => try self.func.addBlockParam(self.gpa, entry_bb, .f64),
-                                        .quad => try self.func.addBlockParam(self.gpa, entry_bb, .v128),
-                                        else => unreachable,
+                                        .double, .vector64 => try self.func.addBlockParam(self.gpa, entry_bb, .f64),
+                                        .quad, .vector128 => try self.func.addBlockParam(self.gpa, entry_bb, .v128),
                                     };
                                     const off: i32 = @intCast(i * hfa.elem_bytes);
                                     _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
@@ -9942,7 +9965,7 @@ const LowerCtx = struct {
             if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
             if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and
                 !self.isAarch64F128PairHfa(arg_ty) and
-                !(fn_info.cc == .auto and self.a64FloatHfa(arg_ty) != null))
+                !(fn_info.cc == .auto and self.a64AutoHfa(arg_ty) != null))
             {
                 return self.fail("call_a64_hfa");
             }
@@ -10173,8 +10196,8 @@ const LowerCtx = struct {
                 try reg_args.append(self.gpa, v0);
                 try reg_args.append(self.gpa, v1);
                 continue;
-            } else if (self.isAarch64() and fn_info.cc == .auto and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and self.a64FloatHfa(arg_ty) != null) {
-                const hfa = self.a64FloatHfa(arg_ty).?;
+            } else if (self.isAarch64() and fn_info.cc == .auto and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and self.a64AutoHfa(arg_ty) != null) {
+                const hfa = self.a64AutoHfa(arg_ty).?;
                 if (fp_left < hfa.count) return self.fail("call_a64_hfa");
                 if (ea.val != .mem) return self.fail("call_a64_hfa");
                 fp_left -= hfa.count;
@@ -10194,13 +10217,12 @@ const LowerCtx = struct {
                         .single => try self.func.appendInst(self.gpa, self.cur_bb, .load, .f32, .{
                             .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
                         }),
-                        .double => try self.func.appendInst(self.gpa, self.cur_bb, .load, .f64, .{
+                        .double, .vector64 => try self.func.appendInst(self.gpa, self.cur_bb, .load, .f64, .{
                             .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
                         }),
-                        .quad => try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                        .quad, .vector128 => try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
                             .load = .{ .ptr = src_ptr, .off = off, .flags = flags },
                         }),
-                        else => unreachable,
                     };
                     try reg_args.append(self.gpa, v);
                 }

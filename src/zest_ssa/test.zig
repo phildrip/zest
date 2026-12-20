@@ -22368,3 +22368,109 @@ test "phase 60: log/log2/log10 and fma all float widths" {
         defer alloc.deinit(gpa);
     }
 }
+
+test "phase 61: AArch64 .auto mixed leading-non-float HFA/HVA callee and caller lowering" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Verify `Select.zig` leading-non-float HFA fold parity for `struct { Type.Formatter, f128 }`
+    // (32B -> 2x `.quad` in `v0, v1`) and `{ non_float, vector64/vector128 }` HVAs.
+    {
+        var common: ?a64_target.HfaBase = null;
+        try testing.expect(a64_target.mergeHfaField(&common, null));
+        try testing.expect(a64_target.mergeHfaField(&common, .quad));
+        try testing.expectEqual(@as(?a64_target.HfaBase, .quad), common);
+        try testing.expect(a64_target.isHfaFromBase(32, common));
+        try testing.expectEqual(@as(u64, 16), @as(u64, 1) << common.?.log2Size());
+
+        var common_v64: ?a64_target.HfaBase = null;
+        try testing.expect(a64_target.mergeHfaField(&common_v64, null));
+        try testing.expect(a64_target.mergeHfaField(&common_v64, .vector64));
+        try testing.expect(a64_target.isHfaFromBase(16, common_v64));
+    }
+
+    // 2. Callee side (`Sema.LowerZon.fail`): receives `x0: ptr, x1: i32, v0: v128, v1: v128`,
+    // stores `v0`/`v1` to a 32-byte stack slot, and reloads the non-float leading fields
+    // (`i32` at +0, `ptr` at +8) and `f128` halves (`i64` at +16, +24).
+    {
+        var f = Func.init("p61_a64_auto_hfa_callee", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addBlockParam(gpa, bb0, .ptr);
+        _ = try f.addBlockParam(gpa, bb0, .i32);
+        const v0 = try f.addBlockParam(gpa, bb0, .v128);
+        const v1 = try f.addBlockParam(gpa, bb0, .v128);
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 16 });
+        const slot_addr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const flags16 = MemFlags.fromAlign(16);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = slot_addr, .val = v0, .off = 0, .flags = flags16 },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = slot_addr, .val = v1, .off = 16, .flags = flags16 },
+        });
+        const lead_i32 = try f.appendInst(gpa, bb0, .load, .i32, .{
+            .load = .{ .ptr = slot_addr, .off = 0, .flags = MemFlags.fromAlign(4) },
+        });
+        const lead_ext = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = lead_i32 } });
+        const f128_lo = try f.appendInst(gpa, bb0, .load, .i64, .{
+            .load = .{ .ptr = slot_addr, .off = 16, .flags = MemFlags.fromAlign(8) },
+        });
+        const mix = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = lead_ext, .b = f128_lo } });
+        _ = try f.addRet(gpa, bb0, &.{mix});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. Caller side (`Sema.LowerZon.lowerInt`): packs `struct { Type.Formatter, f128 }`
+    // into a 32-byte slot, loads two `.v128` chunks at +0/+16, and passes them in `v0, v1`.
+    {
+        var f = Func.init("p61_a64_auto_hfa_caller", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const self_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const node_i = try f.addBlockParam(gpa, bb0, .i32);
+        const f_lo = try f.addBlockParam(gpa, bb0, .i64);
+        const f_hi = try f.addBlockParam(gpa, bb0, .i64);
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 16 });
+        const slot_addr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = slot_addr, .val = node_i, .off = 0, .flags = MemFlags.fromAlign(4) },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = slot_addr, .val = self_p, .off = 8, .flags = MemFlags.fromAlign(8) },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = slot_addr, .val = f_lo, .off = 16, .flags = MemFlags.fromAlign(8) },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = slot_addr, .val = f_hi, .off = 24, .flags = MemFlags.fromAlign(8) },
+        });
+        const flags16 = MemFlags.fromAlign(16);
+        const q0 = try f.appendInst(gpa, bb0, .load, .v128, .{
+            .load = .{ .ptr = slot_addr, .off = 0, .flags = flags16 },
+        });
+        const q1 = try f.appendInst(gpa, bb0, .load, .v128, .{
+            .load = .{ .ptr = slot_addr, .off = 16, .flags = flags16 },
+        });
+        const sym_id = try f.addExternSym(gpa, "p61_a64_auto_hfa_callee");
+        const res = try f.addCall(gpa, bb0, .i64, .extern_sym, sym_id, 0, &.{ self_p, node_i, q0, q1 });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
