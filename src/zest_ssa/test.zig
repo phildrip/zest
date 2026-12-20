@@ -14599,3 +14599,107 @@ test "aarch64: f16/f128 v128 bit-unpack and repack via vextract/vsplat/vinsert" 
         try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0x3FFF }, got));
     }
 }
+
+test "aarch64: f16/f128 v128 call return unpacking and ret packing" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64 };
+
+    // Call returning f16 in v0 (.v128) -> vextract(.i16, 0) -> vsplat(.i16) -> ret v0 (.v128)
+    {
+        var f = Func.init("a64_f16_call_ret", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb = try f.addBlock(gpa);
+        const vp = try f.addBlockParam(gpa, bb, .v128);
+        const call_id = try f.addCall(gpa, bb, .v128, .nav, 42, 0, &.{vp});
+        const h0 = try f.appendInst(gpa, bb, .vextract, .i16, .{
+            .vextract = .{ .a = call_id, .elem = .i16, .lane = 0 },
+        });
+        const packed_v = try f.appendInst(gpa, bb, .vsplat, .v128, .{
+            .vsplat = .{ .a = h0, .elem = .i16 },
+        });
+        _ = try f.addRet(gpa, bb, &.{packed_v});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    }
+
+    // Call returning f128 in v0 (.v128) -> vextract(.i64, 0/1) -> vsplat(.i64) + vinsert(.i64, 1) -> ret v0 (.v128)
+    {
+        var f = Func.init("a64_f128_call_ret", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb = try f.addBlock(gpa);
+        const vp = try f.addBlockParam(gpa, bb, .v128);
+        const call_id = try f.addCall(gpa, bb, .v128, .nav, 43, 0, &.{vp});
+        const lo = try f.appendInst(gpa, bb, .vextract, .i64, .{
+            .vextract = .{ .a = call_id, .elem = .i64, .lane = 0 },
+        });
+        const hi = try f.appendInst(gpa, bb, .vextract, .i64, .{
+            .vextract = .{ .a = call_id, .elem = .i64, .lane = 1 },
+        });
+        const v0 = try f.appendInst(gpa, bb, .vsplat, .v128, .{
+            .vsplat = .{ .a = lo, .elem = .i64 },
+        });
+        const packed_v = try f.appendInst(gpa, bb, .vinsert, .v128, .{
+            .vinsert = .{ .vec = v0, .val = hi, .elem = .i64, .lane = 1 },
+        });
+        _ = try f.addRet(gpa, bb, &.{packed_v});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    }
+
+    // f80 return in x0:x1 (.gp_pair): lo + hi masked to low 16 bits so upper 48 bits cannot leak.
+    {
+        var f = Func.init("a64_f80_call_ret", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const lo = try f.addBlockParam(gpa, bb, .i64);
+        const hi = try f.addBlockParam(gpa, bb, .i64);
+        const call_id = try f.addCall(gpa, bb, .i64, .nav, 44, 0, &.{ lo, hi });
+        const raw_hi_ret = try f.appendInst(gpa, bb, .call_ret2, .i64, .{ .un = .{ .a = call_id } });
+        const mask = try f.addIconst(gpa, bb, .i64, 0xFFFF);
+        const hi_ret = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = raw_hi_ret, .b = mask } });
+        _ = try f.addRet(gpa, bb, &.{ call_id, hi_ret });
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer ir_mir.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    }
+
+    // Verify masking semantics directly: upper 48 bits of f80 return exponent word are zeroed.
+    {
+        var f = Func.init("a64_f80_ret_hi_mask", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const hi = try f.addBlockParam(gpa, bb, .i64);
+        const mask = try f.addIconst(gpa, bb, .i64, 0xFFFF);
+        const hi_masked = try f.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = mask } });
+        _ = try f.addRet(gpa, bb, &.{hi_masked});
+        try verify_mod.verify(gpa, &f);
+
+        const got = eval_mod.evalSsaFunc(&f, &.{0xDEAD_BEEF_CAFE_BFFF});
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0xBFFF }, got));
+    }
+}

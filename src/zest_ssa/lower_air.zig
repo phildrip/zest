@@ -409,6 +409,23 @@ const LowerCtx = struct {
         return .{ .pair128 = .{ .lo = lo, .hi = hi } };
     }
 
+    /// Packs an `i16` bit-pattern scalar into `v0` (`h0`) as `.v128` for an AArch64 `f16` return.
+    fn emitPackA64F16Ret(self: *LowerCtx, val: InstId) LowerError!InstId {
+        return self.func.appendInst(self.gpa, self.cur_bb, .vsplat, .v128, .{
+            .vsplat = .{ .a = val, .elem = .i16 },
+        });
+    }
+
+    /// Packs a `(lo, hi)` `i64` pair into `v0` (`q0`) as `.v128` for an AArch64 `f128` return.
+    fn emitPackA64F128Ret(self: *LowerCtx, lo: InstId, hi: InstId) LowerError!InstId {
+        const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, .v128, .{
+            .vsplat = .{ .a = lo, .elem = .i64 },
+        });
+        return self.func.appendInst(self.gpa, self.cur_bb, .vinsert, .v128, .{
+            .vinsert = .{ .vec = v0, .val = hi, .elem = .i64, .lane = 1 },
+        });
+    }
+
     /// Returns the bit width of an integer/enum/packed-struct type if it is an odd-width unsigned
     /// integer (`2..63` bits not equal to 8/16/32/64) that requires masking on wrapping ops.
     fn oddUnsignedBits(self: *const LowerCtx, ty: Type) ?u16 {
@@ -625,6 +642,8 @@ const LowerCtx = struct {
         if (!ret_ty.hasRuntimeBits(zcu)) return .none;
         if (ret_ty.isVector(zcu)) return null;
         if (ret_ty.zigTypeTag(zcu) == .float) {
+            if (self.isA64F16(ret_ty) or self.isA64F128(ret_ty)) return .scalar;
+            if (self.isA64F80(ret_ty)) return .gp_pair;
             return if (self.mapScalarType(ret_ty) != null) .scalar else null;
         }
         if (self.isSliceRep(ret_ty)) return .slice;
@@ -3549,10 +3568,13 @@ const LowerCtx = struct {
                         const p = try self.func.addBlockParam(self.gpa, cont_bb, .ptr);
                         const l = try self.func.addBlockParam(self.gpa, cont_bb, self.ptrIntTy());
                         break :blk .{ .slice, .{ .slice = .{ .ptr = p, .len = l } } };
-                    } else if (self.is128Int(blk_ty)) blk: {
+                    } else if (self.is128Int(blk_ty) or self.isA64F80(blk_ty) or self.isA64F128(blk_ty)) blk: {
                         const lo = try self.func.addBlockParam(self.gpa, cont_bb, .i64);
                         const hi = try self.func.addBlockParam(self.gpa, cont_bb, .i64);
                         break :blk .{ .pair128, .{ .pair128 = .{ .lo = lo, .hi = hi } } };
+                    } else if (self.isA64F16(blk_ty)) blk: {
+                        const p = try self.func.addBlockParam(self.gpa, cont_bb, .i16);
+                        break :blk .{ .scalar, .{ .scalar = p } };
                     } else if (self.mapScalarType(blk_ty)) |sty| blk: {
                         const p = try self.func.addBlockParam(self.gpa, cont_bb, sty);
                         break :blk .{ .scalar, .{ .scalar = p } };
@@ -4194,9 +4216,22 @@ const LowerCtx = struct {
                 _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
             },
             .scalar => {
-                const raw = try self.lowerScalarRef(op);
-                const v = try self.resolveSafeVal(is_safe, raw);
-                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
+                if (self.isA64F16(ret_ty)) {
+                    const raw = try self.lowerScalarRef(op);
+                    const v16 = try self.resolveSafeVal(is_safe, raw);
+                    const pv = try self.emitPackA64F16Ret(v16);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{pv});
+                } else if (self.isA64F128(ret_ty)) {
+                    const p = try self.lowerPair128Ref(op);
+                    const lo = try self.resolveSafeVal(is_safe, p.lo);
+                    const hi = try self.resolveSafeVal(is_safe, p.hi);
+                    const pv = try self.emitPackA64F128Ret(lo, hi);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{pv});
+                } else {
+                    const raw = try self.lowerScalarRef(op);
+                    const v = try self.resolveSafeVal(is_safe, raw);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
+                }
             },
             .slice => {
                 const v = try self.lowerRef(op);
@@ -4221,10 +4256,18 @@ const LowerCtx = struct {
                 _ = try self.func.addRet(self.gpa, self.cur_bb, &.{packed_reg});
             },
             .gp_pair => {
-                if (self.is128Int(ret_ty)) {
+                if (self.is128Int(ret_ty) or self.isA64F80(ret_ty)) {
                     const p = try self.lowerPair128Ref(op);
                     const lo = try self.resolveSafeVal(is_safe, p.lo);
-                    const hi = try self.resolveSafeVal(is_safe, p.hi);
+                    const raw_hi = try self.resolveSafeVal(is_safe, p.hi);
+                    // Mask `f80` exponent word to 16 bits so uninitialized/non-zero upper
+                    // 48 bits in `x1[63:16]` never leak out in an `f80` return value.
+                    const hi = if (self.isA64F80(ret_ty)) blk: {
+                        const mask = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0xFFFF);
+                        break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{
+                            .bin = .{ .a = raw_hi, .b = mask },
+                        });
+                    } else raw_hi;
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ lo, hi });
                 } else {
                     const ptr_id = if (is_safe and op.toInterned() != null) blk: {
@@ -4306,7 +4349,7 @@ const LowerCtx = struct {
             },
             .gp_pair => {
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
-                if (self.is128Int(ret_ty)) {
+                if (self.is128Int(ret_ty) or self.isA64F80(ret_ty)) {
                     const flags = try self.memFlagsForPtr(ptr_ty);
                     const lv = try self.emitLoadVal(ptr_id, 0, ret_ty, flags);
                     if (lv != .pair128) return self.fail("ret_load_pair128");
@@ -4335,11 +4378,24 @@ const LowerCtx = struct {
             .scalar => {
                 const flags = try self.memFlagsForPtr(ptr_ty);
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
-                const sty = self.mapScalarType(ret_ty) orelse return self.fail("ret_load_scalar");
-                const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
-                    .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                });
-                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
+                if (self.isA64F16(ret_ty)) {
+                    const v16 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    const pv = try self.emitPackA64F16Ret(v16);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{pv});
+                } else if (self.isA64F128(ret_ty)) {
+                    const lv = try self.emitLoadVal(ptr_id, 0, ret_ty, flags);
+                    if (lv != .pair128) return self.fail("ret_load_f128");
+                    const pv = try self.emitPackA64F128Ret(lv.pair128.lo, lv.pair128.hi);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{pv});
+                } else {
+                    const sty = self.mapScalarType(ret_ty) orelse return self.fail("ret_load_scalar");
+                    const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
+                }
             },
         }
     }
@@ -5473,7 +5529,7 @@ const LowerCtx = struct {
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
-        if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar) return self.fail("call_cc");
+        if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar and !(is_aapcs64_call and ret_abi == .gp_pair and self.isA64F80(ret_ty))) return self.fail("call_cc");
         if (fn_info.cc == .aarch64_aapcs_darwin and ret_abi == .scalar and self.isSub32IntScalar(ret_ty)) {
             return self.fail("call_a64_darwin_sub32");
         }
@@ -5746,7 +5802,10 @@ const LowerCtx = struct {
 
         const call_ret_sty: ScalarType = switch (ret_abi) {
             .none => .void,
-            .scalar => self.mapScalarType(ret_ty) orelse return self.fail("call_ret_scalar"),
+            .scalar => if (self.isA64F16(ret_ty) or self.isA64F128(ret_ty))
+                .v128
+            else
+                self.mapScalarType(ret_ty) orelse return self.fail("call_ret_scalar"),
             .slice => .ptr,
             .gp_agg => intTyForBytes(ret_ty.abiSize(zcu)) orelse return self.fail("call_ret_gp_agg"),
             .gp_pair => .i64,
@@ -5770,7 +5829,22 @@ const LowerCtx = struct {
         const bi = @backingInt(inst);
         switch (ret_abi) {
             .none => self.vals[bi] = .void,
-            .scalar => self.vals[bi] = .{ .scalar = call_id },
+            .scalar => if (self.isA64F16(ret_ty)) {
+                const h0 = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
+                    .vextract = .{ .a = call_id, .elem = .i16, .lane = 0 },
+                });
+                self.vals[bi] = .{ .scalar = h0 };
+            } else if (self.isA64F128(ret_ty)) {
+                const lo = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i64, .{
+                    .vextract = .{ .a = call_id, .elem = .i64, .lane = 0 },
+                });
+                const hi = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i64, .{
+                    .vextract = .{ .a = call_id, .elem = .i64, .lane = 1 },
+                });
+                self.vals[bi] = .{ .pair128 = .{ .lo = lo, .hi = hi } };
+            } else {
+                self.vals[bi] = .{ .scalar = call_id };
+            },
             .slice => {
                 const len_id = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, self.ptrIntTy(), .{
                     .un = .{ .a = call_id },
@@ -5784,7 +5858,7 @@ const LowerCtx = struct {
                 const hi_id = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, .i64, .{
                     .un = .{ .a = call_id },
                 });
-                if (self.is128Int(ret_ty)) {
+                if (self.is128Int(ret_ty) or self.isA64F80(ret_ty)) {
                     self.vals[bi] = .{ .pair128 = .{ .lo = call_id, .hi = hi_id } };
                 } else {
                     self.vals[bi] = try self.unpackGpPairToMem(call_id, hi_id, ret_ty);
@@ -5901,7 +5975,10 @@ pub fn lowerAirToSsa(
     switch (ret_abi) {
         .none => {},
         .scalar => {
-            const ret_sty = ctx.mapScalarType(ret_ty) orelse return ctx.fail("fn_ret_scalar");
+            const ret_sty: ScalarType = if (ctx.isA64F16(ret_ty) or ctx.isA64F128(ret_ty))
+                .v128
+            else
+                ctx.mapScalarType(ret_ty) orelse return ctx.fail("fn_ret_scalar");
             if (ret_sty != .void) try out.addRetType(gpa, ret_sty);
         },
         .slice => {
