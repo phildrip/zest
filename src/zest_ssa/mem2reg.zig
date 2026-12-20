@@ -1138,6 +1138,10 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.gpu_atomic.ptr = replaceId(map, inst.data.gpu_atomic.ptr);
             inst.data.gpu_atomic.val = replaceId(map, inst.data.gpu_atomic.val);
         },
+        .atomic_rmw => {
+            inst.data.atomic_rmw.ptr = replaceId(map, inst.data.atomic_rmw.ptr);
+            inst.data.atomic_rmw.val = replaceId(map, inst.data.atomic_rmw.val);
+        },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);
             inst.data.select.t = replaceId(map, inst.data.select.t);

@@ -567,6 +567,17 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 return error.TypeMismatch;
             }
         },
+        .atomic_rmw => {
+            const at = inst.data.atomic_rmw;
+            if (func.instConst(at.ptr).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(at.val).ty != inst.ty) return error.TypeMismatch;
+            switch (inst.ty) {
+                .i8, .i16, .i32, .i64 => {},
+                else => return error.TypeMismatch,
+            }
+            if (!at.flags.is_atomic) return error.TypeMismatch;
+            if (at.flags.alignment() < inst.ty.byteSize(func.target)) return error.TypeMismatch;
+        },
         .call => {},
         .call_indirect => {
             const args = func.extraInsts(inst.data.call.args);

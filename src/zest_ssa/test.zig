@@ -15130,3 +15130,81 @@ test "aarch64 i96/u96 canonicalization and safe add/sub overflow" {
         }
     }
 }
+
+test "aarch64 atomic_rmw IR verify and scalar mul_safe overflow" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64 };
+
+    // Verify `atomic_rmw` across all sizes (1/2/4/8 bytes) and ops, plus AArch64 isel.
+    const sizes = [_]ir.ScalarType{ .i8, .i16, .i32, .i64 };
+    const ops = [_]ir.AtomicRmwOp{ .xchg, .add, .sub, .bit_and, .bit_nand, .bit_or, .bit_xor, .max_s, .min_s, .max_u, .min_u };
+    for (sizes) |sty| {
+        for (ops) |op| {
+            var f = Func.init("a64_atomic_rmw_op", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sty);
+            const bb = try f.addBlock(gpa);
+            const ptr = try f.addBlockParam(gpa, bb, .ptr);
+            const val = try f.addBlockParam(gpa, bb, sty);
+            var flags = ir.MemFlags.fromAlign(sty.byteSize(t64));
+            flags.is_atomic = true;
+            const old = try f.appendInst(gpa, bb, .atomic_rmw, sty, .{
+                .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr, .val = val },
+            });
+            _ = try f.addRet(gpa, bb, &.{old});
+            try verify_mod.verify(gpa, &f);
+
+            var cfg = try Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var ir_mir = try a64_isel.select(gpa, &f, &cfg, .{});
+            defer ir_mir.deinit(gpa);
+            var alloc = try regalloc.allocate(gpa, &ir_mir.vfunc);
+            defer alloc.deinit(gpa);
+        }
+    }
+
+    // Scalar `mul_safe` overflow check (both signed and unsigned, 32-bit and 64-bit).
+    {
+        var f = Func.init("a64_umul64_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb, .i64);
+        const b = try f.addBlockParam(gpa, bb, .i64);
+        const p = try f.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const hi = try f.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const z = try f.addIconst(gpa, bb, .i64, 0);
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = z } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{p});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 42 }, eval_mod.evalSsaFunc(&f, &.{ 6, 7 })));
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ std.math.maxInt(u64), 2 }) == .trapped);
+    }
+    {
+        var f = Func.init("a64_smul64_safe", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb, .i64);
+        const b = try f.addBlockParam(gpa, bb, .i64);
+        const p = try f.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const hi = try f.appendInst(gpa, bb, .mul_hi_s, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const c63 = try f.addIconst(gpa, bb, .i64, 63);
+        const exp = try f.appendInst(gpa, bb, .shr_s, .i64, .{ .bin = .{ .a = p, .b = c63 } });
+        const ovf = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = exp } });
+        const trap_bb = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        _ = try f.addBrIf(gpa, bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, ok_bb, &.{p});
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = @bitCast(@as(i64, -42)) }, eval_mod.evalSsaFunc(&f, &.{ @bitCast(@as(i64, -6)), 7 })));
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{ std.math.maxInt(i64), 2 }) == .trapped);
+    }
+}

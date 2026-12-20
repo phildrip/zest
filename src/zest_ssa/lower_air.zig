@@ -2305,6 +2305,49 @@ const LowerCtx = struct {
                     const bin = datas[bi].bin_op;
                     self.vals[bi] = try self.lowerSafeAddSub(tag, bin.lhs, bin.rhs);
                 },
+                .mul_safe => {
+                    const bin = datas[bi].bin_op;
+                    self.vals[bi] = try self.lowerSafeMul(bin.lhs, bin.rhs);
+                },
+                .atomic_rmw => {
+                    if (!self.isAarch64()) return self.fail("atomic_rmw");
+                    const pl_op = datas[bi].pl_op;
+                    const extra = self.air.extraData(Air.AtomicRmw, pl_op.payload).data;
+                    const ptr_ty = self.air.typeOf(pl_op.operand, ip);
+                    const val_ty = self.air.typeOfIndex(inst, ip);
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("atomic_rmw_ptr");
+                    if (!val_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    if (self.oddUnsignedBits(val_ty) != null) return self.fail("atomic_rmw_odd");
+                    const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_rmw_ty");
+                    switch (sty) {
+                        .i8, .i16, .i32, .i64 => {},
+                        else => return self.fail("atomic_rmw_sty"),
+                    }
+                    var flags = try self.memFlagsForPtr(ptr_ty);
+                    if (flags.alignment() < sty.byteSize(self.target)) return self.fail("atomic_rmw_align");
+                    flags.is_atomic = true;
+                    const signed = self.isSignedIntType(val_ty);
+                    const op: ir.AtomicRmwOp = switch (extra.op()) {
+                        .Xchg => .xchg,
+                        .Add => .add,
+                        .Sub => .sub,
+                        .And => .bit_and,
+                        .Nand => .bit_nand,
+                        .Or => .bit_or,
+                        .Xor => .bit_xor,
+                        .Max => if (signed) .max_s else .max_u,
+                        .Min => if (signed) .min_s else .min_u,
+                    };
+                    const ptr_id = try self.lowerScalarRef(pl_op.operand);
+                    const val_id = try self.lowerScalarRef(extra.operand);
+                    const old = try self.func.appendInst(self.gpa, self.cur_bb, .atomic_rmw, sty, .{
+                        .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr_id, .val = val_id },
+                    });
+                    self.vals[bi] = .{ .scalar = old };
+                },
                 .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
                     const ty_pl = datas[bi].ty_pl;
                     const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
@@ -5071,6 +5114,41 @@ const LowerCtx = struct {
         _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
         self.cur_bb = ok_bb;
         return .{ .scalar = res };
+    }
+
+    /// Lowers safety-checked `mul_safe` for scalar integers (`i8..i64` / `u8..u64`),
+    /// reusing the exact overflow check from `mul_with_overflow` and branching to `.trap` on overflow.
+    fn lowerSafeMul(self: *LowerCtx, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const ty = self.air.typeOf(lhs_ref, self.ip);
+        if (self.oddUnsignedBits(ty) != null) return self.fail("mul_safe");
+        const sty = self.mapScalarType(ty) orelse return self.fail("mul_safe");
+        if (!sty.isInt() or sty == .i1) return self.fail("mul_safe");
+        const signed = self.isSignedIntType(ty);
+        const a = try self.lowerScalarRef(lhs_ref);
+        const b = try self.lowerScalarRef(rhs_ref);
+        const p = try self.func.appendInst(self.gpa, self.cur_bb, .mul, sty, .{ .bin = .{ .a = a, .b = b } });
+        const bits = sty.bitSize(self.target);
+        const ovf: InstId = if (bits < 64) ov: {
+            const ext_op: ir.Opcode = if (signed) .sext else .zext;
+            const a64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = a } });
+            const b64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = b } });
+            const p64 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a64, .b = b64 } });
+            const p_ext = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = p } });
+            break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p64, .b = p_ext } });
+        } else ov: {
+            const hi = try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .mul_hi_s else .mul_hi_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+            const expected_hi = if (signed) exp: {
+                const c63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+                break :exp try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = p, .b = c63 } });
+            } else try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+            break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = expected_hi } });
+        };
+        const trap_bb = try self.func.addBlock(self.gpa);
+        const ok_bb = try self.func.addBlock(self.gpa);
+        _ = try self.func.addBrIf(self.gpa, self.cur_bb, ovf, trap_bb, &.{}, ok_bb, &.{});
+        _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+        self.cur_bb = ok_bb;
+        return .{ .scalar = p };
     }
 
     fn lowerShift128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {

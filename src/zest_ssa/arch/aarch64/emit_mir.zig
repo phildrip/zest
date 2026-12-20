@@ -930,6 +930,36 @@ const Emitter = struct {
         return .{ .reg = scratchX(), .kind = .zero, .u_off = 0, .s_off = 0 };
     }
 
+    /// Returns a base register holding `base + off` for ARMv8-A acquire/release
+    /// instructions (`ldar`/`stlr`) that encode no immediate offset.
+    fn emitAtomicBaseReg(self: *Emitter, base: PhysReg, off: i32) Allocator.Error!Register {
+        if (off == 0) return gpX(base);
+        if (off > 0 and off <= 4095) {
+            try self.emit(.add(scratchX(), gpX(base), .{ .immediate = @intCast(off) }));
+        } else if (off < 0 and -@as(i64, off) <= 4095) {
+            try self.emit(.sub(scratchX(), gpX(base), .{ .immediate = @intCast(-@as(i64, off)) }));
+        } else {
+            const off_u64: u64 = @bitCast(@as(i64, off));
+            try emitMovImmTo(&self.body_fwd, self.gpa, scratchX(), off_u64);
+            try self.emit(.add(scratchX(), gpX(base), .{ .register = scratchX() }));
+        }
+        return scratchX();
+    }
+
+    inline fn sizeBitsForBytes(bs: u8) u32 {
+        return switch (bs) {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            else => unreachable,
+        };
+    }
+
+    inline fn regEnc(r: Register) u32 {
+        return @backingInt(r.alias.encode(.{}));
+    }
+
     // ------------------------------------------------------------------------
     // VInst emission
     // ------------------------------------------------------------------------
@@ -971,6 +1001,13 @@ const Emitter = struct {
                 const dst = pregs[0];
                 const base = pregs[1];
                 const bs = a64_isel.scalarByteSize(mp.ty).?;
+                if (mp.flags.is_atomic) {
+                    const rn = try self.emitAtomicBaseReg(base, mp.off);
+                    const sz = sizeBitsForBytes(bs);
+                    const word: u32 = (sz << 30) | 0x08df_fc00 | (regEnc(rn) << 5) | regEnc(gpX(dst));
+                    try self.emit(@bitCast(word));
+                    return;
+                }
                 const addr = try self.emitMemAddr(base, mp.off, bs);
                 if (mp.ty == .f32 or mp.ty == .f64 or mp.ty == .v128) {
                     const r = fpForBytes(dst, bs);
@@ -1011,6 +1048,13 @@ const Emitter = struct {
                 const base = pregs[0];
                 const val = pregs[1];
                 const bs = a64_isel.scalarByteSize(mp.ty).?;
+                if (mp.flags.is_atomic) {
+                    const rn = try self.emitAtomicBaseReg(base, mp.off);
+                    const sz = sizeBitsForBytes(bs);
+                    const word: u32 = (sz << 30) | 0x089f_fc00 | (regEnc(rn) << 5) | regEnc(gpX(val));
+                    try self.emit(@bitCast(word));
+                    return;
+                }
                 const addr = try self.emitMemAddr(base, mp.off, bs);
                 if (mp.ty == .f32 or mp.ty == .f64 or mp.ty == .v128) {
                     const r = fpForBytes(val, bs);
@@ -1128,6 +1172,90 @@ const Emitter = struct {
                 try self.emit(.@"b."(.ne, loop_delta));
                 const done_idx = self.body_fwd.items.len;
                 self.body_fwd.items[cbz_idx] = .cbz(.x11, @intCast((done_idx - cbz_idx) * 4));
+            },
+
+            .atomic_rmw => {
+                const ap = self.isel.atomic_rmw_ops.items[vi.payload];
+                const dst_pr = pregs[0];
+                const ptr_pr = pregs[1];
+                const val_pr = pregs[2];
+                // ISel fixes `dst=x0, ptr=x1, val=x2`; assert here so retries can never clobber `ptr`/`val`.
+                assert(dst_pr != ptr_pr and dst_pr != val_pr);
+                const bs = a64_isel.scalarByteSize(ap.ty).?;
+                const sz = sizeBitsForBytes(bs);
+                const dst_enc: u32 = regEnc(gpX(dst_pr));
+                const ptr_enc: u32 = regEnc(gpX(ptr_pr));
+                const val_enc: u32 = regEnc(gpX(val_pr));
+                const old_r = gpForBytes(dst_pr, bs);
+                const val_r = gpForBytes(val_pr, bs);
+                const new_r = if (bs == 8) scratchX() else scratchW();
+                const zr: Register = if (bs == 8) .xzr else .wzr;
+
+                const loop_idx = self.body_fwd.items.len;
+                // `ldaxr{b/h/w/x} dst, [ptr]` (acquire ordering on load-exclusive).
+                const ldaxr_word: u32 = (sz << 30) | 0x085f_fc00 | (ptr_enc << 5) | dst_enc;
+                try self.emit(@bitCast(ldaxr_word));
+
+                const store_enc: u32 = switch (ap.op) {
+                    .xchg => val_enc,
+                    .add => blk: {
+                        try self.emit(.add(new_r, old_r, .{ .register = val_r }));
+                        break :blk regEnc(scratchX());
+                    },
+                    .sub => blk: {
+                        try self.emit(.sub(new_r, old_r, .{ .register = val_r }));
+                        break :blk regEnc(scratchX());
+                    },
+                    .bit_and => blk: {
+                        try self.emit(.@"and"(new_r, old_r, .{ .register = val_r }));
+                        break :blk regEnc(scratchX());
+                    },
+                    .bit_nand => blk: {
+                        try self.emit(.@"and"(new_r, old_r, .{ .register = val_r }));
+                        try self.emit(.orn(new_r, zr, .{ .register = new_r }));
+                        break :blk regEnc(scratchX());
+                    },
+                    .bit_or => blk: {
+                        try self.emit(.orr(new_r, old_r, .{ .register = val_r }));
+                        break :blk regEnc(scratchX());
+                    },
+                    .bit_xor => blk: {
+                        try self.emit(.eor(new_r, old_r, .{ .register = val_r }));
+                        break :blk regEnc(scratchX());
+                    },
+                    .max_s, .min_s, .max_u, .min_u => blk: {
+                        const cc: ConditionCode = switch (ap.op) {
+                            .max_s => .gt,
+                            .min_s => .lt,
+                            .max_u => .hi,
+                            .min_u => .lo,
+                            else => unreachable,
+                        };
+                        if (bs == 1 or bs == 2) {
+                            const imms: u6 = if (bs == 1) 7 else 15;
+                            const is_signed = (ap.op == .max_s or ap.op == .min_s);
+                            if (is_signed) {
+                                try self.emit(.sbfm(scratchW(), gpW(dst_pr), .{ .immr = 0, .imms = imms, .N = .word }));
+                                try self.emit(.sbfm(.w16, gpW(val_pr), .{ .immr = 0, .imms = imms, .N = .word }));
+                            } else {
+                                try self.emit(.ubfm(scratchW(), gpW(dst_pr), .{ .immr = 0, .imms = imms, .N = .word }));
+                                try self.emit(.ubfm(.w16, gpW(val_pr), .{ .immr = 0, .imms = imms, .N = .word }));
+                            }
+                            try self.emit(.subs(.wzr, scratchW(), .{ .register = .w16 }));
+                            try self.emit(.csel(scratchW(), scratchW(), .w16, cc));
+                        } else {
+                            try self.emit(.subs(zr, old_r, .{ .register = val_r }));
+                            try self.emit(.csel(new_r, old_r, val_r, cc));
+                        }
+                        break :blk regEnc(scratchX());
+                    },
+                };
+
+                // `stlxr{b/h/w/x} w16, store_reg, [ptr]` (release ordering; w16 receives 0 on success).
+                const stlxr_word: u32 = (sz << 30) | 0x0800_fc00 | (@as(u32, 16) << 16) | (ptr_enc << 5) | store_enc;
+                try self.emit(@bitCast(stlxr_word));
+                const loop_delta: i21 = @intCast(-@as(i64, @intCast(self.body_fwd.items.len - loop_idx)) * 4);
+                try self.emit(.cbnz(.w16, loop_delta));
             },
 
             .add => {
@@ -3380,5 +3508,123 @@ test "AArch64 emitMir: x8 indirect sret preserved across inner call and passed o
             if ((w & 0xff80_03ff) == 0x9100_03e8) saw_add_x8_sp = true;
         }
         try testing.expect(saw_add_x8_sp);
+    }
+}
+
+test "AArch64 emitMir: atomic_rmw LL/SC and atomic load/store (ldar/stlr)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `atomic_rmw` emits `ldaxr`, `stlxr`, and backwards `cbnz w16, loop` across 1/2/4/8B.
+    const sizes = [_]struct { sty: ScalarType, size_bits: u32 }{
+        .{ .sty = .i8, .size_bits = 0 },
+        .{ .sty = .i16, .size_bits = 1 },
+        .{ .sty = .i32, .size_bits = 2 },
+        .{ .sty = .i64, .size_bits = 3 },
+    };
+    const ops = [_]ir.AtomicRmwOp{ .xchg, .add, .sub, .bit_and, .bit_nand, .bit_or, .bit_xor, .max_s, .min_s, .max_u, .min_u };
+    for (sizes) |sc| {
+        for (ops) |op| {
+            var f = ir.Func.init("t_a64_atomic_rmw", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, sc.sty);
+            const bb0 = try f.addBlock(gpa);
+            const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+            const val = try f.addBlockParam(gpa, bb0, sc.sty);
+            var flags = ir.MemFlags.fromAlign(sc.sty.byteSize(t64));
+            flags.is_atomic = true;
+            const old = try f.appendInst(gpa, bb0, .atomic_rmw, sc.sty, .{
+                .atomic_rmw = .{ .op = op, .flags = flags, .ptr = ptr, .val = val },
+            });
+            _ = try f.addRet(gpa, bb0, &.{old});
+
+            var e = try emitTestFunc(gpa, &f);
+            defer {
+                e.mir.deinit(gpa);
+                e.alloc.deinit(gpa);
+                e.isel.deinit(gpa);
+            }
+            const expect_ldaxr_op = (sc.size_bits << 30) | 0x085f_fc00;
+            const expect_stlxr_op = (sc.size_bits << 30) | 0x0800_fc00;
+            var ldaxr_fwd_idx: ?usize = null;
+            var stlxr_word: ?u32 = null;
+            var cbnz_fwd_idx: ?usize = null;
+            var cbnz_imm19: i19 = 0;
+            var saw_sbfm = false;
+            var saw_ubfm = false;
+            // `e.mir.body` is stored reversed: iterate forward index `0..len-1`.
+            for (0..e.mir.body.len) |fwd_idx| {
+                const w = instWord(e.mir.body[e.mir.body.len - 1 - fwd_idx]);
+                if ((w & 0xffff_fc00) == expect_ldaxr_op) ldaxr_fwd_idx = fwd_idx;
+                if ((w & 0xffe0_fc00) == expect_stlxr_op) stlxr_word = w;
+                // `cbnz w16, #imm19` -> sf=0, op=1, fixed=011010, rt=16
+                if ((w & 0xff00_001f) == 0x3500_0010) {
+                    cbnz_fwd_idx = fwd_idx;
+                    cbnz_imm19 = @bitCast(@as(u19, @truncate(w >> 5)));
+                }
+                if ((w & 0xff80_0000) == 0x1300_0000) saw_sbfm = true;
+                if ((w & 0xff80_0000) == 0x5300_0000) saw_ubfm = true;
+            }
+            try testing.expect(ldaxr_fwd_idx != null);
+            try testing.expect(stlxr_word != null);
+            try testing.expect(cbnz_fwd_idx != null);
+
+            // Verify `cbnz w16, #imm19` jumps exactly back to `ldaxr`.
+            const target_idx: i64 = @as(i64, @intCast(cbnz_fwd_idx.?)) + @as(i64, cbnz_imm19);
+            try testing.expectEqual(@as(i64, @intCast(ldaxr_fwd_idx.?)), target_idx);
+
+            // Verify `stlxr` status register `Rs == 16` is distinct from `Rt` and `Rn`.
+            const sw = stlxr_word.?;
+            const rs = (sw >> 16) & 0x1f;
+            const rn = (sw >> 5) & 0x1f;
+            const rt = sw & 0x1f;
+            try testing.expectEqual(@as(u32, 16), rs);
+            try testing.expect(rs != rn);
+            try testing.expect(rs != rt);
+
+            // Verify sub-32-bit `min`/`max` extend operands with `sbfm` (signed) / `ubfm` (unsigned).
+            if (sc.sty == .i8 or sc.sty == .i16) {
+                if (op == .max_s or op == .min_s) try testing.expect(saw_sbfm);
+                if (op == .max_u or op == .min_u) try testing.expect(saw_ubfm);
+            }
+        }
+    }
+
+    // 2. Atomic `load` / `store` emit `ldar` / `stlr` (including non-zero offset folded into x17).
+    for (sizes) |sc| {
+        var f = ir.Func.init("t_a64_atomic_ldst", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, sc.sty);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const val = try f.addBlockParam(gpa, bb0, sc.sty);
+        var flags = ir.MemFlags.fromAlign(sc.sty.byteSize(t64));
+        flags.is_atomic = true;
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = ptr, .val = val, .off = 16, .flags = flags },
+        });
+        const loaded = try f.appendInst(gpa, bb0, .load, sc.sty, .{
+            .load = .{ .ptr = ptr, .off = 16, .flags = flags },
+        });
+        _ = try f.addRet(gpa, bb0, &.{loaded});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const expect_ldar = (sc.size_bits << 30) | 0x08df_fc00;
+        const expect_stlr = (sc.size_bits << 30) | 0x089f_fc00;
+        var saw_ldar = false;
+        var saw_stlr = false;
+        for (e.mir.body) |inst| {
+            const w = instWord(inst);
+            if ((w & 0xffff_fc00) == expect_ldar) saw_ldar = true;
+            if ((w & 0xffff_fc00) == expect_stlr) saw_stlr = true;
+        }
+        try testing.expect(saw_ldar);
+        try testing.expect(saw_stlr);
     }
 }

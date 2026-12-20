@@ -298,6 +298,24 @@ pub const GpuAtomicOp = enum(u8) {
     xchg,
 };
 
+/// Read-modify-write atomic operation for CPU `atomic_rmw` (returning previous value).
+///
+/// Signed vs unsigned `min`/`max` are split explicitly so machine ISel and emitters
+/// never need Zig type metadata.
+pub const AtomicRmwOp = enum(u8) {
+    xchg,
+    add,
+    sub,
+    bit_and,
+    bit_nand,
+    bit_or,
+    bit_xor,
+    max_s,
+    min_s,
+    max_u,
+    min_u,
+};
+
 pub const MemFlags = packed struct(u16) {
     is_volatile: bool = false,
     is_atomic: bool = false,
@@ -480,6 +498,7 @@ pub const Opcode = enum(u8) {
     gpu_barrier, // workgroup or subgroup execution+memory barrier
     gpu_subgroup, // subgroup reduction / broadcast_first collective
     gpu_atomic, // global or workgroup-shared atomic RMW returning previous value
+    atomic_rmw, // CPU atomic RMW returning previous value (lowered via LL/SC on AArch64)
 
     // Calls
     call,
@@ -519,6 +538,7 @@ pub const Opcode = enum(u8) {
             .gpu_barrier,
             .gpu_subgroup,
             .gpu_atomic,
+            .atomic_rmw,
             .jmp,
             .br_if,
             .br_table,
@@ -596,6 +616,7 @@ pub const InstData = union {
     gpu_barrier: GpuBarrierKind,
     gpu_subgroup: struct { op: GpuSubgroupOp, a: InstId },
     gpu_atomic: struct { op: GpuAtomicOp, flags: MemFlags, ptr: InstId, val: InstId },
+    atomic_rmw: struct { op: AtomicRmwOp, flags: MemFlags, ptr: InstId, val: InstId },
     jmp: struct { target: BlockId, args: ExtraRange },
     br_if: struct { cond: InstId, payload: u32 },
     br_table: struct { val: InstId, payload: u32 },
@@ -1008,6 +1029,10 @@ pub const Func = struct {
             .gpu_atomic => {
                 try cb(ctx, inst.data.gpu_atomic.ptr);
                 try cb(ctx, inst.data.gpu_atomic.val);
+            },
+            .atomic_rmw => {
+                try cb(ctx, inst.data.atomic_rmw.ptr);
+                try cb(ctx, inst.data.atomic_rmw.val);
             },
             .neg,
             .bit_not,

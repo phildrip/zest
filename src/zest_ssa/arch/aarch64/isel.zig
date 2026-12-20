@@ -84,6 +84,9 @@ pub const A64Op = enum(u16) {
     memmove,
     /// Inline memory fill (`dst, byte, len`).
     memset,
+    /// Atomic read-modify-write via ARMv8-A `ldaxr`/`stlxr` loop (`payload` = index into `atomic_rmw_ops`).
+    /// Operands are fixed (`dst=x0, ptr=x1, val=x2`) so `dst` never aliases `ptr` or `val` across retries.
+    atomic_rmw,
 
     // Integer arithmetic & bitwise (3-address: ops = [def, lhs, rhs] or [def, src])
     add,
@@ -200,6 +203,12 @@ pub const MemPayload = struct {
     flags: MemFlags,
 };
 
+pub const AtomicRmwPayload = struct {
+    op: ir.AtomicRmwOp,
+    ty: ScalarType,
+    flags: MemFlags,
+};
+
 pub const CmpPayload = struct {
     cond: ICmpCond,
     ty: ScalarType,
@@ -284,6 +293,7 @@ pub const IselResult = struct {
     slot_addrs: std.ArrayListUnmanaged(SlotAddrPayload) = .empty,
     syms: std.ArrayListUnmanaged(SymPayload) = .empty,
     mem_ops: std.ArrayListUnmanaged(MemPayload) = .empty,
+    atomic_rmw_ops: std.ArrayListUnmanaged(AtomicRmwPayload) = .empty,
     cmps: std.ArrayListUnmanaged(CmpPayload) = .empty,
     cmp_imms: std.ArrayListUnmanaged(CmpImmPayload) = .empty,
     fcmps: std.ArrayListUnmanaged(FCmpPayload) = .empty,
@@ -309,6 +319,7 @@ pub const IselResult = struct {
         self.slot_addrs.deinit(gpa);
         self.syms.deinit(gpa);
         self.mem_ops.deinit(gpa);
+        self.atomic_rmw_ops.deinit(gpa);
         self.cmps.deinit(gpa);
         self.cmp_imms.deinit(gpa);
         self.fcmps.deinit(gpa);
@@ -685,7 +696,10 @@ const Ctx = struct {
             },
 
             .load => {
-                if (inst.data.load.flags.is_atomic) return error.Unsupported;
+                if (inst.data.load.flags.is_atomic) {
+                    if (!inst.ty.isInt() or inst.ty == .i1 or inst.ty == .i128) return error.Unsupported;
+                    if (inst.data.load.flags.alignment() < inst.ty.byteSize(self.func.target)) return error.Unsupported;
+                }
                 if (scalarRegClass(inst.ty) == null) return error.Unsupported;
                 const dst = try self.defVReg(iid);
                 const base = try self.useVReg(inst.data.load.ptr);
@@ -703,8 +717,11 @@ const Ctx = struct {
             },
 
             .store => {
-                if (inst.data.store.flags.is_atomic) return error.Unsupported;
                 const val_ty = self.func.instConst(inst.data.store.val).ty;
+                if (inst.data.store.flags.is_atomic) {
+                    if (!val_ty.isInt() or val_ty == .i1 or val_ty == .i128) return error.Unsupported;
+                    if (inst.data.store.flags.alignment() < val_ty.byteSize(self.func.target)) return error.Unsupported;
+                }
                 if (scalarRegClass(val_ty) == null) return error.Unsupported;
                 const base = try self.useVReg(inst.data.store.ptr);
                 const val = try self.useVReg(inst.data.store.val);
@@ -742,6 +759,32 @@ const Ctx = struct {
                 }, .{});
                 // Clobber `x9, x10, x11` as emitter-owned loop temporaries (caller-saved, never live across).
                 vf.insts.items[vid.index()].clobbers_gp = a64_target.gp.x9.mask() | a64_target.gp.x10.mask() | a64_target.gp.x11.mask();
+            },
+
+            .atomic_rmw => {
+                const at = inst.data.atomic_rmw;
+                switch (inst.ty) {
+                    .i8, .i16, .i32, .i64 => {},
+                    else => return error.Unsupported,
+                }
+                if (!at.flags.is_atomic) return error.Unsupported;
+                if (at.flags.alignment() < inst.ty.byteSize(self.func.target)) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const ptr_vr = try self.useVReg(at.ptr);
+                const val_vr = try self.useVReg(at.val);
+                const idx: u32 = @intCast(self.out.atomic_rmw_ops.items.len);
+                try self.out.atomic_rmw_ops.append(gpa, .{
+                    .op = at.op,
+                    .ty = inst.ty,
+                    .flags = at.flags,
+                });
+                // Fix `dst=x0, ptr=x1, val=x2` so `ldaxr` cannot clobber `ptr` or `val` before `stlxr` succeeds.
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.atomic_rmw), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },
+                    .{ .vreg = ptr_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x1 } },
+                    .{ .vreg = val_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x2 } },
+                }, .{});
+                vf.insts.items[vid.index()].payload = idx;
             },
 
             .add, .ptr_add => {
@@ -1682,6 +1725,10 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
         .gpu_atomic => {
             counts[inst.data.gpu_atomic.ptr.index()] += 1;
             counts[inst.data.gpu_atomic.val.index()] += 1;
+        },
+        .atomic_rmw => {
+            counts[inst.data.atomic_rmw.ptr.index()] += 1;
+            counts[inst.data.atomic_rmw.val.index()] += 1;
         },
     }
 }

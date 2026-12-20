@@ -102,6 +102,12 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const p: u128 = @as(u128, ua) * @as(u128, ub);
                     vals[iid.index()] = maskBits(@truncate(p >> @intCast(bits)), bits);
                 },
+                .mul_hi_s => {
+                    const sa = sextBits(vals[inst.data.bin.a.index()], bits);
+                    const sb = sextBits(vals[inst.data.bin.b.index()], bits);
+                    const p: i128 = @as(i128, sa) * @as(i128, sb);
+                    vals[iid.index()] = maskBits(@bitCast(@as(i64, @truncate(p >> @intCast(bits)))), bits);
+                },
                 .div_u => {
                     const ua = maskBits(vals[inst.data.bin.a.index()], bits);
                     const ub = maskBits(vals[inst.data.bin.b.index()], bits);
@@ -340,7 +346,7 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
                     vals[iid.index()] = base;
                 },
-                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => return .trapped,
+                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .trap, .unreach => return .trapped,
                 else => unreachable,
             }
         }

@@ -383,6 +383,13 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try writeInstId(w, at.val);
             if (at.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(at.flags.addr_space)});
         },
+        .atomic_rmw => {
+            const at = inst.data.atomic_rmw;
+            try w.print(" {s} [", .{@tagName(at.op)});
+            try writeInstId(w, at.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, at.val);
+        },
         .call => {
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });
             try writeArgList(w, func.extraInsts(inst.data.call.args));

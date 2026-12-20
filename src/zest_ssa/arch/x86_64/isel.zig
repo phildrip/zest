@@ -711,7 +711,7 @@ pub fn select(
                                             for (blk.insts.items[pos + 1 .. blk.insts.items.len - 1]) |mid_id| {
                                                 const mid = func.instConst(mid_id);
                                                 switch (mid.op) {
-                                                    .store, .memcpy, .memmove, .memset, .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => {
+                                                    .store, .memcpy, .memmove, .memset, .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .trap, .unreach => {
                                                         safe = false;
                                                         break;
                                                     },
@@ -784,7 +784,7 @@ pub fn select(
                         for (insts[pos + 1 .. cur_pos]) |mid_id| {
                             const mid = func.instConst(mid_id);
                             switch (mid.op) {
-                                .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => {
+                                .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .trap, .unreach => {
                                     safe = false;
                                     break;
                                 },
@@ -861,7 +861,7 @@ pub fn select(
                     for (insts[pos + 1 .. cur_pos]) |mid_id| {
                         const mid = func.instConst(mid_id);
                         switch (mid.op) {
-                            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => {
+                            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .trap, .unreach => {
                                 safe = false;
                                 break;
                             },
@@ -949,6 +949,7 @@ pub fn select(
                     .gpu_barrier,
                     .gpu_subgroup,
                     .gpu_atomic,
+                    .atomic_rmw,
                     .jmp,
                     .br_if,
                     .br_table,
@@ -976,6 +977,10 @@ pub fn select(
                 .gpu_atomic => {
                     try dh.mark(inst.data.gpu_atomic.ptr);
                     try dh.mark(inst.data.gpu_atomic.val);
+                },
+                .atomic_rmw => {
+                    try dh.mark(inst.data.atomic_rmw.ptr);
+                    try dh.mark(inst.data.atomic_rmw.val);
                 },
                 .load => try dh.markAddr(func, inst.data.load.ptr, inst.data.load.off),
                 .vload_ext => try dh.markAddr(func, inst.data.vload_ext.ptr, inst.data.vload_ext.off),
