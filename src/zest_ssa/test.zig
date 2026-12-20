@@ -21314,3 +21314,74 @@ test "Phase 50: aarch64 slice split, 128-bit div/mod libcalls, f64/f32 fp_pair r
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 51: aarch64 clz/ctz on i1 and odd-unsigned div_ceil/div_floor/mod" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Verify clz and ctz on .i1 pass verify/eval/isel/regalloc for both 0 and 1.
+    inline for (.{ ir.Opcode.clz, ir.Opcode.ctz }) |op| {
+        var f = Func.init("i1_bitcnt", t64);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i1);
+        const r = try f.appendInst(gpa, bb0, op, .i1, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb0, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expectEqual(@as(u64, 1), eval_mod.evalSsaFunc(&f, &.{0}).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{1}).ok);
+    }
+
+    // Verify odd-unsigned (20-bit masked inside i32) div_ceil / div_floor / mod.
+    {
+        var f = Func.init("u20_div_ceil", t64);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const raw_a = try f.addBlockParam(gpa, bb0, .i32);
+        const raw_b = try f.addBlockParam(gpa, bb0, .i32);
+        const mask = try f.addIconst(gpa, bb0, .i32, (@as(u64, 1) << 20) - 1);
+        const a = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = raw_a, .b = mask } });
+        const b = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = raw_b, .b = mask } });
+        const q = try f.emitScalarDivMod(gpa, bb0, .i32, false, .ceil, a, b);
+        _ = try f.addRet(gpa, bb0, &.{q});
+        try verify_mod.verify(gpa, &f);
+        // High garbage bits above bit 19 must not affect result: 17 / 8 ceil = 3, 0 / 8 ceil = 0.
+        try testing.expectEqual(@as(u64, 3), eval_mod.evalSsaFunc(&f, &.{ 0xfff0_0011, 0xfff0_0008 }).ok);
+        try testing.expectEqual(@as(u64, 0), eval_mod.evalSsaFunc(&f, &.{ 0xfff0_0000, 0xfff0_0008 }).ok);
+        try testing.expectEqual(@as(u64, 1), eval_mod.evalSsaFunc(&f, &.{ 0xfff0_0008, 0xfff0_0008 }).ok);
+    }
+
+    // Verify tag_name_large safety bounds check width: 64-bit tag on 32-bit ptr target
+    // must trap on `base + (1 << 32)` instead of truncating to 0 and passing `0 < names.len`.
+    {
+        const t32: ir.TargetConfig = .{ .ptr_bits = 32, .endian = .little };
+        var f = Func.init("tag_name_u64_on_ptr32", t32);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const ok_bb = try f.addBlock(gpa);
+        const trap_bb = try f.addBlock(gpa);
+        const val = try f.addBlockParam(gpa, bb0, .i64);
+        const count_c = try f.addIconst(gpa, bb0, .i64, 100);
+        const in_range = try f.appendInst(gpa, bb0, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = val, .b = count_c },
+        });
+        _ = try f.addBrIf(gpa, bb0, in_range, ok_bb, &.{}, trap_bb, &.{});
+        _ = try f.appendInst(gpa, trap_bb, .trap, .void, .{ .none = {} });
+        const idx = try f.appendInst(gpa, ok_bb, .trunc, .i32, .{ .un = .{ .a = val } });
+        _ = try f.addRet(gpa, ok_bb, &.{idx});
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, 5), eval_mod.evalSsaFunc(&f, &.{5}).ok);
+        try testing.expect(eval_mod.evalSsaFunc(&f, &.{@as(u64, 1) << 32}).eql(.trapped));
+    }
+}

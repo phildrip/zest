@@ -1644,6 +1644,11 @@ const Emitter = struct {
                     try self.emitNormSubword(scratchW(), gpW(pregs[1]), .i8, false);
                     try self.emit(.clz(gpW(pregs[0]), scratchW()));
                     try self.emit(.sub(gpW(pregs[0]), gpW(pregs[0]), .{ .immediate = 24 }));
+                } else if (ty == .i1) {
+                    // clz(u1 x) == 1 - (x & 1); use scratchW so dst == src is safe.
+                    try self.emit(.ubfm(scratchW(), gpW(pregs[1]), .{ .immr = 0, .imms = 0, .N = .word }));
+                    try self.emit(.movz(gpW(pregs[0]), 1, .{ .lsl = .@"0" }));
+                    try self.emit(.sub(gpW(pregs[0]), gpW(pregs[0]), .{ .register = scratchW() }));
                 } else return error.Unsupported;
             },
 
@@ -1662,6 +1667,11 @@ const Emitter = struct {
                     try self.emit(.orr(scratchW(), scratchW(), .{ .register = raScratchW() }));
                     try self.emit(.rbit(gpW(pregs[0]), scratchW()));
                     try self.emit(.clz(gpW(pregs[0]), gpW(pregs[0])));
+                } else if (ty == .i1) {
+                    // ctz(u1 x) == 1 - (x & 1); use scratchW so dst == src is safe.
+                    try self.emit(.ubfm(scratchW(), gpW(pregs[1]), .{ .immr = 0, .imms = 0, .N = .word }));
+                    try self.emit(.movz(gpW(pregs[0]), 1, .{ .lsl = .@"0" }));
+                    try self.emit(.sub(gpW(pregs[0]), gpW(pregs[0]), .{ .register = scratchW() }));
                 } else return error.Unsupported;
             },
 

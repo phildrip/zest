@@ -3758,7 +3758,6 @@ const LowerCtx = struct {
                     const loaded_enum = ip.loadEnumType(enum_ty.toIntern());
                     const names = loaded_enum.field_names.get(ip);
                     if (names.len == 0) return self.fail("tag_name_empty");
-                    if (names.len > 64) return self.fail("tag_name_large");
                     const ptr_int_ty = self.ptrIntTy();
 
                     const tag_ty = Type.fromInterned(loaded_enum.int_tag_type);
@@ -3768,6 +3767,149 @@ const LowerCtx = struct {
                     const need_tag_safety = loaded_enum.nonexhaustive and
                         self.is_safe_mode and
                         !zcu.backendSupportsFeature(.is_named_enum_value);
+
+                    if (names.len > 64) {
+                        if (int_info.bits == 0 or int_info.bits > 64) return self.fail("tag_name_large");
+                        const fvals = if (loaded_enum.field_values.len > 0) loaded_enum.field_values.get(ip) else &.{};
+                        const sty = self.mapScalarType(tag_ty) orelse return self.fail("tag_name_ty");
+                        const sty_bits = sty.bitSize(self.target);
+                        const sty_mask: u64 = if (sty_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sty_bits)) - 1;
+                        // Verify dense/contiguous tag values so we can index an O(1) offset table.
+                        var base_bits: u64 = 0;
+                        if (fvals.len > 0) {
+                            if (fvals.len != names.len) return self.fail("tag_name_large");
+                            const fv0 = Value.fromInterned(fvals[0]);
+                            base_bits = if (int_info.signedness == .signed)
+                                @bitCast(fv0.toSignedInt(zcu))
+                            else
+                                fv0.toUnsignedInt(zcu);
+                            for (fvals[1..], 1..) |fv_ip, i| {
+                                const fv = Value.fromInterned(fv_ip);
+                                const cur_bits: u64 = if (int_info.signedness == .signed)
+                                    @bitCast(fv.toSignedInt(zcu))
+                                else
+                                    fv.toUnsignedInt(zcu);
+                                if (cur_bits != base_bits +% @as(u64, i)) return self.fail("tag_name_large");
+                            }
+                        }
+                        // Build concatenated sentinel-0 string blob + `[names.len + 1]u32` offset table.
+                        var blob: std.ArrayList(u8) = .empty;
+                        defer blob.deinit(self.gpa);
+                        const off_elems = try self.gpa.alloc(InternPool.Index, names.len + 1);
+                        defer self.gpa.free(off_elems);
+                        var cur_off: u32 = 0;
+                        for (names, 0..) |name_ip, idx| {
+                            const s = name_ip.toSlice(ip);
+                            const off_val = try self.pt.intern(.{ .int = .{
+                                .ty = .u32_type,
+                                .storage = .{ .u64 = cur_off },
+                            } });
+                            off_elems[idx] = off_val;
+                            try blob.appendSlice(self.gpa, s);
+                            try blob.append(self.gpa, 0);
+                            cur_off = std.math.add(u32, cur_off, @intCast(s.len + 1)) catch return self.fail("tag_name_large");
+                        }
+                        off_elems[names.len] = try self.pt.intern(.{ .int = .{
+                            .ty = .u32_type,
+                            .storage = .{ .u64 = cur_off },
+                        } });
+
+                        const blob_str = try zcu.intern_pool.getOrPutString(self.gpa, zcu.comp.io, self.pt.tid, blob.items, .maybe_embedded_nulls);
+                        const blob_arr_ty = try self.pt.arrayType(.{
+                            .len = blob.items.len,
+                            .child = .u8_type,
+                        });
+                        const blob_ptr_ty = try self.pt.singleConstPtrType(blob_arr_ty);
+                        const blob_arr_val = try self.pt.intern(.{ .aggregate = .{
+                            .ty = blob_arr_ty.toIntern(),
+                            .storage = .{ .bytes = blob_str },
+                        } });
+                        const blob_uav = try self.func.addUav(self.gpa, @backingInt(blob_arr_val), @backingInt(blob_ptr_ty.toIntern()));
+
+                        const off_arr_ty = try self.pt.arrayType(.{
+                            .len = names.len + 1,
+                            .child = .u32_type,
+                        });
+                        const off_ptr_ty = try self.pt.singleConstPtrType(off_arr_ty);
+                        const off_arr_val = try self.pt.intern(.{ .aggregate = .{
+                            .ty = off_arr_ty.toIntern(),
+                            .storage = .{ .elems = off_elems },
+                        } });
+                        const off_uav = try self.func.addUav(self.gpa, @backingInt(off_arr_val), @backingInt(off_ptr_ty.toIntern()));
+
+                        const raw_val = try self.lowerScalarRef(un_op);
+                        const val = try self.canonOddIfNeeded(raw_val, tag_ty, sty);
+                        const adj_val = if (base_bits == 0) val else blk_adj: {
+                            const base_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, base_bits & sty_mask);
+                            break :blk_adj try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = val, .b = base_c } });
+                        };
+                        const ptr_int_bits = ptr_int_ty.bitSize(self.target);
+                        if (need_tag_safety) {
+                            // Compare before truncating to `ptr_int_ty` so upper bits (e.g. 64-bit
+                            // tags on 32-bit targets) cannot alias into `0..names.len`. Widen to
+                            // at least `ptr_int_ty` so small tags like `u8` with 256 variants do
+                            // not overflow `names.len`.
+                            const cmp_sty = if (sty_bits > ptr_int_bits) sty else ptr_int_ty;
+                            const cmp_val = if (cmp_sty == sty)
+                                adj_val
+                            else
+                                try self.func.appendInst(self.gpa, self.cur_bb, .zext, cmp_sty, .{ .un = .{ .a = adj_val } });
+                            const count_c = try self.func.addIconst(self.gpa, self.cur_bb, cmp_sty, names.len);
+                            const in_range = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                .icmp = .{ .cond = .ult, .a = cmp_val, .b = count_c },
+                            });
+                            const ok_bb = try self.func.addBlock(self.gpa);
+                            const trap_bb = try self.func.addBlock(self.gpa);
+                            _ = try self.func.addBrIf(self.gpa, self.cur_bb, in_range, ok_bb, &.{}, trap_bb, &.{});
+                            _ = try self.func.appendInst(self.gpa, trap_bb, .trap, .void, .{ .none = {} });
+                            self.cur_bb = ok_bb;
+                        }
+                        const idx_val = if (sty == ptr_int_ty)
+                            adj_val
+                        else if (sty_bits < ptr_int_bits)
+                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, ptr_int_ty, .{ .un = .{ .a = adj_val } })
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .trunc, ptr_int_ty, .{ .un = .{ .a = adj_val } });
+                        const off_base = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                            .sym = .{ .kind = .uav, .id = off_uav },
+                        });
+                        const sh2 = try self.func.addIconst(self.gpa, self.cur_bb, ptr_int_ty, 2);
+                        const entry_off = try self.func.appendInst(self.gpa, self.cur_bb, .shl, ptr_int_ty, .{
+                            .bin = .{ .a = idx_val, .b = sh2 },
+                        });
+                        const entry_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                            .bin = .{ .a = off_base, .b = entry_off },
+                        });
+                        const start_u32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
+                            .load = .{ .ptr = entry_ptr, .off = 0, .flags = MemFlags.fromAlign(4) },
+                        });
+                        const end_u32 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i32, .{
+                            .load = .{ .ptr = entry_ptr, .off = 4, .flags = MemFlags.fromAlign(4) },
+                        });
+                        const one_u32 = try self.func.addIconst(self.gpa, self.cur_bb, .i32, 1);
+                        const end_m1 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i32, .{
+                            .bin = .{ .a = end_u32, .b = one_u32 },
+                        });
+                        const len_u32 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i32, .{
+                            .bin = .{ .a = end_m1, .b = start_u32 },
+                        });
+                        const blob_base = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                            .sym = .{ .kind = .uav, .id = blob_uav },
+                        });
+                        const start_p = if (ptr_int_ty == .i32)
+                            start_u32
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, ptr_int_ty, .{ .un = .{ .a = start_u32 } });
+                        const name_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                            .bin = .{ .a = blob_base, .b = start_p },
+                        });
+                        const name_len = if (ptr_int_ty == .i32)
+                            len_u32
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, ptr_int_ty, .{ .un = .{ .a = len_u32 } });
+                        self.vals[bi] = .{ .slice = .{ .ptr = name_ptr, .len = name_len } };
+                        continue;
+                    }
 
                     // Helper closure isn't available in Zig, so materialize each field's
                     // sentinel-0 byte array UAV directly and fold into a branchless select chain.
@@ -5107,6 +5249,49 @@ const LowerCtx = struct {
         const host_bytes = info.packed_offset.host_size;
         const bit_off = info.packed_offset.bit_offset;
         const is_volatile = ptr_ty.isVolatilePtr(zcu);
+        if (self.pairIntBits(val_ty)) |fbits| {
+            if (host_bytes != 16 or self.zcu.getTarget().cpu.arch.endian() != .little or is_volatile) {
+                return self.fail("packed_load_dst");
+            }
+            if (fbits > 128 or bit_off > 128 - fbits) return self.fail("packed_load_bits");
+            const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+            const base_ptr_id = try self.lowerScalarRef(ptr_ref);
+            const lo_flags = subFlags(memFlagsForAlign(align_b, is_volatile), 0);
+            const hi_flags = subFlags(memFlagsForAlign(align_b, is_volatile), 8);
+            const raw_lo = try self.emitLoadHostInt(base_ptr_id, 8, lo_flags);
+            const hi_ptr_id = try self.emitPtrAddConst(base_ptr_id, 8);
+            const raw_hi = try self.emitLoadHostInt(hi_ptr_id, 8, hi_flags);
+            var lo: InstId = undefined;
+            var hi: InstId = undefined;
+            if (bit_off == 0) {
+                lo = raw_lo;
+                hi = raw_hi;
+            } else if (bit_off < 64) {
+                const sh_r = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off);
+                const sh_l = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64 - bit_off);
+                const lo_part = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = raw_lo, .b = sh_r } });
+                const hi_part = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = raw_hi, .b = sh_l } });
+                lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = lo_part, .b = hi_part } });
+                hi = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = raw_hi, .b = sh_r } });
+            } else {
+                const sh_r = try self.func.addIconst(self.gpa, self.cur_bb, .i64, bit_off - 64);
+                lo = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = raw_hi, .b = sh_r } });
+                hi = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+            }
+            if (fbits < 128) {
+                if (self.isSignedIntType(val_ty)) {
+                    const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 128 - fbits);
+                    const up = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = hi, .b = sh_c } });
+                    hi = try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = up, .b = sh_c } });
+                } else {
+                    const hi_bits: u6 = @intCast(fbits - 64);
+                    const mask = (@as(u64, 1) << hi_bits) - 1;
+                    const mask_c = try self.func.addIconst(self.gpa, self.cur_bb, .i64, mask);
+                    hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = mask_c } });
+                }
+            }
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        }
         const dst_sty = self.mapScalarType(val_ty) orelse return self.fail("packed_load_dst");
         if (!dst_sty.isInt()) return self.fail("packed_load_nonint");
         const fbits = val_ty.bitSize(zcu);
@@ -6790,17 +6975,40 @@ const LowerCtx = struct {
                 },
                 .div_floor, .div_floor_optimized => self.fail("div_floor"),
                 .div_ceil, .div_ceil_optimized => self.fail("div_ceil"),
-                .mod, .mod_optimized => self.fail("mod"),
+                .mod, .mod_optimized => blk: {
+                    if (!self.isAarch64() or (sty != .f32 and sty != .f64)) return self.fail("mod");
+                    const sym_name: [:0]const u8 = if (sty == .f32) "fmodf" else "fmod";
+                    const sym_id = try self.func.addExternSym(self.gpa, sym_name);
+                    const rem = try self.func.addCall(self.gpa, self.cur_bb, sty, .extern_sym, sym_id, 0, &.{ a, b });
+                    // Ordered comparisons keep NaN and ±0.0 untouched: adjust only when
+                    // `rem` and `b` are strictly nonzero with opposite signs.
+                    const zero = try self.func.addFconst(self.gpa, self.cur_bb, sty, 0);
+                    const rem_lt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = rem, .b = zero } });
+                    const rem_gt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = rem, .b = zero } });
+                    const b_lt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = b, .b = zero } });
+                    const b_gt = try self.func.appendInst(self.gpa, self.cur_bb, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = b, .b = zero } });
+                    const adj1 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = rem_lt, .b = b_gt } });
+                    const adj2 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = rem_gt, .b = b_lt } });
+                    const adj = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = adj1, .b = adj2 } });
+                    const rem_plus_b = try self.func.appendInst(self.gpa, self.cur_bb, .fadd, sty, .{ .bin = .{ .a = rem, .b = b } });
+                    break :blk .{
+                        .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{
+                            .select = .{ .cond = adj, .t = rem_plus_b, .f = rem },
+                        }),
+                    };
+                },
                 else => self.fail("div_float_trunc"),
             };
         }
         if (!sty.isInt()) return self.fail("div_op");
         if (self.oddSignedBits(ty) != null) return self.fail("odd_signed_div");
-        if (kind != .trunc and kind != .rem and self.oddUnsignedBits(ty) != null) {
-            return self.fail(fail_reason);
-        }
-        const a = try self.lowerScalarRef(lhs_ref);
-        const b = try self.lowerScalarRef(rhs_ref);
+        const is_odd_u = self.oddUnsignedBits(ty) != null;
+        const a_raw = try self.lowerScalarRef(lhs_ref);
+        const b_raw = try self.lowerScalarRef(rhs_ref);
+        // Unsigned div/rem/floor/ceil/mod over [0, 2^k) yield identical results when zero-extended
+        // to the container integer width; results never exceed max(a, b) < 2^k.
+        const a = if (is_odd_u) try self.canonOddIfNeeded(a_raw, ty, sty) else a_raw;
+        const b = if (is_odd_u) try self.canonOddIfNeeded(b_raw, ty, sty) else b_raw;
         const signed = self.isSignedIntType(ty);
         const res = try self.func.emitScalarDivMod(self.gpa, self.cur_bb, sty, signed, kind, a, b);
         return .{ .scalar = res };
