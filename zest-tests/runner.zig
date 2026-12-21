@@ -978,6 +978,7 @@ const infra_tests = [_]InfraTest{
     .{ .name = "macho_aarch64_zig_text_thunks", .func = infraMachoAarch64ZigTextThunks },
     .{ .name = "macho_aarch64_global_abi_alignment", .func = infraMachoAarch64GlobalAbiAlignment },
     .{ .name = "coff_x86_64_uav_alignment_upgrade", .func = infraCoffX8664UavAlignmentUpgrade },
+    .{ .name = "coff_x86_64_stack_size", .func = infraCoffX8664StackSize },
     .{ .name = "x86_64_sse2_unaligned_m128", .func = infraX8664Sse2UnalignedM128 },
 };
 
@@ -4954,6 +4955,163 @@ fn infraCoffX8664UavAlignmentUpgrade(
             );
             return error.StaleUavTargetRelocation;
         }
+    }
+}
+
+/// Regression test for upstream COFF linker bug where PE32/PE32+ optional headers
+/// hardcoded `size_of_stack_reserve = default_size_of_stack_reserve` (16 MiB) and
+/// ignored `--stack` (`options.stack_size`), causing `STATUS_STACK_OVERFLOW` on
+/// Windows when running binaries requiring larger stacks (e.g. self-hosted `zest.exe`).
+fn infraCoffX8664StackSize(
+    gpa: mem.Allocator,
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    work_root: []const u8,
+) !void {
+    _ = gpa;
+    const dir = try Dir.path.join(arena, &.{ work_root, "coff_x86_64_stack_size" });
+    try Dir.cwd().createDirPath(io, dir);
+
+    const src_path = try Dir.path.join(arena, &.{ dir, "stack_size.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src_path,
+        .data = "pub fn main() void {}\n",
+    });
+
+    const Case = struct {
+        out_name: []const u8,
+        stack_arg: ?[]const u8,
+        expected_reserve: u64,
+        expected_commit: u64,
+    };
+    const cases = [_]Case{
+        .{
+            .out_name = "stack_46m.exe",
+            .stack_arg = "48234496",
+            .expected_reserve = 48234496,
+            .expected_commit = 0x1000,
+        },
+        .{
+            .out_name = "stack_default.exe",
+            .stack_arg = null,
+            .expected_reserve = 0x1000000,
+            .expected_commit = 0x1000,
+        },
+        .{
+            .out_name = "stack_small.exe",
+            .stack_arg = "2048",
+            .expected_reserve = 2048,
+            .expected_commit = 2048,
+        },
+    };
+
+    const opt_hdr_size = @sizeOf(std.coff.OptionalHeader.@"PE32+");
+    const reserve_off = @offsetOf(std.coff.OptionalHeader.@"PE32+", "size_of_stack_reserve");
+    const commit_off = @offsetOf(std.coff.OptionalHeader.@"PE32+", "size_of_stack_commit");
+    comptime {
+        std.debug.assert(reserve_off == 72);
+        std.debug.assert(commit_off == 80);
+    }
+
+    for (cases) |c| {
+        const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{c.out_name});
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{
+            compiler,             "build-exe",
+            "-target",            "x86_64-windows",
+            "-fno-llvm",          "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         emit_flag,
+        });
+        if (c.stack_arg) |arg| {
+            try argv.appendSlice(arena, &.{ "--stack", arg });
+        }
+        try argv.append(arena, "stack_size.zig");
+
+        const res = try std.process.run(arena, io, .{
+            .argv = argv.items,
+            .cwd = .{ .path = dir },
+        });
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("[coff_x86_64_stack_size] build {s} failed (term={any}):\n{s}\n", .{ c.out_name, res.term, res.stderr });
+            return error.CoffStackSizeBuildFailed;
+        }
+
+        const bin_path = try Dir.path.join(arena, &.{ dir, c.out_name });
+        const bytes = try Dir.cwd().readFileAlloc(io, bin_path, arena, .unlimited);
+        if (bytes.len < 0x40 or !mem.eql(u8, bytes[0..2], "MZ")) return error.InvalidPeHeader;
+        const pe_off: usize = mem.readInt(u32, bytes[0x3c..0x40], .little);
+        if (pe_off > bytes.len or bytes.len - pe_off < 4 + @sizeOf(std.coff.Header)) return error.InvalidPeHeader;
+        if (!mem.eql(u8, bytes[pe_off..][0..4], "PE\x00\x00")) return error.InvalidPeHeader;
+
+        const coff_hdr = mem.bytesToValue(std.coff.Header, bytes[pe_off + 4 ..][0..@sizeOf(std.coff.Header)]);
+        const opt_off = pe_off + 4 + @sizeOf(std.coff.Header);
+        if (coff_hdr.size_of_optional_header < opt_hdr_size) return error.InvalidPeOptionalHeader;
+        if (opt_off > bytes.len or bytes.len - opt_off < opt_hdr_size) return error.InvalidPeHeader;
+
+        const magic = mem.readInt(u16, bytes[opt_off..][0..2], .little);
+        if (magic != 0x20b) return error.InvalidPeOptionalHeader;
+
+        const actual_reserve = mem.readInt(u64, bytes[opt_off + reserve_off ..][0..8], .little);
+        const actual_commit = mem.readInt(u64, bytes[opt_off + commit_off ..][0..8], .little);
+        if (actual_reserve != c.expected_reserve or actual_commit != c.expected_commit) {
+            std.debug.print(
+                "[coff_x86_64_stack_size] {s}: reserve=0x{x} (expected 0x{x}), commit=0x{x} (expected 0x{x})\n",
+                .{ c.out_name, actual_reserve, c.expected_reserve, actual_commit, c.expected_commit },
+            );
+            return error.CoffStackSizeMismatch;
+        }
+    }
+
+    // PE32 (32-bit x86-windows) rejects `--stack` > maxInt(u32) cleanly before creating
+    // the output file (without hitting `initHeaders`'s `defer assert` panic).
+    {
+        const overflow_name = "stack_pe32_overflow.exe";
+        const overflow_path = try Dir.path.join(arena, &.{ dir, overflow_name });
+        Dir.cwd().deleteFile(io, overflow_path) catch {};
+
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{
+                compiler,                                "build-exe",
+                "-target",                               "x86-windows",
+                "-fno-llvm",                             "--zig-lib-dir",
+                lib_dir,                                 "--global-cache-dir",
+                global_cache,                            "-femit-bin=" ++ overflow_name,
+                "--stack",                               "4294967296",
+                "stack_size.zig",
+            },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term != .exited or res.term.exited == 0) {
+            std.debug.print(
+                "[coff_x86_64_stack_size] PE32 overflow expected clean non-zero exit, got term={any}:\n{s}\n",
+                .{ res.term, res.stderr },
+            );
+            return error.CoffPe32OverflowBadExit;
+        }
+        if (mem.indexOf(u8, res.stderr, "reached unreachable code") != null or
+            mem.indexOf(u8, res.stderr, "panic:") != null)
+        {
+            std.debug.print(
+                "[coff_x86_64_stack_size] PE32 overflow panicked:\n{s}\n",
+                .{res.stderr},
+            );
+            return error.CoffPe32OverflowPanicked;
+        }
+        if (mem.indexOf(u8, res.stderr, "StackSizeTooLarge") == null) {
+            std.debug.print(
+                "[coff_x86_64_stack_size] PE32 overflow missing StackSizeTooLarge diagnostic:\n{s}\n",
+                .{res.stderr},
+            );
+            return error.CoffPe32OverflowMissingDiag;
+        }
+        if (Dir.cwd().statFile(io, overflow_path, .{})) |_| {
+            std.debug.print("[coff_x86_64_stack_size] PE32 overflow left output file on disk\n", .{});
+            return error.CoffPe32OverflowLeftFile;
+        } else |_| {}
     }
 }
 
