@@ -124,18 +124,18 @@ parts.left[0] = parts.right[0];
 
 ## Installing `v0.1.0`
 
-Prebuilt self-contained archives (`bin/zest`, `bin/zig -> zest` compatibility symlink on Unix, `lib/zig/`, `docs/`, `LICENSE`, `README.md`) plus `SHA256SUMS.txt` are packaged for three platforms:
+Prebuilt self-contained archives (`bin/zest`, `bin/zig -> zest` compatibility symlink on Unix, `lib/zig/`, `docs/`, `LICENSE`, `README.md`) plus per-target checksum files (`SHA256SUMS-*.txt`) are packaged for three platforms:
 
 - **Linux (`x86_64`):** `zest-0.1.0-x86_64-linux.tar.xz`
   ```bash
-  sha256sum -c SHA256SUMS.txt --ignore-missing
+  sha256sum -c SHA256SUMS-x86_64-linux.txt
   tar -xf zest-0.1.0-x86_64-linux.tar.xz
   export PATH="$PWD/zest-0.1.0-x86_64-linux/bin:$PATH"
   zest version
   ```
 - **macOS (`aarch64` / Apple Silicon):** `zest-0.1.0-aarch64-macos.tar.xz`
   ```bash
-  shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+  shasum -a 256 -c SHA256SUMS-aarch64-macos.txt
   tar -xf zest-0.1.0-aarch64-macos.tar.xz
   export PATH="$PWD/zest-0.1.0-aarch64-macos/bin:$PATH"
   zest version
@@ -143,7 +143,7 @@ Prebuilt self-contained archives (`bin/zest`, `bin/zig -> zest` compatibility sy
 - **Windows (`x86_64`):** `zest-0.1.0-x86_64-windows.zip`
   ```powershell
   Get-FileHash .\zest-0.1.0-x86_64-windows.zip -Algorithm SHA256
-  Get-Content .\SHA256SUMS.txt
+  Get-Content .\SHA256SUMS-x86_64-windows.txt
   Expand-Archive .\zest-0.1.0-x86_64-windows.zip -DestinationPath .\zest
   $env:PATH = "$PWD\zest\zest-0.1.0-x86_64-windows\bin;$env:PATH"
   zest.exe version

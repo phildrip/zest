@@ -89,16 +89,28 @@ pub fn emit(
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
     mir_log.debug("", .{});
 
-    for (mir.nav_relocs) |nav_reloc| try emitReloc(
-        lf,
-        zcu,
-        atom_index,
-        try lf.navSymbol(nav_reloc.nav),
-        mir.body[nav_reloc.reloc.label],
-        body_end - Instruction.size * (1 + nav_reloc.reloc.label),
-        nav_reloc.reloc.addend,
-        if (ip.getNav(nav_reloc.nav).getExtern(ip)) |_| .got_load else .direct,
-    );
+    for (mir.nav_relocs) |nav_reloc| {
+        const reloc_nav = ip.getNav(nav_reloc.nav);
+        const is_extern = reloc_nav.getExtern(ip) != null;
+        // Local threadlocal vars live in __data/__bss in single-threaded Mach-O builds
+        // (ZigObject.zig:1134), whereas extern threadlocal symbols remain TLV descriptors
+        // unconditionally (ZigObject.zig:631).
+        const is_macho_tlv = if (lf.cast(.macho)) |mf|
+            (mf.base.comp.config.any_non_single_threaded or is_extern) and
+                if (reloc_nav.resolved) |resolved| resolved.@"threadlocal" else false
+        else
+            false;
+        try emitReloc(
+            lf,
+            zcu,
+            atom_index,
+            try lf.navSymbol(nav_reloc.nav),
+            mir.body[nav_reloc.reloc.label],
+            body_end - Instruction.size * (1 + nav_reloc.reloc.label),
+            nav_reloc.reloc.addend,
+            if (is_macho_tlv) .tlv_load else if (is_extern) .got_load else .direct,
+        );
+    }
     for (mir.uav_relocs) |uav_reloc| try emitReloc(
         lf,
         zcu,
@@ -178,7 +190,7 @@ fn emitReloc(
     instruction: Instruction,
     offset: u32,
     addend: u64,
-    kind: enum { direct, got_load },
+    kind: enum { direct, got_load, tlv_load },
 ) !void {
     const gpa = zcu.gpa;
     switch (instruction.decode()) {
@@ -191,17 +203,18 @@ fn emitReloc(
                 .pc_relative_addressing => |pc_relative_addressing| switch (pc_relative_addressing.group.op) {
                     .adr => switch (kind) {
                         .direct => .ADR_PREL_LO21,
-                        .got_load => unreachable,
+                        .got_load, .tlv_load => unreachable,
                     },
                     .adrp => switch (kind) {
                         .direct => .ADR_PREL_PG_HI21,
                         .got_load => .ADR_GOT_PAGE,
+                        .tlv_load => unreachable,
                     },
                 },
                 .add_subtract_immediate => |add_subtract_immediate| switch (add_subtract_immediate.group.op) {
                     .add => switch (kind) {
                         .direct => .ADD_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tlv_load => unreachable,
                     },
                     .sub => unreachable,
                 },
@@ -226,6 +239,7 @@ fn emitReloc(
                         .type = switch (kind) {
                             .direct => .page,
                             .got_load => .got_load_page,
+                            .tlv_load => .tlvp_page,
                         },
                         .meta = .{
                             .pcrel = true,
@@ -244,6 +258,7 @@ fn emitReloc(
                         .type = switch (kind) {
                             .direct => .pageoff,
                             .got_load => .got_load_pageoff,
+                            .tlv_load => .tlvp_pageoff,
                         },
                         .meta = .{
                             .pcrel = false,
@@ -293,15 +308,15 @@ fn emitReloc(
                     .unallocated, .prfm => unreachable,
                     .strb, .ldrb, .ldrsb => switch (kind) {
                         .direct => .LDST8_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tlv_load => unreachable,
                     },
                     .strh, .ldrh, .ldrsh => switch (kind) {
                         .direct => .LDST16_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tlv_load => unreachable,
                     },
                     .ldrsw => switch (kind) {
                         .direct => .LDST32_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tlv_load => unreachable,
                     },
                     inline .str, .ldr => |encoded, mnemonic| switch (encoded.sf) {
                         .word => .LDST32_ABS_LO12_NC,
@@ -312,6 +327,7 @@ fn emitReloc(
                                 .str => unreachable,
                                 .ldr => .LD64_GOT_LO12_NC,
                             },
+                            .tlv_load => unreachable,
                         },
                     },
                 },
@@ -323,7 +339,7 @@ fn emitReloc(
                         .double => .LDST64_ABS_LO12_NC,
                         .quad => .LDST128_ABS_LO12_NC,
                     },
-                    .got_load => unreachable,
+                    .got_load, .tlv_load => unreachable,
                 },
             };
             try atom.addReloc(gpa, .{
@@ -342,6 +358,7 @@ fn emitReloc(
                 .type = switch (kind) {
                     .direct => .pageoff,
                     .got_load => .got_load_pageoff,
+                    .tlv_load => .tlvp_pageoff,
                 },
                 .meta = .{
                     .pcrel = false,

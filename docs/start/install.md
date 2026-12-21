@@ -1,19 +1,19 @@
 # Install & Build Zest
 
-Zest `v0.1.0` ships as a single compiler binary (`zest`, with a `bin/zig -> zest` compatibility symlink on Unix) bundled with the standard library, `std.zest`, and `SHA256SUMS.txt`. No LLVM or external linker is required.
+Zest `v0.1.0` ships as a single compiler binary (`zest`, with a `bin/zig -> zest` compatibility symlink on Unix) bundled with the standard library, `std.zest`, and per-target checksum files (`SHA256SUMS-*.txt`). No LLVM or external linker is required.
 
 ---
 
 ## Prebuilt Downloads
 
-Download the archive and `SHA256SUMS.txt` for your platform, verify the checksum, and add `bin/` to your `PATH`.
+Download the archive and matching `SHA256SUMS-*.txt` file for your platform, verify the checksum, and add `bin/` to your `PATH`.
 
 ### Linux (`x86_64`)
 
 Archive: `zest-0.1.0-x86_64-linux.tar.xz` (native `io_uring` async I/O — Linux 5.19+ recommended — plus zero-privilege `pprof` CPU profiler).
 
 ```bash
-sha256sum -c SHA256SUMS.txt --ignore-missing
+sha256sum -c SHA256SUMS-x86_64-linux.txt
 tar -xf zest-0.1.0-x86_64-linux.tar.xz
 export PATH="$PWD/zest-0.1.0-x86_64-linux/bin:$PATH"
 zest version
@@ -24,7 +24,7 @@ zest version
 Archive: `zest-0.1.0-aarch64-macos.tar.xz` (native Apple Silicon binary with native `kqueue` async I/O and NEON auto-vectorization).
 
 ```zsh
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+shasum -a 256 -c SHA256SUMS-aarch64-macos.txt
 tar -xf zest-0.1.0-aarch64-macos.tar.xz
 export PATH="$PWD/zest-0.1.0-aarch64-macos/bin:$PATH"
 zest version
@@ -36,7 +36,7 @@ Archive: `zest-0.1.0-x86_64-windows.zip` (native `bin\zest.exe` with native `IOC
 
 ```powershell
 Get-FileHash .\zest-0.1.0-x86_64-windows.zip -Algorithm SHA256
-Get-Content .\SHA256SUMS.txt
+Get-Content .\SHA256SUMS-x86_64-windows.txt
 Expand-Archive .\zest-0.1.0-x86_64-windows.zip -DestinationPath .\zest
 $env:PATH = "$PWD\zest\zest-0.1.0-x86_64-windows\bin;$env:PATH"
 zest.exe version

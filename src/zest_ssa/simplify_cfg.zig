@@ -2775,16 +2775,25 @@ fn replaceId(map: []const InstId, id: InstId) InstId {
 pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
     const inst = func.instPtr(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
         .neg,
         .bit_not,
+        .asm_barrier,
+        .a64_xpaclri,
+        .a64_capture_context,
         .clz,
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
         .fexp,
         .zext,
         .sext,
@@ -2798,9 +2807,18 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
+        .a64_aesmc,
+        .a64_aesimc,
         => {
             inst.data.un.a = replaceId(map, inst.data.un.a);
         },
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -2885,12 +2903,21 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.gpu_atomic.ptr = replaceId(map, inst.data.gpu_atomic.ptr);
             inst.data.gpu_atomic.val = replaceId(map, inst.data.gpu_atomic.val);
         },
+        .atomic_rmw => {
+            inst.data.atomic_rmw.ptr = replaceId(map, inst.data.atomic_rmw.ptr);
+            inst.data.atomic_rmw.val = replaceId(map, inst.data.atomic_rmw.val);
+        },
+        .atomic_cmpxchg => {
+            inst.data.atomic_cmpxchg.ptr = replaceId(map, inst.data.atomic_cmpxchg.ptr);
+            inst.data.atomic_cmpxchg.expected = replaceId(map, inst.data.atomic_cmpxchg.expected);
+            inst.data.atomic_cmpxchg.new_val = replaceId(map, inst.data.atomic_cmpxchg.new_val);
+        },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);
             inst.data.select.t = replaceId(map, inst.data.select.t);
             inst.data.select.f = replaceId(map, inst.data.select.f);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             inst.data.fma.a = replaceId(map, inst.data.fma.a);
             inst.data.fma.b = replaceId(map, inst.data.fma.b);
             inst.data.fma.c = replaceId(map, inst.data.fma.c);
@@ -2937,6 +2964,15 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
 fn isCheapSpeculatableOp(op: ir.Opcode) bool {
     return switch (op) {
         .iconst,
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_aesmc,
+        .a64_aesimc,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .bit_and,

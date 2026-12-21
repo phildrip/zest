@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_BOOTSTRAP_VERSION: "0.17.1"
+  ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.4"
+  ZEST_BOOTSTRAP_SHA256: "e58e5ca80a33a6b2606e39fe2e4e82cd852891fd6553b6965bf58ca1c8130d58"
   ZEST_JOBS: "4"
 
 jobs:
@@ -31,6 +33,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Restore Zig global cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache
+          key: zest-gcache-macos-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          restore-keys: |
+            zest-gcache-macos-${{ env.ZEST_BOOTSTRAP_TAG }}-
+
       - name: Ensure xz is available for .tar.xz packaging
         shell: bash
         run: |
@@ -40,23 +50,40 @@ jobs:
           fi
           xz --version
 
-      - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
+      - name: Install bootstrap Zest ${{ env.ZEST_BOOTSTRAP_VERSION }} (pure ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          ZIG_TARBALL="zig-aarch64-macos-${ZIG_BOOTSTRAP_VERSION}.tar.xz"
-          ZIG_DIR="${RUNNER_TEMP}/zig-bootstrap"
-          mkdir -p "${ZIG_DIR}"
-          curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${RUNNER_TEMP}/${ZIG_TARBALL}"
-          tar -xJf "${RUNNER_TEMP}/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
-          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
-          "${ZIG_DIR}/zig" version
+          ZEST_TARBALL="zest-${ZEST_BOOTSTRAP_VERSION}-aarch64-macos.tar.xz"
+          ZEST_DIR="${RUNNER_TEMP}/zest-bootstrap"
+          mkdir -p "${ZEST_DIR}" "${RUNNER_TEMP}/zig-global-cache"
+          curl -fsSL "https://github.com/phildrip/zest/releases/download/${ZEST_BOOTSTRAP_TAG}/${ZEST_TARBALL}" -o "${RUNNER_TEMP}/${ZEST_TARBALL}"
+          echo "${ZEST_BOOTSTRAP_SHA256}  ${RUNNER_TEMP}/${ZEST_TARBALL}" | shasum -a 256 -c -
+          tar -xJf "${RUNNER_TEMP}/${ZEST_TARBALL}" -C "${ZEST_DIR}" --strip-components=1
+          # Clear macOS quarantine xattr if present and verify the bootstrap binary runs natively.
+          xattr -dr com.apple.quarantine "${ZEST_DIR}" 2>/dev/null || true
+          echo "${ZEST_DIR}/bin" >> "${GITHUB_PATH}"
+          echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
+          "${ZEST_DIR}/bin/zest" version
+          "${ZEST_DIR}/bin/zest" env
 
-      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
+          rc=0
+          zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref || rc=$?
+          if (( rc != 0 )); then
+            echo "=== zest build failed (exit ${rc}); checking macOS crash reports ==="
+            sleep 5
+            for ips in ~/Library/Logs/DiagnosticReports/zest*.ips ~/Library/Logs/DiagnosticReports/maker*.ips /Library/Logs/DiagnosticReports/zest*.ips /Library/Logs/DiagnosticReports/maker*.ips; do
+              if [[ -f "${ips}" ]]; then
+                echo "=== CRASH REPORT: ${ips} ==="
+                cat "${ips}"
+              fi
+            done
+            exit "${rc}"
+          fi
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
@@ -108,6 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          mv -f dist/SHA256SUMS.txt dist/SHA256SUMS-aarch64-macos.txt
           UNPACK_DIR="${RUNNER_TEMP}/zest-unpacked"
           rm -rf "${UNPACK_DIR}"
           mkdir -p "${UNPACK_DIR}"
@@ -135,5 +163,58 @@ jobs:
           name: zest-aarch64-macos-release
           path: |
             dist/zest-*-aarch64-macos.tar.xz
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS-aarch64-macos.txt
           retention-days: 14
+
+  release:
+    name: Publish GitHub Release (aarch64-macos)
+    needs: ci-macos-aarch64
+    if: startsWith(github.ref, 'refs/tags/zest-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download macOS Apple Silicon release tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-aarch64-macos-release
+          path: dist
+
+      - name: Create release (if missing) & upload aarch64-macos assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVES=(dist/zest-*-aarch64-macos.tar.xz)
+          CHECKSUM="dist/SHA256SUMS-aarch64-macos.txt"
+          if (( ${#ARCHIVES[@]} == 0 )); then
+            echo "ERROR: no matching archive in dist/" >&2
+            ls -la dist/ >&2 || true
+            exit 1
+          fi
+          if [[ ! -f "${CHECKSUM}" ]]; then
+            echo "ERROR: missing ${CHECKSUM}" >&2
+            ls -la dist/ >&2 || true
+            exit 1
+          fi
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --verify-tag --title "${TAG}" --generate-notes || gh release view "${TAG}" >/dev/null
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" "${ARCHIVES[@]}" "${CHECKSUM}" --clobber; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then
+              echo "ERROR: failed to upload assets after ${attempt} attempts" >&2
+              exit 1
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in 3s..." >&2
+            sleep 3
+          done

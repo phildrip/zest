@@ -189,7 +189,8 @@ pub const AliasCtx = struct {
             for (blk.insts.items) |iid| {
                 const inst = func.instConst(iid);
                 switch (inst.op) {
-                    .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+                    .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+                    .asm_barrier, .a64_xpaclri, .a64_capture_context => try cap_ctx.mark(inst.data.un.a),
                     .ptr_add => {
                         // Base pointer derivation does not capture; offset cannot be a slot ptr.
                         try cap_ctx.mark(inst.data.bin.b);
@@ -541,7 +542,7 @@ fn blockHasHardBarrier(func: *const Func, bid: BlockId) bool {
             .vload_ext => if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return true,
             .store => if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return true,
             .memcpy, .memmove, .memset => if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return true,
-            .gpu_barrier, .gpu_subgroup, .gpu_atomic => return true,
+            .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return true,
             else => {},
         }
     }
@@ -578,7 +579,7 @@ fn blockMayClobberLoc(
             },
             .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
             .vload_ext => if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return true,
-            .gpu_barrier, .gpu_subgroup, .gpu_atomic => return true,
+            .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return true,
             else => {},
         }
     }
@@ -734,7 +735,7 @@ fn runLocalMemOpt(
                     try out_insts.append(gpa, iid);
                     continue;
                 },
-                .gpu_barrier, .gpu_subgroup, .gpu_atomic => {
+                .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                     // GPU synchronization, subgroup collectives, and atomics are full ordering barriers.
                     entry_len = 0;
                     try out_insts.append(gpa, iid);
@@ -1017,6 +1018,15 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         // hoisting them at SSA level unlocks GVN deduplication, invariant UAV load hoisting, and
         // loop-invariant base recognition in `vec_loop`.
         .sym_addr,
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_aesmc,
+        .a64_aesimc,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -1034,6 +1044,7 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .neg,
         .bit_not,
         .ptr_add,
@@ -1041,10 +1052,18 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .fsub,
         .fmul,
         .fdiv,
+        .a64_sha256su1,
+        .a64_sha256h,
+        .a64_sha256h2,
         .fma,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
         .fexp,
         .fmin,
         .fmax,
@@ -1330,7 +1349,7 @@ fn runLicm(
                             has_opaque_non_atomic_write = true;
                         }
                     },
-                    .gpu_barrier, .gpu_subgroup, .gpu_atomic => {
+                    .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                         has_atomic_or_volatile = true;
                     },
                     else => {},
@@ -1371,7 +1390,7 @@ fn runLicm(
 
                     // Track whether any earlier instruction in `loop.header` may trap/exit/side-effect.
                     const inst_may_trap_or_effect = switch (inst.op) {
-                        .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic => true,
+                        .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => true,
                         .load => inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic,
                         .vload_ext => inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic,
                         else => false,
@@ -1535,7 +1554,7 @@ fn isLocationDereferencedBeforePreheader(
                 }
                 if (!isProvenInBoundsSlotLoad(func, aa, inst)) break;
             },
-            .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_atomic => break,
+            .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => break,
             else => {},
         }
     }
@@ -1552,7 +1571,7 @@ fn isLocationDereferencedBeforePreheader(
             const inst = func.instConst(insts[i]);
             switch (inst.op) {
                 .call, .call_indirect => if (!aa.isConstRoPtr(ptr)) return false,
-                .gpu_barrier, .gpu_subgroup, .gpu_atomic => return false,
+                .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return false,
                 .vload_ext => {
                     if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return false;
                 },
@@ -1659,6 +1678,11 @@ fn instMayTrapOrEffectForDiamond(func: *const Func, aa: *const AliasCtx, inst: *
         .gpu_barrier,
         .gpu_subgroup,
         .gpu_atomic,
+        .atomic_rmw,
+        .atomic_cmpxchg,
+        .asm_barrier,
+        .a64_isb,
+        .a64_capture_context,
         => true,
         .load => !isProvenInBoundsSlotLoad(func, aa, inst),
         .vload_ext => true,
@@ -1904,7 +1928,7 @@ fn hoistPureDiamonds(
                                 has_opaque_non_atomic_write = true;
                             }
                         },
-                        .gpu_barrier, .gpu_subgroup, .gpu_atomic => {
+                        .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                             has_atomic_or_volatile = true;
                         },
                         else => {},
@@ -2396,7 +2420,7 @@ fn promoteLoopMemory(
                             .val_ty = vty,
                         });
                     },
-                    .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic => {
+                    .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                         has_blocker = true;
                     },
                     .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
@@ -2425,7 +2449,7 @@ fn promoteLoopMemory(
         for (hdr_insts) |cand_id| {
             const cand = func.instConst(cand_id);
             const stops_prefix = switch (cand.op) {
-                .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_atomic => true,
+                .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => true,
                 .load => cand.data.load.flags.is_volatile or cand.data.load.flags.is_atomic,
                 else => false,
             };
@@ -2939,7 +2963,7 @@ fn runLoopUnswitch(
             for (blk.insts.items) |iid| {
                 in_loop_def[iid.index()] = true;
                 switch (func.instConst(iid).op) {
-                    .gpu_barrier, .gpu_subgroup, .gpu_atomic => has_gpu_sync = true,
+                    .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => has_gpu_sync = true,
                     else => {},
                 }
             }
@@ -3284,16 +3308,25 @@ fn remapClonedInst(
 ) Allocator.Error!void {
     const op = func.instConst(new_iid).op;
     switch (op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
         .neg,
         .bit_not,
+        .asm_barrier,
+        .a64_xpaclri,
+        .a64_capture_context,
         .clz,
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
         .fexp,
         .zext,
         .sext,
@@ -3307,9 +3340,18 @@ fn remapClonedInst(
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
+        .a64_aesmc,
+        .a64_aesimc,
         => {
             func.instPtr(new_iid).data.un.a = mapInst(inst_map, func.instConst(new_iid).data.un.a);
         },
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -3410,13 +3452,24 @@ fn remapClonedInst(
             p.data.gpu_atomic.ptr = mapInst(inst_map, p.data.gpu_atomic.ptr);
             p.data.gpu_atomic.val = mapInst(inst_map, p.data.gpu_atomic.val);
         },
+        .atomic_rmw => {
+            const p = func.instPtr(new_iid);
+            p.data.atomic_rmw.ptr = mapInst(inst_map, p.data.atomic_rmw.ptr);
+            p.data.atomic_rmw.val = mapInst(inst_map, p.data.atomic_rmw.val);
+        },
+        .atomic_cmpxchg => {
+            const p = func.instPtr(new_iid);
+            p.data.atomic_cmpxchg.ptr = mapInst(inst_map, p.data.atomic_cmpxchg.ptr);
+            p.data.atomic_cmpxchg.expected = mapInst(inst_map, p.data.atomic_cmpxchg.expected);
+            p.data.atomic_cmpxchg.new_val = mapInst(inst_map, p.data.atomic_cmpxchg.new_val);
+        },
         .select => {
             const p = func.instPtr(new_iid);
             p.data.select.cond = if (p.data.select.cond == inv_cond) c_false else mapInst(inst_map, p.data.select.cond);
             p.data.select.t = mapInst(inst_map, p.data.select.t);
             p.data.select.f = mapInst(inst_map, p.data.select.f);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             const p = func.instPtr(new_iid);
             p.data.fma.a = mapInst(inst_map, p.data.fma.a);
             p.data.fma.b = mapInst(inst_map, p.data.fma.b);
@@ -3536,6 +3589,15 @@ fn cloneMappedList(
 
 fn isSinkablePureOp(op: Opcode) bool {
     return switch (op) {
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_aesmc,
+        .a64_aesimc,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -3555,6 +3617,7 @@ fn isSinkablePureOp(op: Opcode) bool {
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .zext,
         .sext,
         .trunc,
@@ -3568,10 +3631,18 @@ fn isSinkablePureOp(op: Opcode) bool {
         .fsub,
         .fmul,
         .fdiv,
+        .a64_sha256su1,
+        .a64_sha256h,
+        .a64_sha256h2,
         .fma,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
         .fexp,
         .fmin,
         .fmax,
@@ -3675,9 +3746,15 @@ fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
         .fexp,
         .zext,
         .sext,
@@ -3690,6 +3767,15 @@ fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
         .float_cast,
         .ptr_to_int,
         .int_to_ptr,
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_aesmc,
+        .a64_aesimc,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -3713,6 +3799,9 @@ fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
         .icmp,
         .fcmp,
         .select,
+        .a64_sha256su1,
+        .a64_sha256h,
+        .a64_sha256h2,
         .fma,
         => true,
         .load => !inst.data.load.flags.is_volatile and !inst.data.load.flags.is_atomic,
@@ -3779,9 +3868,15 @@ fn cloneHeaderTestInto(
             .ctz,
             .popcnt,
             .bswap,
+            .bit_reverse,
             .fneg,
             .fabs,
             .fsqrt,
+            .ffloor,
+            .fceil,
+            .ftrunc,
+            .fround,
+            .fround_even,
             .fexp,
             .zext,
             .sext,
@@ -3794,10 +3889,19 @@ fn cloneHeaderTestInto(
             .float_cast,
             .ptr_to_int,
             .int_to_ptr,
+            .a64_aesmc,
+            .a64_aesimc,
             => {
                 data.un.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.un.a);
             },
-            .add,
+            .a64_sha256su0,
+            .a64_aese,
+            .a64_aesd,
+            .a64_pmull,
+            .a64_pmull2,
+            .a64_tbl,
+            .a64_ext12,
+        .add,
             .sub,
             .mul,
             .mul_hi_u,
@@ -3834,7 +3938,7 @@ fn cloneHeaderTestInto(
                 data.select.t = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.t);
                 data.select.f = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.f);
             },
-            .fma => {
+            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 data.fma.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.a);
                 data.fma.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.b);
                 data.fma.c = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.c);
@@ -4342,9 +4446,15 @@ fn cloneInstForUnroll(
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
         .fexp,
         .zext,
         .sext,
@@ -4357,9 +4467,18 @@ fn cloneInstForUnroll(
         .float_cast,
         .ptr_to_int,
         .int_to_ptr,
+        .a64_aesmc,
+        .a64_aesimc,
         => {
             data.un.a = remapUnrollVal(data.un.a, val_map);
         },
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -4397,7 +4516,7 @@ fn cloneInstForUnroll(
             data.select.t = remapUnrollVal(data.select.t, val_map);
             data.select.f = remapUnrollVal(data.select.f, val_map);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             data.fma.a = remapUnrollVal(data.fma.a, val_map);
             data.fma.b = remapUnrollVal(data.fma.b, val_map);
             data.fma.c = remapUnrollVal(data.fma.c, val_map);

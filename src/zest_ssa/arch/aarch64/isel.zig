@@ -70,8 +70,45 @@ pub const A64Op = enum(u16) {
     arg_addr,
     /// Compute `sp + call_arg_off` (`payload` = `call_arg_off`), rematerializable.
     call_arg_addr,
+    /// Load return address (`[x29, #8]` when framed, `x30` when frameless), rematerializable.
+    ret_addr,
+    /// Compiler value/memory barrier (keeps `use[0]` live, emits 0 instructions).
+    asm_barrier,
+    /// AArch64 instruction synchronization barrier (`isb sy` = `0xd5033fdf`).
+    a64_isb,
+    /// AArch64 pointer-authentication strip (`hint #7` / `xpaclri` preserving `lr`).
+    a64_xpaclri,
+    /// AArch64 CPU context snapshot (`x0..x30`, `sp`, `pc` into `cpu_context.Aarch64`).
+    a64_capture_context,
+    /// AArch64 SHA-256 schedule update 0 (`sha256su0 vD.4s, vN.4s`).
+    a64_sha256su0,
+    /// AArch64 SHA-256 schedule update 1 (`sha256su1 vD.4s, vN.4s, vM.4s`).
+    a64_sha256su1,
+    /// AArch64 SHA-256 hash update part 1 (`sha256h qD, qN, vM.4s`).
+    a64_sha256h,
+    /// AArch64 SHA-256 hash update part 2 (`sha256h2 qD, qN, vM.4s`).
+    a64_sha256h2,
+    /// AArch64 AES single-round encryption (`aese vD.16b, vN.16b`, RMW `vD`).
+    a64_aese,
+    /// AArch64 AES single-round decryption (`aesd vD.16b, vN.16b`, RMW `vD`).
+    a64_aesd,
+    /// AArch64 AES MixColumns (`aesmc vD.16b, vN.16b`).
+    a64_aesmc,
+    /// AArch64 AES Inverse MixColumns (`aesimc vD.16b, vN.16b`).
+    a64_aesimc,
+    /// AArch64 64x64->128 polynomial multiply low (`pmull vD.1q, vN.1d, vM.1d`).
+    a64_pmull,
+    /// AArch64 64x64->128 polynomial multiply high (`pmull2 vD.1q, vN.2d, vM.2d`).
+    a64_pmull2,
+    /// AArch64 single-register 16-byte table lookup (`tbl vD.16b, {vN.16b}, vM.16b`).
+    a64_tbl,
+    /// AArch64 16-byte extract with immediate `#12` (`ext vD.16b, vN.16b, vM.16b, #12`).
+    a64_ext12,
     /// Materialize symbol address (`adrp` + `add`/`ldr`, `payload` = index into `syms`), rematerializable.
     sym_addr,
+    /// Resolve Darwin Mach-O TLV descriptor (`adrp x0`/`ldr x0`/`ldr x16, [x0]`/`blr x16`,
+    /// `payload` = index into `syms`). Not rematerializable: calls `_tlv_get_addr`.
+    tls_addr,
 
     // Memory
     /// Load scalar from `[base + off]` (`payload` = index into `mem_ops`).
@@ -84,6 +121,13 @@ pub const A64Op = enum(u16) {
     memmove,
     /// Inline memory fill (`dst, byte, len`).
     memset,
+    /// Atomic read-modify-write via ARMv8-A `ldaxr`/`stlxr` loop (`payload` = index into `atomic_rmw_ops`).
+    /// Operands are fixed (`dst=x0, ptr=x1, val=x2`) so `dst` never aliases `ptr` or `val` across retries.
+    atomic_rmw,
+    /// Atomic compare-and-exchange via ARMv8-A strong `ldaxr`/`stlxr`/`clrex` loop
+    /// (`payload` = index into `atomic_cmpxchg_ops`).
+    /// Operands are fixed (`dst=x0, ptr=x1, expected=x2, new_val=x3`) so retries never clobber inputs.
+    atomic_cmpxchg,
 
     // Integer arithmetic & bitwise (3-address: ops = [def, lhs, rhs] or [def, src])
     add,
@@ -113,6 +157,7 @@ pub const A64Op = enum(u16) {
     ctz,
     popcnt,
     bswap,
+    bit_reverse,
     neg,
     bit_not,
 
@@ -125,6 +170,11 @@ pub const A64Op = enum(u16) {
     fneg,
     fabs,
     fsqrt,
+    frintm,
+    frintp,
+    frintz,
+    frinta,
+    frintn,
     fmin,
     fmax,
 
@@ -172,6 +222,8 @@ pub const A64Op = enum(u16) {
     vcmp,
     /// Lane-wise blend `mask ? t : f` (`bsl`, def tied to use[0]=mask). Payload = `VecElem`.
     vselect,
+    /// Extract MSB of each byte lane of `v128` into low 16 bits of `i32` (`ushr` + SWAR).
+    vmovemask,
 
     // Terminators
     jmp, // payload = target MBlockId
@@ -196,6 +248,18 @@ pub const SymPayload = struct {
 
 pub const MemPayload = struct {
     off: i32,
+    ty: ScalarType,
+    flags: MemFlags,
+};
+
+pub const AtomicRmwPayload = struct {
+    op: ir.AtomicRmwOp,
+    ty: ScalarType,
+    flags: MemFlags,
+};
+
+pub const AtomicCmpxchgPayload = struct {
+    is_weak: bool,
     ty: ScalarType,
     flags: MemFlags,
 };
@@ -284,6 +348,8 @@ pub const IselResult = struct {
     slot_addrs: std.ArrayListUnmanaged(SlotAddrPayload) = .empty,
     syms: std.ArrayListUnmanaged(SymPayload) = .empty,
     mem_ops: std.ArrayListUnmanaged(MemPayload) = .empty,
+    atomic_rmw_ops: std.ArrayListUnmanaged(AtomicRmwPayload) = .empty,
+    atomic_cmpxchg_ops: std.ArrayListUnmanaged(AtomicCmpxchgPayload) = .empty,
     cmps: std.ArrayListUnmanaged(CmpPayload) = .empty,
     cmp_imms: std.ArrayListUnmanaged(CmpImmPayload) = .empty,
     fcmps: std.ArrayListUnmanaged(FCmpPayload) = .empty,
@@ -309,6 +375,8 @@ pub const IselResult = struct {
         self.slot_addrs.deinit(gpa);
         self.syms.deinit(gpa);
         self.mem_ops.deinit(gpa);
+        self.atomic_rmw_ops.deinit(gpa);
+        self.atomic_cmpxchg_ops.deinit(gpa);
         self.cmps.deinit(gpa);
         self.cmp_imms.deinit(gpa);
         self.fcmps.deinit(gpa);
@@ -395,11 +463,15 @@ pub fn select(
         defer entry_ops.deinit(gpa);
         var gp_i: usize = 0;
         var fp_i: usize = 0;
-        for (entry_blk.params.items) |pid| {
+        for (entry_blk.params.items, 0..) |pid, pi| {
             const pty = func.instConst(pid).ty;
             const rc = scalarRegClass(pty) orelse return error.Unsupported;
             const bs = scalarByteSize(pty) orelse return error.Unsupported;
-            const preg: PhysReg = switch (rc) {
+            // On AAPCS64, the hidden `sret` pointer arrives in `x8` without consuming `x0..x7`.
+            const preg: PhysReg = if (pi == 0 and func.a64_sret) blk: {
+                if (rc != .gp) return error.Unsupported;
+                break :blk a64_target.gp.x8;
+            } else switch (rc) {
                 .gp => blk: {
                     if (gp_i >= a64_target.int_param_regs.len) return error.Unsupported;
                     const r = a64_target.int_param_regs[gp_i];
@@ -636,7 +708,8 @@ const Ctx = struct {
 
             .stack_addr => {
                 const slot_idx = inst.data.slot_off.slot.index();
-                if (self.func.slots.items[slot_idx].alignment > 16) return error.Unsupported;
+                const slot_align = self.func.slots.items[slot_idx].alignment;
+                if (slot_align > 32768 or (slot_align != 0 and !std.math.isPowerOfTwo(slot_align))) return error.Unsupported;
                 self.out.slot_used[slot_idx] = true;
                 const dst = try self.defVReg(iid);
                 const idx: u32 = @intCast(self.out.slot_addrs.items.len);
@@ -666,8 +739,97 @@ const Ctx = struct {
                 vf.insts.items[vid.index()].payload = inst.data.param_index;
             },
 
+            .ret_addr => {
+                const dst = try self.defVReg(iid);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.ret_addr), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
+            },
+
+            .asm_barrier => {
+                const src = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.asm_barrier), &.{
+                    .{ .vreg = src, .kind = .use },
+                }, .{});
+            },
+
+            .a64_isb => {
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_isb), &.{}, .{});
+            },
+
+            .a64_xpaclri => {
+                if (inst.ty != .i64 and inst.ty != .ptr) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const src = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_xpaclri), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
+            .a64_capture_context => {
+                if (self.func.instConst(inst.data.un.a).ty != .ptr) return error.Unsupported;
+                const base = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_capture_context), &.{
+                    .{ .vreg = base, .kind = .use },
+                }, .{});
+            },
+
+            .a64_aesmc, .a64_aesimc => {
+                if (inst.ty != .v128) return error.Unsupported;
+                const a64_op: A64Op = if (inst.op == .a64_aesmc) .a64_aesmc else .a64_aesimc;
+                const dst = try self.defVReg(iid);
+                const a = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(a64_op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
+            .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12 => {
+                if (inst.ty != .v128) return error.Unsupported;
+                const a64_op: A64Op = switch (inst.op) {
+                    .a64_sha256su0 => .a64_sha256su0,
+                    .a64_aese => .a64_aese,
+                    .a64_aesd => .a64_aesd,
+                    .a64_pmull => .a64_pmull,
+                    .a64_pmull2 => .a64_pmull2,
+                    .a64_tbl => .a64_tbl,
+                    .a64_ext12 => .a64_ext12,
+                    else => unreachable,
+                };
+                const dst = try self.defVReg(iid);
+                const a = try self.useVReg(inst.data.bin.a);
+                const b = try self.useVReg(inst.data.bin.b);
+                _ = try vf.appendInst(gpa, mb, @backingInt(a64_op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a, .kind = .use },
+                    .{ .vreg = b, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
+            .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+                if (inst.ty != .v128) return error.Unsupported;
+                const a64_op: A64Op = switch (inst.op) {
+                    .a64_sha256su1 => .a64_sha256su1,
+                    .a64_sha256h => .a64_sha256h,
+                    .a64_sha256h2 => .a64_sha256h2,
+                    else => unreachable,
+                };
+                const dst = try self.defVReg(iid);
+                const a = try self.useVReg(inst.data.fma.a);
+                const b = try self.useVReg(inst.data.fma.b);
+                const c = try self.useVReg(inst.data.fma.c);
+                _ = try vf.appendInst(gpa, mb, @backingInt(a64_op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a, .kind = .use },
+                    .{ .vreg = b, .kind = .use },
+                    .{ .vreg = c, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
             .sym_addr => {
-                if (inst.data.sym.kind != .nav and inst.data.sym.kind != .uav) return error.Unsupported;
+                if (inst.data.sym.kind != .nav and inst.data.sym.kind != .uav and inst.data.sym.kind != .lazy_sym) return error.Unsupported;
                 const dst = try self.defVReg(iid);
                 const idx: u32 = @intCast(self.out.syms.items.len);
                 try self.out.syms.append(gpa, .{
@@ -680,8 +842,29 @@ const Ctx = struct {
                 vf.insts.items[vid.index()].payload = idx;
             },
 
+            .tls_addr => {
+                if (inst.data.sym.kind != .nav) return error.Unsupported;
+                self.out.has_calls = true;
+                const dst = try self.defVReg(iid);
+                const idx: u32 = @intCast(self.out.syms.items.len);
+                try self.out.syms.append(gpa, .{
+                    .kind = inst.data.sym.kind,
+                    .id = inst.data.sym.id,
+                });
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.tls_addr), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },
+                }, .{ .flags = .{ .is_call = true } });
+                const vi = &vf.insts.items[vid.index()];
+                vi.payload = idx;
+                vi.clobbers_gp = a64_target.call_clobbers_gp;
+                vi.clobbers_fp = a64_target.call_clobbers_fp;
+            },
+
             .load => {
-                if (inst.data.load.flags.is_atomic) return error.Unsupported;
+                if (inst.data.load.flags.is_atomic) {
+                    if ((!inst.ty.isInt() and inst.ty != .ptr) or inst.ty == .i1 or inst.ty == .i128) return error.Unsupported;
+                    if (inst.data.load.flags.alignment() < inst.ty.byteSize(self.func.target)) return error.Unsupported;
+                }
                 if (scalarRegClass(inst.ty) == null) return error.Unsupported;
                 const dst = try self.defVReg(iid);
                 const base = try self.useVReg(inst.data.load.ptr);
@@ -699,8 +882,11 @@ const Ctx = struct {
             },
 
             .store => {
-                if (inst.data.store.flags.is_atomic) return error.Unsupported;
                 const val_ty = self.func.instConst(inst.data.store.val).ty;
+                if (inst.data.store.flags.is_atomic) {
+                    if ((!val_ty.isInt() and val_ty != .ptr) or val_ty == .i1 or val_ty == .i128) return error.Unsupported;
+                    if (inst.data.store.flags.alignment() < val_ty.byteSize(self.func.target)) return error.Unsupported;
+                }
                 if (scalarRegClass(val_ty) == null) return error.Unsupported;
                 const base = try self.useVReg(inst.data.store.ptr);
                 const val = try self.useVReg(inst.data.store.val);
@@ -738,6 +924,61 @@ const Ctx = struct {
                 }, .{});
                 // Clobber `x9, x10, x11` as emitter-owned loop temporaries (caller-saved, never live across).
                 vf.insts.items[vid.index()].clobbers_gp = a64_target.gp.x9.mask() | a64_target.gp.x10.mask() | a64_target.gp.x11.mask();
+            },
+
+            .atomic_rmw => {
+                const at = inst.data.atomic_rmw;
+                switch (inst.ty) {
+                    .i8, .i16, .i32, .i64 => {},
+                    .ptr => if (at.op != .xchg) return error.Unsupported,
+                    else => return error.Unsupported,
+                }
+                if (!at.flags.is_atomic) return error.Unsupported;
+                if (at.flags.alignment() < inst.ty.byteSize(self.func.target)) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const ptr_vr = try self.useVReg(at.ptr);
+                const val_vr = try self.useVReg(at.val);
+                const idx: u32 = @intCast(self.out.atomic_rmw_ops.items.len);
+                try self.out.atomic_rmw_ops.append(gpa, .{
+                    .op = at.op,
+                    .ty = inst.ty,
+                    .flags = at.flags,
+                });
+                // Fix `dst=x0, ptr=x1, val=x2` so `ldaxr` cannot clobber `ptr` or `val` before `stlxr` succeeds.
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.atomic_rmw), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },
+                    .{ .vreg = ptr_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x1 } },
+                    .{ .vreg = val_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x2 } },
+                }, .{});
+                vf.insts.items[vid.index()].payload = idx;
+            },
+
+            .atomic_cmpxchg => {
+                const cx = inst.data.atomic_cmpxchg;
+                switch (inst.ty) {
+                    .i8, .i16, .i32, .i64, .ptr => {},
+                    else => return error.Unsupported,
+                }
+                if (!cx.flags.is_atomic) return error.Unsupported;
+                if (cx.flags.alignment() < inst.ty.byteSize(self.func.target)) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const ptr_vr = try self.useVReg(cx.ptr);
+                const exp_vr = try self.useVReg(cx.expected);
+                const new_vr = try self.useVReg(cx.new_val);
+                const idx: u32 = @intCast(self.out.atomic_cmpxchg_ops.items.len);
+                try self.out.atomic_cmpxchg_ops.append(gpa, .{
+                    .is_weak = cx.is_weak,
+                    .ty = inst.ty,
+                    .flags = cx.flags,
+                });
+                // Fix `dst=x0, ptr=x1, expected=x2, new_val=x3` so `ldaxr` never clobbers inputs across retries.
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.atomic_cmpxchg), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },
+                    .{ .vreg = ptr_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x1 } },
+                    .{ .vreg = exp_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x2 } },
+                    .{ .vreg = new_vr, .kind = .use, .constraint = .{ .fixed = a64_target.gp.x3 } },
+                }, .{});
+                vf.insts.items[vid.index()].payload = idx;
             },
 
             .add, .ptr_add => {
@@ -894,7 +1135,7 @@ const Ctx = struct {
                 vf.insts.items[vid.index()].payload = @backingInt(inst.ty);
             },
 
-            .clz, .ctz, .popcnt, .bswap, .neg, .bit_not => {
+            .clz, .ctz, .popcnt, .bswap, .bit_reverse, .neg, .bit_not => {
                 const dst = try self.defVReg(iid);
                 const src = try self.useVReg(inst.data.un.a);
                 const op: A64Op = switch (inst.op) {
@@ -902,6 +1143,7 @@ const Ctx = struct {
                     .ctz => .ctz,
                     .popcnt => .popcnt,
                     .bswap => .bswap,
+                    .bit_reverse => .bit_reverse,
                     .neg => .neg,
                     .bit_not => .bit_not,
                     else => unreachable,
@@ -946,13 +1188,18 @@ const Ctx = struct {
                 }, .{ .flags = .{ .is_hoistable = true } });
             },
 
-            .fneg, .fabs, .fsqrt => {
+            .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even => {
                 const dst = try self.defVReg(iid);
                 const src = try self.useVReg(inst.data.un.a);
                 const op: A64Op = switch (inst.op) {
                     .fneg => .fneg,
                     .fabs => .fabs,
                     .fsqrt => .fsqrt,
+                    .ffloor => .frintm,
+                    .fceil => .frintp,
+                    .ftrunc => .frintz,
+                    .fround => .frinta,
+                    .fround_even => .frintn,
                     else => unreachable,
                 };
                 _ = try vf.appendInst(gpa, mb, @backingInt(op), &.{
@@ -1121,7 +1368,7 @@ const Ctx = struct {
             .call, .call_indirect => {
                 self.out.has_calls = true;
                 const is_indirect = (inst.op == .call_indirect);
-                if (!is_indirect and inst.data.call.sym_kind != .nav) return error.Unsupported;
+                if (!is_indirect and inst.data.call.sym_kind != .nav and inst.data.call.sym_kind != .extern_sym) return error.Unsupported;
 
                 var ops: std.ArrayListUnmanaged(Operand) = .empty;
                 defer ops.deinit(gpa);
@@ -1136,13 +1383,18 @@ const Ctx = struct {
                     start_arg = 1;
                 }
 
+                const is_a64_sret = inst.data.call.is_a64_sret;
                 var gp_i: usize = 0;
                 var fp_i: usize = 0;
-                for (arg_ids[start_arg..]) |aid| {
+                for (arg_ids[start_arg..], 0..) |aid, ai| {
                     const aty = self.func.instConst(aid).ty;
                     const rc = scalarRegClass(aty) orelse return error.Unsupported;
                     const vr = try self.useVReg(aid);
-                    const preg: PhysReg = switch (rc) {
+                    // On AAPCS64, the hidden `sret` pointer is passed in `x8` without consuming `x0..x7`.
+                    const preg: PhysReg = if (ai == 0 and is_a64_sret) blk: {
+                        if (rc != .gp) return error.Unsupported;
+                        break :blk a64_target.gp.x8;
+                    } else switch (rc) {
                         .gp => blk: {
                             if (gp_i >= a64_target.int_param_regs.len) return error.Unsupported;
                             const r = a64_target.int_param_regs[gp_i];
@@ -1547,8 +1799,17 @@ const Ctx = struct {
                 vf.insts.items[vid.index()].payload = @backingInt(vs.elem);
             },
 
+            .vmovemask => {
+                if (inst.ty != .i32 or self.func.instConst(inst.data.un.a).ty != .v128) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const src = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.vmovemask), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
             // x86-specific SIMD ops and GPU compute ops are not lowered on AArch64.
-            .vmovemask,
             .vshufb,
             .gpu_builtin,
             .gpu_push_const,
@@ -1576,7 +1837,7 @@ fn maskForType(val: u64, ty: ScalarType) u64 {
 fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
     const inst = func.instConst(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
+        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach, .vzero => {},
         .load => counts[inst.data.load.ptr.index()] += 1,
         .store => {
             counts[inst.data.store.ptr.index()] += 1;
@@ -1587,14 +1848,15 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.mem_op.src_or_byte.index()] += 1;
             counts[inst.data.mem_op.len.index()] += 1;
         },
+        .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12,
         .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .ptr_add, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },
-        .clz, .ctz, .popcnt, .bswap, .neg, .bit_not, .fneg, .fabs, .fsqrt, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+        .clz, .ctz, .popcnt, .bswap, .bit_reverse, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .a64_aesmc, .a64_aesimc, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
             counts[inst.data.un.a.index()] += 1;
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             counts[inst.data.fma.a.index()] += 1;
             counts[inst.data.fma.b.index()] += 1;
             counts[inst.data.fma.c.index()] += 1;
@@ -1673,6 +1935,15 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
         .gpu_atomic => {
             counts[inst.data.gpu_atomic.ptr.index()] += 1;
             counts[inst.data.gpu_atomic.val.index()] += 1;
+        },
+        .atomic_rmw => {
+            counts[inst.data.atomic_rmw.ptr.index()] += 1;
+            counts[inst.data.atomic_rmw.val.index()] += 1;
+        },
+        .atomic_cmpxchg => {
+            counts[inst.data.atomic_cmpxchg.ptr.index()] += 1;
+            counts[inst.data.atomic_cmpxchg.expected.index()] += 1;
+            counts[inst.data.atomic_cmpxchg.new_val.index()] += 1;
         },
     }
 }

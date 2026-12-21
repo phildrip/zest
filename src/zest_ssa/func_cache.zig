@@ -258,6 +258,7 @@ pub fn computeKey(
     hashU8(&h, @backingInt(func.target.endian));
     hashU8(&h, @intFromEnum(func.abi_cc));
     hashBool(&h, func.zest_verified);
+    hashBool(&h, func.a64_sret);
     hashU64(&h, func.param_const_ro_mask);
     hashU64(&h, func.param_mut_noalias_mask);
     for (func.param_deref) |pd| {
@@ -288,6 +289,16 @@ pub fn computeKey(
     // Raw InternPool indices are not hashed because they shift across compilations;
     // only the count matters for bounds, and each sym_addr(.uav, idx) hashes `idx`.
     hashU32(&h, @intCast(func.uavs.items.len));
+    hashU32(&h, @intCast(func.lazy_syms.items.len));
+    for (func.lazy_syms.items) |ls| {
+        hashU8(&h, ls.kind);
+        hashU32(&h, ls.ty);
+    }
+    hashU32(&h, @intCast(func.extern_syms.items.len));
+    for (func.extern_syms.items) |sym_name| {
+        hashU32(&h, @intCast(sym_name.len));
+        h.update(sym_name);
+    }
     hashU32(&h, func.call_stack_bytes);
     hashU16(&h, func.call_stack_align);
 
@@ -314,14 +325,14 @@ pub fn computeKey(
         hashU32(&h, @backingInt(inst.block));
 
         switch (inst.op) {
-            .undef, .vzero, .trap, .unreach => {},
+            .undef, .vzero, .trap, .unreach, .ret_addr, .a64_isb => {},
             .iconst, .fconst => hashU64(&h, inst.data.imm64),
             .block_param, .arg_addr, .call_arg_addr => hashU32(&h, inst.data.param_index),
             .stack_addr => {
                 hashU32(&h, @backingInt(inst.data.slot_off.slot));
                 hashU32(&h, inst.data.slot_off.off);
             },
-            .sym_addr => {
+            .sym_addr, .tls_addr => {
                 hashU8(&h, @backingInt(inst.data.sym.kind));
                 const normalized_id: u32 = switch (inst.data.sym.kind) {
                     .nav => try nav_table.intern(gpa, inst.data.sym.id),
@@ -346,6 +357,13 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.mem_op.len));
                 hashU16(&h, @bitCast(inst.data.mem_op.flags));
             },
+            .a64_sha256su0,
+            .a64_aese,
+            .a64_aesd,
+            .a64_pmull,
+            .a64_pmull2,
+            .a64_tbl,
+            .a64_ext12,
             .add,
             .sub,
             .mul,
@@ -378,11 +396,22 @@ pub fn computeKey(
             .ctz,
             .popcnt,
             .bswap,
+            .bit_reverse,
             .neg,
             .bit_not,
+            .asm_barrier,
+            .a64_xpaclri,
+            .a64_capture_context,
+            .a64_aesmc,
+            .a64_aesimc,
             .fneg,
             .fabs,
             .fsqrt,
+            .ffloor,
+            .fceil,
+            .ftrunc,
+            .fround,
+            .fround_even,
             .fexp,
             .zext,
             .sext,
@@ -399,7 +428,7 @@ pub fn computeKey(
             => {
                 hashU32(&h, @backingInt(inst.data.un.a));
             },
-            .fma => {
+            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 hashU32(&h, @backingInt(inst.data.fma.a));
                 hashU32(&h, @backingInt(inst.data.fma.b));
                 hashU32(&h, @backingInt(inst.data.fma.c));
@@ -496,6 +525,19 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.gpu_atomic.ptr));
                 hashU32(&h, @backingInt(inst.data.gpu_atomic.val));
             },
+            .atomic_rmw => {
+                hashU8(&h, @backingInt(inst.data.atomic_rmw.op));
+                hashU16(&h, @bitCast(inst.data.atomic_rmw.flags));
+                hashU32(&h, @backingInt(inst.data.atomic_rmw.ptr));
+                hashU32(&h, @backingInt(inst.data.atomic_rmw.val));
+            },
+            .atomic_cmpxchg => {
+                hashU8(&h, @intFromBool(inst.data.atomic_cmpxchg.is_weak));
+                hashU16(&h, @bitCast(inst.data.atomic_cmpxchg.flags));
+                hashU32(&h, @backingInt(inst.data.atomic_cmpxchg.ptr));
+                hashU32(&h, @backingInt(inst.data.atomic_cmpxchg.expected));
+                hashU32(&h, @backingInt(inst.data.atomic_cmpxchg.new_val));
+            },
             .call => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
                 const normalized_id: u32 = switch (inst.data.call.sym_kind) {
@@ -508,6 +550,7 @@ pub fn computeKey(
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
                 hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
+                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
             },
             .call_indirect => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
@@ -517,6 +560,7 @@ pub fn computeKey(
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
                 hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
+                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
             },
             .jmp => {
                 hashU32(&h, @backingInt(inst.data.jmp.target));

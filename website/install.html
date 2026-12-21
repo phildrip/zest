@@ -31,14 +31,14 @@
     <div class="container hero-inner">
       <h1>Install Zest <code>v0.1.0</code></h1>
       <p class="lead">
-        Single compiler binary with the standard library, <code>std.zest</code>, and <code>SHA256SUMS.txt</code>. No LLVM or external linker required.
+        Single compiler binary with the standard library, <code>std.zest</code>, and per-target <code>SHA256SUMS-*.txt</code> checksums. No LLVM or external linker required.
       </p>
     </div>
   </section>
 
   <main class="container">
     <h2>Prebuilt Downloads</h2>
-    <p>Download the archive and <code>SHA256SUMS.txt</code> for your platform, then verify and unpack:</p>
+    <p>Download the archive and matching <code>SHA256SUMS-*.txt</code> file for your platform, then verify and unpack:</p>
     <div data-os-tabs>
       <section class="os-panel" id="os-linux" data-os-panel="linux" data-os-label="Linux">
         <h3 class="os-panel-heading">Linux (<code>x86_64</code>)</h3>
@@ -49,9 +49,9 @@
         <div class="code-block">
           <div class="code-block-header">
             <span>bash</span>
-            <span>Verify SHA256SUMS.txt and unpack</span>
+            <span>Verify SHA256SUMS-x86_64-linux.txt and unpack</span>
           </div>
-          <pre><code class="lang-sh">sha256sum -c SHA256SUMS.txt --ignore-missing
+          <pre><code class="lang-sh">sha256sum -c SHA256SUMS-x86_64-linux.txt
 tar -xf zest-0.1.0-x86_64-linux.tar.xz
 export PATH="$PWD/zest-0.1.0-x86_64-linux/bin:$PATH"
 zest version</code></pre>
@@ -67,9 +67,9 @@ zest version</code></pre>
         <div class="code-block">
           <div class="code-block-header">
             <span>zsh</span>
-            <span>Verify SHA256SUMS.txt and unpack</span>
+            <span>Verify SHA256SUMS-aarch64-macos.txt and unpack</span>
           </div>
-          <pre><code class="lang-sh">shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+          <pre><code class="lang-sh">shasum -a 256 -c SHA256SUMS-aarch64-macos.txt
 tar -xf zest-0.1.0-aarch64-macos.tar.xz
 export PATH="$PWD/zest-0.1.0-aarch64-macos/bin:$PATH"
 zest version</code></pre>
@@ -88,7 +88,7 @@ zest version</code></pre>
             <span>Verify checksum, extract, and run zest.exe</span>
           </div>
           <pre><code class="lang-ps">Get-FileHash .\zest-0.1.0-x86_64-windows.zip -Algorithm SHA256
-Get-Content .\SHA256SUMS.txt
+Get-Content .\SHA256SUMS-x86_64-windows.txt
 Expand-Archive .\zest-0.1.0-x86_64-windows.zip -DestinationPath .\zest
 $env:PATH = "$PWD\zest\zest-0.1.0-x86_64-windows\bin;$env:PATH"
 zest.exe version</code></pre>

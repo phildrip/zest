@@ -881,7 +881,8 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
 pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     _ = target;
     return switch (backend) {
-        .stage2_aarch64 => false,
+        // ZestSSA provides full ARMv8 atomics and Darwin/ELF TLS on AArch64,
+        // so `.stage2_aarch64` supports multithreading (required by `lib/compiler/Maker.zig`).
         .stage2_loongarch => false,
         else => true,
     };

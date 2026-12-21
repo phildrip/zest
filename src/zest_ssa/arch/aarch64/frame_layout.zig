@@ -55,7 +55,10 @@ pub const FrameInputs = struct {
 ///
 /// Every offset is non-negative and measured upward from the active function `sp`.
 /// `total_frame_bytes` is guaranteed to be a multiple of 16 (hardware AArch64 `sp`
-/// alignment invariant).
+/// alignment invariant). When `stack_align > 16`, the prologue saves `{x29, x30}`
+/// at `[entry_sp - 16]`, anchors `x29` there, subtracts `total_frame_bytes`, and
+/// masks `sp` down to `stack_align`; incoming stack args are then addressed via
+/// `[x29 + 16 + arg_off]` instead of `[sp + total_frame_bytes + arg_off]`.
 pub const FrameLayout = struct {
     /// Non-negative `sp`-relative offset for each IR `StackSlot`.
     slot_offsets: []u32,
@@ -69,14 +72,24 @@ pub const FrameLayout = struct {
     fp_save_offset: u32,
     /// `sp`-relative offset of the callee-saved GP save area (`x19..x28`, 8B each).
     gp_save_offset: u32,
-    /// `sp`-relative offset of the `{x29, x30}` frame record (16-byte aligned when `has_frame`).
+    /// `sp`-relative offset of the `{x29, x30}` frame record (16-byte aligned when
+    /// `has_frame and !isRealigned()`). Unused (0) when `isRealigned()` because the
+    /// frame record sits at `[x29 + 0]` above the dynamic alignment padding.
     fp_record_offset: u32,
     /// Bytes reserved at `[sp + 0 .. call_stack_aligned)` for outgoing stack arguments.
     call_stack_aligned: u32,
-    /// Total frame size subtracted from `sp` in the prologue (always a multiple of 16).
+    /// Total `sp`-relative frame size (always a multiple of 16). For realigned
+    /// frames this excludes the `{x29, x30}` record and dynamic alignment padding.
     total_frame_bytes: u32,
+    /// Required `sp` alignment in bytes (always a power of two >= 16).
+    /// Values > 16 trigger dynamic stack realignment in the prologue.
+    stack_align: u32 = 16,
     /// True iff a frame (`sub sp, sp, #N` + `{x29, x30}` frame record) is emitted.
     has_frame: bool,
+
+    pub fn isRealigned(self: *const FrameLayout) bool {
+        return self.stack_align > 16;
+    }
 
     pub fn deinit(self: *FrameLayout, gpa: Allocator) void {
         gpa.free(self.slot_offsets);
@@ -84,23 +97,36 @@ pub const FrameLayout = struct {
         self.* = undefined;
     }
 
-    /// Exact stack bytes consumed by this function itself (excluding transitive callees).
-    /// On AArch64, `bl` writes the return address to `x30` (`lr`), not the stack, so
-    /// `total_frame_bytes` is the complete per-frame stack footprint.
+    /// Exact worst-case stack bytes consumed by this function itself (excluding
+    /// transitive callees). On AArch64, `bl` writes the return address to `x30`
+    /// (`lr`), not the stack. For realigned frames, includes the 16-byte frame
+    /// record and up to `stack_align - 16` bytes of dynamic alignment padding.
     pub fn totalStackBytes(self: *const FrameLayout) u32 {
+        if (self.isRealigned()) {
+            return self.total_frame_bytes + self.stack_align;
+        }
         return self.total_frame_bytes;
     }
 
     /// Returns the `sp`-relative offset of an incoming stack argument at caller offset `arg_off`.
+    /// Callers must check `isRealigned()` first and use `incomingArgFpOffset` when true.
     pub fn incomingArgOffset(self: *const FrameLayout, arg_off: u32) LayoutError!u32 {
+        assert(!self.isRealigned());
         return std.math.add(u32, self.total_frame_bytes, arg_off) catch return error.Unsupported;
+    }
+
+    /// Returns the `x29`-relative offset of an incoming stack argument at caller offset `arg_off`
+    /// for realigned frames (where `x29 == entry_sp - 16`).
+    pub fn incomingArgFpOffset(self: *const FrameLayout, arg_off: u32) LayoutError!u32 {
+        assert(self.isRealigned());
+        return std.math.add(u32, 16, arg_off) catch return error.Unsupported;
     }
 };
 
-/// Computes the exact 16-byte aligned AArch64 stack-frame layout for `ssa_func`.
+/// Computes the exact 16-byte (or over-aligned power-of-two) AArch64 stack-frame layout.
 ///
-/// Returns `error.Unsupported` if alignment exceeds 16 bytes (no dynamic stack
-/// realignment in Wave A1) or if total frame size exceeds 256 KiB.
+/// Returns `error.Unsupported` if any slot alignment exceeds 32 KiB, is not a power
+/// of two, or if the worst-case total frame size exceeds 16 MiB.
 pub fn compute(
     gpa: Allocator,
     ssa_func: *const ir.Func,
@@ -121,7 +147,7 @@ pub fn compute(
     const spill_offsets = try gpa.alloc(u32, inputs.spill_slots.len);
     errdefer gpa.free(spill_offsets);
 
-    const max_stack_frame: u64 = 262144; // 256 KiB ceiling
+    const max_stack_frame: u64 = 16 * 1024 * 1024; // 16 MiB ceiling (matches emit_mir.zig large sp-adjust path)
     const has_call_stack = ssa_func.call_stack_bytes > 0;
     const call_stack_aligned_u64: u64 = if (has_call_stack)
         std.mem.alignForward(u64, @as(u64, ssa_func.call_stack_bytes), 16)
@@ -131,6 +157,8 @@ pub fn compute(
 
     var cursor: u64 = call_stack_aligned_u64;
     var has_locals_or_spills = false;
+    var max_align: u64 = 16;
+    const max_slot_align: u64 = 32768;
 
     for (ssa_func.slots.items, 0..) |slot, i| {
         const is_used = if (inputs.slot_used) |su| su[i] else false;
@@ -138,8 +166,9 @@ pub fn compute(
             slot_offsets[i] = 0;
             continue;
         }
-        if (slot.alignment > 16) return error.Unsupported;
-        const al: u64 = @max(slot.alignment, 1);
+        const al: u64 = if (slot.alignment == 0) 1 else slot.alignment;
+        if (al > max_slot_align or !std.math.isPowerOfTwo(al)) return error.Unsupported;
+        if (al > max_align) max_align = al;
         const sz: u64 = @max(slot.size, 1);
         cursor = std.mem.alignForward(u64, cursor, al);
         if (cursor + sz > max_stack_frame) return error.Unsupported;
@@ -149,8 +178,9 @@ pub fn compute(
     }
 
     for (inputs.spill_slots, 0..) |sp_slot, i| {
-        if (sp_slot.alignment > 16) return error.Unsupported;
-        const al: u64 = @max(sp_slot.alignment, 1);
+        const al: u64 = if (sp_slot.alignment == 0) 1 else sp_slot.alignment;
+        if (al > max_slot_align or !std.math.isPowerOfTwo(al)) return error.Unsupported;
+        if (al > max_align) max_align = al;
         const sz: u64 = @max(sp_slot.size, 1);
         cursor = std.mem.alignForward(u64, cursor, al);
         if (cursor + sz > max_stack_frame) return error.Unsupported;
@@ -191,9 +221,30 @@ pub fn compute(
         cursor += @as(u64, saved_gp_count) * 8;
     }
 
+    cursor = std.mem.alignForward(u64, cursor, 16);
+    if (max_align > 16) {
+        // Realigned frame: `{x29, x30}` lives at `[entry_sp - 16]` (anchored by `x29`),
+        // and the dynamic alignment padding is at most `max_align - 16` bytes, so the
+        // worst-case total stack footprint is `cursor + 16 + (max_align - 16)`.
+        if (cursor + max_align > max_stack_frame) return error.Unsupported;
+        assert(cursor % 16 == 0);
+        return .{
+            .slot_offsets = slot_offsets,
+            .spill_offsets = spill_offsets,
+            .saved_gp_count = saved_gp_count,
+            .saved_fp_count = saved_fp_count,
+            .fp_save_offset = fp_save_offset,
+            .gp_save_offset = gp_save_offset,
+            .fp_record_offset = 0,
+            .call_stack_aligned = @intCast(call_stack_aligned_u64),
+            .total_frame_bytes = @intCast(cursor),
+            .stack_align = @intCast(max_align),
+            .has_frame = true,
+        };
+    }
+
     // Frame record `{x29, x30}` sits at the top of the frame, 16-byte aligned,
     // so `[x29 + 16]` points directly to incoming stack arguments at `entry_sp`.
-    cursor = std.mem.alignForward(u64, cursor, 16);
     const fp_record_offset_u64 = cursor;
     const total_frame_u64 = fp_record_offset_u64 + 16;
     if (total_frame_u64 > max_stack_frame) return error.Unsupported;
@@ -209,6 +260,7 @@ pub fn compute(
         .fp_record_offset = @intCast(fp_record_offset_u64),
         .call_stack_aligned = @intCast(call_stack_aligned_u64),
         .total_frame_bytes = @intCast(total_frame_u64),
+        .stack_align = 16,
         .has_frame = true,
     };
 }

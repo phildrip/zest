@@ -246,9 +246,10 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
                 try w.print("+{d}", .{inst.data.slot_off.off});
             }
         },
-        .sym_addr => try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id }),
+        .sym_addr, .tls_addr => try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id }),
         .arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
         .call_arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
+        .ret_addr, .a64_isb => {},
         .load => {
             try w.writeAll(" [");
             try writeInstId(w, inst.data.load.ptr);
@@ -282,13 +283,22 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         },
         .neg,
         .bit_not,
+        .asm_barrier,
+        .a64_xpaclri,
+        .a64_capture_context,
         .clz,
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
         .fexp,
         .zext,
         .sext,
@@ -302,10 +312,19 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
+        .a64_aesmc,
+        .a64_aesimc,
         => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.un.a);
         },
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -356,7 +375,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.select.f);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.fma.a);
             try w.writeAll(", ");
@@ -382,6 +401,22 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll("], ");
             try writeInstId(w, at.val);
             if (at.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(at.flags.addr_space)});
+        },
+        .atomic_rmw => {
+            const at = inst.data.atomic_rmw;
+            try w.print(" {s} [", .{@tagName(at.op)});
+            try writeInstId(w, at.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, at.val);
+        },
+        .atomic_cmpxchg => {
+            const cx = inst.data.atomic_cmpxchg;
+            try w.print(" {s} [", .{if (cx.is_weak) "weak" else "strong"});
+            try writeInstId(w, cx.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, cx.expected);
+            try w.writeAll(", ");
+            try writeInstId(w, cx.new_val);
         },
         .call => {
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });
