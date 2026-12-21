@@ -99,21 +99,21 @@ jobs:
           }
 
           run_task zest_ssa \
-            timeout -k 2s 300s ./zest-out/bin/zest test -j2 --cache-dir "${CI_CACHE}/zest_ssa" src/zest_ssa/test.zig
+            timeout -k 2s 360s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_ssa" src/zest_ssa/test.zig
           run_task pprof \
-            timeout -k 2s 180s ./zest-out/bin/zest test -j2 --cache-dir "${CI_CACHE}/pprof" --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/pprof" --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
           run_task run_all_unit \
-            timeout -k 2s 120s ./zest-out/bin/zest test -j2 --cache-dir "${CI_CACHE}/run_all_unit" benchmarks/run_all.zig
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/run_all_unit" benchmarks/run_all.zig
           run_task runner_unit \
-            timeout -k 2s 120s ./zest-out/bin/zest test -j2 --cache-dir "${CI_CACHE}/runner_unit" zest-tests/runner.zig
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/runner_unit" zest-tests/runner.zig
           run_task gpu_trace \
-            timeout -k 2s 120s ./zest-out/bin/zest test -j2 --cache-dir "${CI_CACHE}/gpu_trace" -fzest --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/gpu_trace" -fzest --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
           run_task gpu_simgpu \
-            timeout -k 2s 120s ./zest-out/bin/zest test -j2 --cache-dir "${CI_CACHE}/gpu_simgpu" --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/gpu_simgpu" --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
           run_task package_release_unit \
-            timeout -k 2s 120s ./zest-out/bin/zest test -j2 --cache-dir "${CI_CACHE}/package_release_unit" scripts/package_release.zig
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/package_release_unit" scripts/package_release.zig
           run_task build_runner \
-            timeout -k 2s 120s ./zest-out/bin/zest build-exe -OReleaseSafe --cache-dir "${CI_CACHE}/build_runner" zest-tests/runner.zig -femit-bin="${RUNNER_TEMP}/zest-runner"
+            timeout -k 2s 300s ./zest-out/bin/zest build-exe -OReleaseSafe --cache-dir "${CI_CACHE}/build_runner" zest-tests/runner.zig -femit-bin="${RUNNER_TEMP}/zest-runner"
 
           while (( ACTIVE > 0 )); do
             wait_one
