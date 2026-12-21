@@ -235,7 +235,7 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
         .sym_addr => .{
             .op = .sym_addr,
             .ty = inst.ty,
-            .extra = @backingInt(inst.data.sym.kind),
+            .extra = (@as(u16, @backingInt(inst.data.sym.kind)) << 1) | @intFromBool(inst.data.sym.is_extern),
             .a = inst.data.sym.id,
         },
         .arg_addr, .call_arg_addr => .{

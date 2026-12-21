@@ -655,7 +655,7 @@ pub const InstData = union {
     imm64: u64,
     param_index: u32,
     slot_off: struct { slot: SlotId, off: u32 },
-    sym: struct { kind: SymKind, id: u32 },
+    sym: struct { kind: SymKind, id: u32, is_extern: bool = false },
     un: struct { a: InstId },
     bin: struct { a: InstId, b: InstId },
     icmp: struct { cond: ICmpCond, a: InstId, b: InstId },

@@ -244,6 +244,7 @@ pub const SlotAddrPayload = struct {
 pub const SymPayload = struct {
     kind: SymKind,
     id: u32,
+    is_extern: bool = false,
 };
 
 pub const MemPayload = struct {
@@ -835,6 +836,7 @@ const Ctx = struct {
                 try self.out.syms.append(gpa, .{
                     .kind = inst.data.sym.kind,
                     .id = inst.data.sym.id,
+                    .is_extern = inst.data.sym.is_extern,
                 });
                 const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.sym_addr), &.{
                     .{ .vreg = dst, .kind = .def },
@@ -850,6 +852,7 @@ const Ctx = struct {
                 try self.out.syms.append(gpa, .{
                     .kind = inst.data.sym.kind,
                     .id = inst.data.sym.id,
+                    .is_extern = inst.data.sym.is_extern,
                 });
                 const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.tls_addr), &.{
                     .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = a64_target.gp.x0 } },

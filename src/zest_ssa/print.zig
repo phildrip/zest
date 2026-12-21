@@ -246,7 +246,10 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
                 try w.print("+{d}", .{inst.data.slot_off.off});
             }
         },
-        .sym_addr, .tls_addr => try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id }),
+        .sym_addr, .tls_addr => {
+            try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id });
+            if (inst.data.sym.is_extern) try w.writeAll(" extern");
+        },
         .arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
         .call_arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
         .ret_addr, .a64_isb => {},

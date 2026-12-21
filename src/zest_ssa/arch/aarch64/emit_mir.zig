@@ -57,9 +57,12 @@ pub const EmitResult = struct {
 };
 
 /// Emits finalized `codegen/aarch64/Mir.zig` for `ssa_func` from `isel_res` and `alloc`.
+///
+/// Soundness invariant: never touches `Zcu` or `InternPool` (extern vs local nav addressing
+/// is carried explicitly on `ir.InstData.sym.is_extern` from `lower_air`) so emitted MIR is
+/// a pure function of `(ssa_func, isel_res, alloc)` and safe for `func_cache`.
 pub fn emitMir(
     gpa: Allocator,
-    ip: ?*const InternPool,
     ssa_func: *const ir.Func,
     isel_res: *const IselResult,
     alloc: *const regalloc.AllocResult,
@@ -75,7 +78,6 @@ pub fn emitMir(
 
     var em: Emitter = .{
         .gpa = gpa,
-        .ip = ip,
         .ssa_func = ssa_func,
         .isel = isel_res,
         .alloc = alloc,
@@ -137,7 +139,6 @@ const FwdGlobalReloc = struct {
 
 const Emitter = struct {
     gpa: Allocator,
-    ip: ?*const InternPool,
     ssa_func: *const ir.Func,
     isel: *const IselResult,
     alloc: *const regalloc.AllocResult,
@@ -841,7 +842,6 @@ const Emitter = struct {
         switch (sym.kind) {
             .nav => {
                 const nav: InternPool.Nav.Index = @fromBackingInt(sym.id);
-                const is_extern = if (self.ip) |ip_ptr| ip_ptr.getNav(nav).getExtern(ip_ptr) != null else false;
                 try self.nav_relocs_fwd.append(self.gpa, .{
                     .fwd_idx = @intCast(self.body_fwd.items.len),
                     .nav = nav,
@@ -851,7 +851,7 @@ const Emitter = struct {
                     .fwd_idx = @intCast(self.body_fwd.items.len),
                     .nav = nav,
                 });
-                if (is_extern) {
+                if (sym.is_extern) {
                     try self.emit(.ldr(xd, .{ .unsigned_offset = .{ .base = xd, .offset = 0 } }));
                 } else {
                     try self.emit(.add(xd, xd, .{ .immediate = 0 }));
@@ -3059,7 +3059,7 @@ test "AArch64 emitMir: memmove branch offsets target exact backward/done labels"
     _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
     var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
     defer alloc.deinit(gpa);
-    var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+    var res = try emitMir(gpa, &f, &isel_res, &alloc);
     defer res.mir.deinit(gpa);
 
     // Body has 3 staging moves + 15 memmove instructions = 18 instructions total;
@@ -3108,7 +3108,7 @@ test "AArch64 emitMir: memset stages val into w17 so len_r in x9 is never clobbe
     try testing.expectEqual(@backingInt(A64Op.memset), memset_vi.arch_op);
     alloc.operand_regs[memset_vi.operands.start + 2] = a64_target.gp.x9;
 
-    var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+    var res = try emitMir(gpa, &f, &isel_res, &alloc);
     defer res.mir.deinit(gpa);
 
     // Must stage `val` into `w17` (NOT `w9`), and read `x9` into `x11` intact!
@@ -3146,7 +3146,7 @@ test "AArch64 emitMir: i8/i16 rotl/rotr safe when wd == wn" {
             alloc.operand_regs[rot_vi.operands.start + 1] = a64_target.gp.x0;
             alloc.operand_regs[rot_vi.operands.start + 2] = a64_target.gp.x1;
 
-            var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+            var res = try emitMir(gpa, &f, &isel_res, &alloc);
             defer res.mir.deinit(gpa);
 
             // Verify `w0` (`wn`) is ONLY read by instruction 0 (initial normalization into `w16`),
@@ -3189,7 +3189,7 @@ test "AArch64 emitMir: bit_not on i1 masks upper bits to canonical 0/1" {
     var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
     defer alloc.deinit(gpa);
 
-    var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+    var res = try emitMir(gpa, &f, &isel_res, &alloc);
     defer res.mir.deinit(gpa);
 
     // Must emit `orn w0, wzr, w0` followed by 1-bit mask `ubfm w0, w0, #0, #0`!
@@ -3223,7 +3223,7 @@ test "AArch64 emitMir: emitCmpRegs normalizes rhs into w17 before overwriting w1
     const cmp_vi = isel_res.vfunc.insts.items[1];
     alloc.operand_regs[cmp_vi.operands.start + 2] = a64_target.gp.x16;
 
-    var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+    var res = try emitMir(gpa, &f, &isel_res, &alloc);
     defer res.mir.deinit(gpa);
 
     // Instruction 0 MUST read `w16` into `w17` BEFORE instruction 1 writes `w16`!
@@ -3251,7 +3251,7 @@ fn emitTestFunc(gpa: Allocator, f: *const ir.Func) !struct { isel: IselResult, a
     _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
     var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
     errdefer alloc.deinit(gpa);
-    var res = try emitMir(gpa, null, f, &isel_res, &alloc);
+    var res = try emitMir(gpa, f, &isel_res, &alloc);
     errdefer res.mir.deinit(gpa);
     return .{ .isel = isel_res, .alloc = alloc, .mir = res.mir };
 }
@@ -3339,7 +3339,7 @@ test "AArch64 emitMir NEON: vzero, vsplat, vbin (incl. i64 minmax alias & disjoi
         e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v4;
         e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v1;
         e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v2;
-        var res_d = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        var res_d = try emitMir(gpa, &f, &e.isel, &e.alloc);
         defer res_d.mir.deinit(gpa);
         // load, load, cmgt/cmhi, bsl, store => 5 instructions (NO trailing orr!).
         try testing.expectEqual(@as(usize, 5), res_d.mir.body.len);
@@ -3348,7 +3348,7 @@ test "AArch64 emitMir NEON: vzero, vsplat, vbin (incl. i64 minmax alias & disjoi
 
         // Aliased: `dst = v1, lhs = v1, rhs = v2` -> 3 instructions via `v30` (`cmgt`/`cmhi` + `bsl` + `orr`)!
         e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v1;
-        var res_a = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        var res_a = try emitMir(gpa, &f, &e.isel, &e.alloc);
         defer res_a.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 6), res_a.mir.body.len);
         try testing.expectEqual(@as(u32, 30), instWord(bodyFwdAt(&res_a.mir, 2)) & 0x1f);
@@ -3440,7 +3440,7 @@ test "AArch64 emitMir NEON: vzero, vsplat, vbin (incl. i64 minmax alias & disjoi
         const vi = findOp(&e.isel.vfunc, .vextract).?;
         e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v0;
         e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v0;
-        var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        var res = try emitMir(gpa, &f, &e.isel, &e.alloc);
         defer res.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 0), res.mir.body.len);
     }
@@ -3465,7 +3465,7 @@ test "AArch64 emitMir NEON: vzero, vsplat, vbin (incl. i64 minmax alias & disjoi
         e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v0;
         e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v2;
         e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v0;
-        var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        var res = try emitMir(gpa, &f, &e.isel, &e.alloc);
         defer res.mir.deinit(gpa);
         // load, orr v30<-v0, orr v0<-v2, ins v0.s[2]<-v30.s[0], store => 5 insts.
         try testing.expectEqual(@as(usize, 5), res.mir.body.len);
@@ -3558,7 +3558,7 @@ test "AArch64 emitMir NEON: all 6 vload_ext pairs, vfma/vselect/vcmp aliasing, 1
             e.alloc.operand_regs[vi.operands.start + 1] = case.a;
             e.alloc.operand_regs[vi.operands.start + 2] = case.b;
             e.alloc.operand_regs[vi.operands.start + 3] = case.c;
-            var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+            var res = try emitMir(gpa, &f, &e.isel, &e.alloc);
             defer res.mir.deinit(gpa);
             // 3 loads, orr v30<-v3, fmla v30, v1, v2, orr dst<-v30, store => 7 insts.
             try testing.expectEqual(@as(usize, 7), res.mir.body.len);
@@ -3591,7 +3591,7 @@ test "AArch64 emitMir NEON: all 6 vload_ext pairs, vfma/vselect/vcmp aliasing, 1
             e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v1;
             e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v2;
             e.alloc.operand_regs[vi.operands.start + 3] = a64_target.fp.v3;
-            var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+            var res = try emitMir(gpa, &f, &e.isel, &e.alloc);
             defer res.mir.deinit(gpa);
             try testing.expectEqual(@as(usize, 7), res.mir.body.len);
             try testing.expectEqual(Instruction.orr(Register.Alias.v30.@"16b"(), Register.Alias.v1.@"16b"(), .{ .register = Register.Alias.v1.@"16b"() }), bodyFwdAt(&res.mir, 3));
@@ -3641,7 +3641,7 @@ test "AArch64 emitMir NEON: all 6 vload_ext pairs, vfma/vselect/vcmp aliasing, 1
                 e.alloc.operand_regs[vi.operands.start + 0] = dst_r;
                 e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v1;
                 e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v2;
-                var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+                var res = try emitMir(gpa, &f, &e.isel, &e.alloc);
                 defer res.mir.deinit(gpa);
                 // First compare writes `v30`, second writes `dst_r`, then `orr dst, dst, v30` (+ `not` for `uno`/`ueq`).
                 try testing.expectEqual(@as(u32, 30), instWord(bodyFwdAt(&res.mir, 2)) & 0x1f);
@@ -3750,7 +3750,7 @@ test "AArch64 emitMir NEON: full vec_loop -> emitMir (red, saxpy fma, SLP dot, v
         _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        var res = try emitMir(gpa, &f, &isel_res, &alloc);
         defer res.mir.deinit(gpa);
         var saw_addv = false;
         for (res.mir.body) |inst| {
@@ -3801,7 +3801,7 @@ test "AArch64 emitMir NEON: full vec_loop -> emitMir (red, saxpy fma, SLP dot, v
         _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        var res = try emitMir(gpa, &f, &isel_res, &alloc);
         defer res.mir.deinit(gpa);
         var saw_fmla = false;
         for (res.mir.body) |inst| {
@@ -3867,7 +3867,7 @@ test "AArch64 emitMir NEON: full vec_loop -> emitMir (red, saxpy fma, SLP dot, v
         _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        var res = try emitMir(gpa, &f, &isel_res, &alloc);
         defer res.mir.deinit(gpa);
         var saw_fadd_2d = false;
         for (res.mir.body) |inst| {
@@ -3918,7 +3918,7 @@ test "AArch64 emitMir NEON: full vec_loop -> emitMir (red, saxpy fma, SLP dot, v
         _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        var res = try emitMir(gpa, &f, &isel_res, &alloc);
         defer res.mir.deinit(gpa);
         var saw_sshll = false;
         var saw_bsl = false;
@@ -4533,6 +4533,59 @@ test "AArch64 emitMir: Darwin Mach-O TLV (tls_addr)" {
     try testing.expect(e.mir.prologue.len >= 2);
 }
 
+test "AArch64 emitMir: sym_addr nav uses is_extern flag (adrp+add vs adrp+ldr) without InternPool" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64 };
+
+    // Local nav (`is_extern = false`) -> ADRP + ADD.
+    {
+        var f = ir.Func.init("t_a64_sym_local", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const addr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{
+            .sym = .{ .kind = .nav, .id = 31, .is_extern = false },
+        });
+        _ = try f.addRet(gpa, bb0, &.{addr});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        try testing.expectEqual(@as(usize, 2), e.mir.body.len);
+        try testing.expectEqual(instWord(.adrp(.x0, 0)), instWord(bodyFwdAt(&e.mir, 0)));
+        try testing.expectEqual(instWord(.add(.x0, .x0, .{ .immediate = 0 })), instWord(bodyFwdAt(&e.mir, 1)));
+    }
+
+    // Extern nav (`is_extern = true`) -> ADRP + LDR (GOT load).
+    {
+        var f = ir.Func.init("t_a64_sym_extern", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const addr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{
+            .sym = .{ .kind = .nav, .id = 31, .is_extern = true },
+        });
+        _ = try f.addRet(gpa, bb0, &.{addr});
+
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        try testing.expectEqual(@as(usize, 2), e.mir.body.len);
+        try testing.expectEqual(instWord(.adrp(.x0, 0)), instWord(bodyFwdAt(&e.mir, 0)));
+        try testing.expectEqual(
+            instWord(.ldr(.x0, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } })),
+            instWord(bodyFwdAt(&e.mir, 1)),
+        );
+    }
+}
+
 test "AArch64 emitMir: asm_barrier, a64_isb, a64_xpaclri, a64_capture_context" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -4914,7 +4967,6 @@ test "AArch64 emitMir: patchBranches relaxes out-of-range b_cond/cbz/cbnz (>i21)
 
     var em: Emitter = .{
         .gpa = gpa,
-        .ip = null,
         .ssa_func = &dummy_func,
         .isel = &dummy_isel,
         .alloc = &dummy_alloc,
