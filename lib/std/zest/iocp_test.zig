@@ -94,7 +94,8 @@ test "Iocp: unaligned odd user_data and concurrent atomic post telemetry" {
     }
     try testing.expectEqual(@as(u64, odd_tags.len), reactor.stats().posted_events);
 
-    // On Windows, verify `post()` is safe to call concurrently from another OS thread.
+    // On Windows, verify `post()` is safe to call concurrently from another OS thread
+    // and satisfies the happens-before telemetry invariant before `t.join()`.
     if (builtin.os.tag == .windows) {
         const Worker = struct {
             fn run(r: *Iocp) void {
@@ -104,7 +105,8 @@ test "Iocp: unaligned odd user_data and concurrent atomic post telemetry" {
             }
         };
         const t = try std.Thread.spawn(.{}, Worker.run, .{&reactor});
-        defer t.join();
+        var joined = false;
+        defer if (!joined) t.join();
 
         var thread_got: usize = 0;
         while (thread_got < 8) {
@@ -113,8 +115,99 @@ test "Iocp: unaligned odd user_data and concurrent atomic post telemetry" {
             thread_got += n;
         }
         try testing.expectEqual(@as(usize, 8), thread_got);
+        // Pre-join happens-before invariant: every drained completion must already
+        // be reflected in `posted_events` even before `t.join()` returns.
+        try testing.expect(reactor.stats().posted_events >= odd_tags.len + 8);
+
+        t.join();
+        joined = true;
         try testing.expectEqual(@as(u64, odd_tags.len + 8), reactor.stats().posted_events);
     }
+}
+
+test "Iocp: Windows concurrent post telemetry happens-before stress" {
+    if (builtin.os.tag != .windows) return;
+
+    const gpa = testing.allocator;
+    var reactor = try Iocp.init(gpa, .{ .max_ops = 16 });
+    defer reactor.deinit();
+
+    const num_workers = 4;
+    const rounds = 64;
+    const posts_per_round = 4;
+    const round_events = num_workers * posts_per_round;
+
+    const Shared = struct {
+        reactor: *Iocp,
+        round: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+    };
+    var shared: Shared = .{ .reactor = &reactor };
+
+    const Worker = struct {
+        fn run(ctx: *Shared, worker_id: usize) void {
+            var next_round: usize = 1;
+            while (true) {
+                while (ctx.round.load(.acquire) < next_round) {
+                    if (ctx.stop.load(.acquire)) return;
+                    std.atomic.spinLoopHint();
+                }
+                for (0..posts_per_round) |p| {
+                    const key: iocp_mod.CompletionKey = 0x4000 + worker_id * 0x100 + p;
+                    const tag: iocp_mod.UserData = ((next_round << 16) | (worker_id << 8) | p) * 2 + 1;
+                    ctx.reactor.post(key, tag, 1) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                }
+                next_round += 1;
+            }
+        }
+    };
+
+    var threads: [num_workers]?std.Thread = @splat(null);
+    defer {
+        shared.stop.store(true, .release);
+        for (&threads) |*maybe_t| {
+            if (maybe_t.*) |t| {
+                t.join();
+                maybe_t.* = null;
+            }
+        }
+    }
+    for (&threads, 0..) |*slot, wid| {
+        slot.* = try std.Thread.spawn(.{}, Worker.run, .{ &shared, wid });
+    }
+
+    var events: [round_events]Completion = undefined;
+    var total_drained: u64 = 0;
+
+    for (1..rounds + 1) |r| {
+        shared.round.store(r, .release);
+
+        var drained: usize = 0;
+        while (drained < round_events) {
+            const n = try reactor.poll(events[drained..], 5000);
+            try testing.expect(n > 0);
+            drained += n;
+            total_drained += n;
+            // Happens-before invariant: any completion drained from the IOCP
+            // must already be counted in `posted_events` (even pre-join).
+            try testing.expect(reactor.stats().posted_events >= total_drained);
+        }
+    }
+
+    shared.stop.store(true, .release);
+    for (&threads) |*maybe_t| {
+        if (maybe_t.*) |t| {
+            t.join();
+            maybe_t.* = null;
+        }
+    }
+    try testing.expect(!shared.failed.load(.acquire));
+    try testing.expectEqual(@as(u64, rounds * round_events), total_drained);
+    try testing.expectEqual(total_drained, reactor.stats().posted_events);
 }
 
 test "Iocp: timer wheel ordering and cancellation" {
