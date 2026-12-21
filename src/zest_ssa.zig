@@ -66,10 +66,10 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
         true;
     if (!enabled) return false;
     const mod = zcu.navFileScope(nav_index).mod orelse return false;
-    if (mod.optimize_mode == .debug) return false;
     const target_res = &mod.resolved_target.result;
     switch (target_res.cpu.arch) {
         .x86_64 => {
+            if (mod.optimize_mode == .debug) return false;
             if (target_res.cpu.has(.x86, .soft_float) or
                 !target_res.cpu.has(.x86, .sse2) or
                 !target_res.cpu.has(.x86, .cmov))
@@ -79,6 +79,9 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
             return true;
         },
         .aarch64 => {
+            // Enable ZestSSA for all optimize modes including `.debug` on AArch64 so
+            // `zest build` (`build_runner`), `zest test`, and Debug builds never fall
+            // back to upstream `codegen/aarch64/Select.zig` on macOS/AArch64.
             if (!target_res.cpu.has(.aarch64, .fp_armv8) or
                 !target_res.cpu.has(.aarch64, .neon))
             {
