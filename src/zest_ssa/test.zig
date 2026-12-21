@@ -22947,6 +22947,91 @@ test "Phase 65 AArch64: sha256 crypto IR ops verify, select, and allocate" {
     try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
 }
 
+test "Phase 67 AArch64: AES/PMULL/TBL/EXT12 IR ops and v128 HVA return ABI" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. All 8 ARMv8 +aes/+pmull ops verify, select, and register-allocate cleanly.
+    {
+        var f = Func.init("p67_aes_pmull_round", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const v0 = try f.addBlockParam(gpa, bb0, .v128);
+        const v1 = try f.addBlockParam(gpa, bb0, .v128);
+        const v2 = try f.addBlockParam(gpa, bb0, .v128);
+
+        const r0 = try f.appendInst(gpa, bb0, .a64_aese, .v128, .{ .bin = .{ .a = v0, .b = v1 } });
+        const r1 = try f.appendInst(gpa, bb0, .a64_aesmc, .v128, .{ .un = .{ .a = r0 } });
+        const r2 = try f.appendInst(gpa, bb0, .a64_aesd, .v128, .{ .bin = .{ .a = r1, .b = v2 } });
+        const r3 = try f.appendInst(gpa, bb0, .a64_aesimc, .v128, .{ .un = .{ .a = r2 } });
+        const p0 = try f.appendInst(gpa, bb0, .a64_pmull, .v128, .{ .bin = .{ .a = r3, .b = v1 } });
+        const p1 = try f.appendInst(gpa, bb0, .a64_pmull2, .v128, .{ .bin = .{ .a = p0, .b = v2 } });
+        const t0 = try f.appendInst(gpa, bb0, .a64_tbl, .v128, .{ .bin = .{ .a = p1, .b = v0 } });
+        const x0 = try f.appendInst(gpa, bb0, .a64_ext12, .v128, .{ .bin = .{ .a = v1, .b = t0 } });
+        _ = try f.addRet(gpa, bb0, &.{ r3, x0 });
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Negative verify cases: non-v128 result or operand must fail verification.
+    {
+        var bad = Func.init("p67_aes_bad_unary", t64);
+        defer bad.deinit(gpa);
+        const b0 = try bad.addBlock(gpa);
+        const a = try bad.addBlockParam(gpa, b0, .i64);
+        _ = try bad.appendInst(gpa, b0, .a64_aesmc, .v128, .{ .un = .{ .a = a } });
+        _ = try bad.addRet(gpa, b0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+    }
+    {
+        var bad = Func.init("p67_pmull_bad_bin", t64);
+        defer bad.deinit(gpa);
+        const b0 = try bad.addBlock(gpa);
+        const a = try bad.addBlockParam(gpa, b0, .v128);
+        const b = try bad.addBlockParam(gpa, b0, .i64);
+        _ = try bad.appendInst(gpa, b0, .a64_pmull, .v128, .{ .bin = .{ .a = a, .b = b } });
+        _ = try bad.addRet(gpa, b0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+    }
+
+    // 3. Single-element v128 HVA return (`.fp_single` in `v0`, e.g. `Block` / `BlockVec(1)`):
+    //    caller calls callee returning `.v128` and stores into a 16-byte stack slot.
+    {
+        var f = Func.init("p67_hva_single_caller", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const arg0 = try f.addBlockParam(gpa, bb0, .v128);
+        const sym_id = try f.addExternSym(gpa, "p67_block_encrypt");
+        const call_v = try f.addCall(gpa, bb0, .v128, .extern_sym, sym_id, 0, &.{arg0});
+        const slot = try f.addSlot(gpa, .{ .size = 16, .alignment = 16 });
+        const sp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = sp, .val = call_v, .off = 0, .flags = ir.MemFlags.fromAlign(16) },
+        });
+        const loaded = try f.appendInst(gpa, bb0, .load, .v128, .{
+            .load = .{ .ptr = sp, .off = 0, .flags = ir.MemFlags.fromAlign(16) },
+        });
+        _ = try f.addRet(gpa, bb0, &.{loaded});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
+
 test "pair128 store ABI: i96/u96/i80/i72 canonical 16-byte stores and i96 sub borrow" {
     const H = struct {
         noinline fn storePair(comptime T: type, dst: *align(16) T, val: T) void {

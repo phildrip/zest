@@ -439,6 +439,30 @@ pub const Opcode = enum(u8) {
     a64_sha256h,
     /// AArch64 SHA-256 hash update part 2 (`v128`, `data.fma = { a: y, b: x, c: w }`).
     a64_sha256h2,
+    /// AArch64 AES single-round encryption (`v128`, `data.bin = { a: vd_in, b: vn }`).
+    /// Read-modify-writes `Vd` (`aese Vd.16b, Vn.16b` = `0x4e284800 | (rn << 5) | rd`).
+    a64_aese,
+    /// AArch64 AES single-round decryption (`v128`, `data.bin = { a: vd_in, b: vn }`).
+    /// Read-modify-writes `Vd` (`aesd Vd.16b, Vn.16b` = `0x4e285800 | (rn << 5) | rd`).
+    a64_aesd,
+    /// AArch64 AES MixColumns (`v128`, `data.un = { a: vn }`).
+    /// Pure unary transform (`aesmc Vd.16b, Vn.16b` = `0x4e286800 | (rn << 5) | rd`).
+    a64_aesmc,
+    /// AArch64 AES Inverse MixColumns (`v128`, `data.un = { a: vn }`).
+    /// Pure unary transform (`aesimc Vd.16b, Vn.16b` = `0x4e287800 | (rn << 5) | rd`).
+    a64_aesimc,
+    /// AArch64 64x64->128 polynomial multiply low (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `pmull Vd.1q, Vn.1d, Vm.1d` = `0x0ee0e000 | (rm << 16) | (rn << 5) | rd`.
+    a64_pmull,
+    /// AArch64 64x64->128 polynomial multiply high (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `pmull2 Vd.1q, Vn.2d, Vm.2d` = `0x4ee0e000 | (rm << 16) | (rn << 5) | rd`.
+    a64_pmull2,
+    /// AArch64 single-register 16-byte table lookup (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `tbl Vd.16b, {Vn.16b}, Vm.16b` = `0x4e000000 | (rm << 16) | (rn << 5) | rd`.
+    a64_tbl,
+    /// AArch64 16-byte extract with fixed immediate `#12` (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `ext Vd.16b, Vn.16b, Vm.16b, #12` = `0x6e006000 | (rm << 16) | (rn << 5) | rd`.
+    a64_ext12,
 
     // Memory
     load,
@@ -1476,6 +1500,8 @@ pub const Func = struct {
             .asm_barrier,
             .a64_xpaclri,
             .a64_capture_context,
+            .a64_aesmc,
+            .a64_aesimc,
             .clz,
             .ctz,
             .popcnt,
@@ -1505,6 +1531,12 @@ pub const Func = struct {
             .call_ret2,
             => try cb(ctx, inst.data.un.a),
             .a64_sha256su0,
+            .a64_aese,
+            .a64_aesd,
+            .a64_pmull,
+            .a64_pmull2,
+            .a64_tbl,
+            .a64_ext12,
             .add,
             .sub,
             .mul,

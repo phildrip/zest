@@ -88,6 +88,22 @@ pub const A64Op = enum(u16) {
     a64_sha256h,
     /// AArch64 SHA-256 hash update part 2 (`sha256h2 qD, qN, vM.4s`).
     a64_sha256h2,
+    /// AArch64 AES single-round encryption (`aese vD.16b, vN.16b`, RMW `vD`).
+    a64_aese,
+    /// AArch64 AES single-round decryption (`aesd vD.16b, vN.16b`, RMW `vD`).
+    a64_aesd,
+    /// AArch64 AES MixColumns (`aesmc vD.16b, vN.16b`).
+    a64_aesmc,
+    /// AArch64 AES Inverse MixColumns (`aesimc vD.16b, vN.16b`).
+    a64_aesimc,
+    /// AArch64 64x64->128 polynomial multiply low (`pmull vD.1q, vN.1d, vM.1d`).
+    a64_pmull,
+    /// AArch64 64x64->128 polynomial multiply high (`pmull2 vD.1q, vN.2d, vM.2d`).
+    a64_pmull2,
+    /// AArch64 single-register 16-byte table lookup (`tbl vD.16b, {vN.16b}, vM.16b`).
+    a64_tbl,
+    /// AArch64 16-byte extract with immediate `#12` (`ext vD.16b, vN.16b, vM.16b, #12`).
+    a64_ext12,
     /// Materialize symbol address (`adrp` + `add`/`ldr`, `payload` = index into `syms`), rematerializable.
     sym_addr,
     /// Resolve Darwin Mach-O TLV descriptor (`adrp x0`/`ldr x0`/`ldr x16, [x0]`/`blr x16`,
@@ -759,12 +775,33 @@ const Ctx = struct {
                 }, .{});
             },
 
-            .a64_sha256su0 => {
+            .a64_aesmc, .a64_aesimc => {
                 if (inst.ty != .v128) return error.Unsupported;
+                const a64_op: A64Op = if (inst.op == .a64_aesmc) .a64_aesmc else .a64_aesimc;
+                const dst = try self.defVReg(iid);
+                const a = try self.useVReg(inst.data.un.a);
+                _ = try vf.appendInst(gpa, mb, @backingInt(a64_op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
+            .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12 => {
+                if (inst.ty != .v128) return error.Unsupported;
+                const a64_op: A64Op = switch (inst.op) {
+                    .a64_sha256su0 => .a64_sha256su0,
+                    .a64_aese => .a64_aese,
+                    .a64_aesd => .a64_aesd,
+                    .a64_pmull => .a64_pmull,
+                    .a64_pmull2 => .a64_pmull2,
+                    .a64_tbl => .a64_tbl,
+                    .a64_ext12 => .a64_ext12,
+                    else => unreachable,
+                };
                 const dst = try self.defVReg(iid);
                 const a = try self.useVReg(inst.data.bin.a);
                 const b = try self.useVReg(inst.data.bin.b);
-                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_sha256su0), &.{
+                _ = try vf.appendInst(gpa, mb, @backingInt(a64_op), &.{
                     .{ .vreg = dst, .kind = .def },
                     .{ .vreg = a, .kind = .use },
                     .{ .vreg = b, .kind = .use },
@@ -1811,12 +1848,12 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.mem_op.src_or_byte.index()] += 1;
             counts[inst.data.mem_op.len.index()] += 1;
         },
-        .a64_sha256su0,
+        .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12,
         .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .ptr_add, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },
-        .clz, .ctz, .popcnt, .bswap, .bit_reverse, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+        .clz, .ctz, .popcnt, .bswap, .bit_reverse, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .a64_aesmc, .a64_aesimc, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
             counts[inst.data.un.a.index()] += 1;
         },
         .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {

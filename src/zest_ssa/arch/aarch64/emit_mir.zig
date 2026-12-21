@@ -2285,9 +2285,18 @@ const Emitter = struct {
                 try self.emit(.str(scratch, .{ .unsigned_offset = .{ .base = base, .offset = 0x100 } }));
             },
 
-            .a64_sha256su0 => {
-                // `sha256su0 vD.4s, vN.4s`: 0x5e282800 | (rn << 5) | rd
+            .a64_sha256su0, .a64_aese, .a64_aesd => {
+                // ARMv8-A 2-operand read-modify-write crypto encodings (verified via llvm-mc -mattr=+sha2,+aes):
+                // - sha256su0 vD.4s, vN.4s:  0x5e282800 | (rn << 5) | rd
+                // - aese      vD.16b, vN.16b: 0x4e284800 | (rn << 5) | rd
+                // - aesd      vD.16b, vN.16b: 0x4e285800 | (rn << 5) | rd
                 // Use emitter scratch FP `v30` when `dst == src_b` so writing `a` cannot clobber `b`.
+                const base_word: u32 = switch (op) {
+                    .a64_sha256su0 => 0x5e282800,
+                    .a64_aese => 0x4e284800,
+                    .a64_aesd => 0x4e285800,
+                    else => unreachable,
+                };
                 const dst = pregs[0];
                 const src_a = pregs[1];
                 const src_b = pregs[2];
@@ -2297,16 +2306,47 @@ const Emitter = struct {
                     const tmp = a64_target.emitter_scratch_fp;
                     const tmp_a = fpAlias(tmp);
                     try self.emit(.orr(tmp_a.@"16b"(), va.@"16b"(), .{ .register = va.@"16b"() }));
-                    const word: u32 = 0x5e282800 | (@as(u32, src_b.index()) << 5) | tmp.index();
+                    const word: u32 = base_word | (@as(u32, src_b.index()) << 5) | tmp.index();
                     try self.emit(@bitCast(word));
                     try self.emit(.orr(dst_a.@"16b"(), tmp_a.@"16b"(), .{ .register = tmp_a.@"16b"() }));
                 } else {
                     if (dst.index() != src_a.index()) {
                         try self.emit(.orr(dst_a.@"16b"(), va.@"16b"(), .{ .register = va.@"16b"() }));
                     }
-                    const word: u32 = 0x5e282800 | (@as(u32, src_b.index()) << 5) | dst.index();
+                    const word: u32 = base_word | (@as(u32, src_b.index()) << 5) | dst.index();
                     try self.emit(@bitCast(word));
                 }
+            },
+
+            .a64_aesmc, .a64_aesimc => {
+                // Pure unary ARMv8-A AES MixColumns encodings (verified via llvm-mc -mattr=+aes):
+                // - aesmc  vD.16b, vN.16b: 0x4e286800 | (rn << 5) | rd
+                // - aesimc vD.16b, vN.16b: 0x4e287800 | (rn << 5) | rd
+                const base_word: u32 = if (op == .a64_aesmc) 0x4e286800 else 0x4e287800;
+                const dst = pregs[0];
+                const src = pregs[1];
+                const word: u32 = base_word | (@as(u32, src.index()) << 5) | dst.index();
+                try self.emit(@bitCast(word));
+            },
+
+            .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12 => {
+                // Pure 3-register ARMv8-A NEON/crypto encodings (verified via llvm-mc -mattr=+aes):
+                // - pmull  vD.1q, vN.1d, vM.1d:       0x0ee0e000 | (rm << 16) | (rn << 5) | rd
+                // - pmull2 vD.1q, vN.2d, vM.2d:       0x4ee0e000 | (rm << 16) | (rn << 5) | rd
+                // - tbl    vD.16b, {vN.16b}, vM.16b:  0x4e000000 | (rm << 16) | (rn << 5) | rd
+                // - ext    vD.16b, vN.16b, vM.16b, #12: 0x6e006000 | (rm << 16) | (rn << 5) | rd
+                const base_word: u32 = switch (op) {
+                    .a64_pmull => 0x0ee0e000,
+                    .a64_pmull2 => 0x4ee0e000,
+                    .a64_tbl => 0x4e000000,
+                    .a64_ext12 => 0x6e006000,
+                    else => unreachable,
+                };
+                const dst = pregs[0];
+                const src_a = pregs[1];
+                const src_b = pregs[2];
+                const word: u32 = base_word | (@as(u32, src_b.index()) << 16) | (@as(u32, src_a.index()) << 5) | dst.index();
+                try self.emit(@bitCast(word));
             },
 
             .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
@@ -5033,4 +5073,99 @@ test "AArch64 emitMir: Phase 65 sha256 crypto ops (encodings and v30 alias safet
     try testing.expect(saw_su1);
     try testing.expect(saw_h);
     try testing.expect(saw_h2);
+}
+
+test "Phase 67 AArch64: AES, PMULL, TBL, EXT#12 exact instruction encodings" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = ir.Func.init("p67_aes_pmull", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .v128);
+    const bb0 = try f.addBlock(gpa);
+    const v0 = try f.addBlockParam(gpa, bb0, .v128);
+    const v1 = try f.addBlockParam(gpa, bb0, .v128);
+    const v2 = try f.addBlockParam(gpa, bb0, .v128);
+
+    const e0 = try f.appendInst(gpa, bb0, .a64_aese, .v128, .{ .bin = .{ .a = v0, .b = v1 } });
+    const e1 = try f.appendInst(gpa, bb0, .a64_aesmc, .v128, .{ .un = .{ .a = e0 } });
+    const e2 = try f.appendInst(gpa, bb0, .a64_aesd, .v128, .{ .bin = .{ .a = e1, .b = v2 } });
+    const e3 = try f.appendInst(gpa, bb0, .a64_aesimc, .v128, .{ .un = .{ .a = e2 } });
+    const p1 = try f.appendInst(gpa, bb0, .a64_pmull, .v128, .{ .bin = .{ .a = e3, .b = v1 } });
+    const p2 = try f.appendInst(gpa, bb0, .a64_pmull2, .v128, .{ .bin = .{ .a = p1, .b = v2 } });
+    const t0 = try f.appendInst(gpa, bb0, .a64_tbl, .v128, .{ .bin = .{ .a = p2, .b = v0 } });
+    const x0 = try f.appendInst(gpa, bb0, .a64_ext12, .v128, .{ .bin = .{ .a = v1, .b = t0 } });
+    _ = try f.addRet(gpa, bb0, &.{x0});
+
+    var e = try emitTestFunc(gpa, &f);
+    defer {
+        e.mir.deinit(gpa);
+        e.alloc.deinit(gpa);
+        e.isel.deinit(gpa);
+    }
+
+    const vtmp = a64_target.emitter_scratch_fp.index();
+    var saw_aese = false;
+    var saw_aesd = false;
+    var saw_aesmc = false;
+    var saw_aesimc = false;
+    var saw_pmull = false;
+    var saw_pmull2 = false;
+    var saw_tbl = false;
+    var saw_ext12 = false;
+
+    // 2-operand RMW ops (`aese`, `aesd`)
+    inline for (.{
+        .{ .a64_aese, @as(u32, 0x4e284800), &saw_aese },
+        .{ .a64_aesd, @as(u32, 0x4e285800), &saw_aesd },
+    }) |entry| {
+        const vi = findOp(&e.isel.vfunc, entry[0]).?;
+        const dst = e.alloc.operand_regs[vi.operands.start].index();
+        const b = e.alloc.operand_regs[vi.operands.start + 2].index();
+        const rd = if (dst == b) vtmp else dst;
+        const exp: u32 = entry[1] | (@as(u32, b) << 5) | rd;
+        for (0..e.mir.body.len) |i| {
+            if (instWord(bodyFwdAt(&e.mir, i)) == exp) entry[2].* = true;
+        }
+    }
+
+    // Pure unary ops (`aesmc`, `aesimc`)
+    inline for (.{
+        .{ .a64_aesmc, @as(u32, 0x4e286800), &saw_aesmc },
+        .{ .a64_aesimc, @as(u32, 0x4e287800), &saw_aesimc },
+    }) |entry| {
+        const vi = findOp(&e.isel.vfunc, entry[0]).?;
+        const dst = e.alloc.operand_regs[vi.operands.start].index();
+        const src = e.alloc.operand_regs[vi.operands.start + 1].index();
+        const exp: u32 = entry[1] | (@as(u32, src) << 5) | dst;
+        for (0..e.mir.body.len) |i| {
+            if (instWord(bodyFwdAt(&e.mir, i)) == exp) entry[2].* = true;
+        }
+    }
+
+    // Pure 3-register binary ops (`pmull`, `pmull2`, `tbl`, `ext #12`)
+    inline for (.{
+        .{ .a64_pmull, @as(u32, 0x0ee0e000), &saw_pmull },
+        .{ .a64_pmull2, @as(u32, 0x4ee0e000), &saw_pmull2 },
+        .{ .a64_tbl, @as(u32, 0x4e000000), &saw_tbl },
+        .{ .a64_ext12, @as(u32, 0x6e006000), &saw_ext12 },
+    }) |entry| {
+        const vi = findOp(&e.isel.vfunc, entry[0]).?;
+        const dst = e.alloc.operand_regs[vi.operands.start].index();
+        const rn = e.alloc.operand_regs[vi.operands.start + 1].index();
+        const rm = e.alloc.operand_regs[vi.operands.start + 2].index();
+        const exp: u32 = entry[1] | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | dst;
+        for (0..e.mir.body.len) |i| {
+            if (instWord(bodyFwdAt(&e.mir, i)) == exp) entry[2].* = true;
+        }
+    }
+
+    try testing.expect(saw_aese);
+    try testing.expect(saw_aesd);
+    try testing.expect(saw_aesmc);
+    try testing.expect(saw_aesimc);
+    try testing.expect(saw_pmull);
+    try testing.expect(saw_pmull2);
+    try testing.expect(saw_tbl);
+    try testing.expect(saw_ext12);
 }

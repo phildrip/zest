@@ -1060,10 +1060,18 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
+        .a64_aesmc,
+        .a64_aesimc,
         => {
             inst.data.un.a = replaceId(map, inst.data.un.a);
         },
         .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,

@@ -114,7 +114,11 @@ const RetAbi = enum {
     /// AArch64 AAPCS64 `.auto` `double_integer` (128-bit int or 9..16B non-HFA aggregate)
     /// returned in two GP regs (`x0:x1`).
     gp_pair,
-    /// AArch64 AAPCS64 2-element `f128` HFA (`{ f128, f128 }`, 32B) returned in `v0, v1`.
+    /// AArch64 `.auto` 1-element HFA/HVA (e.g. `crypto.aes.armcrypto.Block` or `BlockVec(1)`)
+    /// returned in a single FP/SIMD register (`v0`).
+    fp_single,
+    /// AArch64 2-element HFA/HVA (e.g. `Complex(f128)`, `Modf(f64)`, `BlockVec(2)`)
+    /// returned in two consecutive FP/SIMD registers (`v0, v1`).
     fp_pair,
     /// Non-slice GP-class type with `abiSize > 8` (or `> 16` on AArch64) returned via
     /// hidden `sret_ptr` (`param_gpr[0]` on x86_64, `x8` on AArch64).
@@ -719,7 +723,11 @@ const LowerCtx = struct {
                 break :blk a64_target.isHfaFromBase(ty.abiSize(zcu), fdt);
             },
             .@"union" => is_c_abi and ty.containerLayout(zcu) == .@"extern" and containsFloatOrVector(ty, zcu, 0),
-            .array => containsFloatOrVector(ty, zcu, 0),
+            // Under Zig `.auto`, `Select.zig`'s `CallAbiIterator` never treats top-level
+            // `.array_type` as an HFA/HVA (`1..8B` -> GP, `9..16B` -> GP pair, `>16B` -> indirect).
+            // Nested arrays inside structs (like `BlockVec(N)`) are still inspected recursively
+            // by `aarch64HfaBaseType`. Under C ABI (`is_c_abi`), keep float/vector arrays fail-closed.
+            .array => is_c_abi and containsFloatOrVector(ty, zcu, 0),
             .float, .vector => true,
             else => false,
         };
@@ -919,6 +927,27 @@ const LowerCtx = struct {
         return self.func.appendInst(self.gpa, self.cur_bb, op, .i32, .{ .un = .{ .a = canon } });
     }
 
+    /// Returns per-register scalar type, element byte stride, and register count (1 or 2)
+    /// for an AArch64 HFA/HVA returned in `v0` (`.fp_single`) or `v0, v1` (`.fp_pair`).
+    /// Under Zig `.auto` (`!is_c_abi`), covers 1- and 2-element float/vector HVAs such as
+    /// `crypto.aes.armcrypto.Block` (`struct { repr: @Vector(2, u64) }`), `BlockVec(1)`,
+    /// and `BlockVec(2)`, matching `Select.zig`'s `CallAbiIterator.vectors`.
+    fn a64HfaRetInfo(self: *const LowerCtx, ty: Type, is_c_abi: bool) ?struct { sty: ScalarType, elem_bytes: i32, count: u8 } {
+        if (self.a64FloatHfaPair(ty)) |hp| {
+            return .{ .sty = hp.sty, .elem_bytes = hp.elem_bytes, .count = 2 };
+        }
+        if (is_c_abi) return null;
+        const hfa = self.a64AutoHfa(ty) orelse return null;
+        if (hfa.count != 1 and hfa.count != 2) return null;
+        const sty: ScalarType = switch (hfa.base) {
+            .half => .v128,
+            .single => .f32,
+            .double, .vector64 => .f64,
+            .quad, .vector128 => .v128,
+        };
+        return .{ .sty = sty, .elem_bytes = @intCast(hfa.elem_bytes), .count = hfa.count };
+    }
+
     fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type, is_c_abi: bool) ?RetAbi {
         const zcu = self.zcu;
         if (!ret_ty.hasRuntimeBits(zcu)) return .none;
@@ -937,11 +966,13 @@ const LowerCtx = struct {
         if (self.is128Int(ret_ty)) return if (self.isAarch64()) .gp_pair else .sret;
         if (!self.isSupportedMemType(ret_ty)) return null;
         if (self.isAarch64()) {
-            // AArch64 HFAs/HVAs return in `v0..v3`; handle 2-element `f128` HFAs (e.g.
-            // `Complex(f128)`) directly in `v0, v1` and defer other HFAs to `Select.zig`.
-            // Non-HFA mixed-float structs (e.g. `{ f64, i32 }`) return in GP regs / `sret`.
+            // AArch64 HFAs/HVAs return in `v0..v3`; handle 1-element (`.fp_single` in `v0`)
+            // and 2-element (`.fp_pair` in `v0, v1`) HFAs/HVAs directly, and defer 3/4-element
+            // HFAs/HVAs to `Select.zig`.
             if (self.isAarch64Hfa(ret_ty, is_c_abi)) {
-                if (self.a64FloatHfaPair(ret_ty) != null) return .fp_pair;
+                if (self.a64HfaRetInfo(ret_ty, is_c_abi)) |hi| {
+                    return if (hi.count == 1) .fp_single else .fp_pair;
+                }
                 return null;
             }
             if (abi_size <= self.target.ptrBytes()) return .gp_agg;
@@ -6729,8 +6760,35 @@ const LowerCtx = struct {
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ pair.lo, pair.hi });
                 }
             },
+            .fp_single => {
+                const hs = self.a64HfaRetInfo(ret_ty, self.func.abi_cc == .aapcs64) orelse return self.fail("ret_fp_single");
+                const ptr_id = if (is_safe and op.toInterned() != null) blk: {
+                    const op_ip = op.toInterned().?;
+                    const tmp_ptr = try self.allocSlotForType(ret_ty);
+                    const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    try self.storeInternedConstInto(tmp_ptr, 0, op_ip, memFlagsForAlign(al, false), true);
+                    break :blk tmp_ptr;
+                } else blk: {
+                    const v = try self.lowerRef(op);
+                    if (v != .mem) return self.fail("ret_fp_single");
+                    break :blk v.mem.ptr;
+                };
+                const flags = memFlagsForAlign(@min(ret_ty.abiAlignment(zcu).toByteUnits() orelse 1, @as(u64, @intCast(hs.elem_bytes))), false);
+                if (hs.elem_bytes == 2) {
+                    const h0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    const v0 = try self.emitPackA64F16Ret(h0);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v0});
+                } else {
+                    const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hs.sty, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v0});
+                }
+            },
             .fp_pair => {
-                const hp = self.a64FloatHfaPair(ret_ty) orelse return self.fail("ret_fp_pair");
+                const hp = self.a64HfaRetInfo(ret_ty, self.func.abi_cc == .aapcs64) orelse return self.fail("ret_fp_pair");
                 const ptr_id = if (is_safe and op.toInterned() != null) blk: {
                     const op_ip = op.toInterned().?;
                     const tmp_ptr = try self.allocSlotForType(ret_ty);
@@ -6837,8 +6895,25 @@ const LowerCtx = struct {
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ pair.lo, pair.hi });
                 }
             },
+            .fp_single => {
+                const hs = self.a64HfaRetInfo(ret_ty, self.func.abi_cc == .aapcs64) orelse return self.fail("ret_fp_single");
+                const ptr_id = try self.lowerScalarRef(ptr_ref);
+                const flags = try self.memFlagsForPtr(ptr_ty);
+                if (hs.elem_bytes == 2) {
+                    const h0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i16, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    const v0 = try self.emitPackA64F16Ret(h0);
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v0});
+                } else {
+                    const v0 = try self.func.appendInst(self.gpa, self.cur_bb, .load, hs.sty, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v0});
+                }
+            },
             .fp_pair => {
-                const hp = self.a64FloatHfaPair(ret_ty) orelse return self.fail("ret_fp_pair");
+                const hp = self.a64HfaRetInfo(ret_ty, self.func.abi_cc == .aapcs64) orelse return self.fail("ret_fp_pair");
                 const ptr_id = try self.lowerScalarRef(ptr_ref);
                 const flags = try self.memFlagsForPtr(ptr_ty);
                 if (hp.elem_bytes == 2) {
@@ -10619,6 +10694,332 @@ const LowerCtx = struct {
             return;
         }
 
+        // Forms 7–14: ARMv8-A `+aes` / `+pmull` crypto inline assembly in
+        // `std.crypto.aes.armcrypto` and `std.crypto.ghash_polyval`.
+        if (self.zcu.getTarget().cpu.has(.aarch64, .aes) and
+            !unwrapped.is_volatile and
+            !has_memory_clobber and !has_x1_clobber and !has_x16_clobber and !has_v0_clobber)
+        {
+            const aes_enc_lines: []const []const u8 = &.{
+                "mov %[out].16b, %[in].16b",
+                "aese %[out].16b, %[zero].16b",
+                "aesmc %[out].16b, %[out].16b",
+            };
+            const aes_enc_last_lines: []const []const u8 = &.{
+                "mov %[out].16b, %[in].16b",
+                "aese %[out].16b, %[zero].16b",
+            };
+            const aes_dec_lines: []const []const u8 = &.{
+                "mov %[out].16b, %[in].16b",
+                "aesd %[out].16b, %[zero].16b",
+                "aesimc %[out].16b, %[out].16b",
+            };
+            const aes_dec_last_lines: []const []const u8 = &.{
+                "mov %[out].16b, %[in].16b",
+                "aesd %[out].16b, %[zero].16b",
+            };
+            const aes_imc_lines: []const []const u8 = &.{
+                "aesimc %[out].16b, %[in].16b",
+            };
+            const aes_imc_rk_lines: []const []const u8 = &.{
+                "aesimc %[inv_rk].16b, %[rk].16b",
+            };
+            const pmull_lines: []const []const u8 = &.{
+                "pmull %[out].1q, %[x].1d, %[y].1d",
+            };
+            const pmull2_lines: []const []const u8 = &.{
+                "pmull2 %[out].1q, %[x].2d, %[y].2d",
+            };
+            const drc128_lines: []const []const u8 = &.{
+                "movi %[v2].4s, %[rc]",
+                "tbl %[v4].16b, {%[t].16b}, %[mask].16b",
+                "ext %[r].16b, %[zero].16b, %[t].16b, #12",
+                "aese %[v4].16b, %[zero].16b",
+                "eor %[v2].16b, %[r].16b, %[v2].16b",
+                "ext %[r].16b, %[zero].16b, %[r].16b, #12",
+                "eor %[v1].16b, %[v2].16b, %[t].16b",
+                "ext %[v3].16b, %[zero].16b, %[r].16b, #12",
+                "eor %[v1].16b, %[v1].16b, %[r].16b",
+                "eor %[r].16b, %[v1].16b, %[v3].16b",
+                "eor %[r].16b, %[r].16b, %[v4].16b",
+            };
+            const drc256_lines: []const []const u8 = &.{
+                "movi %[v2].4s, %[rc]",
+                "tbl %[v4].16b, {%[t].16b}, %[mask].16b",
+                "ext %[r].16b, %[zero].16b, %[tx].16b, #12",
+                "aese %[v4].16b, %[zero].16b",
+                "eor %[v1].16b, %[tx].16b, %[r].16b",
+                "ext %[r].16b, %[zero].16b, %[r].16b, #12",
+                "eor %[v1].16b, %[v1].16b, %[r].16b",
+                "ext %[v3].16b, %[zero].16b, %[r].16b, #12",
+                "eor %[v1].16b, %[v1].16b, %[v2].16b",
+                "eor %[v1].16b, %[v1].16b, %[v3].16b",
+                "eor %[r].16b, %[v1].16b, %[v4].16b",
+            };
+
+            // Forms 7–10: `Block.{encrypt, encryptLast, decrypt, decryptLast}`.
+            const AesRoundKind = enum { enc, enc_last, dec, dec_last };
+            const aes_round: ?AesRoundKind = if (unwrapped.outputs.len == 1 and unwrapped.inputs.len == 2 and unwrapped.outputs[0] == .none) blk: {
+                if (asmLinesMatchNormalized(unwrapped.source, aes_enc_lines)) break :blk .enc;
+                if (asmLinesMatchNormalized(unwrapped.source, aes_enc_last_lines)) break :blk .enc_last;
+                if (asmLinesMatchNormalized(unwrapped.source, aes_dec_lines)) break :blk .dec;
+                if (asmLinesMatchNormalized(unwrapped.source, aes_dec_last_lines)) break :blk .dec_last;
+                break :blk null;
+            } else null;
+            if (aes_round) |kind| {
+                const vt = self.mapVectorType(ty) orelse return self.fail("assembly");
+                if (vt.sty != .v128) return self.fail("assembly");
+                var out_it = unwrapped.iterateOutputs();
+                const outp = out_it.next().?;
+                var in_it = unwrapped.iterateInputs();
+                const in0 = in_it.next().?;
+                const in1 = in_it.next().?;
+                if (!std.mem.eql(u8, outp.constraint, "=&x") or !std.mem.eql(u8, outp.name, "out") or
+                    !std.mem.eql(u8, in0.constraint, "x") or !std.mem.eql(u8, in0.name, "in") or
+                    !std.mem.eql(u8, in1.constraint, "x") or !std.mem.eql(u8, in1.name, "zero"))
+                {
+                    return self.fail("assembly");
+                }
+                const t0 = self.mapVectorType(self.air.typeOf(in0.operand, ip)) orelse return self.fail("assembly");
+                const t1 = self.mapVectorType(self.air.typeOf(in1.operand, ip)) orelse return self.fail("assembly");
+                if (t0.sty != .v128 or t1.sty != .v128) return self.fail("assembly");
+                const in_v = try self.lowerScalarRef(in0.operand);
+                const zero_v = try self.lowerScalarRef(in1.operand);
+                const round_op: ir.Opcode = switch (kind) {
+                    .enc, .enc_last => .a64_aese,
+                    .dec, .dec_last => .a64_aesd,
+                };
+                const stage1 = try self.func.appendInst(self.gpa, self.cur_bb, round_op, .v128, .{
+                    .bin = .{ .a = in_v, .b = zero_v },
+                });
+                const res = switch (kind) {
+                    .enc => try self.func.appendInst(self.gpa, self.cur_bb, .a64_aesmc, .v128, .{ .un = .{ .a = stage1 } }),
+                    .dec => try self.func.appendInst(self.gpa, self.cur_bb, .a64_aesimc, .v128, .{ .un = .{ .a = stage1 } }),
+                    .enc_last, .dec_last => stage1,
+                };
+                self.vals[bi] = .{ .scalar = res };
+                return;
+            }
+
+            // Form 11: `Block.invMixColumns` and `KeySchedule.invert` (`aesimc`).
+            const is_imc_block = unwrapped.outputs.len == 1 and unwrapped.inputs.len == 1 and unwrapped.outputs[0] == .none and
+                asmLinesMatchNormalized(unwrapped.source, aes_imc_lines);
+            const is_imc_rk = !is_imc_block and unwrapped.outputs.len == 1 and unwrapped.inputs.len == 1 and unwrapped.outputs[0] == .none and
+                asmLinesMatchNormalized(unwrapped.source, aes_imc_rk_lines);
+            if (is_imc_block or is_imc_rk) {
+                const vt = self.mapVectorType(ty) orelse return self.fail("assembly");
+                if (vt.sty != .v128) return self.fail("assembly");
+                var out_it = unwrapped.iterateOutputs();
+                const outp = out_it.next().?;
+                var in_it = unwrapped.iterateInputs();
+                const in0 = in_it.next().?;
+                const exp_out_name: []const u8 = if (is_imc_block) "out" else "inv_rk";
+                const exp_in_name: []const u8 = if (is_imc_block) "in" else "rk";
+                if (!std.mem.eql(u8, outp.constraint, "=x") or !std.mem.eql(u8, outp.name, exp_out_name) or
+                    !std.mem.eql(u8, in0.constraint, "x") or !std.mem.eql(u8, in0.name, exp_in_name))
+                {
+                    return self.fail("assembly");
+                }
+                const t0 = self.mapVectorType(self.air.typeOf(in0.operand, ip)) orelse return self.fail("assembly");
+                if (t0.sty != .v128) return self.fail("assembly");
+                const in_v = try self.lowerScalarRef(in0.operand);
+                const res = try self.func.appendInst(self.gpa, self.cur_bb, .a64_aesimc, .v128, .{ .un = .{ .a = in_v } });
+                self.vals[bi] = .{ .scalar = res };
+                return;
+            }
+
+            // Form 12: `std.crypto.ghash_polyval.clmulPmull` (`pmull` / `pmull2`).
+            const is_pmull = unwrapped.outputs.len == 1 and unwrapped.inputs.len == 2 and unwrapped.outputs[0] == .none and
+                asmLinesMatchNormalized(unwrapped.source, pmull_lines);
+            const is_pmull2 = !is_pmull and unwrapped.outputs.len == 1 and unwrapped.inputs.len == 2 and unwrapped.outputs[0] == .none and
+                asmLinesMatchNormalized(unwrapped.source, pmull2_lines);
+            if (is_pmull or is_pmull2) {
+                const vt = self.mapVectorType(ty) orelse return self.fail("assembly");
+                if (vt.sty != .v128) return self.fail("assembly");
+                var out_it = unwrapped.iterateOutputs();
+                const outp = out_it.next().?;
+                var in_it = unwrapped.iterateInputs();
+                const in0 = in_it.next().?;
+                const in1 = in_it.next().?;
+                if (!std.mem.eql(u8, outp.constraint, "=w") or !std.mem.eql(u8, outp.name, "out") or
+                    !std.mem.eql(u8, in0.constraint, "w") or !std.mem.eql(u8, in0.name, "x") or
+                    !std.mem.eql(u8, in1.constraint, "w") or !std.mem.eql(u8, in1.name, "y"))
+                {
+                    return self.fail("assembly");
+                }
+                const t0 = self.mapVectorType(self.air.typeOf(in0.operand, ip)) orelse return self.fail("assembly");
+                const t1 = self.mapVectorType(self.air.typeOf(in1.operand, ip)) orelse return self.fail("assembly");
+                if (t0.sty != .v128 or t1.sty != .v128) return self.fail("assembly");
+                const x_v = try self.lowerScalarRef(in0.operand);
+                const y_v = try self.lowerScalarRef(in1.operand);
+                const pmull_op: ir.Opcode = if (is_pmull2) .a64_pmull2 else .a64_pmull;
+                const res = try self.func.appendInst(self.gpa, self.cur_bb, pmull_op, .v128, .{
+                    .bin = .{ .a = x_v, .b = y_v },
+                });
+                self.vals[bi] = .{ .scalar = res };
+                return;
+            }
+
+            // Forms 13 & 14: `KeySchedule.drc128` and `KeySchedule.drc256` key-expansion steps.
+            // Lowered directly to pure SSA ops (`vsplat`, `a64_tbl`, `a64_ext12`, `a64_aese`, `vbin .bit_xor`).
+            const is_drc128 = unwrapped.outputs.len == 5 and unwrapped.inputs.len == 4 and
+                unwrapped.outputs[0] == .none and
+                unwrapped.outputs[1] != .none and unwrapped.outputs[2] != .none and
+                unwrapped.outputs[3] != .none and unwrapped.outputs[4] != .none and
+                asmLinesMatchNormalized(unwrapped.source, drc128_lines);
+            const is_drc256 = !is_drc128 and unwrapped.outputs.len == 5 and unwrapped.inputs.len == 5 and
+                unwrapped.outputs[0] == .none and
+                unwrapped.outputs[1] != .none and unwrapped.outputs[2] != .none and
+                unwrapped.outputs[3] != .none and unwrapped.outputs[4] != .none and
+                asmLinesMatchNormalized(unwrapped.source, drc256_lines);
+            if (is_drc128 or is_drc256) {
+                const vt = self.mapVectorType(ty) orelse return self.fail("assembly");
+                if (vt.sty != .v128) return self.fail("assembly");
+                var out_it = unwrapped.iterateOutputs();
+                const out_r = out_it.next().?;
+                const out_v1 = out_it.next().?;
+                const out_v2 = out_it.next().?;
+                const out_v3 = out_it.next().?;
+                const out_v4 = out_it.next().?;
+                if (!std.mem.eql(u8, out_r.constraint, "=&x") or !std.mem.eql(u8, out_r.name, "r") or
+                    !std.mem.eql(u8, out_v1.constraint, "=&x") or !std.mem.eql(u8, out_v1.name, "v1") or
+                    !std.mem.eql(u8, out_v2.constraint, "=&x") or !std.mem.eql(u8, out_v2.name, "v2") or
+                    !std.mem.eql(u8, out_v3.constraint, "=&x") or !std.mem.eql(u8, out_v3.name, "v3") or
+                    !std.mem.eql(u8, out_v4.constraint, "=&x") or !std.mem.eql(u8, out_v4.name, "v4"))
+                {
+                    return self.fail("assembly");
+                }
+                const out_ptrs = [_]Air.Inst.Ref{ out_v1.operand, out_v2.operand, out_v3.operand, out_v4.operand };
+                for (out_ptrs) |op_ref| {
+                    const pty = self.air.typeOf(op_ref, ip);
+                    if (!self.isSupportedScalarPtr(pty)) return self.fail("assembly");
+                    const cvt = self.mapVectorType(pty.childType(self.zcu)) orelse return self.fail("assembly");
+                    if (cvt.sty != .v128) return self.fail("assembly");
+                }
+
+                var in_it = unwrapped.iterateInputs();
+                const in_rc = in_it.next().?;
+                const in_t = in_it.next().?;
+                const in_tx_opt = if (is_drc256) in_it.next().? else null;
+                const in_zero = in_it.next().?;
+                const in_mask = in_it.next().?;
+                if (!std.mem.eql(u8, in_rc.constraint, "N") or !std.mem.eql(u8, in_rc.name, "rc") or
+                    !std.mem.eql(u8, in_t.constraint, "x") or !std.mem.eql(u8, in_t.name, "t") or
+                    !std.mem.eql(u8, in_zero.constraint, "x") or !std.mem.eql(u8, in_zero.name, "zero") or
+                    !std.mem.eql(u8, in_mask.constraint, "x") or !std.mem.eql(u8, in_mask.name, "mask"))
+                {
+                    return self.fail("assembly");
+                }
+                if (in_tx_opt) |in_tx| {
+                    if (!std.mem.eql(u8, in_tx.constraint, "x") or !std.mem.eql(u8, in_tx.name, "tx")) {
+                        return self.fail("assembly");
+                    }
+                    const tx_vt = self.mapVectorType(self.air.typeOf(in_tx.operand, ip)) orelse return self.fail("assembly");
+                    if (tx_vt.sty != .v128) return self.fail("assembly");
+                }
+                const rc_ty = self.air.typeOf(in_rc.operand, ip);
+                const rc_sty = self.mapScalarType(rc_ty) orelse return self.fail("assembly");
+                if (rc_sty != .i8 or self.isSignedIntType(rc_ty)) return self.fail("assembly");
+                const t_vt = self.mapVectorType(self.air.typeOf(in_t.operand, ip)) orelse return self.fail("assembly");
+                const z_vt = self.mapVectorType(self.air.typeOf(in_zero.operand, ip)) orelse return self.fail("assembly");
+                const m_vt = self.mapVectorType(self.air.typeOf(in_mask.operand, ip)) orelse return self.fail("assembly");
+                if (t_vt.sty != .v128 or z_vt.sty != .v128 or m_vt.sty != .v128) return self.fail("assembly");
+
+                const rc_i8 = try self.lowerScalarRef(in_rc.operand);
+                const rc_i32 = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i32, .{ .un = .{ .a = rc_i8 } });
+                const v2_0 = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, .v128, .{
+                    .vsplat = .{ .a = rc_i32, .elem = .i32 },
+                });
+                const t_v = try self.lowerScalarRef(in_t.operand);
+                const tx_v = if (in_tx_opt) |in_tx| try self.lowerScalarRef(in_tx.operand) else t_v;
+                const zero_v = try self.lowerScalarRef(in_zero.operand);
+                const mask_v = try self.lowerScalarRef(in_mask.operand);
+
+                // Common prefix:
+                //   tbl  v4.16b, {t.16b}, mask.16b
+                //   ext  r.16b, zero.16b, (t or tx).16b, #12
+                //   aese v4.16b, zero.16b
+                const v4_0 = try self.func.appendInst(self.gpa, self.cur_bb, .a64_tbl, .v128, .{
+                    .bin = .{ .a = t_v, .b = mask_v },
+                });
+                const r_0 = try self.func.appendInst(self.gpa, self.cur_bb, .a64_ext12, .v128, .{
+                    .bin = .{ .a = zero_v, .b = tx_v },
+                });
+                const v4_1 = try self.func.appendInst(self.gpa, self.cur_bb, .a64_aese, .v128, .{
+                    .bin = .{ .a = v4_0, .b = zero_v },
+                });
+
+                var v1_final: InstId = .none;
+                var v2_final: InstId = v2_0;
+                var v3_final: InstId = .none;
+                var r_final: InstId = .none;
+
+                if (is_drc128) {
+                    const v2_1 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = r_0, .b = v2_0 },
+                    });
+                    const r_1 = try self.func.appendInst(self.gpa, self.cur_bb, .a64_ext12, .v128, .{
+                        .bin = .{ .a = zero_v, .b = r_0 },
+                    });
+                    const v1_0 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = v2_1, .b = t_v },
+                    });
+                    const v3_0 = try self.func.appendInst(self.gpa, self.cur_bb, .a64_ext12, .v128, .{
+                        .bin = .{ .a = zero_v, .b = r_1 },
+                    });
+                    const v1_1 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = v1_0, .b = r_1 },
+                    });
+                    const r_2 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = v1_1, .b = v3_0 },
+                    });
+                    const r_3 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = r_2, .b = v4_1 },
+                    });
+                    v1_final = v1_1;
+                    v2_final = v2_1;
+                    v3_final = v3_0;
+                    r_final = r_3;
+                } else {
+                    const v1_0 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = tx_v, .b = r_0 },
+                    });
+                    const r_1 = try self.func.appendInst(self.gpa, self.cur_bb, .a64_ext12, .v128, .{
+                        .bin = .{ .a = zero_v, .b = r_0 },
+                    });
+                    const v1_1 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = v1_0, .b = r_1 },
+                    });
+                    const v3_0 = try self.func.appendInst(self.gpa, self.cur_bb, .a64_ext12, .v128, .{
+                        .bin = .{ .a = zero_v, .b = r_1 },
+                    });
+                    const v1_2 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = v1_1, .b = v2_0 },
+                    });
+                    const v1_3 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = v1_2, .b = v3_0 },
+                    });
+                    const r_2 = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                        .vbin = .{ .op = .bit_xor, .elem = .i8, .a = v1_3, .b = v4_1 },
+                    });
+                    v1_final = v1_3;
+                    v2_final = v2_0;
+                    v3_final = v3_0;
+                    r_final = r_2;
+                }
+
+                const out_vals = [_]InstId{ v1_final, v2_final, v3_final, v4_1 };
+                for (out_ptrs, out_vals) |op_ref, val_id| {
+                    const pty = self.air.typeOf(op_ref, ip);
+                    const ptr_id = try self.lowerScalarRef(op_ref);
+                    const flags = memFlagsForAlign(pty.ptrAlignment(self.zcu).toByteUnits() orelse 1, pty.isVolatilePtr(self.zcu));
+                    try self.emitStoreVal(ptr_id, 0, pty.childType(self.zcu), .{ .scalar = val_id }, flags, false);
+                }
+                self.vals[bi] = .{ .scalar = r_final };
+                return;
+            }
+        }
+
         return self.fail("assembly");
     }
 
@@ -11184,7 +11585,8 @@ const LowerCtx = struct {
             .slice => .ptr,
             .gp_agg => intTyForBytes(ret_ty.abiSize(zcu)) orelse return self.fail("call_ret_gp_agg"),
             .gp_pair => .i64,
-            .fp_pair => (self.a64FloatHfaPair(ret_ty) orelse return self.fail("call_ret_fp_pair")).sty,
+            .fp_single => (self.a64HfaRetInfo(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_fp_single")).sty,
+            .fp_pair => (self.a64HfaRetInfo(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_fp_pair")).sty,
             .sret => if (is_a64_sret_call) .void else .ptr,
         };
 
@@ -11251,8 +11653,26 @@ const LowerCtx = struct {
                     self.vals[bi] = try self.unpackGpPairToMem(call_id, hi_id, ret_ty);
                 }
             },
+            .fp_single => {
+                const hs = self.a64HfaRetInfo(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_fp_single");
+                const slot = try self.allocSlotForType(ret_ty);
+                const flags = memFlagsForAlign(@min(ret_ty.abiAlignment(zcu).toByteUnits() orelse 1, @as(u64, @intCast(hs.elem_bytes))), false);
+                if (hs.elem_bytes == 2) {
+                    const h0 = try self.func.appendInst(self.gpa, self.cur_bb, .vextract, .i16, .{
+                        .vextract = .{ .a = call_id, .elem = .i16, .lane = 0 },
+                    });
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot, .val = h0, .off = 0, .flags = flags },
+                    });
+                } else {
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot, .val = call_id, .off = 0, .flags = flags },
+                    });
+                }
+                self.vals[bi] = .{ .mem = .{ .ptr = slot, .ty = ret_ty } };
+            },
             .fp_pair => {
-                const hp = self.a64FloatHfaPair(ret_ty) orelse return self.fail("call_ret_fp_pair");
+                const hp = self.a64HfaRetInfo(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_fp_pair");
                 const v1_id = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, hp.sty, .{
                     .un = .{ .a = call_id },
                 });
@@ -11410,8 +11830,12 @@ pub fn lowerAirToSsa(
             try out.addRetType(gpa, .i64);
             try out.addRetType(gpa, .i64);
         },
+        .fp_single => {
+            const hs = ctx.a64HfaRetInfo(ret_ty, is_aapcs64_cc) orelse return ctx.fail("fn_ret_fp_single");
+            try out.addRetType(gpa, hs.sty);
+        },
         .fp_pair => {
-            const hp = ctx.a64FloatHfaPair(ret_ty) orelse return ctx.fail("fn_ret_fp_pair");
+            const hp = ctx.a64HfaRetInfo(ret_ty, is_aapcs64_cc) orelse return ctx.fail("fn_ret_fp_pair");
             try out.addRetType(gpa, hp.sty);
             try out.addRetType(gpa, hp.sty);
         },
