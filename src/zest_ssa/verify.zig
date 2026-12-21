@@ -518,6 +518,17 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.select.t).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.select.f).ty != inst.ty) return error.TypeMismatch;
         },
+        .a64_sha256su0 => {
+            if (inst.ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.b).ty != .v128) return error.TypeMismatch;
+        },
+        .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+            if (inst.ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.a).ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.b).ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.c).ty != .v128) return error.TypeMismatch;
+        },
         .fma => {
             if (!inst.ty.isFloat()) return error.TypeMismatch;
             if (func.instConst(inst.data.fma.a).ty != inst.ty) return error.TypeMismatch;

@@ -431,6 +431,14 @@ pub const Opcode = enum(u8) {
     /// AArch64 CPU context snapshot (`void`, `data.un.a` = `ptr` to `cpu_context.Aarch64`).
     /// Lowers from `std.debug.cpu_context.Aarch64.current()`.
     a64_capture_context,
+    /// AArch64 SHA-256 schedule update 0 (`v128`, `data.bin = { a: w0_3, b: w4_7 }`).
+    a64_sha256su0,
+    /// AArch64 SHA-256 schedule update 1 (`v128`, `data.fma = { a: w0_3, b: w8_11, c: w12_15 }`).
+    a64_sha256su1,
+    /// AArch64 SHA-256 hash update part 1 (`v128`, `data.fma = { a: x, b: y, c: w }`).
+    a64_sha256h,
+    /// AArch64 SHA-256 hash update part 2 (`v128`, `data.fma = { a: y, b: x, c: w }`).
+    a64_sha256h2,
 
     // Memory
     load,
@@ -1496,6 +1504,7 @@ pub const Func = struct {
             .int_to_ptr,
             .call_ret2,
             => try cb(ctx, inst.data.un.a),
+            .a64_sha256su0,
             .add,
             .sub,
             .mul,
@@ -1567,7 +1576,7 @@ pub const Func = struct {
                 try cb(ctx, inst.data.select.t);
                 try cb(ctx, inst.data.select.f);
             },
-            .fma => {
+            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 try cb(ctx, inst.data.fma.a);
                 try cb(ctx, inst.data.fma.b);
                 try cb(ctx, inst.data.fma.c);

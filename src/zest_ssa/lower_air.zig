@@ -302,6 +302,28 @@ const LowerCtx = struct {
         return ty.ptrInfo(self.zcu).packed_offset.bit_offset == 0;
     }
 
+    /// Returns true iff `ty` is a compile-time-indexed vector element pointer produced by
+    /// `elemPtrVector` (`info.flags.vector_index != .none`, where `packed_offset.host_size`
+    /// stores the vector length and `bit_offset == 0`). Only byte-aligned scalar elements
+    /// with an in-bounds index are accepted; sub-byte/odd-width lanes fail closed.
+    fn isVectorElemPtr(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .pointer) return false;
+        const info = ty.ptrInfo(zcu);
+        if (info.flags.size != .one or info.flags.vector_index == .none or info.flags.address_space != .generic) {
+            return false;
+        }
+        if (info.packed_offset.bit_offset != 0) return false;
+        const elem_idx: u64 = @backingInt(info.flags.vector_index);
+        if (elem_idx >= info.packed_offset.host_size) return false;
+        const elem_ty = ty.childType(zcu);
+        const elem_sty = self.mapScalarType(elem_ty) orelse return false;
+        if (elem_sty == .void or elem_sty.isVector() or elem_sty == .i128) return false;
+        const abi_bytes = elem_ty.abiSize(zcu);
+        if (abi_bytes == 0 or abi_bytes * 8 != elem_ty.bitSize(zcu)) return false;
+        return std.math.cast(i32, elem_idx * abi_bytes) != null;
+    }
+
     fn isScalarPtrLike(self: *const LowerCtx, ty: Type) bool {
         return self.isSupportedScalarPtr(ty) or self.isSupportedPtrLikeOptional(ty) or self.isZeroBitOffsetPackedPtr(ty);
     }
@@ -553,7 +575,7 @@ const LowerCtx = struct {
                 64 => .f64,
                 else => null,
             },
-            .pointer => if (self.isSupportedScalarPtr(ty) or self.isSupportedPackedPtr(ty)) .ptr else null,
+            .pointer => if (self.isSupportedScalarPtr(ty) or self.isSupportedPackedPtr(ty) or self.isVectorElemPtr(ty)) .ptr else null,
             .vector => if (self.mapVectorType(ty)) |v| v.sty else null,
             .optional => if (self.isSupportedPtrLikeOptional(ty))
                 .ptr
@@ -2522,6 +2544,19 @@ const LowerCtx = struct {
                         self.vals[bi] = .void;
                         continue;
                     }
+                    if (self.isVectorElemPtr(ptr_ty)) {
+                        const info = ptr_ty.ptrInfo(zcu);
+                        const elem_ty = ptr_ty.childType(zcu);
+                        if (val_ty.toIntern() != elem_ty.toIntern()) return self.fail("vec_elem_load_ty");
+                        const elem_idx: u64 = @backingInt(info.flags.vector_index);
+                        const off: u64 = elem_idx * val_ty.abiSize(zcu);
+                        const off_i32 = std.math.cast(i32, off) orelse return self.fail("vec_elem_load_off");
+                        const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+                        const flags = subFlags(memFlagsForAlign(align_b, ptr_ty.isVolatilePtr(zcu)), off);
+                        const base_ptr_id = try self.lowerScalarRef(ty_op.operand);
+                        self.vals[bi] = try self.emitLoadVal(base_ptr_id, off_i32, val_ty, flags);
+                        continue;
+                    }
                     if (self.isSupportedPackedPtr(ptr_ty)) {
                         self.vals[bi] = try self.lowerPackedLoad(ty_op.operand, ptr_ty, val_ty);
                         continue;
@@ -2604,6 +2639,21 @@ const LowerCtx = struct {
                     const ptr_ty = self.air.typeOf(bin.lhs, ip);
                     const val_ty = self.air.typeOf(bin.rhs, ip);
                     if (!val_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    if (self.isVectorElemPtr(ptr_ty)) {
+                        const info = ptr_ty.ptrInfo(zcu);
+                        const elem_ty = ptr_ty.childType(zcu);
+                        if (val_ty.toIntern() != elem_ty.toIntern()) return self.fail("vec_elem_store_ty");
+                        const elem_idx: u64 = @backingInt(info.flags.vector_index);
+                        const off: u64 = elem_idx * val_ty.abiSize(zcu);
+                        const off_i32 = std.math.cast(i32, off) orelse return self.fail("vec_elem_store_off");
+                        const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+                        const flags = subFlags(memFlagsForAlign(align_b, ptr_ty.isVolatilePtr(zcu)), off);
+                        const base_ptr_id = try self.lowerScalarRef(bin.lhs);
+                        const rhs = try self.lowerRef(bin.rhs);
+                        try self.emitStoreVal(base_ptr_id, off_i32, val_ty, rhs, flags, tag == .store_safe);
                         self.vals[bi] = .void;
                         continue;
                     }
@@ -4720,6 +4770,44 @@ const LowerCtx = struct {
                         };
                     } else if (self.isSliceRep(src_ty) and self.isSliceRep(dst_ty)) {
                         self.vals[bi] = try self.lowerRef(ty_op.operand);
+                    } else if (self.isVectorElemPtr(src_ty) or self.isVectorElemPtr(dst_ty)) {
+                        const src_is_vep = self.isVectorElemPtr(src_ty);
+                        const dst_is_vep = self.isVectorElemPtr(dst_ty);
+                        if (src_is_vep and dst_is_vep) {
+                            const src_info = src_ty.ptrInfo(zcu);
+                            const dst_info = dst_ty.ptrInfo(zcu);
+                            if (src_info.flags.vector_index != dst_info.flags.vector_index or
+                                src_ty.childType(zcu).abiSize(zcu) != dst_ty.childType(zcu).abiSize(zcu))
+                            {
+                                return self.fail("ptr_cast_ty");
+                            }
+                            const a = try self.lowerScalarRef(ty_op.operand);
+                            self.vals[bi] = .{ .scalar = a };
+                        } else if (src_is_vep and self.isScalarPtrLike(dst_ty)) {
+                            // Materialize the lane byte offset when dropping `vector_index` metadata
+                            // so subsequent loads/stores through the plain pointer access the right lane.
+                            const src_info = src_ty.ptrInfo(zcu);
+                            const off = @as(u64, @backingInt(src_info.flags.vector_index)) * src_ty.childType(zcu).abiSize(zcu);
+                            const a = try self.lowerScalarRef(ty_op.operand);
+                            const res = try self.emitPtrAddConst(a, off);
+                            self.vals[bi] = .{ .scalar = res };
+                        } else if (dst_is_vep and self.isSupportedScalarPtr(src_ty) and
+                            src_ty.childType(zcu).zigTypeTag(zcu) == .vector)
+                        {
+                            // Exact `Sema.elemPtrVector` cast (`*@Vector(N, T)` -> lane-indexed `*T`):
+                            // keep the vector base pointer intact; lane offset stays in type metadata.
+                            const vec_ty = src_ty.childType(zcu);
+                            const dst_info = dst_ty.ptrInfo(zcu);
+                            if (dst_info.packed_offset.host_size != vec_ty.vectorLen(zcu) or
+                                dst_ty.childType(zcu).abiSize(zcu) != vec_ty.childType(zcu).abiSize(zcu))
+                            {
+                                return self.fail("ptr_cast_ty");
+                            }
+                            const a = try self.lowerScalarRef(ty_op.operand);
+                            self.vals[bi] = .{ .scalar = a };
+                        } else {
+                            return self.fail("ptr_cast_ty");
+                        }
                     } else if ((self.isScalarPtrLike(src_ty) or self.isSupportedPackedPtr(src_ty)) and
                         (self.isScalarPtrLike(dst_ty) or self.isSupportedPackedPtr(dst_ty)))
                     {
@@ -5033,14 +5121,15 @@ const LowerCtx = struct {
                     const bin = datas[bi].bin_op;
                     const arr_ty = self.air.typeOf(bin.lhs, ip);
                     const is_wide_vec = self.wideIntVecInfo(arr_ty) != null;
-                    if (arr_ty.zigTypeTag(zcu) != .array and !is_wide_vec) return self.fail("arr_elem_nonarr");
+                    const is_vec = self.mapVectorType(arr_ty) != null;
+                    if (arr_ty.zigTypeTag(zcu) != .array and !is_wide_vec and !is_vec) return self.fail("arr_elem_nonarr");
                     const elem_ty = arr_ty.childType(zcu);
                     if (!elem_ty.hasRuntimeBits(zcu)) {
                         self.vals[bi] = .void;
                         continue;
                     }
                     const arr_val = try self.lowerRef(bin.lhs);
-                    const arr_ptr = if (is_wide_vec)
+                    const arr_ptr = if (is_wide_vec or is_vec)
                         try self.ensureMemPtr(arr_val, arr_ty)
                     else if (arr_val == .mem)
                         arr_val.mem.ptr
@@ -10130,6 +10219,7 @@ const LowerCtx = struct {
         var has_memory_clobber = false;
         var has_x1_clobber = false;
         var has_x16_clobber = false;
+        var has_v0_clobber = false;
         var has_other_clobber = false;
         {
             const clobbers_val: Value = .fromInterned(unwrapped.clobbers);
@@ -10151,6 +10241,8 @@ const LowerCtx = struct {
                     has_x1_clobber = true;
                 } else if (std.mem.eql(u8, cname, "x16")) {
                     has_x16_clobber = true;
+                } else if (std.mem.eql(u8, cname, "v0")) {
+                    has_v0_clobber = true;
                 } else {
                     has_other_clobber = true;
                     break;
@@ -10167,7 +10259,7 @@ const LowerCtx = struct {
             ty.toIntern() == .void_type and
             unwrapped.outputs.len == 0 and
             unwrapped.inputs.len == 1 and
-            !has_x1_clobber and !has_x16_clobber)
+            !has_x1_clobber and !has_x16_clobber and !has_v0_clobber)
         {
             var in_it = unwrapped.iterateInputs();
             const inp = in_it.next().?;
@@ -10189,7 +10281,7 @@ const LowerCtx = struct {
             ty.toIntern() == .void_type and
             unwrapped.outputs.len == 0 and
             unwrapped.inputs.len == 0 and
-            !has_memory_clobber and !has_x1_clobber and !has_x16_clobber)
+            !has_memory_clobber and !has_x1_clobber and !has_x16_clobber and !has_v0_clobber)
         {
             _ = try self.func.appendInst(self.gpa, self.cur_bb, .a64_isb, .void, .{ .none = {} });
             self.vals[bi] = .void;
@@ -10208,7 +10300,7 @@ const LowerCtx = struct {
             unwrapped.outputs.len == 1 and
             unwrapped.inputs.len == 1 and
             unwrapped.outputs[0] == .none and
-            !has_memory_clobber and !has_x1_clobber and has_x16_clobber and
+            !has_memory_clobber and !has_x1_clobber and has_x16_clobber and !has_v0_clobber and
             asmLinesMatchNormalized(unwrapped.source, xpaclri_lines))
         {
             const out_sty = self.mapScalarType(ty) orelse return self.fail("assembly");
@@ -10255,7 +10347,7 @@ const LowerCtx = struct {
             ty.toIntern() == .void_type and
             unwrapped.outputs.len == 0 and
             unwrapped.inputs.len == 1 and
-            has_memory_clobber and has_x1_clobber and !has_x16_clobber and
+            has_memory_clobber and has_x1_clobber and !has_x16_clobber and !has_v0_clobber and
             asmLinesMatchNormalized(unwrapped.source, capture_ctx_lines))
         {
             var in_it = unwrapped.iterateInputs();
@@ -10265,6 +10357,136 @@ const LowerCtx = struct {
             if (in_sty != .ptr) return self.fail("assembly");
             const base = try self.lowerScalarRef(inp.operand);
             _ = try self.func.appendInst(self.gpa, self.cur_bb, .a64_capture_context, .void, .{ .un = .{ .a = base } });
+            self.vals[bi] = .void;
+            return;
+        }
+
+        // Form 5: `std.crypto.sha2` AArch64 SHA-256 message schedule update (`sha256su0` + `sha256su1`).
+        const sha256_su_lines: []const []const u8 = &.{
+            "sha256su0.4s %[w0_3], %[w4_7]",
+            "sha256su1.4s %[w0_3], %[w8_11], %[w12_15]",
+        };
+        if (self.zcu.getTarget().cpu.has(.aarch64, .sha2) and
+            !unwrapped.is_volatile and
+            unwrapped.outputs.len == 1 and
+            unwrapped.inputs.len == 4 and
+            unwrapped.outputs[0] == .none and
+            !has_memory_clobber and !has_x1_clobber and !has_x16_clobber and !has_v0_clobber and
+            asmLinesMatchNormalized(unwrapped.source, sha256_su_lines))
+        {
+            const vt = self.mapVectorType(ty) orelse return self.fail("assembly");
+            if (vt.sty != .v128 or vt.elem != .i32) return self.fail("assembly");
+            var out_it = unwrapped.iterateOutputs();
+            const outp = out_it.next().?;
+            var in_it = unwrapped.iterateInputs();
+            const in0 = in_it.next().?;
+            const in1 = in_it.next().?;
+            const in2 = in_it.next().?;
+            const in3 = in_it.next().?;
+            if (!std.mem.eql(u8, outp.constraint, "=&w") or
+                !std.mem.eql(u8, outp.name, "w0_3") or
+                !std.mem.eql(u8, in0.constraint, "0") or
+                !std.mem.eql(u8, in1.constraint, "w") or
+                !std.mem.eql(u8, in1.name, "w4_7") or
+                !std.mem.eql(u8, in2.constraint, "w") or
+                !std.mem.eql(u8, in2.name, "w8_11") or
+                !std.mem.eql(u8, in3.constraint, "w") or
+                !std.mem.eql(u8, in3.name, "w12_15"))
+            {
+                return self.fail("assembly");
+            }
+            const t0 = self.mapVectorType(self.air.typeOf(in0.operand, ip)) orelse return self.fail("assembly");
+            const t1 = self.mapVectorType(self.air.typeOf(in1.operand, ip)) orelse return self.fail("assembly");
+            const t2 = self.mapVectorType(self.air.typeOf(in2.operand, ip)) orelse return self.fail("assembly");
+            const t3 = self.mapVectorType(self.air.typeOf(in3.operand, ip)) orelse return self.fail("assembly");
+            if (t0.sty != .v128 or t0.elem != .i32 or
+                t1.sty != .v128 or t1.elem != .i32 or
+                t2.sty != .v128 or t2.elem != .i32 or
+                t3.sty != .v128 or t3.elem != .i32)
+            {
+                return self.fail("assembly");
+            }
+            const w0_3 = try self.lowerScalarRef(in0.operand);
+            const w4_7 = try self.lowerScalarRef(in1.operand);
+            const w8_11 = try self.lowerScalarRef(in2.operand);
+            const w12_15 = try self.lowerScalarRef(in3.operand);
+            const tmp = try self.func.appendInst(self.gpa, self.cur_bb, .a64_sha256su0, .v128, .{
+                .bin = .{ .a = w0_3, .b = w4_7 },
+            });
+            const res = try self.func.appendInst(self.gpa, self.cur_bb, .a64_sha256su1, .v128, .{
+                .fma = .{ .a = tmp, .b = w8_11, .c = w12_15 },
+            });
+            self.vals[bi] = .{ .scalar = res };
+            return;
+        }
+
+        // Form 6: `std.crypto.sha2` AArch64 SHA-256 compression round (`sha256h` + `sha256h2`).
+        // Lowers directly to pure SSA ops without clobbering `v0`.
+        const sha256_h_lines: []const []const u8 = &.{
+            "mov.4s v0, %[x]",
+            "sha256h.4s %[x], %[y], %[w]",
+            "sha256h2.4s %[y], v0, %[w]",
+        };
+        if (self.zcu.getTarget().cpu.has(.aarch64, .sha2) and
+            unwrapped.is_volatile and
+            ty.toIntern() == .void_type and
+            unwrapped.outputs.len == 2 and
+            unwrapped.inputs.len == 3 and
+            unwrapped.outputs[0] != .none and
+            unwrapped.outputs[1] != .none and
+            !has_memory_clobber and !has_x1_clobber and !has_x16_clobber and has_v0_clobber and
+            asmLinesMatchNormalized(unwrapped.source, sha256_h_lines))
+        {
+            var out_it = unwrapped.iterateOutputs();
+            const out_x = out_it.next().?;
+            const out_y = out_it.next().?;
+            var in_it = unwrapped.iterateInputs();
+            const in_x = in_it.next().?;
+            const in_y = in_it.next().?;
+            const in_w = in_it.next().?;
+            if (!std.mem.eql(u8, out_x.constraint, "=w") or
+                !std.mem.eql(u8, out_x.name, "x") or
+                !std.mem.eql(u8, out_y.constraint, "=w") or
+                !std.mem.eql(u8, out_y.name, "y") or
+                !std.mem.eql(u8, in_x.constraint, "0") or
+                !std.mem.eql(u8, in_y.constraint, "1") or
+                !std.mem.eql(u8, in_w.constraint, "w") or
+                !std.mem.eql(u8, in_w.name, "w"))
+            {
+                return self.fail("assembly");
+            }
+            const x_ptr_ty = self.air.typeOf(out_x.operand, ip);
+            const y_ptr_ty = self.air.typeOf(out_y.operand, ip);
+            if (!self.isSupportedScalarPtr(x_ptr_ty) or !self.isSupportedScalarPtr(y_ptr_ty)) {
+                return self.fail("assembly");
+            }
+            const x_ty = self.air.typeOf(in_x.operand, ip);
+            const y_ty = self.air.typeOf(in_y.operand, ip);
+            const w_ty = self.air.typeOf(in_w.operand, ip);
+            const vx = self.mapVectorType(x_ty) orelse return self.fail("assembly");
+            const vy = self.mapVectorType(y_ty) orelse return self.fail("assembly");
+            const vw = self.mapVectorType(w_ty) orelse return self.fail("assembly");
+            if (vx.sty != .v128 or vx.elem != .i32 or
+                vy.sty != .v128 or vy.elem != .i32 or
+                vw.sty != .v128 or vw.elem != .i32)
+            {
+                return self.fail("assembly");
+            }
+            const x_ptr = try self.lowerScalarRef(out_x.operand);
+            const y_ptr = try self.lowerScalarRef(out_y.operand);
+            const x_in = try self.lowerScalarRef(in_x.operand);
+            const y_in = try self.lowerScalarRef(in_y.operand);
+            const w_in = try self.lowerScalarRef(in_w.operand);
+            const x_new = try self.func.appendInst(self.gpa, self.cur_bb, .a64_sha256h, .v128, .{
+                .fma = .{ .a = x_in, .b = y_in, .c = w_in },
+            });
+            const y_new = try self.func.appendInst(self.gpa, self.cur_bb, .a64_sha256h2, .v128, .{
+                .fma = .{ .a = y_in, .b = x_in, .c = w_in },
+            });
+            const x_flags = memFlagsForAlign(x_ptr_ty.ptrAlignment(self.zcu).toByteUnits() orelse 1, x_ptr_ty.isVolatilePtr(self.zcu));
+            const y_flags = memFlagsForAlign(y_ptr_ty.ptrAlignment(self.zcu).toByteUnits() orelse 1, y_ptr_ty.isVolatilePtr(self.zcu));
+            try self.emitStoreVal(x_ptr, 0, x_ty, .{ .scalar = x_new }, x_flags, false);
+            try self.emitStoreVal(y_ptr, 0, y_ty, .{ .scalar = y_new }, y_flags, false);
             self.vals[bi] = .void;
             return;
         }

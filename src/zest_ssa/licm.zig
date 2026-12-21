@@ -1018,6 +1018,7 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         // hoisting them at SSA level unlocks GVN deduplication, invariant UAV load hoisting, and
         // loop-invariant base recognition in `vec_loop`.
         .sym_addr,
+        .a64_sha256su0,
         .add,
         .sub,
         .mul,
@@ -1043,6 +1044,9 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .fsub,
         .fmul,
         .fdiv,
+        .a64_sha256su1,
+        .a64_sha256h,
+        .a64_sha256h2,
         .fma,
         .fneg,
         .fabs,
@@ -3331,6 +3335,7 @@ fn remapClonedInst(
         => {
             func.instPtr(new_iid).data.un.a = mapInst(inst_map, func.instConst(new_iid).data.un.a);
         },
+        .a64_sha256su0,
         .add,
         .sub,
         .mul,
@@ -3448,7 +3453,7 @@ fn remapClonedInst(
             p.data.select.t = mapInst(inst_map, p.data.select.t);
             p.data.select.f = mapInst(inst_map, p.data.select.f);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             const p = func.instPtr(new_iid);
             p.data.fma.a = mapInst(inst_map, p.data.fma.a);
             p.data.fma.b = mapInst(inst_map, p.data.fma.b);
@@ -3568,6 +3573,7 @@ fn cloneMappedList(
 
 fn isSinkablePureOp(op: Opcode) bool {
     return switch (op) {
+        .a64_sha256su0,
         .add,
         .sub,
         .mul,
@@ -3601,6 +3607,9 @@ fn isSinkablePureOp(op: Opcode) bool {
         .fsub,
         .fmul,
         .fdiv,
+        .a64_sha256su1,
+        .a64_sha256h,
+        .a64_sha256h2,
         .fma,
         .fneg,
         .fabs,
@@ -3734,6 +3743,7 @@ fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
         .float_cast,
         .ptr_to_int,
         .int_to_ptr,
+        .a64_sha256su0,
         .add,
         .sub,
         .mul,
@@ -3757,6 +3767,9 @@ fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
         .icmp,
         .fcmp,
         .select,
+        .a64_sha256su1,
+        .a64_sha256h,
+        .a64_sha256h2,
         .fma,
         => true,
         .load => !inst.data.load.flags.is_volatile and !inst.data.load.flags.is_atomic,
@@ -3847,7 +3860,8 @@ fn cloneHeaderTestInto(
             => {
                 data.un.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.un.a);
             },
-            .add,
+            .a64_sha256su0,
+        .add,
             .sub,
             .mul,
             .mul_hi_u,
@@ -3884,7 +3898,7 @@ fn cloneHeaderTestInto(
                 data.select.t = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.t);
                 data.select.f = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.f);
             },
-            .fma => {
+            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 data.fma.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.a);
                 data.fma.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.b);
                 data.fma.c = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.c);
@@ -4416,6 +4430,7 @@ fn cloneInstForUnroll(
         => {
             data.un.a = remapUnrollVal(data.un.a, val_map);
         },
+        .a64_sha256su0,
         .add,
         .sub,
         .mul,
@@ -4453,7 +4468,7 @@ fn cloneInstForUnroll(
             data.select.t = remapUnrollVal(data.select.t, val_map);
             data.select.f = remapUnrollVal(data.select.f, val_map);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             data.fma.a = remapUnrollVal(data.fma.a, val_map);
             data.fma.b = remapUnrollVal(data.fma.b, val_map);
             data.fma.c = remapUnrollVal(data.fma.c, val_map);

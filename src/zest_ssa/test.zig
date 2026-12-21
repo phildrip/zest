@@ -22906,3 +22906,43 @@ test "phase 64: packed 5/6/7-byte LE RMW, odd signed div, v128 poison/shift, odd
         defer alloc.deinit(gpa);
     }
 }
+
+test "Phase 65 AArch64: sha256 crypto IR ops verify, select, and allocate" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    var f = Func.init("p65_sha256_round", t64);
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .v128);
+    try f.addRetType(gpa, .v128);
+    const bb0 = try f.addBlock(gpa);
+    const w0_3 = try f.addBlockParam(gpa, bb0, .v128);
+    const w4_7 = try f.addBlockParam(gpa, bb0, .v128);
+    const w8_11 = try f.addBlockParam(gpa, bb0, .v128);
+    const w12_15 = try f.addBlockParam(gpa, bb0, .v128);
+    const x = try f.addBlockParam(gpa, bb0, .v128);
+    const y = try f.addBlockParam(gpa, bb0, .v128);
+    const su0 = try f.appendInst(gpa, bb0, .a64_sha256su0, .v128, .{ .bin = .{ .a = w0_3, .b = w4_7 } });
+    const w = try f.appendInst(gpa, bb0, .a64_sha256su1, .v128, .{ .fma = .{ .a = su0, .b = w8_11, .c = w12_15 } });
+    const nx = try f.appendInst(gpa, bb0, .a64_sha256h, .v128, .{ .fma = .{ .a = x, .b = y, .c = w } });
+    const ny = try f.appendInst(gpa, bb0, .a64_sha256h2, .v128, .{ .fma = .{ .a = y, .b = x, .c = w } });
+    _ = try f.addRet(gpa, bb0, &.{ nx, ny });
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+    defer isel_res.deinit(gpa);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+
+    // Negative verify case: non-v128 result must fail verification.
+    var bad = Func.init("p65_sha256_bad", t64);
+    defer bad.deinit(gpa);
+    const b0 = try bad.addBlock(gpa);
+    const a = try bad.addBlockParam(gpa, b0, .i64);
+    const b = try bad.addBlockParam(gpa, b0, .i64);
+    _ = try bad.appendInst(gpa, b0, .a64_sha256su0, .i64, .{ .bin = .{ .a = a, .b = b } });
+    _ = try bad.addRet(gpa, b0, &.{});
+    try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
+}

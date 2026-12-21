@@ -80,6 +80,14 @@ pub const A64Op = enum(u16) {
     a64_xpaclri,
     /// AArch64 CPU context snapshot (`x0..x30`, `sp`, `pc` into `cpu_context.Aarch64`).
     a64_capture_context,
+    /// AArch64 SHA-256 schedule update 0 (`sha256su0 vD.4s, vN.4s`).
+    a64_sha256su0,
+    /// AArch64 SHA-256 schedule update 1 (`sha256su1 vD.4s, vN.4s, vM.4s`).
+    a64_sha256su1,
+    /// AArch64 SHA-256 hash update part 1 (`sha256h qD, qN, vM.4s`).
+    a64_sha256h,
+    /// AArch64 SHA-256 hash update part 2 (`sha256h2 qD, qN, vM.4s`).
+    a64_sha256h2,
     /// Materialize symbol address (`adrp` + `add`/`ldr`, `payload` = index into `syms`), rematerializable.
     sym_addr,
     /// Resolve Darwin Mach-O TLV descriptor (`adrp x0`/`ldr x0`/`ldr x16, [x0]`/`blr x16`,
@@ -749,6 +757,38 @@ const Ctx = struct {
                 _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_capture_context), &.{
                     .{ .vreg = base, .kind = .use },
                 }, .{});
+            },
+
+            .a64_sha256su0 => {
+                if (inst.ty != .v128) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const a = try self.useVReg(inst.data.bin.a);
+                const b = try self.useVReg(inst.data.bin.b);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.a64_sha256su0), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a, .kind = .use },
+                    .{ .vreg = b, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+            },
+
+            .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+                if (inst.ty != .v128) return error.Unsupported;
+                const a64_op: A64Op = switch (inst.op) {
+                    .a64_sha256su1 => .a64_sha256su1,
+                    .a64_sha256h => .a64_sha256h,
+                    .a64_sha256h2 => .a64_sha256h2,
+                    else => unreachable,
+                };
+                const dst = try self.defVReg(iid);
+                const a = try self.useVReg(inst.data.fma.a);
+                const b = try self.useVReg(inst.data.fma.b);
+                const c = try self.useVReg(inst.data.fma.c);
+                _ = try vf.appendInst(gpa, mb, @backingInt(a64_op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a, .kind = .use },
+                    .{ .vreg = b, .kind = .use },
+                    .{ .vreg = c, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
             },
 
             .sym_addr => {
@@ -1771,6 +1811,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.mem_op.src_or_byte.index()] += 1;
             counts[inst.data.mem_op.len.index()] += 1;
         },
+        .a64_sha256su0,
         .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .ptr_add, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
@@ -1778,7 +1819,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
         .clz, .ctz, .popcnt, .bswap, .bit_reverse, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
             counts[inst.data.un.a.index()] += 1;
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             counts[inst.data.fma.a.index()] += 1;
             counts[inst.data.fma.b.index()] += 1;
             counts[inst.data.fma.c.index()] += 1;

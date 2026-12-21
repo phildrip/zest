@@ -357,6 +357,7 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.mem_op.len));
                 hashU16(&h, @bitCast(inst.data.mem_op.flags));
             },
+            .a64_sha256su0,
             .add,
             .sub,
             .mul,
@@ -419,7 +420,7 @@ pub fn computeKey(
             => {
                 hashU32(&h, @backingInt(inst.data.un.a));
             },
-            .fma => {
+            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 hashU32(&h, @backingInt(inst.data.fma.a));
                 hashU32(&h, @backingInt(inst.data.fma.b));
                 hashU32(&h, @backingInt(inst.data.fma.c));

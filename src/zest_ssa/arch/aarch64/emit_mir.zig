@@ -2285,6 +2285,63 @@ const Emitter = struct {
                 try self.emit(.str(scratch, .{ .unsigned_offset = .{ .base = base, .offset = 0x100 } }));
             },
 
+            .a64_sha256su0 => {
+                // `sha256su0 vD.4s, vN.4s`: 0x5e282800 | (rn << 5) | rd
+                // Use emitter scratch FP `v30` when `dst == src_b` so writing `a` cannot clobber `b`.
+                const dst = pregs[0];
+                const src_a = pregs[1];
+                const src_b = pregs[2];
+                const dst_a = fpAlias(dst);
+                const va = fpAlias(src_a);
+                if (dst.index() == src_b.index()) {
+                    const tmp = a64_target.emitter_scratch_fp;
+                    const tmp_a = fpAlias(tmp);
+                    try self.emit(.orr(tmp_a.@"16b"(), va.@"16b"(), .{ .register = va.@"16b"() }));
+                    const word: u32 = 0x5e282800 | (@as(u32, src_b.index()) << 5) | tmp.index();
+                    try self.emit(@bitCast(word));
+                    try self.emit(.orr(dst_a.@"16b"(), tmp_a.@"16b"(), .{ .register = tmp_a.@"16b"() }));
+                } else {
+                    if (dst.index() != src_a.index()) {
+                        try self.emit(.orr(dst_a.@"16b"(), va.@"16b"(), .{ .register = va.@"16b"() }));
+                    }
+                    const word: u32 = 0x5e282800 | (@as(u32, src_b.index()) << 5) | dst.index();
+                    try self.emit(@bitCast(word));
+                }
+            },
+
+            .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+                // ARMv8-A SHA-256 3-operand crypto encodings (verified via llvm-mc -mattr=+sha2):
+                // - sha256su1 vD.4s, vN.4s, vM.4s: 0x5e006000 | (rm << 16) | (rn << 5) | rd
+                // - sha256h   qD, qN, vM.4s:       0x5e004000 | (rm << 16) | (rn << 5) | rd
+                // - sha256h2  qD, qN, vM.4s:       0x5e005000 | (rm << 16) | (rn << 5) | rd
+                const base_word: u32 = switch (op) {
+                    .a64_sha256su1 => 0x5e006000,
+                    .a64_sha256h => 0x5e004000,
+                    .a64_sha256h2 => 0x5e005000,
+                    else => unreachable,
+                };
+                const dst = pregs[0];
+                const src_a = pregs[1];
+                const src_b = pregs[2];
+                const src_c = pregs[3];
+                const dst_a = fpAlias(dst);
+                const va = fpAlias(src_a);
+                if (dst.index() == src_b.index() or dst.index() == src_c.index()) {
+                    const tmp = a64_target.emitter_scratch_fp;
+                    const tmp_a = fpAlias(tmp);
+                    try self.emit(.orr(tmp_a.@"16b"(), va.@"16b"(), .{ .register = va.@"16b"() }));
+                    const word: u32 = base_word | (@as(u32, src_c.index()) << 16) | (@as(u32, src_b.index()) << 5) | tmp.index();
+                    try self.emit(@bitCast(word));
+                    try self.emit(.orr(dst_a.@"16b"(), tmp_a.@"16b"(), .{ .register = tmp_a.@"16b"() }));
+                } else {
+                    if (dst.index() != src_a.index()) {
+                        try self.emit(.orr(dst_a.@"16b"(), va.@"16b"(), .{ .register = va.@"16b"() }));
+                    }
+                    const word: u32 = base_word | (@as(u32, src_c.index()) << 16) | (@as(u32, src_b.index()) << 5) | dst.index();
+                    try self.emit(@bitCast(word));
+                }
+            },
+
             // ----------------------------------------------------------------
             // NEON 128-bit vector operations (`v128`)
             // ----------------------------------------------------------------
@@ -4915,4 +4972,65 @@ test "AArch64 emitMir: Phase 57 vmovemask encodes branchless NEON USHR + SWAR ma
     }
     try testing.expect(saw_ushr);
     try testing.expect(saw_orr_lsl8);
+}
+
+test "AArch64 emitMir: Phase 65 sha256 crypto ops (encodings and v30 alias safety)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = ir.Func.init("p65_sha256", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .v128);
+    const bb0 = try f.addBlock(gpa);
+    const w0 = try f.addBlockParam(gpa, bb0, .v128);
+    const w1 = try f.addBlockParam(gpa, bb0, .v128);
+    const w2 = try f.addBlockParam(gpa, bb0, .v128);
+    const w3 = try f.addBlockParam(gpa, bb0, .v128);
+    const su0 = try f.appendInst(gpa, bb0, .a64_sha256su0, .v128, .{ .bin = .{ .a = w0, .b = w1 } });
+    const su1 = try f.appendInst(gpa, bb0, .a64_sha256su1, .v128, .{ .fma = .{ .a = su0, .b = w2, .c = w3 } });
+    const h1 = try f.appendInst(gpa, bb0, .a64_sha256h, .v128, .{ .fma = .{ .a = w0, .b = w1, .c = su1 } });
+    const h2 = try f.appendInst(gpa, bb0, .a64_sha256h2, .v128, .{ .fma = .{ .a = w1, .b = w0, .c = h1 } });
+    _ = try f.addRet(gpa, bb0, &.{h2});
+
+    var e = try emitTestFunc(gpa, &f);
+    defer {
+        e.mir.deinit(gpa);
+        e.alloc.deinit(gpa);
+        e.isel.deinit(gpa);
+    }
+
+    var saw_su0 = false;
+    var saw_su1 = false;
+    var saw_h = false;
+    var saw_h2 = false;
+    const vtmp = a64_target.emitter_scratch_fp.index();
+    {
+        const vi = findOp(&e.isel.vfunc, .a64_sha256su0).?;
+        const dst = e.alloc.operand_regs[vi.operands.start].index();
+        const b = e.alloc.operand_regs[vi.operands.start + 2].index();
+        const rd = if (dst == b) vtmp else dst;
+        const exp: u32 = 0x5e282800 | (@as(u32, b) << 5) | rd;
+        for (0..e.mir.body.len) |i| {
+            if (instWord(bodyFwdAt(&e.mir, i)) == exp) saw_su0 = true;
+        }
+    }
+    inline for (.{
+        .{ .a64_sha256su1, @as(u32, 0x5e006000), &saw_su1 },
+        .{ .a64_sha256h, @as(u32, 0x5e004000), &saw_h },
+        .{ .a64_sha256h2, @as(u32, 0x5e005000), &saw_h2 },
+    }) |entry| {
+        const vi = findOp(&e.isel.vfunc, entry[0]).?;
+        const dst = e.alloc.operand_regs[vi.operands.start].index();
+        const b = e.alloc.operand_regs[vi.operands.start + 2].index();
+        const c = e.alloc.operand_regs[vi.operands.start + 3].index();
+        const rd = if (dst == b or dst == c) vtmp else dst;
+        const exp: u32 = entry[1] | (@as(u32, c) << 16) | (@as(u32, b) << 5) | rd;
+        for (0..e.mir.body.len) |i| {
+            if (instWord(bodyFwdAt(&e.mir, i)) == exp) entry[2].* = true;
+        }
+    }
+    try testing.expect(saw_su0);
+    try testing.expect(saw_su1);
+    try testing.expect(saw_h);
+    try testing.expect(saw_h2);
 }
