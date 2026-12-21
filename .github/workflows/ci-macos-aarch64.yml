@@ -17,8 +17,8 @@ concurrency:
 
 env:
   ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
-  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.2"
-  ZEST_BOOTSTRAP_SHA256: "b447967522970a42445d2131a2d25cb74865518979624acd47e800dcc56af336"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.3"
+  ZEST_BOOTSTRAP_SHA256: "18e35dda6f5fd3fd6d3459f0945fddda771afb5f027a7e75ad7793fe95f83ca2"
   ZEST_JOBS: "4"
 
 jobs:
@@ -67,12 +67,12 @@ jobs:
           "${ZEST_DIR}/bin/zest" version
           "${ZEST_DIR}/bin/zest" env
 
-      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
           rc=0
-          zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref || rc=$?
+          zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref || rc=$?
           if (( rc != 0 )); then
             echo "=== zest build failed (exit ${rc}); checking macOS crash reports ==="
             sleep 3
