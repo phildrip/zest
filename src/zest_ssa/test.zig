@@ -23283,3 +23283,244 @@ test "bit-packed vector const in struct preserves adjacent canary fields" {
     try testing.expectEqual(@as(u4, 1), ub.v[0]);
     try testing.expectEqual(@as(u4, 8), ub.v[7]);
 }
+
+test "Phase 68: shl_sat unsigned, signed, odd-width, and wide shift amounts" {
+    const H = struct {
+        noinline fn shlSatU8(a: u8, b: u64) u8 {
+            return a <<| b;
+        }
+        noinline fn shlSatU32(a: u32, b: u6) u32 {
+            return a <<| b;
+        }
+        noinline fn shlSatU64(a: u64, b: u8) u64 {
+            return a <<| b;
+        }
+        noinline fn shlSatU10(a: u10, b: u8) u10 {
+            return a <<| b;
+        }
+        noinline fn shlSatI8(a: i8, b: u64) i8 {
+            return a <<| b;
+        }
+        noinline fn shlSatI32(a: i32, b: u8) i32 {
+            return a <<| b;
+        }
+        noinline fn shlSatI64(a: i64, b: u8) i64 {
+            return a <<| b;
+        }
+    };
+
+    // Unsigned u8 with wide u64 shift amount (including 256 which truncates to 0 in u8!).
+    try testing.expectEqual(@as(u8, 0x15), H.shlSatU8(0x15, 0));
+    try testing.expectEqual(@as(u8, 0x54), H.shlSatU8(0x15, 2));
+    try testing.expectEqual(@as(u8, 0xff), H.shlSatU8(0x15, 4));
+    try testing.expectEqual(@as(u8, 0), H.shlSatU8(0, 8));
+    try testing.expectEqual(@as(u8, 0), H.shlSatU8(0, 256));
+    try testing.expectEqual(@as(u8, 0xff), H.shlSatU8(1, 8));
+    try testing.expectEqual(@as(u8, 0xff), H.shlSatU8(1, 256));
+
+    // Unsigned u32 & u64.
+    try testing.expectEqual(@as(u32, 0x8000_0000), H.shlSatU32(1, 31));
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), H.shlSatU32(1, 32));
+    try testing.expectEqual(@as(u32, 0), H.shlSatU32(0, 63));
+    try testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), H.shlSatU64(1, 63));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), H.shlSatU64(1, 64));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), H.shlSatU64(3, 63));
+    try testing.expectEqual(@as(u64, 0), H.shlSatU64(0, 200));
+
+    // Odd-width unsigned u10.
+    try testing.expectEqual(@as(u10, 512), H.shlSatU10(1, 9));
+    try testing.expectEqual(@as(u10, 1023), H.shlSatU10(1, 10));
+    try testing.expectEqual(@as(u10, 1023), H.shlSatU10(3, 9));
+    try testing.expectEqual(@as(u10, 0), H.shlSatU10(0, 50));
+
+    // Signed i8: exact min (-1 << 7 == -128), positive overflow (+127), negative overflow (-128), wide shift 256.
+    try testing.expectEqual(@as(i8, -128), H.shlSatI8(-128, 0));
+    try testing.expectEqual(@as(i8, -128), H.shlSatI8(-1, 7));
+    try testing.expectEqual(@as(i8, 127), H.shlSatI8(1, 7));
+    try testing.expectEqual(@as(i8, -128), H.shlSatI8(-2, 7));
+    try testing.expectEqual(@as(i8, -128), H.shlSatI8(-1, 8));
+    try testing.expectEqual(@as(i8, -128), H.shlSatI8(-1, 256));
+    try testing.expectEqual(@as(i8, 127), H.shlSatI8(1, 256));
+    try testing.expectEqual(@as(i8, 0), H.shlSatI8(0, 256));
+    try testing.expectEqual(@as(i8, -40), H.shlSatI8(-5, 3));
+
+    // Signed i32 & i64.
+    try testing.expectEqual(@as(i32, std.math.minInt(i32)), H.shlSatI32(-1, 31));
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), H.shlSatI32(1, 31));
+    try testing.expectEqual(@as(i32, std.math.minInt(i32)), H.shlSatI32(-1, 32));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), H.shlSatI64(-1, 63));
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), H.shlSatI64(1, 63));
+    try testing.expectEqual(@as(i64, 0), H.shlSatI64(0, 100));
+}
+
+test "Phase 68: small/wide/bit-packed vector ops (parseInt3, HeadParser, Certificate, flate)" {
+    const H = struct {
+        noinline fn parseInt3(text: *const [3]u8) u10 {
+            const nnn: @Vector(3, u8) = text.*;
+            const zero: @Vector(3, u8) = .{ '0', '0', '0' };
+            const mmm: @Vector(3, u10) = .{ 100, 10, 1 };
+            return @reduce(.Add, (nnn -% zero) *% mmm);
+        }
+
+        noinline fn countCrLf16(chunk: *const [16]u8) u8 {
+            const v: @Vector(16, u8) = chunk.*;
+            const matches_r: @Vector(16, u1) = @bitCast(v == @as(@Vector(16, u8), @splat('\r')));
+            const matches_n: @Vector(16, u1) = @bitCast(v == @as(@Vector(16, u8), @splat('\n')));
+            const matches_or: @Vector(16, u8) = matches_r | matches_n;
+            return @reduce(.Add, matches_or);
+        }
+
+        noinline fn parseTimeDigits(text: *const [2]u8) ?u8 {
+            const V = @Vector(2, u16);
+            const bytes: V = text.*;
+            const zero: V = @splat('0');
+            const mm: V = .{ 10, 1 };
+            const d = bytes -% zero;
+            if (@reduce(.Or, d > @as(V, @splat(9)))) return null;
+            return @intCast(@reduce(.Add, d *% mm));
+        }
+
+        noinline fn parseYear4(text: *const [4]u8) ?u16 {
+            const V = @Vector(4, u32);
+            const bytes: V = text.*;
+            const zero: V = @splat('0');
+            const mmmm: V = .{ 1000, 100, 10, 1 };
+            const d = bytes -% zero;
+            if (@reduce(.Or, d > @as(V, @splat(9)))) return null;
+            return @intCast(@reduce(.Add, d *% mmmm));
+        }
+
+        noinline fn maxWeighted16(freqs: *const [16]u16) u16 {
+            const V = @Vector(16, u16);
+            const weights: V = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+            const encoded = freqs.* != @as(V, @splat(0));
+            return @reduce(.Max, @as(V, @intFromBool(encoded)) * weights);
+        }
+
+        noinline fn dotIota16(freq_sums: [16]u16) u32 {
+            return @reduce(.Add, @as(@Vector(16, u32), freq_sums) * std.simd.iota(u32, 16));
+        }
+    };
+
+    try testing.expectEqual(@as(u10, 0), H.parseInt3("000"));
+    try testing.expectEqual(@as(u10, 418), H.parseInt3("418"));
+    try testing.expectEqual(@as(u10, 999), H.parseInt3("999"));
+
+    try testing.expectEqual(@as(u8, 4), H.countCrLf16("GET / HTTP\r\n\r\nab"));
+    try testing.expectEqual(@as(u8, 0), H.countCrLf16("0123456789abcdef"));
+
+    try testing.expectEqual(@as(?u8, 42), H.parseTimeDigits("42"));
+    try testing.expectEqual(@as(?u8, null), H.parseTimeDigits("0:"));
+    try testing.expectEqual(@as(?u8, null), H.parseTimeDigits("Di"));
+
+    try testing.expectEqual(@as(?u16, 1988), H.parseYear4("1988"));
+    try testing.expectEqual(@as(?u16, 9999), H.parseYear4("9999"));
+    try testing.expectEqual(@as(?u16, null), H.parseYear4("999b"));
+
+    var freqs: [16]u16 = @splat(0);
+    try testing.expectEqual(@as(u16, 0), H.maxWeighted16(&freqs));
+    freqs[5] = 3;
+    try testing.expectEqual(@as(u16, 6), H.maxWeighted16(&freqs));
+    freqs[14] = 1;
+    try testing.expectEqual(@as(u16, 15), H.maxWeighted16(&freqs));
+
+    var sums: [16]u16 = @splat(0);
+    sums[3] = 10; // 10 * 3 = 30
+    sums[15] = 2; // 2 * 15 = 30
+    try testing.expectEqual(@as(u32, 60), H.dotIota16(sums));
+}
+
+test "Phase 68: wide u256/u384/i256 integers (sret, load/store, bitcast, cmp)" {
+    const H = struct {
+        noinline fn readU256(bytes: *const [32]u8) u256 {
+            return std.mem.readInt(u256, bytes, .little);
+        }
+        noinline fn readU384(bytes: *const [48]u8) u384 {
+            return std.mem.readInt(u384, bytes, .little);
+        }
+        noinline fn writeU256(val: u256, out: *[32]u8) void {
+            out.* = @bitCast(val);
+        }
+        noinline fn cmpLtU256(a: *const u256, b: *const u256) bool {
+            return a.* < b.*;
+        }
+        noinline fn cmpLeU384(a: *const u384, b: *const u384) bool {
+            return a.* <= b.*;
+        }
+        noinline fn cmpEqU384(a: *const u384, b: *const u384) bool {
+            return a.* == b.*;
+        }
+        noinline fn cmpLtI256(a: *const i256, b: *const i256) bool {
+            return a.* < b.*;
+        }
+        noinline fn ltConstU256(bytes: *const [32]u8) bool {
+            const limit: u256 = (@as(u256, 1) << 200) + 0x1234;
+            return readU256(bytes) < limit;
+        }
+    };
+
+    var b32: [32]u8 = @splat(0);
+    b32[0] = 0x33;
+    b32[1] = 0x12;
+    b32[25] = 0x01; // bit 200
+    const v256 = H.readU256(&b32);
+    var out32: [32]u8 = undefined;
+    H.writeU256(v256, &out32);
+    try testing.expectEqualSlices(u8, &b32, &out32);
+    try testing.expect(H.ltConstU256(&b32));
+    b32[0] = 0x34;
+    try testing.expect(!H.ltConstU256(&b32));
+
+    const a256: u256 = (@as(u256, 5) << 192) | 10;
+    const c256: u256 = (@as(u256, 5) << 192) | 11;
+    const d256: u256 = (@as(u256, 6) << 192) | 0;
+    try testing.expect(H.cmpLtU256(&a256, &c256));
+    try testing.expect(!H.cmpLtU256(&c256, &a256));
+    try testing.expect(!H.cmpLtU256(&a256, &a256));
+    try testing.expect(H.cmpLtU256(&c256, &d256));
+
+    var b48: [48]u8 = @splat(0);
+    b48[0] = 0xef;
+    b48[47] = 0x80;
+    const v384 = H.readU384(&b48);
+    var b48_hi = b48;
+    b48_hi[0] = 0xf0;
+    const v384_hi = H.readU384(&b48_hi);
+    try testing.expect(H.cmpEqU384(&v384, &v384));
+    try testing.expect(!H.cmpEqU384(&v384, &v384_hi));
+    try testing.expect(H.cmpLeU384(&v384, &v384));
+    try testing.expect(H.cmpLeU384(&v384, &v384_hi));
+    try testing.expect(!H.cmpLeU384(&v384_hi, &v384));
+
+    const neg256: i256 = -1;
+    const pos256: i256 = 1;
+    const neg_big: i256 = -(@as(i256, 1) << 200);
+    try testing.expect(H.cmpLtI256(&neg256, &pos256));
+    try testing.expect(!H.cmpLtI256(&pos256, &neg256));
+    try testing.expect(H.cmpLtI256(&neg_big, &neg256));
+}
+
+test "Phase 68: bit-packed vector intCast preserves lane values" {
+    const H = struct {
+        noinline fn u1ToU10(a: @Vector(2, u16), b: @Vector(2, u16)) [2]u10 {
+            const cmp_u1: @Vector(2, u1) = @intFromBool(a > b);
+            const widened: @Vector(2, u10) = cmp_u1;
+            return .{ widened[0], widened[1] };
+        }
+        noinline fn u5ToU10(x: u5, y: u5) [2]u10 {
+            const src: @Vector(2, u5) = .{ x, y };
+            const dst: @Vector(2, u10) = src;
+            return .{ dst[0], dst[1] };
+        }
+        noinline fn u10ToU16(x: u10, y: u10) [2]u16 {
+            const src: @Vector(2, u10) = .{ x, y };
+            const dst: @Vector(2, u16) = src;
+            return .{ dst[0], dst[1] };
+        }
+    };
+
+    try testing.expectEqual([2]u10{ 0, 1 }, H.u1ToU10(.{ 3, 9 }, .{ 5, 2 }));
+    try testing.expectEqual([2]u10{ 1, 0 }, H.u1ToU10(.{ 9, 1 }, .{ 5, 2 }));
+    try testing.expectEqual([2]u10{ 19, 27 }, H.u5ToU10(19, 27));
+    try testing.expectEqual([2]u16{ 701, 1021 }, H.u10ToU16(701, 1021));
+}
