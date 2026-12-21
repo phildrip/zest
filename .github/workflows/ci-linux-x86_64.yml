@@ -107,7 +107,7 @@ jobs:
           restore-keys: |
             zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
 
-      - name: Download built Zest compiler & zest-runner
+      - name: Download built Zest compiler
         uses: actions/download-artifact@v4
         with:
           name: zest-out-x86_64-linux
