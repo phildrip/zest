@@ -16,9 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZEST_BOOTSTRAP_TAG: "zest-0.1.0"
-  ZEST_BOOTSTRAP_VERSION: "0.1.0"
-  ZEST_BOOTSTRAP_SHA256: "f0c3e6afe9994fe1ff82b4654675ba480281d9be26c2d22d4ff0d2007bf8cde9"
+  ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.5"
+  ZEST_BOOTSTRAP_SHA256: "1f7e68cbdf3b4ff4ab17f4b0e86e443616671f2e7f3719daf23cd5ebdcf67380"
   ZEST_JOBS: "4"
 
 jobs:
@@ -90,12 +90,12 @@ jobs:
           "ZIG_GLOBAL_CACHE_DIR=$gcacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & "$zestDir\bin\zest.exe" version
 
-      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          zest.exe build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseSafe" -Dstrip "-Duse-llvm=false" -Dno-langref
+          zest.exe build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseFast" -Dstrip "-Duse-llvm=false" -Dno-langref
           .\zest-out\bin\zest.exe version
           .\zest-out\bin\zest.exe env
 

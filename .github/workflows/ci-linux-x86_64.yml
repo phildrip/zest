@@ -16,9 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZEST_BOOTSTRAP_TAG: "zest-0.1.0"
-  ZEST_BOOTSTRAP_VERSION: "0.1.0"
-  ZEST_BOOTSTRAP_SHA256: "d403e269ebcbb6f3b14e73e497cdc39fc5176f3c2bc086e1b4e7ce0f0af4d7a0"
+  ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.5"
+  ZEST_BOOTSTRAP_SHA256: "1b8d3ba9ac5539f2217e56c163f63ed925b9a455391abf6e311c4e17a333bc7e"
   ZIG_BOOTSTRAP_VERSION: "0.17.1"
   ZEST_JOBS: "4"
 
@@ -58,11 +58,11 @@ jobs:
           "${ZEST_DIR}/bin/zest" version
           "${ZEST_DIR}/bin/zest" env
 
-      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 900s zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
+          timeout -k 2s 900s zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
