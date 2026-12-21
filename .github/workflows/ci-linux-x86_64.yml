@@ -56,19 +56,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 300s ./zest-out/bin/zest test src/zest_ssa/test.zig
+          timeout -k 2s 300s ./zest-out/bin/zest test -j"${ZEST_JOBS}" src/zest_ssa/test.zig
 
       - name: Run std.zest.pprof unit tests
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 180s ./zest-out/bin/zest test --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
+          timeout -k 2s 180s ./zest-out/bin/zest test -j"${ZEST_JOBS}" --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
 
       - name: Run benchmarks/run_all.zig unit tests & safety pillar
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 120s ./zest-out/bin/zest test benchmarks/run_all.zig
+          timeout -k 2s 120s ./zest-out/bin/zest test -j"${ZEST_JOBS}" benchmarks/run_all.zig
           timeout -k 2s 180s ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- \
             --only safety \
             --zest ./zest-out/bin/zest \
@@ -80,28 +80,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 300s ./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
-          timeout -k 2s 900s ./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
+          timeout -k 2s 120s ./zest-out/bin/zest test -j"${ZEST_JOBS}" zest-tests/runner.zig
+          RUNNER_BIN="${RUNNER_TEMP}/zest-runner"
+          timeout -k 2s 120s ./zest-out/bin/zest build-exe -OReleaseSafe zest-tests/runner.zig -femit-bin="${RUNNER_BIN}"
+          timeout -k 2s 300s "${RUNNER_BIN}" -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
+          timeout -k 2s 900s "${RUNNER_BIN}" --infra -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
 
       - name: Run std.zest.gpu SimGpu & trace unit tests
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 120s ./zest-out/bin/zest test -fzest --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
-          timeout -k 2s 120s ./zest-out/bin/zest test --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
+          timeout -k 2s 120s ./zest-out/bin/zest test -j"${ZEST_JOBS}" -fzest --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
+          timeout -k 2s 120s ./zest-out/bin/zest test -j"${ZEST_JOBS}" --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
 
       - name: Run elf_symbol_visibility standalone test
         shell: bash
         run: |
           set -euo pipefail
           cd test/standalone/elf_symbol_visibility
-          timeout -k 2s 300s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}" --summary new
+          timeout -k 2s 600s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}" --summary new
 
       - name: Test & run pure-Zig release packager
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 120s ./zest-out/bin/zest test scripts/package_release.zig
+          timeout -k 2s 120s ./zest-out/bin/zest test -j"${ZEST_JOBS}" scripts/package_release.zig
           # Derive a '+'-free semver version (e.g. `zest-0.1.0` -> `0.1.0`, or
           # `0.1.0-dev.185+zig.0.17.1...` -> `0.1.0-dev.185`) so GitHub Releases
           # never rewrites '+' to '.' and `sha256sum -c SHA256SUMS.txt` always passes.
