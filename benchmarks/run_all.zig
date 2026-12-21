@@ -97,8 +97,19 @@ pub const Config = struct {
     runs_override: ?u32 = null,
     compile_runs_override: ?u32 = null,
     warmup_runs_override: ?u32 = null,
+    jobs_override: ?u32 = null,
     pillars: PillarSelection = .{},
     help: bool = false,
+
+    /// Effective worker count for parallelizable benchmark phases.
+    /// Honors an explicit `-j` / `--jobs` override; otherwise defaults to the
+    /// host logical CPU count capped at 6 to avoid oversubscribing shared CI
+    /// or workstation hosts while keeping compile-heavy phases fast.
+    pub fn effectiveJobs(self: Config) usize {
+        if (self.jobs_override) |n| return @as(usize, n);
+        const cpu_count = std.Thread.getCpuCount() catch 1;
+        return @min(@max(cpu_count, 1), 6);
+    }
 
     /// Effective number of clean compile iterations per configuration.
     pub fn effectiveCompileRuns(self: Config) u32 {
@@ -649,6 +660,7 @@ fn runHarness(
             upstream_zig.?,
             cache_dir,
             tmp_dir,
+            cfg.effectiveJobs(),
             err_out,
         );
     }
@@ -765,6 +777,15 @@ pub fn parseArgs(raw_args: []const [:0]const u8) !Config {
             cfg.warmup_runs_override = try parseNonNegativeU32(raw_args[i]);
         } else if (std.mem.startsWith(u8, arg, "--warmup-runs=")) {
             cfg.warmup_runs_override = try parseNonNegativeU32(arg["--warmup-runs=".len..]);
+        } else if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--jobs")) {
+            i += 1;
+            if (i >= raw_args.len) return error.MissingFlagValue;
+            cfg.jobs_override = try parsePositiveU32(raw_args[i]);
+        } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
+            const val = try requireNonEmptyValue(arg["--jobs=".len..]);
+            cfg.jobs_override = try parsePositiveU32(val);
+        } else if (std.mem.startsWith(u8, arg, "-j")) {
+            cfg.jobs_override = try parsePositiveU32(arg[2..]);
         } else if (std.mem.eql(u8, arg, "--json-out")) {
             i += 1;
             if (i >= raw_args.len) return error.MissingFlagValue;
@@ -852,6 +873,7 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  --runs <n>            Timed runtime runs per config (also caps compile runs)
         \\  --compile-runs <n>    Override clean compile runs per config (default: 3; quick: 1)
         \\  --warmup-runs <n>     Override warmup runs before timing (default: 1)
+        \\  -j, --jobs <n>        Max parallel workers for independent tasks (default: min(cpus, 6))
         \\  --quick               Fast verification mode (1 compile, 1 warmup, 2 runtime runs)
         \\  --zest <path>         Path to Zest compiler binary (default: ./zest-out/bin/zest)
         \\  --zest-lib <path>     Path to Zest lib directory (default: ./lib)
@@ -2061,10 +2083,326 @@ fn computeModeGeomean(
 }
 
 // ============================================================================
+// Bounded Parallel Worker Pool
+// ============================================================================
+
+/// Executes `total_tasks` indexed work items (`0..total_tasks`) across at most
+/// `jobs` OS threads using a lock-free atomic work-stealing cursor.
+///
+/// Design & invariants:
+/// - `total_tasks == 0` returns immediately without spawning any threads.
+/// - `worker_count <= 1` executes inline on the calling thread with zero
+///   thread-spawn overhead.
+/// - `worker_count > 1` spawns up to `worker_count - 1` helper threads (capped
+///   at a fixed stack buffer so no heap allocation is needed) and runs the
+///   calling thread as worker 0.
+/// - If `std.Thread.spawn` fails partway through, the calling thread drains all
+///   remaining work items and joins every already-spawned thread before
+///   returning so stack-resident pool state is never outlived and zero threads
+///   leak.
+/// - Each task index is claimed at most once via `fetchAdd(1, .monotonic)`;
+///   `Thread.join()` provides the happens-before barrier before the caller
+///   reads per-task output slots.
+pub fn runBoundedPool(
+    total_tasks: usize,
+    jobs: usize,
+    ctx: anytype,
+    comptime workerFn: fn (@TypeOf(ctx), usize) void,
+) void {
+    if (total_tasks == 0) return;
+
+    const max_workers: usize = 64;
+    const worker_count = @min(@min(@max(jobs, 1), total_tasks), max_workers);
+    if (worker_count <= 1) {
+        for (0..total_tasks) |task_idx| {
+            workerFn(ctx, task_idx);
+        }
+        return;
+    }
+
+    const State = struct {
+        next_task: std.atomic.Value(usize),
+        total: usize,
+        ctx: @TypeOf(ctx),
+
+        fn run(self: *@This()) void {
+            while (true) {
+                const idx = self.next_task.fetchAdd(1, .monotonic);
+                if (idx >= self.total) return;
+                workerFn(self.ctx, idx);
+            }
+        }
+    };
+
+    var state: State = .{
+        .next_task = std.atomic.Value(usize).init(0),
+        .total = total_tasks,
+        .ctx = ctx,
+    };
+
+    var threads: [max_workers - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    const helpers_wanted = worker_count - 1;
+    while (spawned < helpers_wanted) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, State.run, .{&state}) catch break;
+    }
+
+    // Calling thread participates as worker 0 and drains remaining items even
+    // if OS thread limits prevented spawning all requested helper threads.
+    state.run();
+
+    for (threads[0..spawned]) |t| {
+        t.join();
+    }
+}
+
+// ============================================================================
 // Pillar 2: Static Safety Showcase
 // ============================================================================
 
-/// Runs Pillar 2 verifying all 7 Zig bug classes, the affine async leak, and the safe counterpart.
+/// Pre-allocated per-task result slot written exclusively by the worker that
+/// claims `task_idx` in `runPillarSafety`, eliminating shared-container locking
+/// and preserving deterministic canonical output ordering after join.
+const SafetyTaskSlot = struct {
+    diag: ?[]u8 = null,
+    safe_output: ?[]u8 = null,
+    fail_msg: ?[]u8 = null,
+    err: ?anyerror = null,
+
+    /// Releases any heap-owned strings still held by this slot.
+    fn deinit(self: *SafetyTaskSlot, gpa: std.mem.Allocator) void {
+        if (self.diag) |d| gpa.free(d);
+        if (self.safe_output) |s| gpa.free(s);
+        if (self.fail_msg) |m| gpa.free(m);
+        self.* = .{};
+    }
+};
+
+/// Read-only shared context passed to Pillar 2 safety worker threads.
+/// Workers allocate scratch buffers from a per-task `ArenaAllocator` backed by
+/// the thread-safe `gpa` and write results solely to `slots[task_idx]`.
+const SafetyTaskCtx = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    safety_dir: []const u8,
+    work_root: []const u8,
+    zest_exe: []const u8,
+    zest_lib: []const u8,
+    upstream_zig: []const u8,
+    up_gcache: []const u8,
+    zest_gcache: []const u8,
+    up_env: *const std.process.Environ.Map,
+    zest_env: *const std.process.Environ.Map,
+    slots: []SafetyTaskSlot,
+};
+
+/// Executes a single Pillar 2 safety task (`0..safety_zig_cases.len - 1` for
+/// the 7 Zig bug classes, `safety_zig_cases.len` for `08_async_leaked_future.zest`,
+/// and `safety_zig_cases.len + 1` for `09_safe_zest_counterpart.zest`).
+fn runSafetyTask(ctx: *const SafetyTaskCtx, task_idx: usize) void {
+    const slot = &ctx.slots[task_idx];
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    if (task_idx < safety_zig_cases.len) {
+        const spec = safety_zig_cases[task_idx];
+        const src = std.fs.path.join(scratch, &.{ ctx.safety_dir, spec.filename }) catch |e| {
+            slot.err = e;
+            return;
+        };
+
+        const up_lc_name = std.fmt.allocPrint(scratch, "up_{s}", .{spec.filename}) catch |e| {
+            slot.err = e;
+            return;
+        };
+        const up_lc = std.fs.path.join(scratch, &.{ ctx.work_root, up_lc_name }) catch |e| {
+            slot.err = e;
+            return;
+        };
+        cleanDir(ctx.io, up_lc) catch |e| {
+            slot.err = e;
+            return;
+        };
+
+        const up_proc = runCmd(scratch, ctx.io, &.{
+            ctx.upstream_zig, "build-obj", "-OReleaseSafe", "-fno-emit-bin",
+            "--cache-dir", up_lc, "--global-cache-dir", ctx.up_gcache, src,
+        }, ctx.up_env) catch |e| {
+            slot.err = e;
+            return;
+        };
+        if (!up_proc.succeeded()) {
+            slot.fail_msg = std.fmt.allocPrint(
+                ctx.gpa,
+                "Expected upstream Zig to accept {s}, but it failed:\n{s}\n",
+                .{ spec.filename, up_proc.stderr },
+            ) catch null;
+            slot.err = error.SafetyUpstreamFailed;
+            return;
+        }
+
+        const z_lc_name = std.fmt.allocPrint(scratch, "z_{s}", .{spec.filename}) catch |e| {
+            slot.err = e;
+            return;
+        };
+        const z_lc = std.fs.path.join(scratch, &.{ ctx.work_root, z_lc_name }) catch |e| {
+            slot.err = e;
+            return;
+        };
+        cleanDir(ctx.io, z_lc) catch |e| {
+            slot.err = e;
+            return;
+        };
+
+        const z_proc = runCmd(scratch, ctx.io, &.{
+            ctx.zest_exe, "build-obj", "-fzest", "-fno-llvm", "-fno-emit-bin",
+            "--zig-lib-dir", ctx.zest_lib, "--cache-dir", z_lc, "--global-cache-dir", ctx.zest_gcache, src,
+        }, ctx.zest_env) catch |e| {
+            slot.err = e;
+            return;
+        };
+        if (z_proc.succeeded()) {
+            slot.fail_msg = std.fmt.allocPrint(
+                ctx.gpa,
+                "Expected Zest -fzest to reject {s}, but it compiled!\n",
+                .{spec.filename},
+            ) catch null;
+            slot.err = error.SafetyZestAcceptedBug;
+            return;
+        }
+        const diag = extractZestDiag(z_proc.stderr);
+        if (std.mem.indexOf(u8, diag, spec.expected_diag) == null) {
+            slot.fail_msg = std.fmt.allocPrint(
+                ctx.gpa,
+                "Expected diagnostic `{s}` for {s}, got `{s}`:\n{s}\n",
+                .{ spec.expected_diag, spec.filename, diag, z_proc.stderr },
+            ) catch null;
+            slot.err = error.SafetyDiagnosticMismatch;
+            return;
+        }
+
+        slot.diag = ctx.gpa.dupe(u8, diag) catch |e| {
+            slot.err = e;
+            return;
+        };
+        return;
+    }
+
+    if (task_idx == safety_zig_cases.len) {
+        // 08: Zest-specific affine async future leak
+        const async_leak_src = std.fs.path.join(scratch, &.{ ctx.safety_dir, "08_async_leaked_future.zest" }) catch |e| {
+            slot.err = e;
+            return;
+        };
+        const z_lc = std.fs.path.join(scratch, &.{ ctx.work_root, "z_08" }) catch |e| {
+            slot.err = e;
+            return;
+        };
+        cleanDir(ctx.io, z_lc) catch |e| {
+            slot.err = e;
+            return;
+        };
+
+        const z8 = runCmd(scratch, ctx.io, &.{
+            ctx.zest_exe, "build-obj", "-fno-llvm", "-fno-emit-bin",
+            "--zig-lib-dir", ctx.zest_lib, "--cache-dir", z_lc, "--global-cache-dir", ctx.zest_gcache, async_leak_src,
+        }, ctx.zest_env) catch |e| {
+            slot.err = e;
+            return;
+        };
+        if (z8.succeeded()) {
+            slot.fail_msg = ctx.gpa.dupe(
+                u8,
+                "Expected Zest to reject 08_async_leaked_future.zest, but it compiled!\n",
+            ) catch null;
+            slot.err = error.SafetyZestAcceptedBug;
+            return;
+        }
+        const diag8 = extractZestDiag(z8.stderr);
+        if (std.mem.indexOf(u8, diag8, "zest.core.leak") == null) {
+            slot.fail_msg = std.fmt.allocPrint(
+                ctx.gpa,
+                "Expected zest.core.leak for 08_async_leaked_future.zest, got:\n{s}\n",
+                .{z8.stderr},
+            ) catch null;
+            slot.err = error.SafetyDiagnosticMismatch;
+            return;
+        }
+        slot.diag = ctx.gpa.dupe(u8, diag8) catch |e| {
+            slot.err = e;
+            return;
+        };
+        return;
+    }
+
+    // 09: Safe Core Zest counterpart — must compile cleanly AND execute!
+    const safe_src = std.fs.path.join(scratch, &.{ ctx.safety_dir, "09_safe_zest_counterpart.zest" }) catch |e| {
+        slot.err = e;
+        return;
+    };
+    const safe_bin = std.fs.path.join(scratch, &.{ ctx.work_root, "safe_counterpart_bin" }) catch |e| {
+        slot.err = e;
+        return;
+    };
+    const emit_flag = std.fmt.allocPrint(scratch, "-femit-bin={s}", .{safe_bin}) catch |e| {
+        slot.err = e;
+        return;
+    };
+    const z9_lc = std.fs.path.join(scratch, &.{ ctx.work_root, "z_09" }) catch |e| {
+        slot.err = e;
+        return;
+    };
+    cleanDir(ctx.io, z9_lc) catch |e| {
+        slot.err = e;
+        return;
+    };
+
+    const z9_build = runCmd(scratch, ctx.io, &.{
+        ctx.zest_exe, "build-exe", "-OReleaseSafe", "-fno-llvm",
+        "--zig-lib-dir", ctx.zest_lib, "--cache-dir", z9_lc, "--global-cache-dir", ctx.zest_gcache,
+        emit_flag, safe_src,
+    }, ctx.zest_env) catch |e| {
+        slot.err = e;
+        return;
+    };
+    if (!z9_build.succeeded()) {
+        slot.fail_msg = std.fmt.allocPrint(
+            ctx.gpa,
+            "Safe counterpart failed to compile:\n{s}\n",
+            .{z9_build.stderr},
+        ) catch null;
+        slot.err = error.SafeCounterpartFailed;
+        return;
+    }
+
+    const z9_run = runCmd(scratch, ctx.io, &.{safe_bin}, ctx.zest_env) catch |e| {
+        slot.err = e;
+        return;
+    };
+    const combined9 = combineOutput(scratch, z9_run.stderr, z9_run.stdout) catch |e| {
+        slot.err = e;
+        return;
+    };
+    const trimmed9 = std.mem.trim(u8, combined9, " \t\r\n");
+    if (!z9_run.succeeded() or std.mem.indexOf(u8, trimmed9, "SAFE_COUNTERPART_OK") == null) {
+        slot.fail_msg = std.fmt.allocPrint(
+            ctx.gpa,
+            "Safe counterpart failed at runtime:\n{s}\n",
+            .{trimmed9},
+        ) catch null;
+        slot.err = error.SafeCounterpartFailed;
+        return;
+    }
+    slot.safe_output = ctx.gpa.dupe(u8, trimmed9) catch |e| {
+        slot.err = e;
+        return;
+    };
+}
+
+/// Runs Pillar 2 verifying all 7 Zig bug classes, the affine async leak, and the
+/// safe counterpart in parallel across up to `jobs` bounded workers, then
+/// collects results in deterministic canonical order `0..9`.
 fn runPillarSafety(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -2075,6 +2413,7 @@ fn runPillarSafety(
     upstream_zig: []const u8,
     cache_dir: []const u8,
     tmp_dir: []const u8,
+    jobs: usize,
     err_out: *std.Io.Writer,
 ) !SafetyPillarResult {
     const work_root = try std.fs.path.join(gpa, &.{ cache_dir, "pillar2_safety" });
@@ -2097,142 +2436,87 @@ fn runPillarSafety(
     defer gpa.free(zest_gcache);
     try cleanDir(io, zest_gcache);
 
+    const total_tasks = safety_zig_cases.len + 2;
+    const effective_workers = @min(@max(jobs, 1), total_tasks);
+    try err_out.print(
+        "  [Pillar 2] Verifying {d} safety showcase cases (jobs={d})...\n",
+        .{ total_tasks, effective_workers },
+    );
+    try err_out.flush();
+
+    var slots: [total_tasks]SafetyTaskSlot = @splat(.{});
+    defer for (&slots) |*s| s.deinit(gpa);
+
+    const task_ctx: SafetyTaskCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .safety_dir = safety_dir,
+        .work_root = work_root,
+        .zest_exe = zest_exe,
+        .zest_lib = zest_lib,
+        .upstream_zig = upstream_zig,
+        .up_gcache = up_gcache,
+        .zest_gcache = zest_gcache,
+        .up_env = &up_env,
+        .zest_env = &zest_env,
+        .slots = &slots,
+    };
+
+    runBoundedPool(total_tasks, jobs, &task_ctx, runSafetyTask);
+
+    // Inspect slots in canonical order 0..total_tasks: print all captured
+    // failure diagnostics and return the first error cleanly.
+    var first_err: ?anyerror = null;
+    for (&slots) |*slot| {
+        if (slot.fail_msg) |msg| {
+            try err_out.writeAll(msg);
+        }
+        if (first_err == null and slot.err != null) {
+            first_err = slot.err;
+        }
+    }
+    if (first_err) |err| {
+        try err_out.flush();
+        return err;
+    }
+
     var cases: std.ArrayList(SafetyCaseResult) = .empty;
     errdefer {
         for (cases.items) |*c| c.deinit(gpa);
         cases.deinit(gpa);
     }
+    try cases.ensureTotalCapacity(gpa, safety_zig_cases.len + 1);
 
-    for (safety_zig_cases) |spec| {
-        const src = try std.fs.path.join(gpa, &.{ safety_dir, spec.filename });
-        defer gpa.free(src);
-        try err_out.print("  [Pillar 2] Verifying {s}...\n", .{spec.filename});
-        try err_out.flush();
-
-        const up_lc_name = try std.fmt.allocPrint(gpa, "up_{s}", .{spec.filename});
-        defer gpa.free(up_lc_name);
-        const up_lc = try std.fs.path.join(gpa, &.{ work_root, up_lc_name });
-        defer gpa.free(up_lc);
-        try cleanDir(io, up_lc);
-
-        var up_proc = try runCmd(gpa, io, &.{
-            upstream_zig, "build-obj", "-OReleaseSafe", "-fno-emit-bin",
-            "--cache-dir", up_lc, "--global-cache-dir", up_gcache, src,
-        }, &up_env);
-        defer up_proc.deinit(gpa);
-        if (!up_proc.succeeded()) {
-            try err_out.print("Expected upstream Zig to accept {s}, but it failed:\n{s}\n", .{ spec.filename, up_proc.stderr });
-            return error.SafetyUpstreamFailed;
-        }
-
-        const z_lc_name = try std.fmt.allocPrint(gpa, "z_{s}", .{spec.filename});
-        defer gpa.free(z_lc_name);
-        const z_lc = try std.fs.path.join(gpa, &.{ work_root, z_lc_name });
-        defer gpa.free(z_lc);
-        try cleanDir(io, z_lc);
-
-        var z_proc = try runCmd(gpa, io, &.{
-            zest_exe, "build-obj", "-fzest", "-fno-llvm", "-fno-emit-bin",
-            "--zig-lib-dir", zest_lib, "--cache-dir", z_lc, "--global-cache-dir", zest_gcache, src,
-        }, &zest_env);
-        defer z_proc.deinit(gpa);
-        if (z_proc.succeeded()) {
-            try err_out.print("Expected Zest -fzest to reject {s}, but it compiled!\n", .{spec.filename});
-            return error.SafetyZestAcceptedBug;
-        }
-        const diag = extractZestDiag(z_proc.stderr);
-        if (std.mem.indexOf(u8, diag, spec.expected_diag) == null) {
-            try err_out.print("Expected diagnostic `{s}` for {s}, got `{s}`:\n{s}\n", .{ spec.expected_diag, spec.filename, diag, z_proc.stderr });
-            return error.SafetyDiagnosticMismatch;
-        }
-
-        try cases.ensureUnusedCapacity(gpa, 1);
-        const diag_dup = try gpa.dupe(u8, diag);
+    for (safety_zig_cases, 0..) |spec, idx| {
+        const diag_owned = slots[idx].diag.?;
+        slots[idx].diag = null;
         cases.appendAssumeCapacity(.{
             .file = spec.filename,
             .description = spec.description,
             .upstream_zig = "COMPILES (0 errors)",
             .zest = "REJECTED",
             .expected_diagnostic = spec.expected_diag,
-            .diagnostic = diag_dup,
+            .diagnostic = diag_owned,
         });
     }
 
-    // 08: Zest-specific affine async future leak
-    {
-        const async_leak_src = try std.fs.path.join(gpa, &.{ safety_dir, "08_async_leaked_future.zest" });
-        defer gpa.free(async_leak_src);
-        try err_out.writeAll("  [Pillar 2] Verifying 08_async_leaked_future.zest...\n");
-        try err_out.flush();
+    const diag8_owned = slots[safety_zig_cases.len].diag.?;
+    slots[safety_zig_cases.len].diag = null;
+    cases.appendAssumeCapacity(.{
+        .file = "08_async_leaked_future.zest",
+        .description = "Leaked affine `std.zest.Future` on error path",
+        .upstream_zig = "N/A (.zest)",
+        .zest = "REJECTED",
+        .expected_diagnostic = "zest.core.leak",
+        .diagnostic = diag8_owned,
+    });
 
-        const z_lc = try std.fs.path.join(gpa, &.{ work_root, "z_08" });
-        defer gpa.free(z_lc);
-        try cleanDir(io, z_lc);
-
-        var z8 = try runCmd(gpa, io, &.{
-            zest_exe, "build-obj", "-fno-llvm", "-fno-emit-bin",
-            "--zig-lib-dir", zest_lib, "--cache-dir", z_lc, "--global-cache-dir", zest_gcache, async_leak_src,
-        }, &zest_env);
-        defer z8.deinit(gpa);
-        if (z8.succeeded()) {
-            try err_out.writeAll("Expected Zest to reject 08_async_leaked_future.zest, but it compiled!\n");
-            return error.SafetyZestAcceptedBug;
-        }
-        const diag8 = extractZestDiag(z8.stderr);
-        if (std.mem.indexOf(u8, diag8, "zest.core.leak") == null) {
-            try err_out.print("Expected zest.core.leak for 08_async_leaked_future.zest, got:\n{s}\n", .{z8.stderr});
-            return error.SafetyDiagnosticMismatch;
-        }
-        try cases.ensureUnusedCapacity(gpa, 1);
-        const diag8_dup = try gpa.dupe(u8, diag8);
-        cases.appendAssumeCapacity(.{
-            .file = "08_async_leaked_future.zest",
-            .description = "Leaked affine `std.zest.Future` on error path",
-            .upstream_zig = "N/A (.zest)",
-            .zest = "REJECTED",
-            .expected_diagnostic = "zest.core.leak",
-            .diagnostic = diag8_dup,
-        });
-    }
-
-    // 09: Safe Core Zest counterpart — must compile cleanly AND execute!
-    const safe_src = try std.fs.path.join(gpa, &.{ safety_dir, "09_safe_zest_counterpart.zest" });
-    defer gpa.free(safe_src);
-    const safe_bin = try std.fs.path.join(gpa, &.{ work_root, "safe_counterpart_bin" });
-    defer gpa.free(safe_bin);
-    const emit_flag = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{safe_bin});
-    defer gpa.free(emit_flag);
-    const z9_lc = try std.fs.path.join(gpa, &.{ work_root, "z_09" });
-    defer gpa.free(z9_lc);
-    try cleanDir(io, z9_lc);
-
-    try err_out.writeAll("  [Pillar 2] Compiling & running 09_safe_zest_counterpart.zest...\n");
-    try err_out.flush();
-
-    var z9_build = try runCmd(gpa, io, &.{
-        zest_exe, "build-exe", "-OReleaseSafe", "-fno-llvm",
-        "--zig-lib-dir", zest_lib, "--cache-dir", z9_lc, "--global-cache-dir", zest_gcache,
-        emit_flag, safe_src,
-    }, &zest_env);
-    defer z9_build.deinit(gpa);
-    if (!z9_build.succeeded()) {
-        try err_out.print("Safe counterpart failed to compile:\n{s}\n", .{z9_build.stderr});
-        return error.SafeCounterpartFailed;
-    }
-
-    var z9_run = try runCmd(gpa, io, &.{safe_bin}, &zest_env);
-    defer z9_run.deinit(gpa);
-    const combined9 = try combineOutput(gpa, z9_run.stderr, z9_run.stdout);
-    defer gpa.free(combined9);
-    const trimmed9 = std.mem.trim(u8, combined9, " \t\r\n");
-    if (!z9_run.succeeded() or std.mem.indexOf(u8, trimmed9, "SAFE_COUNTERPART_OK") == null) {
-        try err_out.print("Safe counterpart failed at runtime:\n{s}\n", .{trimmed9});
-        return error.SafeCounterpartFailed;
-    }
+    const safe_output_owned = slots[safety_zig_cases.len + 1].safe_output.?;
+    slots[safety_zig_cases.len + 1].safe_output = null;
 
     return .{
         .cases = cases,
-        .safe_counterpart_output = try gpa.dupe(u8, trimmed9),
+        .safe_counterpart_output = safe_output_owned,
         .bugs_caught_by_upstream = 0,
         .bugs_caught_by_zest = cases.items.len,
     };
@@ -3621,4 +3905,85 @@ test "renderJson and renderMarkdown produce valid structured output" {
     defer gpa.free(md);
     try std.testing.expect(std.mem.indexOf(u8, md, "## Pillar 2:") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "`zest.core.leak`") != null);
+}
+
+test "parseArgs -j / --jobs flags and validation" {
+    const argv_j_space = [_][:0]const u8{ "run_all", "-j", "4" };
+    try std.testing.expectEqual(@as(?u32, 4), (try parseArgs(&argv_j_space)).jobs_override);
+
+    const argv_j_attached = [_][:0]const u8{ "run_all", "-j4" };
+    try std.testing.expectEqual(@as(?u32, 4), (try parseArgs(&argv_j_attached)).jobs_override);
+
+    const argv_jobs_space = [_][:0]const u8{ "run_all", "--jobs", "4" };
+    try std.testing.expectEqual(@as(?u32, 4), (try parseArgs(&argv_jobs_space)).jobs_override);
+
+    const argv_jobs_eq = [_][:0]const u8{ "run_all", "--jobs=4" };
+    try std.testing.expectEqual(@as(?u32, 4), (try parseArgs(&argv_jobs_eq)).jobs_override);
+
+    const argv_j_zero = [_][:0]const u8{ "run_all", "-j", "0" };
+    try std.testing.expectError(error.ZeroNotAllowed, parseArgs(&argv_j_zero));
+
+    const argv_j_attached_zero = [_][:0]const u8{ "run_all", "-j0" };
+    try std.testing.expectError(error.ZeroNotAllowed, parseArgs(&argv_j_attached_zero));
+
+    const argv_jobs_eq_zero = [_][:0]const u8{ "run_all", "--jobs=0" };
+    try std.testing.expectError(error.ZeroNotAllowed, parseArgs(&argv_jobs_eq_zero));
+
+    const argv_j_abc = [_][:0]const u8{ "run_all", "-j", "abc" };
+    try std.testing.expectError(error.InvalidInteger, parseArgs(&argv_j_abc));
+
+    const argv_jobs_abc = [_][:0]const u8{ "run_all", "--jobs=abc" };
+    try std.testing.expectError(error.InvalidInteger, parseArgs(&argv_jobs_abc));
+
+    const argv_j_trailing = [_][:0]const u8{ "run_all", "-j" };
+    try std.testing.expectError(error.MissingFlagValue, parseArgs(&argv_j_trailing));
+
+    const argv_jobs_trailing = [_][:0]const u8{ "run_all", "--jobs" };
+    try std.testing.expectError(error.MissingFlagValue, parseArgs(&argv_jobs_trailing));
+
+    const argv_jobs_empty = [_][:0]const u8{ "run_all", "--jobs=" };
+    try std.testing.expectError(error.MissingFlagValue, parseArgs(&argv_jobs_empty));
+}
+
+test "Config.effectiveJobs respects override and 6-core cap" {
+    const default_cfg: Config = .{};
+    const default_jobs = default_cfg.effectiveJobs();
+    try std.testing.expect(default_jobs >= 1 and default_jobs <= 6);
+
+    const override_small: Config = .{ .jobs_override = 2 };
+    try std.testing.expectEqual(@as(usize, 2), override_small.effectiveJobs());
+
+    const override_large: Config = .{ .jobs_override = 12 };
+    try std.testing.expectEqual(@as(usize, 12), override_large.effectiveJobs());
+}
+
+test "runBoundedPool executes every task exactly once across jobs=1, jobs=4, and total_tasks=0" {
+    const Ctx = struct {
+        hits: []std.atomic.Value(u32),
+
+        fn work(self: @This(), idx: usize) void {
+            _ = self.hits[idx].fetchAdd(1, .monotonic);
+        }
+    };
+
+    // total_tasks == 0 must not invoke the callback.
+    var empty_hits = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)};
+    runBoundedPool(0, 4, Ctx{ .hits = &empty_hits }, Ctx.work);
+    try std.testing.expectEqual(@as(u32, 0), empty_hits[0].load(.monotonic));
+
+    // Inline path (jobs == 1).
+    var hits_seq: [16]std.atomic.Value(u32) = undefined;
+    for (&hits_seq) |*h| h.* = std.atomic.Value(u32).init(0);
+    runBoundedPool(hits_seq.len, 1, Ctx{ .hits = &hits_seq }, Ctx.work);
+    for (&hits_seq) |*h| {
+        try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
+    }
+
+    // Multi-threaded path (jobs == 4).
+    var hits_par: [64]std.atomic.Value(u32) = undefined;
+    for (&hits_par) |*h| h.* = std.atomic.Value(u32).init(0);
+    runBoundedPool(hits_par.len, 4, Ctx{ .hits = &hits_par }, Ctx.work);
+    for (&hits_par) |*h| {
+        try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
+    }
 }

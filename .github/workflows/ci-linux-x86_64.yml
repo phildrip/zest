@@ -31,6 +31,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Restore Zig global cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache
+          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          restore-keys: |
+            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+
       - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
         id: bootstrap-zig
         shell: bash
@@ -42,6 +50,8 @@ jobs:
           curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${RUNNER_TEMP}/${ZIG_TARBALL}"
           tar -xJf "${RUNNER_TEMP}/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
           echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
+          mkdir -p "${RUNNER_TEMP}/zig-global-cache"
+          echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
           "${ZIG_DIR}/zig" version
 
       - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
@@ -52,25 +62,88 @@ jobs:
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
-      - name: Run ZestSSA unit tests
+      - name: Run unit tests & prebuild zest-runner (parallel)
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 300s ./zest-out/bin/zest test src/zest_ssa/test.zig
+          CI_CACHE="${RUNNER_TEMP}/ci-unit-cache"
+          CI_LOGS="${RUNNER_TEMP}/ci-unit-logs"
+          rm -rf "${CI_CACHE}" "${CI_LOGS}"
+          mkdir -p "${ZIG_GLOBAL_CACHE_DIR}" "${CI_CACHE}" "${CI_LOGS}"
 
-      - name: Run std.zest.pprof unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout -k 2s 180s ./zest-out/bin/zest test --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
+          NAMES=()
+          PIDS=()
+          declare -A STATUS=()
+          ACTIVE=0
 
-      - name: Run benchmarks/run_all.zig unit tests & safety pillar
+          wait_one() {
+            local done_pid=""
+            local rc=0
+            wait -n -p done_pid || rc=$?
+            STATUS["${done_pid}"]="${rc}"
+            ACTIVE=$(( ACTIVE - 1 ))
+          }
+
+          run_task() {
+            local name="$1"
+            shift
+            while (( ACTIVE >= ZEST_JOBS )); do
+              wait_one
+            done
+            NAMES+=("${name}")
+            (
+              "$@"
+            ) >"${CI_LOGS}/${name}.log" 2>&1 &
+            PIDS+=("$!")
+            ACTIVE=$(( ACTIVE + 1 ))
+          }
+
+          run_task zest_ssa \
+            timeout -k 2s 360s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_ssa" src/zest_ssa/test.zig
+          run_task pprof \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/pprof" --zig-lib-dir lib lib/std/std.zig --test-filter "pprof"
+          run_task run_all_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/run_all_unit" benchmarks/run_all.zig
+          run_task runner_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/runner_unit" zest-tests/runner.zig
+          run_task gpu_trace \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/gpu_trace" -fzest --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
+          run_task gpu_simgpu \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/gpu_simgpu" --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
+          run_task package_release_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/package_release_unit" scripts/package_release.zig
+          run_task build_runner \
+            timeout -k 2s 300s ./zest-out/bin/zest build-exe -OReleaseSafe --cache-dir "${CI_CACHE}/build_runner" zest-tests/runner.zig -femit-bin="${RUNNER_TEMP}/zest-runner"
+
+          while (( ACTIVE > 0 )); do
+            wait_one
+          done
+
+          FAILED=0
+          for i in "${!PIDS[@]}"; do
+            pid="${PIDS[$i]}"
+            name="${NAMES[$i]}"
+            rc="${STATUS[${pid}]:-1}"
+            if (( rc == 0 )); then
+              echo "=== [PASS] ${name} ==="
+            else
+              echo "=== [FAIL] ${name} (exit ${rc}) ==="
+              FAILED=1
+            fi
+            cat "${CI_LOGS}/${name}.log"
+          done
+
+          if (( FAILED != 0 )); then
+            exit 1
+          fi
+
+      - name: Run benchmarks/run_all.zig safety pillar
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 120s ./zest-out/bin/zest test benchmarks/run_all.zig
           timeout -k 2s 180s ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- \
             --only safety \
+            --jobs "${ZEST_JOBS}" \
             --zest ./zest-out/bin/zest \
             --zest-lib ./lib \
             --upstream "$(which zig)" \
@@ -80,15 +153,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 300s ./zest-out/bin/zest run zest-tests/runner.zig -- --compiler ./zest-out/bin/zest
-          timeout -k 2s 1500s ./zest-out/bin/zest run zest-tests/runner.zig -- --infra --compiler ./zest-out/bin/zest
-
-      - name: Run std.zest.gpu SimGpu & trace unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout -k 2s 120s ./zest-out/bin/zest test -fzest --zig-lib-dir lib lib/std/zest/gpu/trace_test.zig
-          timeout -k 2s 120s ./zest-out/bin/zest test --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
+          RUNNER_BIN="${RUNNER_TEMP}/zest-runner"
+          timeout -k 2s 300s "${RUNNER_BIN}" -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
+          timeout -k 2s 900s "${RUNNER_BIN}" --infra -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
 
       - name: Run elf_symbol_visibility standalone test
         shell: bash
@@ -97,11 +164,10 @@ jobs:
           cd test/standalone/elf_symbol_visibility
           timeout -k 2s 600s ../../../zest-out/bin/zest build test -j"${ZEST_JOBS}" --summary new
 
-      - name: Test & run pure-Zig release packager
+      - name: Run pure-Zig release packager
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 120s ./zest-out/bin/zest test scripts/package_release.zig
           # Derive a '+'-free semver version (e.g. `zest-0.1.0` -> `0.1.0`, or
           # `0.1.0-dev.185+zig.0.17.1...` -> `0.1.0-dev.185`) so GitHub Releases
           # never rewrites '+' to '.' and `sha256sum -c SHA256SUMS.txt` always passes.
