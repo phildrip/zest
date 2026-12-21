@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_BOOTSTRAP_VERSION: "0.17.1"
+  ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.8"
+  ZEST_BOOTSTRAP_SHA256: "a6df7659a473400948d7713ad6e3056380d72885442ba775188c8e433f79e6c4"
   ZEST_JOBS: "4"
 
 jobs:
@@ -30,62 +32,146 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
+
+      # Exclude temp and workspace directories from Windows Defender real-time scanning.
+      # Scanning lib/zig/ during archive extraction added ~4m25s even under 7z.
+      - name: Add Windows Defender exclusions (non-fatal)
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:RUNNER_TEMP, $PWD
+          } catch {
+            Write-Warning "Could not add Windows Defender exclusions: $_"
+          }
 
       - name: Restore Zig global cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: zest-gcache-windows-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          key: zest-gcache-windows-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
           restore-keys: |
-            zest-gcache-windows-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+            zest-gcache-windows-${{ env.ZEST_BOOTSTRAP_TAG }}-
 
-      - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
+      - name: Install bootstrap Zest ${{ env.ZEST_BOOTSTRAP_VERSION }} (pure ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $zipName = "zig-x86_64-windows-$env:ZIG_BOOTSTRAP_VERSION.zip"
+          $zipName = "zest-$env:ZEST_BOOTSTRAP_VERSION-x86_64-windows.zip"
           $zipPath = Join-Path $env:RUNNER_TEMP $zipName
-          $zigDir = Join-Path $env:RUNNER_TEMP "zig-bootstrap"
+          $stageDir = Join-Path $env:RUNNER_TEMP "zest-bootstrap-stage"
+          $zestDir = Join-Path $env:RUNNER_TEMP "zest-bootstrap"
           $gcacheDir = Join-Path $env:RUNNER_TEMP "zig-global-cache"
-          Invoke-WebRequest -Uri "https://ziglang.org/download/$env:ZIG_BOOTSTRAP_VERSION/$zipName" -OutFile $zipPath
-          New-Item -ItemType Directory -Force -Path $zigDir | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/phildrip/zest/releases/download/$env:ZEST_BOOTSTRAP_TAG/$zipName" -OutFile $zipPath
+          $expectedHash = $env:ZEST_BOOTSTRAP_SHA256.ToLowerInvariant()
+          $actualHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA256 mismatch for ${zipName}: expected $expectedHash, got $actualHash"
+          }
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          if (Test-Path $zestDir) { Remove-Item -Recurse -Force $zestDir }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           New-Item -ItemType Directory -Force -Path $gcacheDir | Out-Null
-          tar -xf $zipPath -C $zigDir --strip-components=1
-          "$zigDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if ($sevenZip) {
+            & $sevenZip.Source x -y "-o$stageDir" $zipPath | Out-Null
+            $topDirs = Get-ChildItem -Path $stageDir -Directory
+            if ($topDirs.Count -ne 1) {
+              throw "Expected single top-level directory in archive, found $($topDirs.Count)"
+            }
+            Move-Item -Path $topDirs[0].FullName -Destination $zestDir
+          } else {
+            New-Item -ItemType Directory -Force -Path $zestDir | Out-Null
+            tar -xf $zipPath -C $zestDir --strip-components=1
+          }
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          "$zestDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "ZIG_GLOBAL_CACHE_DIR=$gcacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          & "$zigDir\zig.exe" version
+          & "$zestDir\bin\zest.exe" version
 
-      - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          zig build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseSafe" -Dstrip "-Duse-llvm=false" -Dno-langref
+          zest.exe build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseFast" -Dstrip "-Duse-llvm=false" -Dno-langref
           .\zest-out\bin\zest.exe version
           .\zest-out\bin\zest.exe env
 
-      - name: Run ZestSSA unit tests (including Win64 ABI suite)
+      - name: Run Windows unit & kernel tests (parallel)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" src\zest_ssa\test.zig
+          $repoRoot = (Get-Location).Path
+          $gcache = $env:ZIG_GLOBAL_CACHE_DIR
+          $cacheRoot = Join-Path $env:RUNNER_TEMP "ci-unit-cache"
+          if (Test-Path $cacheRoot) { Remove-Item -Recurse -Force $cacheRoot }
+          New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
 
-      - name: Run std.zest.iocp live Windows IOCP unit tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          .\zest-out\bin\zest.exe test "-j$env:ZEST_JOBS" --zig-lib-dir lib lib\std\zest\iocp_test.zig
+          $tasks = @(
+            @{
+              Name = "zest_ssa"
+              Args = @("test", "-j1", "--cache-dir", (Join-Path $cacheRoot "zest_ssa"), "src\zest_ssa\test.zig")
+              ZestSsa = $null
+            },
+            @{
+              Name = "iocp"
+              Args = @("test", "-j1", "--cache-dir", (Join-Path $cacheRoot "iocp"), "--zig-lib-dir", "lib", "lib\std\zest\iocp_test.zig")
+              ZestSsa = $null
+            },
+            @{
+              Name = "kernels"
+              Args = @("run", "-OReleaseFast", "--cache-dir", (Join-Path $cacheRoot "kernels"), "--dep", "kernels_core", "-Mroot=benchmarks\kernels.zig", "-Mkernels_core=benchmarks\kernels_core.zig")
+              ZestSsa = "1"
+            }
+          )
 
-      - name: Run benchmarks/kernels.zig bit-exact verification (ReleaseFast, ZestSSA)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $env:ZEST_SSA = "1"
-          .\zest-out\bin\zest.exe run -OReleaseFast --dep kernels_core "-Mroot=benchmarks\kernels.zig" "-Mkernels_core=benchmarks\kernels_core.zig"
+          $jobs = @()
+          foreach ($t in $tasks) {
+            $jobs += Start-Job -Name $t.Name -ArgumentList $repoRoot, $gcache, $t.Args, $t.ZestSsa -ScriptBlock {
+              param($Root, $GCache, $ZestArgs, $ZestSsaVal)
+              $ErrorActionPreference = "Continue"
+              Set-Location $Root
+              $env:ZIG_GLOBAL_CACHE_DIR = $GCache
+              if ($null -ne $ZestSsaVal) {
+                $env:ZEST_SSA = $ZestSsaVal
+              }
+              $compiler = Join-Path $Root "zest-out\bin\zest.exe"
+              $output = & $compiler @ZestArgs 2>&1
+              [PSCustomObject]@{
+                ExitCode = $LASTEXITCODE
+                Output   = ($output | Out-String)
+              }
+            }
+          }
+
+          Wait-Job -Job $jobs | Out-Null
+          $failed = $false
+          foreach ($job in $jobs) {
+            if ($job.State -ne "Completed") {
+              Write-Host "=== [FAIL] $($job.Name) (state: $($job.State)) ==="
+              Receive-Job -Job $job -ErrorAction Continue | Out-String | Write-Host
+              $failed = $true
+              continue
+            }
+            $result = Receive-Job -Job $job
+            if ($null -eq $result -or $result.ExitCode -ne 0) {
+              $code = if ($null -eq $result) { "null" } else { $result.ExitCode }
+              Write-Host "=== [FAIL] $($job.Name) (exit $code) ==="
+              $failed = $true
+            } else {
+              Write-Host "=== [PASS] $($job.Name) ==="
+            }
+            if ($null -ne $result -and $result.Output) {
+              Write-Host $result.Output
+            }
+          }
+          Remove-Job -Job $jobs -Force
+
+          if ($failed) {
+            throw "One or more parallel Windows test jobs failed"
+          }
 
       - name: Test & run pure-Zig Windows release packager (.zip)
         shell: pwsh
@@ -123,14 +209,34 @@ jobs:
           }
           Move-Item -Force dist\SHA256SUMS.txt dist\SHA256SUMS-x86_64-windows.txt
 
+          $archivePath = Join-Path dist $archiveName
+          $stageDir = Join-Path $env:RUNNER_TEMP "zest-unpack-stage"
           $unpackDir = Join-Path $env:RUNNER_TEMP "zest-unpacked"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
           if (Test-Path $unpackDir) { Remove-Item -Recurse -Force $unpackDir }
-          New-Item -ItemType Directory -Force -Path $unpackDir | Out-Null
-          tar -xf (Join-Path dist $archiveName) -C $unpackDir --strip-components=1
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          # Prefer 7-Zip over Windows bsdtar for .zip extraction: bsdtar took 4m25s
+          # unpacking the release archive on windows-latest, while 7z finishes in seconds.
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if ($sevenZip) {
+            & $sevenZip.Source x -y "-o$stageDir" $archivePath | Out-Null
+            $topDirs = Get-ChildItem -Path $stageDir -Directory
+            if ($topDirs.Count -ne 1) {
+              throw "Expected single top-level directory in archive, found $($topDirs.Count)"
+            }
+            Move-Item -Path $topDirs[0].FullName -Destination $unpackDir
+          } else {
+            New-Item -ItemType Directory -Force -Path $unpackDir | Out-Null
+            tar -xf $archivePath -C $unpackDir --strip-components=1
+          }
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
 
           Remove-Item Env:ZIG_LIB_DIR -ErrorAction SilentlyContinue
+          if (Test-Path "$unpackDir\bin\zig.exe") {
+            throw "Unexpected bin\zig.exe found in release archive"
+          }
           & "$unpackDir\bin\zest.exe" version
-          & "$unpackDir\bin\zig.exe" version
 
           $smokeDir = Join-Path $env:RUNNER_TEMP "zest-smoke"
           if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }

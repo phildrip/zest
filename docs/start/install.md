@@ -1,6 +1,6 @@
 # Install & Build Zest
 
-Zest `v0.1.0` ships as a single compiler binary (`zest`, with a `bin/zig -> zest` compatibility symlink on Unix) bundled with the standard library, `std.zest`, and per-target checksum files (`SHA256SUMS-*.txt`). No LLVM or external linker is required.
+Zest `v0.1.0` ships as a single compiler binary (`zest`) bundled with the standard library, `std.zest`, and per-target checksum files (`SHA256SUMS-*.txt`). No LLVM or external linker is required.
 
 ---
 

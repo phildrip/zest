@@ -16,9 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
-  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.4"
-  ZEST_BOOTSTRAP_SHA256: "e58e5ca80a33a6b2606e39fe2e4e82cd852891fd6553b6965bf58ca1c8130d58"
+  ZEST_BOOTSTRAP_TAG: "zest-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0"
+  ZEST_BOOTSTRAP_SHA256: "545e6e111c672df7ddffcc3d5fc17493cae9861da73945ce477007aef6ac0234"
   ZEST_JOBS: "4"
 
 jobs:
@@ -32,6 +32,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - name: Restore Zig global cache
         uses: actions/cache@v4
@@ -87,33 +88,83 @@ jobs:
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
-      - name: Run ZestSSA unit tests (including AArch64 emitMir suite)
+      - name: Run macOS unit & kernel tests (parallel)
         shell: bash
         run: |
           set -euo pipefail
-          ./zest-out/bin/zest test -j"${ZEST_JOBS}" src/zest_ssa/test.zig
-          ./zest-out/bin/zest build test-unit -j"${ZEST_JOBS}" -Duse-llvm=false -Dtest-filter="AArch64 emitMir"
+          CI_CACHE="${RUNNER_TEMP}/ci-unit-cache"
+          CI_LOGS="${RUNNER_TEMP}/ci-unit-logs"
+          rm -rf "${CI_CACHE}" "${CI_LOGS}"
+          mkdir -p "${ZIG_GLOBAL_CACHE_DIR}" "${CI_CACHE}" "${CI_LOGS}"
 
-      - name: Run std.zest.kqueue live Darwin kqueue unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./zest-out/bin/zest test -j"${ZEST_JOBS}" --zig-lib-dir lib lib/std/zest/kqueue_test.zig
+          # Bash 3.2-compatible bounded runner (avoids `wait -n` and associative arrays).
+          NAMES=()
+          PIDS=()
+          STATUS=()
+          ACTIVE_START=0
 
-      - name: Run benchmarks/kernels.zig bit-exact verification (ReleaseFast, ZestSSA)
-        shell: bash
-        run: |
-          set -euo pipefail
-          ZEST_SSA=1 ./zest-out/bin/zest run -OReleaseFast \
-            --dep kernels_core \
-            -Mroot=benchmarks/kernels.zig \
-            -Mkernels_core=benchmarks/kernels_core.zig
+          wait_oldest() {
+            local idx="${ACTIVE_START}"
+            local rc=0
+            wait "${PIDS[${idx}]}" || rc=$?
+            STATUS[${idx}]="${rc}"
+            ACTIVE_START=$(( ACTIVE_START + 1 ))
+          }
 
-      - name: Test & run pure-Zig macOS release packager (.tar.xz)
+          run_task() {
+            local name="$1"
+            shift
+            local active=$(( ${#PIDS[@]} - ACTIVE_START ))
+            while (( active >= ZEST_JOBS )); do
+              wait_oldest
+              active=$(( ${#PIDS[@]} - ACTIVE_START ))
+            done
+            NAMES+=("${name}")
+            (
+              "$@"
+            ) >"${CI_LOGS}/${name}.log" 2>&1 &
+            PIDS+=("$!")
+            STATUS+=("0")
+          }
+
+          run_task zest_ssa \
+            ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_ssa" src/zest_ssa/test.zig
+          run_task aarch64_emit_mir \
+            ./zest-out/bin/zest build test-unit -j1 -Duse-llvm=false -Dtest-filter="AArch64 emitMir"
+          run_task kqueue \
+            ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/kqueue" --zig-lib-dir lib lib/std/zest/kqueue_test.zig
+          run_task kernels \
+            env ZEST_SSA=1 ./zest-out/bin/zest run -OReleaseFast --cache-dir "${CI_CACHE}/kernels" --dep kernels_core -Mroot=benchmarks/kernels.zig -Mkernels_core=benchmarks/kernels_core.zig
+          run_task package_release_unit \
+            ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/package_release_unit" scripts/package_release.zig
+
+          while (( ACTIVE_START < ${#PIDS[@]} )); do
+            wait_oldest
+          done
+
+          FAILED=0
+          i=0
+          while (( i < ${#PIDS[@]} )); do
+            name="${NAMES[${i}]}"
+            rc="${STATUS[${i}]}"
+            if (( rc == 0 )); then
+              echo "=== [PASS] ${name} ==="
+            else
+              echo "=== [FAIL] ${name} (exit ${rc}) ==="
+              FAILED=1
+            fi
+            cat "${CI_LOGS}/${name}.log"
+            i=$(( i + 1 ))
+          done
+
+          if (( FAILED != 0 )); then
+            exit 1
+          fi
+
+      - name: Run pure-Zig macOS release packager (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
-          ./zest-out/bin/zest test -j"${ZEST_JOBS}" scripts/package_release.zig
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == zest-* ]]; then
             RELEASE_VERSION="${GITHUB_REF_NAME#zest-}"
           else
@@ -143,8 +194,8 @@ jobs:
 
           # Run with ZIG_LIB_DIR unset to prove the tarball is 100% self-contained.
           unset ZIG_LIB_DIR
+          test ! -e "${UNPACK_DIR}/bin/zig"
           "${UNPACK_DIR}/bin/zest" version
-          "${UNPACK_DIR}/bin/zig" version
 
           SMOKE_DIR="${RUNNER_TEMP}/zest-smoke"
           rm -rf "${SMOKE_DIR}"

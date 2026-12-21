@@ -124,7 +124,7 @@ parts.left[0] = parts.right[0];
 
 ## Installing `v0.1.0`
 
-Prebuilt self-contained archives (`bin/zest`, `bin/zig -> zest` compatibility symlink on Unix, `lib/zig/`, `docs/`, `LICENSE`, `README.md`) plus per-target checksum files (`SHA256SUMS-*.txt`) are packaged for three platforms:
+Prebuilt self-contained archives (`bin/zest`, `lib/zig/`, `docs/`, `LICENSE`, `README.md`) plus per-target checksum files (`SHA256SUMS-*.txt`) are packaged for three platforms:
 
 - **Linux (`x86_64`):** `zest-0.1.0-x86_64-linux.tar.xz`
   ```bash

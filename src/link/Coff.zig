@@ -1597,6 +1597,15 @@ fn create(
         else => return error.UnsupportedCOFFArchitecture,
     };
 
+    const is_image = switch (comp.config.output_mode) {
+        .Exe => true,
+        .Lib => comp.config.link_mode == .dynamic,
+        .Obj => false,
+    };
+    const stack_size: u64 = options.stack_size orelse default_size_of_stack_reserve;
+    if (is_image and magic == .PE32 and stack_size > std.math.maxInt(u32))
+        return error.StackSizeTooLarge;
+
     const io = comp.io;
 
     const coff = try arena.create(Coff);
@@ -1617,7 +1626,7 @@ fn create(
             .print_gc_sections = false,
             .build_id = .none,
             .allow_shlib_undefined = false,
-            .stack_size = 0,
+            .stack_size = stack_size,
         },
         .options = options,
         .mf = try .init(file, comp.gpa, io),
@@ -1967,9 +1976,19 @@ fn initHeaders(
     }));
     coff.nodes.appendAssumeCapacity(.optional_header);
     if (is_image) {
+        // Propagate `--stack` (`options.stack_size`) into the PE optional header
+        // instead of hardcoding `default_size_of_stack_reserve` (16 MiB); otherwise
+        // binaries requesting a larger stack (e.g. self-hosted `zest.exe` with
+        // `--stack 48234496`) hit `STATUS_STACK_OVERFLOW` on Windows. Clamp commit
+        // to reserve so the Windows loader never rejects `SizeOfStackCommit > SizeOfStackReserve`.
+        const size_of_stack_reserve: u64 = coff.options.stack_size orelse default_size_of_stack_reserve;
+        const size_of_stack_commit: u64 = @min(default_size_of_stack_commit, size_of_stack_reserve);
         coff.targetStore(&coff.optionalHeaderStandardPtr().magic, magic);
         switch (coff.optionalHeaderPtr()) {
             .PE32 => |optional_header| {
+                // `Coff.create` validates `size_of_stack_reserve <= maxInt(u32)` for PE32 images.
+                const pe32_stack_reserve: u32 = @intCast(size_of_stack_reserve);
+                const pe32_stack_commit: u32 = @intCast(size_of_stack_commit);
                 optional_header.* = .{
                     .standard = .{
                         .magic = .PE32,
@@ -2009,8 +2028,8 @@ fn initHeaders(
                         .TERMINAL_SERVER_AWARE = true,
                         .NX_COMPAT = true,
                     },
-                    .size_of_stack_reserve = default_size_of_stack_reserve,
-                    .size_of_stack_commit = default_size_of_stack_commit,
+                    .size_of_stack_reserve = pe32_stack_reserve,
+                    .size_of_stack_commit = pe32_stack_commit,
                     .size_of_heap_reserve = default_size_of_heap_reserve,
                     .size_of_heap_commit = default_size_of_heap_commit,
                     .loader_flags = 0,
@@ -2058,8 +2077,8 @@ fn initHeaders(
                         .TERMINAL_SERVER_AWARE = true,
                         .NX_COMPAT = true,
                     },
-                    .size_of_stack_reserve = default_size_of_stack_reserve,
-                    .size_of_stack_commit = default_size_of_stack_commit,
+                    .size_of_stack_reserve = size_of_stack_reserve,
+                    .size_of_stack_commit = size_of_stack_commit,
                     .size_of_heap_reserve = default_size_of_heap_reserve,
                     .size_of_heap_commit = default_size_of_heap_commit,
                     .loader_flags = 0,
@@ -6204,19 +6223,20 @@ fn genUav(
 
     const uav_val = umi.uavValue(coff);
     const si = umi.symbol(coff);
+    const new_align: Alignment = .fromIp(uav_align);
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
                 const sec_si = (try coff.objectSectionMapIndex(
                     .@".rdata",
-                    coff.mf.flags.block_size,
+                    coff.mf.flags.block_size.max(new_align),
                     .{ .read = true, .initialized = true },
                 )).symbol(coff);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const sym = si.get(coff);
                 const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
-                    .alignment = .fromIp(uav_align),
+                    .alignment = new_align,
                     .moved = true,
                 });
                 coff.nodes.appendAssumeCapacity(.{ .uav = umi });
@@ -6224,14 +6244,26 @@ fn genUav(
                 sym.section_number = sec_si.get(coff).section_number;
             },
             else => {
-                if (Alignment.compare(
-                    si.get(coff).ni.unwrap().?.alignment(&coff.mf),
-                    .gte,
-                    .fromIp(uav_align),
-                )) {
+                const existing_ni = si.get(coff).ni.unwrap().?;
+                if (existing_ni.alignment(&coff.mf).compare(.gte, new_align)) {
                     return;
                 }
-                si.deleteLocationRelocs(coff);
+                // Upgrade the existing UAV node's alignment (and its parent `.rdata`
+                // object/pseudo sections if `new_align` exceeds their current alignment).
+                // `MappedFile.Node.realign` preserves the UAV bytes, moves the node if
+                // its current offset/size is under-aligned, and queues `ni` in
+                // `coff.mf.updates` so `flushMoved` updates `sym.rva` and re-applies
+                // all existing location and target relocations.
+                const parent_ni = existing_ni.parent(&coff.mf).unwrap().?;
+                if (new_align.compare(.gt, parent_ni.alignment(&coff.mf))) {
+                    const grandparent_ni = parent_ni.parent(&coff.mf).unwrap().?;
+                    if (new_align.compare(.gt, grandparent_ni.alignment(&coff.mf))) {
+                        try grandparent_ni.realign(gpa, &coff.mf, new_align);
+                    }
+                    try parent_ni.realign(gpa, &coff.mf, new_align);
+                }
+                try existing_ni.realign(gpa, &coff.mf, new_align);
+                return;
             },
         }
         const sym = si.get(coff);

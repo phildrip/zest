@@ -2,8 +2,8 @@
 //! (`x86_64-linux`, `aarch64-macos` `.tar.xz`, and `x86_64-windows` `.zip`).
 //!
 //! Stages a self-contained `zest-<version>-<target>/` tree containing:
-//!   - POSIX: `bin/zest` (mode `0o755`) + relative symlink `bin/zig -> zest`
-//!   - Windows: `bin/zest.exe` + `bin/zig.exe` (drop-in Zig CLI compatibility without symlinks)
+//!   - POSIX: `bin/zest` (mode `0o755`)
+//!   - Windows: `bin/zest.exe`
 //!   - `lib/zig/` (standard library, compiler JIT tools, and `init` / `init-zest` templates,
 //!                 mirroring `build.zig`'s cache/testdata exclusions)
 //!   - `docs/`    (Diataxis user & reference documentation)
@@ -354,10 +354,10 @@ pub const StageStats = struct {
 /// Stages the complete `zest-<version>-<target>/` layout inside `stage_dir`.
 ///
 /// For POSIX targets (`is_windows == false`), writes `bin/zest` (explicitly mode `0o755`
-/// on POSIX hosts) and a relative symlink `bin/zig -> zest`. For Windows targets
-/// (`is_windows == true`), writes `bin/zest.exe` and `bin/zig.exe` so ZIP extraction
-/// works without requiring Windows developer-mode symlink privileges. Separated from
-/// archive creation so unit tests can verify exact layout, permissions, and exclusions.
+/// on POSIX hosts). For Windows targets (`is_windows == true`), writes `bin/zest.exe`.
+/// Deliberately omits `bin/zig` / `bin/zig.exe` so Zest never shadows an existing upstream
+/// `zig` installation on `PATH`. Separated from archive creation so unit tests can verify
+/// exact layout, permissions, and exclusions.
 pub fn stageReleaseDir(
     io: Io,
     repo_dir: Dir,
@@ -366,13 +366,12 @@ pub fn stageReleaseDir(
     stage_dir: Dir,
     is_windows: bool,
 ) !StageStats {
-    // 1. bin/zest(+zig) or bin/zest.exe(+zig.exe)
+    // 1. bin/zest or bin/zest.exe
     var bin_dir = try stage_dir.createDirPathOpen(io, "bin", .{});
     defer bin_dir.close(io);
 
     if (is_windows) {
         try compiler_dir.copyFile(compiler_sub_path, bin_dir, "zest.exe", io, .{});
-        try compiler_dir.copyFile(compiler_sub_path, bin_dir, "zig.exe", io, .{});
     } else {
         try compiler_dir.copyFile(compiler_sub_path, bin_dir, "zest", io, .{});
         if (builtin.os.tag != .windows) {
@@ -380,7 +379,6 @@ pub fn stageReleaseDir(
             defer zest_file.close(io);
             try zest_file.setPermissions(io, Io.File.Permissions.fromMode(0o755));
         }
-        try bin_dir.symLink(io, "zest", "zig", .{});
     }
 
     // 2. lib/zig/ (excluding build caches, testdata fixtures, and lib-internal README.md/test.zig)
@@ -509,12 +507,12 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (is_windows) {
         std.debug.print(
-            "Staged bin/zest.exe + bin/zig.exe, {d} lib/zig files, {d} docs files, LICENSE, README.md.\n",
+            "Staged bin/zest.exe, {d} lib/zig files, {d} docs files, LICENSE, README.md.\n",
             .{ stats.lib_files, stats.docs_files },
         );
     } else {
         std.debug.print(
-            "Staged bin/zest (0o755) + bin/zig -> zest, {d} lib/zig files, {d} docs files, LICENSE, README.md.\n",
+            "Staged bin/zest (0o755), {d} lib/zig files, {d} docs files, LICENSE, README.md.\n",
             .{ stats.lib_files, stats.docs_files },
         );
     }
@@ -801,10 +799,8 @@ test "hashFileSha256 and stageReleaseDir end-to-end with 0o755 check" {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), zest_stat.permissions.toMode() & 0o777);
     }
 
-    // Verify bin/zig -> zest relative symlink.
-    var link_buf: [64]u8 = undefined;
-    const link_len = try stage.readLink(io, "bin/zig", &link_buf);
-    try std.testing.expectEqualStrings("zest", link_buf[0..link_len]);
+    // Verify bin/zig is not staged (avoid shadowing upstream zig on PATH).
+    try std.testing.expectError(error.FileNotFound, stage.access(io, "bin/zig", .{}));
 
     // Verify included files and excluded cache/testdata/basenames.
     try stage.access(io, "bin/zest", .{});
@@ -867,7 +863,7 @@ test "target archive format selection and Windows x86_64 staging layout" {
     try std.testing.expectEqual(@as(usize, 1), stats.docs_files);
 
     try stage.access(io, "bin/zest.exe", .{});
-    try stage.access(io, "bin/zig.exe", .{});
+    try std.testing.expectError(error.FileNotFound, stage.access(io, "bin/zig.exe", .{}));
     try stage.access(io, "lib/zig/std/zest/iocp.zig", .{});
     try stage.access(io, "docs/index.md", .{});
     try stage.access(io, "LICENSE", .{});
@@ -929,9 +925,8 @@ test "aarch64-macos .tar.xz target naming and POSIX staging layout" {
     const zest_stat = try stage.statFile(io, "bin/zest", .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), zest_stat.permissions.toMode() & 0o777);
 
-    var link_buf: [64]u8 = undefined;
-    const link_len = try stage.readLink(io, "bin/zig", &link_buf);
-    try std.testing.expectEqualStrings("zest", link_buf[0..link_len]);
+    // Verify bin/zig is not staged (avoid shadowing upstream zig on PATH).
+    try std.testing.expectError(error.FileNotFound, stage.access(io, "bin/zig", .{}));
 
     try stage.access(io, "bin/zest", .{});
     try stage.access(io, "lib/zig/std/zest/kqueue.zig", .{});
