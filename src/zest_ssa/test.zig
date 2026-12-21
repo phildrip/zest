@@ -22946,3 +22946,83 @@ test "Phase 65 AArch64: sha256 crypto IR ops verify, select, and allocate" {
     _ = try bad.addRet(gpa, b0, &.{});
     try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &bad));
 }
+
+test "pair128 store ABI: i96/u96/i80/i72 canonical 16-byte stores and i96 sub borrow" {
+    const H = struct {
+        noinline fn storePair(comptime T: type, dst: *align(16) T, val: T) void {
+            dst.* = val;
+        }
+
+        noinline fn producePair(comptime T: type, val: T) T {
+            return val;
+        }
+
+        noinline fn poisonBuf(buf: *[16]u8) void {
+            @memset(buf, 0xaa);
+            std.mem.doNotOptimizeAway(buf);
+        }
+
+        noinline fn dirtyStack() void {
+            var junk: [256]u8 = @splat(0xaa);
+            std.mem.doNotOptimizeAway(&junk);
+        }
+
+        fn expectCanonicalStore(comptime T: type, val: T) !void {
+            comptime std.debug.assert(@sizeOf(T) == 16);
+            const expected_u128: u128 = if (@typeInfo(T).int.signedness == .signed)
+                @bitCast(@as(i128, val))
+            else
+                @as(u128, val);
+            var expected_bytes: [16]u8 = undefined;
+            std.mem.writeInt(u128, &expected_bytes, expected_u128, .little);
+
+            // 1. Direct pointer store into a 0xaa-poisoned 16-byte buffer.
+            var buf: [16]u8 align(16) = undefined;
+            poisonBuf(&buf);
+            storePair(T, @ptrCast(&buf), val);
+            std.mem.doNotOptimizeAway(&buf);
+            try testing.expectEqualSlices(u8, &expected_bytes, &buf);
+
+            // 2. sret return into a 0xaa-poisoned 16-byte buffer.
+            poisonBuf(&buf);
+            const dst: *align(16) T = @ptrCast(&buf);
+            dst.* = producePair(T, val);
+            std.mem.doNotOptimizeAway(&buf);
+            try testing.expectEqualSlices(u8, &expected_bytes, &buf);
+        }
+
+        noinline fn subTimestamps(from_raw: i96, to_raw: i96) i96 {
+            dirtyStack();
+            const from = producePair(i96, from_raw);
+            dirtyStack();
+            const to = producePair(i96, to_raw);
+            return to - from;
+        }
+    };
+
+    // i96: positive, -1, and negative spanning >64 bits (upper bytes [12..16] must be 0x00 / 0xff).
+    try H.expectCanonicalStore(i96, (@as(i96, 0x1234_5678) << 64) | 0x0123_4567_89ab_cdef);
+    try H.expectCanonicalStore(i96, -1);
+    try H.expectCanonicalStore(i96, -((@as(i96, 1) << 64) + 5));
+
+    // u96: high bit of 96-bit value set (upper bytes [12..16] must be 0x00, never 0xff or 0xaa).
+    try H.expectCanonicalStore(u96, (@as(u96, 0x89ab_cdef) << 64) | 0xfedc_ba98_7654_3210);
+    try H.expectCanonicalStore(u96, 0);
+
+    // i80: positive and negative (upper bytes [10..16] must be 0x00 / 0xff).
+    try H.expectCanonicalStore(i80, (@as(i80, 0x1234) << 64) | 0x1122_3344_5566_7788);
+    try H.expectCanonicalStore(i80, -1);
+    try H.expectCanonicalStore(i80, -(@as(i80, 0x1234) << 64));
+
+    // i72: positive and negative (upper bytes [9..16] must be 0x00 / 0xff).
+    try H.expectCanonicalStore(i72, (@as(i72, 0x5a) << 64) | 0x1234_5678_9abc_def0);
+    try H.expectCanonicalStore(i72, -1);
+    try H.expectCanonicalStore(i72, -((@as(i72, 0x5a) << 64) + 1));
+
+    // i96 subtraction across low-64-bit borrow boundaries via noinline sret producers.
+    const t0: i96 = (@as(i96, 1) << 64) + 0xffff_ffff_ffff_fff0;
+    const t1: i96 = (@as(i96, 2) << 64) + 0x0000_0000_0000_0010;
+    try testing.expectEqual(@as(i96, 0x20), H.subTimestamps(t0, t1));
+    try testing.expectEqual(@as(i96, -0x20), H.subTimestamps(t1, t0));
+    try testing.expectEqual(@as(i96, (@as(i96, 1) << 64) + 10), H.subTimestamps(-((@as(i96, 1) << 64) + 5), 5));
+}

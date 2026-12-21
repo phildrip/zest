@@ -1519,24 +1519,39 @@ const LowerCtx = struct {
                         .store = .{ .ptr = ptr_id, .val = hi16, .off = hi_off, .flags = hi_flags },
                     });
                 } else if (self.pairIntBits(ty)) |bits| {
-                    if (bits == 128) {
+                    const abi_size = ty.abiSize(zcu);
+                    const hi_canon = if (bits == 128)
+                        hi
+                    else
+                        try self.canonPairHi(hi, bits, self.isSignedIntType(ty));
+                    if (abi_size >= 16) {
+                        // All standard 65..128-bit integers (including `i96`, `u96`, `i80`, `u80`)
+                        // have `@sizeOf(T) == 16` (`abiSize == 16`). Upstream `x86_64/CodeGen` and
+                        // AArch64 `Select.zig` read the full 8-byte high word at `base_off + 8`
+                        // (e.g. `movq 8(%rsp), %rdx` + `sbbq` / `seto` in `i96` `sub_safe`),
+                        // relying on bytes `[8..16]` being canonically sign- or zero-extended.
+                        // Storing only `bits - 64` bits leaves upper padding bytes as uninitialized
+                        // stack garbage across `sret`/pointer boundaries and triggers spurious
+                        // overflow panics.
                         _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                            .store = .{ .ptr = ptr_id, .val = hi, .off = hi_off, .flags = hi_flags },
-                        });
-                    } else if (bits == 96) {
-                        const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi } });
-                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                            .store = .{ .ptr = ptr_id, .val = hi32, .off = hi_off, .flags = hi_flags },
-                        });
-                    } else if (bits == 80) {
-                        const hi16 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi } });
-                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                            .store = .{ .ptr = ptr_id, .val = hi16, .off = hi_off, .flags = hi_flags },
+                            .store = .{ .ptr = ptr_id, .val = hi_canon, .off = hi_off, .flags = hi_flags },
                         });
                     } else {
-                        const hi_bytes: u64 = (@as(u64, bits - 64) + 7) / 8;
-                        const hi_canon = try self.canonPairHi(hi, bits, self.isSignedIntType(ty));
-                        try self.emitStoreU64Bytes(ptr_id, hi_off, hi_canon, hi_bytes, hi_flags);
+                        if (abi_size <= 8) return self.fail("store_pair_abi_size");
+                        const hi_bytes: u64 = abi_size - 8;
+                        if (hi_bytes == 4) {
+                            const hi32 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i32, .{ .un = .{ .a = hi_canon } });
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                .store = .{ .ptr = ptr_id, .val = hi32, .off = hi_off, .flags = hi_flags },
+                            });
+                        } else if (hi_bytes == 2) {
+                            const hi16 = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, .i16, .{ .un = .{ .a = hi_canon } });
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                .store = .{ .ptr = ptr_id, .val = hi16, .off = hi_off, .flags = hi_flags },
+                            });
+                        } else {
+                            try self.emitStoreU64Bytes(ptr_id, hi_off, hi_canon, hi_bytes, hi_flags);
+                        }
                     }
                 } else {
                     _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
