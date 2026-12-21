@@ -920,12 +920,20 @@ fn updateNavCode(
 
     const mod = zcu.navFileScope(nav_index).mod.?;
     const target = &mod.resolved_target.result;
-    const required_alignment = switch (nav.resolved.?.@"align") {
+    const nav_ty = Type.fromInterned(nav.resolved.?.type);
+    // `updateNavCode` handles both functions (`updateFunc`) and data globals (`updateNav`).
+    // Data globals without an explicit `align(...)` on the declaration must honor their
+    // type's ABI alignment (e.g. `std.heap.SafeAllocator` has `align(128)` on AArch64),
+    // not `defaultFunctionAlignment`.
+    const required_alignment = if (nav_ty.zigTypeTag(zcu) == .@"fn") switch (nav.resolved.?.@"align") {
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
         },
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+    } else switch (nav.resolved.?.@"align") {
+        .none => nav_ty.abiAlignment(zcu),
+        else => |a| a,
     };
 
     const sect = &macho_file.sections.items(.header)[sect_index];

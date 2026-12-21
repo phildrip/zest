@@ -976,6 +976,7 @@ const infra_tests = [_]InfraTest{
     .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
     .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
     .{ .name = "macho_aarch64_zig_text_thunks", .func = infraMachoAarch64ZigTextThunks },
+    .{ .name = "macho_aarch64_global_abi_alignment", .func = infraMachoAarch64GlobalAbiAlignment },
 };
 
 fn runInfraSuite(
@@ -4547,6 +4548,115 @@ fn infraMachoAarch64ZigTextThunks(_: mem.Allocator, arena: mem.Allocator, io: Io
     if (small_res.term != .exited or small_res.term.exited != 0) {
         std.debug.print("[macho_aarch64_zig_text_thunks small] build failed (term={any}):\n{s}\n", .{ small_res.term, small_res.stderr });
         return error.MachoSmallBuildFailed;
+    }
+}
+
+/// Regression test for `zest-f5p`: Mach-O `ZigObject.updateNavCode` must honor
+/// `nav_ty.abiAlignment(zcu)` for data globals without an explicit `align(...)`
+/// on the `var` declaration (e.g. `std.heap.SafeAllocator` has `align(128)` on
+/// AArch64). Before the fix, `updateNavCode` applied `defaultFunctionAlignment`
+/// (4 bytes on AArch64), placing over-aligned globals at unaligned addresses in
+/// `__DATA_ZIG` and triggering runtime `incorrectAlignment` panics.
+fn infraMachoAarch64GlobalAbiAlignment(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src_path = try Dir.path.join(arena, &.{ dir, "global_align.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src_path,
+        .data =
+        \\extern "c" fn _exit(status: c_int) noreturn;
+        \\
+        \\const OverAligned = struct {
+        \\    x: u64 align(128) = 1,
+        \\};
+        \\
+        \\var pad: u32 = 0x12345678;
+        \\var over: OverAligned = .{};
+        \\var over2: OverAligned = .{};
+        \\
+        \\pub fn main() void {
+        \\    const sum = @as(u64, pad) +% over.x +% over2.x;
+        \\    _exit(@intCast(sum & 0x7f));
+        \\}
+        \\
+        ,
+    });
+
+    const bin_path = try Dir.path.join(arena, &.{ dir, "global_align_macos" });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "aarch64-macos",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-lc",                "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=global_align_macos",
+            "global_align.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("[macho_aarch64_global_abi_alignment] build failed (term={any}):\n{s}\n", .{ res.term, res.stderr });
+        return error.MachoGlobalAlignBuildFailed;
+    }
+
+    // Parse Mach-O 64-bit header and LC_SYMTAB directly to verify symbol vaddrs.
+    const macho = std.macho;
+    const bytes = try Dir.cwd().readFileAlloc(io, bin_path, arena, .unlimited);
+    if (bytes.len < @sizeOf(macho.mach_header_64)) return error.InvalidMachoHeader;
+    const hdr = mem.bytesToValue(macho.mach_header_64, bytes[0..@sizeOf(macho.mach_header_64)]);
+    if (hdr.magic != macho.MH_MAGIC_64) return error.InvalidMachoHeader;
+
+    var symtab_cmd: ?macho.symtab_command = null;
+    var cmd_off: usize = @sizeOf(macho.mach_header_64);
+    for (0..hdr.ncmds) |_| {
+        if (cmd_off + @sizeOf(macho.load_command) > bytes.len) return error.InvalidMachoLoadCommands;
+        const lc = mem.bytesToValue(macho.load_command, bytes[cmd_off..][0..@sizeOf(macho.load_command)]);
+        if (lc.cmdsize < @sizeOf(macho.load_command) or cmd_off + lc.cmdsize > bytes.len) {
+            return error.InvalidMachoLoadCommands;
+        }
+        if (lc.cmd == .SYMTAB) {
+            if (lc.cmdsize < @sizeOf(macho.symtab_command)) return error.InvalidMachoLoadCommands;
+            symtab_cmd = mem.bytesToValue(macho.symtab_command, bytes[cmd_off..][0..@sizeOf(macho.symtab_command)]);
+            break;
+        }
+        cmd_off += lc.cmdsize;
+    }
+
+    const symtab = symtab_cmd orelse return error.MissingMachoSymtab;
+    const sym_end = @as(usize, symtab.symoff) + @as(usize, symtab.nsyms) * @sizeOf(macho.nlist_64);
+    const str_end = @as(usize, symtab.stroff) + @as(usize, symtab.strsize);
+    if (sym_end > bytes.len or str_end > bytes.len) return error.InvalidMachoSymtab;
+    const strtab = bytes[symtab.stroff..str_end];
+
+    var over_addr: ?u64 = null;
+    var over2_addr: ?u64 = null;
+    var sym_idx: usize = 0;
+    while (sym_idx < symtab.nsyms) : (sym_idx += 1) {
+        const off = @as(usize, symtab.symoff) + sym_idx * @sizeOf(macho.nlist_64);
+        const nlist = mem.bytesToValue(macho.nlist_64, bytes[off..][0..@sizeOf(macho.nlist_64)]);
+        if (nlist.n_type.bits.is_stab != 0 or nlist.n_type.bits.type != .sect) continue;
+        if (nlist.n_strx >= strtab.len) continue;
+        const name = mem.sliceTo(strtab[nlist.n_strx..], 0);
+        if (mem.eql(u8, name, "_global_align.over")) {
+            over_addr = nlist.n_value;
+        } else if (mem.eql(u8, name, "_global_align.over2")) {
+            over2_addr = nlist.n_value;
+        }
+    }
+
+    const addr1 = over_addr orelse {
+        std.debug.print("[macho_aarch64_global_abi_alignment] missing symbol _global_align.over\n", .{});
+        return error.MissingOverSymbol;
+    };
+    const addr2 = over2_addr orelse {
+        std.debug.print("[macho_aarch64_global_abi_alignment] missing symbol _global_align.over2\n", .{});
+        return error.MissingOver2Symbol;
+    };
+    if (addr1 % 128 != 0 or addr2 % 128 != 0) {
+        std.debug.print(
+            "[macho_aarch64_global_abi_alignment] unaligned global(s): over=0x{x} (mod 128 = {d}), over2=0x{x} (mod 128 = {d})\n",
+            .{ addr1, addr1 % 128, addr2, addr2 % 128 },
+        );
+        return error.GlobalNotAbiAligned;
     }
 }
 
