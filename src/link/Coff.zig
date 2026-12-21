@@ -6204,19 +6204,20 @@ fn genUav(
 
     const uav_val = umi.uavValue(coff);
     const si = umi.symbol(coff);
+    const new_align: Alignment = .fromIp(uav_align);
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
                 const sec_si = (try coff.objectSectionMapIndex(
                     .@".rdata",
-                    coff.mf.flags.block_size,
+                    coff.mf.flags.block_size.max(new_align),
                     .{ .read = true, .initialized = true },
                 )).symbol(coff);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const sym = si.get(coff);
                 const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
-                    .alignment = .fromIp(uav_align),
+                    .alignment = new_align,
                     .moved = true,
                 });
                 coff.nodes.appendAssumeCapacity(.{ .uav = umi });
@@ -6224,14 +6225,26 @@ fn genUav(
                 sym.section_number = sec_si.get(coff).section_number;
             },
             else => {
-                if (Alignment.compare(
-                    si.get(coff).ni.unwrap().?.alignment(&coff.mf),
-                    .gte,
-                    .fromIp(uav_align),
-                )) {
+                const existing_ni = si.get(coff).ni.unwrap().?;
+                if (existing_ni.alignment(&coff.mf).compare(.gte, new_align)) {
                     return;
                 }
-                si.deleteLocationRelocs(coff);
+                // Upgrade the existing UAV node's alignment (and its parent `.rdata`
+                // object/pseudo sections if `new_align` exceeds their current alignment).
+                // `MappedFile.Node.realign` preserves the UAV bytes, moves the node if
+                // its current offset/size is under-aligned, and queues `ni` in
+                // `coff.mf.updates` so `flushMoved` updates `sym.rva` and re-applies
+                // all existing location and target relocations.
+                const parent_ni = existing_ni.parent(&coff.mf).unwrap().?;
+                if (new_align.compare(.gt, parent_ni.alignment(&coff.mf))) {
+                    const grandparent_ni = parent_ni.parent(&coff.mf).unwrap().?;
+                    if (new_align.compare(.gt, grandparent_ni.alignment(&coff.mf))) {
+                        try grandparent_ni.realign(gpa, &coff.mf, new_align);
+                    }
+                    try parent_ni.realign(gpa, &coff.mf, new_align);
+                }
+                try existing_ni.realign(gpa, &coff.mf, new_align);
+                return;
             },
         }
         const sym = si.get(coff);

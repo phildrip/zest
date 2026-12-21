@@ -977,6 +977,7 @@ const infra_tests = [_]InfraTest{
     .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
     .{ .name = "macho_aarch64_zig_text_thunks", .func = infraMachoAarch64ZigTextThunks },
     .{ .name = "macho_aarch64_global_abi_alignment", .func = infraMachoAarch64GlobalAbiAlignment },
+    .{ .name = "coff_x86_64_uav_alignment_upgrade", .func = infraCoffX8664UavAlignmentUpgrade },
 };
 
 fn runInfraSuite(
@@ -4657,6 +4658,301 @@ fn infraMachoAarch64GlobalAbiAlignment(_: mem.Allocator, arena: mem.Allocator, i
             .{ addr1, addr1 % 128, addr2, addr2 % 128 },
         );
         return error.GlobalNotAbiAligned;
+    }
+}
+
+/// Regression test for `Coff.genUav` alignment upgrades on `x86_64-windows` (`-fno-llvm`).
+///
+/// When a comptime UAV is first lowered with a smaller alignment (e.g. `align(1)` or `align(8)`)
+/// and a subsequent function references the same interned UAV with a stricter alignment
+/// (`align(16)` or `align(64)`), `Coff.genUav` must realign the existing `.rdata` node and
+/// `Coff.flushMoved` must patch all existing target relocations (including previously compiled
+/// functions) to the new aligned RVA.
+fn infraCoffX8664UavAlignmentUpgrade(
+    gpa: mem.Allocator,
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    work_root: []const u8,
+) !void {
+    _ = gpa;
+    const dir = try Dir.path.join(arena, &.{ work_root, "coff_x86_64_uav_alignment_upgrade" });
+    try Dir.cwd().createDirPath(io, dir);
+
+    const src_path = try Dir.path.join(arena, &.{ dir, "uav_align.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src_path,
+        .data =
+        \\// Export both low->high and high->low declaration orders so that regardless of
+        \\// analysis order, at least one set of UAVs is first lowered with low alignment
+        \\// and then upgraded to align(16) / align(64).
+        \\export fn a_high_c1() *align(16) const [16]u8 {
+        \\    const c1: [16]u8 align(16) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    return &c1;
+        \\}
+        \\export fn a_high_c2() *align(16) const [16]u8 {
+        \\    const c2: [16]u8 align(16) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x02, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    return &c2;
+        \\}
+        \\export fn a_high_c3() *align(64) const [2]u64 {
+        \\    const c3: [2]u64 align(64) = .{ 0x1122334455667788, 0x99aabbccddeeff03 };
+        \\    return &c3;
+        \\}
+        \\export fn a_high_c4() *align(64) const [2]u64 {
+        \\    const c4: [2]u64 align(64) = .{ 0x1122334455667788, 0x99aabbccddeeff04 };
+        \\    return &c4;
+        \\}
+        \\export fn a_high_c5() *align(1024) const [2]u64 {
+        \\    const c5: [2]u64 align(1024) = .{ 0x1122334455667788, 0x99aabbccddeeff05 };
+        \\    return &c5;
+        \\}
+        \\
+        \\export fn z_low_pad() usize {
+        \\    const p1: u8 align(1) = 0x41;
+        \\    const c1: [16]u8 align(1) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    const p2: u8 align(1) = 0x42;
+        \\    const c2: [16]u8 align(1) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x02, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    const p3: u64 align(8) = 0x3333333333333333;
+        \\    const c3: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff03 };
+        \\    const p4: u64 align(8) = 0x4444444444444444;
+        \\    const c4: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff04 };
+        \\    const p5: u64 align(8) = 0x5555555555555555;
+        \\    const c5: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff05 };
+        \\    return @intFromPtr(&p1) ^ @intFromPtr(&c1) ^ @intFromPtr(&p2) ^ @intFromPtr(&c2) ^
+        \\        @intFromPtr(&p3) ^ @intFromPtr(&c3) ^ @intFromPtr(&p4) ^ @intFromPtr(&c4) ^
+        \\        @intFromPtr(&p5) ^ @intFromPtr(&c5);
+        \\}
+        \\export fn z_low_c1() *align(1) const [16]u8 {
+        \\    const c1: [16]u8 align(1) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    return &c1;
+        \\}
+        \\export fn z_low_c4() *align(8) const [2]u64 {
+        \\    const c4: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff04 };
+        \\    return &c4;
+        \\}
+        \\export fn z_low_c5() *align(8) const [2]u64 {
+        \\    const c5: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff05 };
+        \\    return &c5;
+        \\}
+        \\
+        \\pub fn main() void {}
+        \\
+        ,
+    });
+
+    const bin_path = try Dir.path.join(arena, &.{ dir, "uav_align.exe" });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "x86_64-windows",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-fno-emit-implib",   "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=uav_align.exe",
+            "uav_align.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("[coff_x86_64_uav_alignment_upgrade] build failed (term={any}):\n{s}\n", .{ res.term, res.stderr });
+        return error.CoffUavAlignBuildFailed;
+    }
+
+    const bytes = try Dir.cwd().readFileAlloc(io, bin_path, arena, .unlimited);
+    if (bytes.len < 0x40) return error.InvalidPeHeader;
+    if (!mem.eql(u8, bytes[0..2], "MZ")) return error.InvalidPeHeader;
+    const pe_off: usize = mem.readInt(u32, bytes[0x3c..0x40], .little);
+    if (pe_off + 4 + @sizeOf(std.coff.Header) > bytes.len) return error.InvalidPeHeader;
+    if (!mem.eql(u8, bytes[pe_off..][0..4], "PE\x00\x00")) return error.InvalidPeHeader;
+
+    const coff_hdr = mem.bytesToValue(std.coff.Header, bytes[pe_off + 4 ..][0..@sizeOf(std.coff.Header)]);
+    const opt_off = pe_off + 4 + @sizeOf(std.coff.Header);
+    if (coff_hdr.size_of_optional_header < 116) return error.InvalidPeOptionalHeader;
+    if (opt_off + coff_hdr.size_of_optional_header > bytes.len) return error.InvalidPeHeader;
+    const magic = mem.readInt(u16, bytes[opt_off..][0..2], .little);
+    if (magic != 0x20b) return error.InvalidPeOptionalHeader; // PE32+
+
+    // Export directory RVA is data directory 0 at opt_off + 112 in PE32+.
+    const export_dir_rva = mem.readInt(u32, bytes[opt_off + 112 ..][0..4], .little);
+
+    const sec_table_off = opt_off + coff_hdr.size_of_optional_header;
+    const sec_size = @sizeOf(std.coff.SectionHeader);
+    if (sec_table_off + @as(usize, coff_hdr.number_of_sections) * sec_size > bytes.len) {
+        return error.InvalidPeSectionTable;
+    }
+
+    const SectionSlice = struct {
+        vaddr: u32,
+        vsize: u32,
+        data: []const u8,
+    };
+    const sections = try arena.alloc(SectionSlice, coff_hdr.number_of_sections);
+    var rdata_sec: ?SectionSlice = null;
+    for (0..coff_hdr.number_of_sections) |i| {
+        const sh = mem.bytesToValue(std.coff.SectionHeader, bytes[sec_table_off + i * sec_size ..][0..sec_size]);
+        const raw_end = @as(usize, sh.pointer_to_raw_data) + @as(usize, sh.size_of_raw_data);
+        if (raw_end > bytes.len) return error.InvalidPeSectionBounds;
+        sections[i] = .{
+            .vaddr = sh.virtual_address,
+            .vsize = sh.virtual_size,
+            .data = bytes[sh.pointer_to_raw_data..raw_end],
+        };
+        const sec_name = mem.sliceTo(&sh.name, 0);
+        if (mem.eql(u8, sec_name, ".rdata")) {
+            rdata_sec = sections[i];
+        }
+    }
+
+    const rdata = rdata_sec orelse return error.MissingRdataSection;
+
+    const rvaToSlice = struct {
+        fn call(secs: []const SectionSlice, rva: u32) ?[]const u8 {
+            for (secs) |s| {
+                if (rva >= s.vaddr and rva < s.vaddr + s.data.len) {
+                    return s.data[rva - s.vaddr ..];
+                }
+            }
+            return null;
+        }
+    }.call;
+
+    const ExpectedUav = struct {
+        name: []const u8,
+        pattern: [16]u8,
+        req_align: u32,
+    };
+    const expected_uavs = [_]ExpectedUav{
+        .{
+            .name = "c1",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 16,
+        },
+        .{
+            .name = "c2",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x02, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 16,
+        },
+        .{
+            .name = "c3",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x03, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 64,
+        },
+        .{
+            .name = "c4",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x04, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 64,
+        },
+        .{
+            .name = "c5",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x05, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 1024,
+        },
+    };
+
+    var uav_rvas: [expected_uavs.len]u32 = undefined;
+    for (expected_uavs, 0..) |uav, idx| {
+        const first = mem.indexOf(u8, rdata.data, &uav.pattern) orelse {
+            std.debug.print("[coff_x86_64_uav_alignment_upgrade] missing UAV {s} in .rdata\n", .{uav.name});
+            return error.MissingUavInRdata;
+        };
+        if (mem.indexOfPos(u8, rdata.data, first + 1, &uav.pattern) != null) {
+            std.debug.print("[coff_x86_64_uav_alignment_upgrade] duplicate UAV {s} in .rdata\n", .{uav.name});
+            return error.DuplicateUavInRdata;
+        }
+        const rva = rdata.vaddr + @as(u32, @intCast(first));
+        if (rva % uav.req_align != 0) {
+            std.debug.print(
+                "[coff_x86_64_uav_alignment_upgrade] UAV {s} misaligned: rva=0x{x} (mod {d} = {d})\n",
+                .{ uav.name, rva, uav.req_align, rva % uav.req_align },
+            );
+            return error.UavNotRealigned;
+        }
+        uav_rvas[idx] = rva;
+    }
+
+    // Parse PE export table to verify that both previously-compiled low-alignment functions
+    // and high-alignment functions were patched by `flushMoved` to point to the same aligned RVA.
+    const exp_slice = rvaToSlice(sections, export_dir_rva) orelse return error.MissingPeExportDir;
+    if (exp_slice.len < @sizeOf(std.coff.ExportDirectoryTable)) return error.InvalidPeExportDir;
+    const exp_dir = mem.bytesToValue(std.coff.ExportDirectoryTable, exp_slice[0..@sizeOf(std.coff.ExportDirectoryTable)]);
+    const eat_slice = rvaToSlice(sections, exp_dir.export_address_table_rva) orelse return error.InvalidPeExportDir;
+    const npt_slice = rvaToSlice(sections, exp_dir.name_pointer_table_rva) orelse return error.InvalidPeExportDir;
+    const ord_slice = rvaToSlice(sections, exp_dir.ordinal_table_rva) orelse return error.InvalidPeExportDir;
+
+    const findExportRva = struct {
+        fn call(
+            secs: []const SectionSlice,
+            num_names: u32,
+            eat: []const u8,
+            npt: []const u8,
+            ord: []const u8,
+            target_name: []const u8,
+        ) ?u32 {
+            for (0..num_names) |i| {
+                if (i * 4 + 4 > npt.len or i * 2 + 2 > ord.len) return null;
+                const name_rva = mem.readInt(u32, npt[i * 4 ..][0..4], .little);
+                const name_bytes = rvaToSlice(secs, name_rva) orelse continue;
+                const name = mem.sliceTo(name_bytes, 0);
+                if (mem.eql(u8, name, target_name)) {
+                    const ordinal = mem.readInt(u16, ord[i * 2 ..][0..2], .little);
+                    const eat_off = @as(usize, ordinal) * 4;
+                    if (eat_off + 4 > eat.len) return null;
+                    return mem.readInt(u32, eat[eat_off..][0..4], .little);
+                }
+            }
+            return null;
+        }
+    }.call;
+
+    // Each getter emits `48 8d 05 <disp32>` (`lea disp32(%rip), %rax`) followed by `c3` (`ret`).
+    const decodeLeaRaxTarget = struct {
+        fn call(secs: []const SectionSlice, fn_rva: u32) !u32 {
+            const code = rvaToSlice(secs, fn_rva) orelse return error.InvalidExportFunctionRva;
+            if (code.len < 7 or code[0] != 0x48 or code[1] != 0x8d or code[2] != 0x05) {
+                return error.UnexpectedGetterPrologue;
+            }
+            const disp = mem.readInt(i32, code[3..7], .little);
+            const target: i64 = @as(i64, fn_rva) + 7 + @as(i64, disp);
+            if (target < 0 or target > std.math.maxInt(u32)) return error.InvalidLeaTarget;
+            return @intCast(target);
+        }
+    }.call;
+
+    const pairs = [_]struct { low: []const u8, high: []const u8, uav_idx: usize }{
+        .{ .low = "z_low_c1", .high = "a_high_c1", .uav_idx = 0 },
+        .{ .low = "z_low_c4", .high = "a_high_c4", .uav_idx = 3 },
+        .{ .low = "z_low_c5", .high = "a_high_c5", .uav_idx = 4 },
+    };
+    for (pairs) |pair| {
+        const low_fn_rva = findExportRva(sections, exp_dir.number_of_names, eat_slice, npt_slice, ord_slice, pair.low) orelse return error.MissingExportSymbol;
+        const high_fn_rva = findExportRva(sections, exp_dir.number_of_names, eat_slice, npt_slice, ord_slice, pair.high) orelse return error.MissingExportSymbol;
+        const low_target = try decodeLeaRaxTarget(sections, low_fn_rva);
+        const high_target = try decodeLeaRaxTarget(sections, high_fn_rva);
+        const expected_rva = uav_rvas[pair.uav_idx];
+        if (low_target != expected_rva or high_target != expected_rva) {
+            std.debug.print(
+                "[coff_x86_64_uav_alignment_upgrade] relocation mismatch for {s}/{s}: low=0x{x}, high=0x{x}, expected=0x{x}\n",
+                .{ pair.low, pair.high, low_target, high_target, expected_rva },
+            );
+            return error.StaleUavTargetRelocation;
+        }
     }
 }
 
