@@ -23026,3 +23026,175 @@ test "pair128 store ABI: i96/u96/i80/i72 canonical 16-byte stores and i96 sub bo
     try testing.expectEqual(@as(i96, -0x20), H.subTimestamps(t1, t0));
     try testing.expectEqual(@as(i96, (@as(i96, 1) << 64) + 10), H.subTimestamps(-((@as(i96, 1) << 64) + 5), 5));
 }
+
+test "AArch64 isel: legalized 2x v128 bitwise xor selects cleanly while raw v256 stays unsupported" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Legalized 32-byte vector bitwise XOR lowered as two 16-byte NEON `.v128` chunks.
+    {
+        var f = Func.init("a64_xor32_v128_pair", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const lhs = try f.addBlockParam(gpa, bb0, .ptr);
+        const rhs = try f.addBlockParam(gpa, bb0, .ptr);
+
+        inline for ([2]i32{ 0, 16 }) |off| {
+            const a = try f.appendInst(gpa, bb0, .load, .v128, .{
+                .load = .{ .ptr = lhs, .off = off, .flags = MemFlags.fromAlign(1) },
+            });
+            const b = try f.appendInst(gpa, bb0, .load, .v128, .{
+                .load = .{ .ptr = rhs, .off = off, .flags = MemFlags.fromAlign(1) },
+            });
+            const x = try f.appendInst(gpa, bb0, .vbin, .v128, .{
+                .vbin = .{ .op = .bit_xor, .elem = .i8, .a = a, .b = b },
+            });
+            _ = try f.appendInst(gpa, bb0, .store, .void, .{
+                .store = .{ .ptr = dst, .val = x, .off = off, .flags = MemFlags.fromAlign(1) },
+            });
+        }
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. Raw `.v256` must still fail closed in `a64_isel` (AArch64 NEON registers are 128-bit).
+    {
+        var f = Func.init("a64_raw_v256_rejected", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const lhs = try f.addBlockParam(gpa, bb0, .ptr);
+        const rhs = try f.addBlockParam(gpa, bb0, .ptr);
+        const a = try f.appendInst(gpa, bb0, .load, .v256, .{
+            .load = .{ .ptr = lhs, .off = 0, .flags = MemFlags.fromAlign(1) },
+        });
+        const b = try f.appendInst(gpa, bb0, .load, .v256, .{
+            .load = .{ .ptr = rhs, .off = 0, .flags = MemFlags.fromAlign(1) },
+        });
+        const x = try f.appendInst(gpa, bb0, .vbin, .v256, .{
+            .vbin = .{ .op = .bit_xor, .elem = .i8, .a = a, .b = b },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = dst, .val = x, .off = 0, .flags = MemFlags.fromAlign(1) },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+}
+
+test "wide 32-byte vector ops: @Vector(32, u8) xor/and/or/not/splat/bitcast/elem" {
+    const H = struct {
+        noinline fn xor32(a_in: *const [32]u8, b_in: *const [32]u8, out: *[32]u8) void {
+            const va: @Vector(32, u8) = a_in.*;
+            const vb: @Vector(32, u8) = b_in.*;
+            const vx = va ^ vb;
+            inline for (0..32) |i| {
+                out[i] = vx[i];
+            }
+        }
+
+        noinline fn andOrNotSplat32(a_in: *const [32]u8, mask_byte: u8, out: *[32]u8) void {
+            const va: @Vector(32, u8) = @bitCast(a_in.*);
+            const vm: @Vector(32, u8) = @splat(mask_byte);
+            const vr = (~va & vm) | (va & ~vm);
+            out.* = @bitCast(vr);
+        }
+
+        noinline fn xorConst32(a_in: *const [32]u8, out: *[32]u8) void {
+            const k: @Vector(32, u8) = @splat(0x5c);
+            const va: @Vector(32, u8) = a_in.*;
+            out.* = @bitCast(va ^ k);
+        }
+    };
+
+    var a: [32]u8 = undefined;
+    var b: [32]u8 = undefined;
+    for (0..32) |i| {
+        a[i] = @truncate(i * 7 + 3);
+        b[i] = @truncate(i * 13 + 0xa5);
+    }
+
+    var out: [32]u8 = undefined;
+    H.xor32(&a, &b, &out);
+    for (0..32) |i| {
+        try testing.expectEqual(a[i] ^ b[i], out[i]);
+    }
+
+    H.andOrNotSplat32(&a, 0x0f, &out);
+    for (0..32) |i| {
+        try testing.expectEqual((~a[i] & 0x0f) | (a[i] & 0xf0), out[i]);
+    }
+
+    H.xorConst32(&a, &out);
+    for (0..32) |i| {
+        try testing.expectEqual(a[i] ^ 0x5c, out[i]);
+    }
+}
+
+test "bit-packed vector const in struct preserves adjacent canary fields" {
+    const BoolVecBox = struct {
+        before: u64,
+        v: @Vector(32, bool),
+        after: u64,
+    };
+    const U4VecBox = struct {
+        before: u64,
+        v: @Vector(8, u4),
+        after: u64,
+    };
+    const H = struct {
+        noinline fn makeBoolBox(before: u64, after: u64) BoolVecBox {
+            var b: BoolVecBox = .{
+                .before = 0x1122_3344_5566_7788,
+                .v = .{
+                    true,  false, true,  false, true,  false, true,  false,
+                    false, true,  false, true,  false, true,  false, true,
+                    true,  true,  false, false, true,  true,  false, false,
+                    false, false, true,  true,  false, false, true,  true,
+                },
+                .after = 0x8877_6655_4433_2211,
+            };
+            std.mem.doNotOptimizeAway(&b);
+            b.before ^= before;
+            b.after ^= after;
+            return b;
+        }
+
+        noinline fn makeU4Box(before: u64, after: u64) U4VecBox {
+            var b: U4VecBox = .{
+                .before = 0xa5a5_5a5a_f0f0_0f0f,
+                .v = .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+                .after = 0xdead_beef_cafe_babe,
+            };
+            std.mem.doNotOptimizeAway(&b);
+            b.before ^= before;
+            b.after ^= after;
+            return b;
+        }
+    };
+
+    const bb = H.makeBoolBox(0, 0);
+    try testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), bb.before);
+    try testing.expectEqual(@as(u64, 0x8877_6655_4433_2211), bb.after);
+    try testing.expectEqual(true, bb.v[0]);
+    try testing.expectEqual(false, bb.v[1]);
+    try testing.expectEqual(true, bb.v[31]);
+
+    const ub = H.makeU4Box(0, 0);
+    try testing.expectEqual(@as(u64, 0xa5a5_5a5a_f0f0_0f0f), ub.before);
+    try testing.expectEqual(@as(u64, 0xdead_beef_cafe_babe), ub.after);
+    try testing.expectEqual(@as(u4, 1), ub.v[0]);
+    try testing.expectEqual(@as(u4, 8), ub.v[7]);
+}

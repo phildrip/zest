@@ -328,6 +328,11 @@ const LowerCtx = struct {
         return self.isSupportedScalarPtr(ty) or self.isSupportedPtrLikeOptional(ty) or self.isZeroBitOffsetPackedPtr(ty);
     }
 
+    /// Maps a Zig `@Vector` type to a single native SSA vector register type (`.v128`, or `.v256`
+    /// only when the target supports 256-bit SIMD via `self.has_avx2`). On targets without 256-bit
+    /// vectors (such as AArch64 NEON or x86_64 without AVX2), 32-byte vectors return `null` so
+    /// they route through `wideIntVecInfo` (`.mem` slot + 16-byte `.v128` chunks) rather than
+    /// emitting `.v256` instructions that backend isel must reject.
     fn mapVectorType(self: *const LowerCtx, ty: Type) ?struct { sty: ScalarType, elem: ir.VecElem } {
         const zcu = self.zcu;
         if (ty.zigTypeTag(zcu) != .vector) return null;
@@ -347,7 +352,7 @@ const LowerCtx = struct {
         const total_bytes = len * elem.byteSize();
         const sty: ScalarType = switch (total_bytes) {
             16 => .v128,
-            32 => .v256,
+            32 => if (self.has_avx2) .v256 else return null,
             else => return null,
         };
         return .{ .sty = sty, .elem = elem };
@@ -1129,7 +1134,7 @@ const LowerCtx = struct {
         const zcu = self.zcu;
         const size = ty.abiSize(zcu);
         const align_bytes = ty.abiAlignment(zcu).toByteUnits() orelse 1;
-        const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(ty) != null) 32 else 16;
+        const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(ty) != null or self.wideIntVecInfo(ty) != null) 32 else 16;
         if (align_bytes > max_align) return self.fail("slot_align_gt16");
         return self.allocTempSlot(size, align_bytes);
     }
@@ -1463,7 +1468,7 @@ const LowerCtx = struct {
             });
             return .{ .scalar = ld };
         }
-        if (self.isSupportedMemType(ty)) {
+        if (self.isSupportedMemType(ty) or self.wideIntVecInfo(ty) != null) {
             const slot_ptr = try self.allocSlotForType(ty);
             const src_ptr = if (base_off == 0)
                 ptr_id
@@ -1865,6 +1870,51 @@ const LowerCtx = struct {
                         },
                     }
                 },
+                .vector_type => |vec| {
+                    const total_len: u64 = vec.len;
+                    const elem_ty: Type = .fromInterned(vec.child);
+                    const elem_size = elem_ty.abiSize(zcu);
+                    // Bit-packed vectors (e.g. `@Vector(32, bool)`, `@Vector(8, u4)`, `@Vector(4, u24)`)
+                    // pack elements tighter than `elem_ty.abiSize`, so element-wise stores at
+                    // `idx * elem_size` would overflow the destination slot and corrupt adjacent fields.
+                    if (elem_size == 0 or elem_ty.bitSize(zcu) != elem_size * 8 or total_len * elem_size > ty.abiSize(zcu)) {
+                        return self.fail("vec_const_packed");
+                    }
+                    if (total_len > 64) {
+                        const orig_ptr_ty = try self.pt.singleConstPtrType(ty);
+                        const uav_idx = try self.func.addUav(self.gpa, @backingInt(val_ip), @backingInt(orig_ptr_ty.toIntern()));
+                        const uav_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                            .sym = .{ .kind = .uav, .id = uav_idx },
+                        });
+                        const dst = try self.emitPtrAddConst(dst_ptr, base_off);
+                        const al = ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        try self.emitCopyBytes(dst, uav_ptr, ty.abiSize(zcu), subFlags(dst_flags, base_off), memFlagsForAlign(al, false));
+                        return;
+                    }
+                    switch (agg.storage) {
+                        .bytes => |bytes| {
+                            const slice = bytes.toSlice(total_len, ip);
+                            for (slice, 0..) |b, idx| {
+                                const b_off = base_off + idx;
+                                if (b_off > std.math.maxInt(i32)) return self.fail("arr_byte_off");
+                                const bc = try self.func.addIconst(self.gpa, self.cur_bb, .i8, b);
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                    .store = .{ .ptr = dst_ptr, .val = bc, .off = @intCast(b_off), .flags = subFlags(dst_flags, b_off) },
+                                });
+                            }
+                        },
+                        .elems => |elems| {
+                            for (0..@intCast(total_len)) |idx| {
+                                try self.storeInternedConstInto(dst_ptr, base_off + idx * elem_size, elems[idx], dst_flags, is_safe);
+                            }
+                        },
+                        .repeated_elem => |elem| {
+                            for (0..@intCast(total_len)) |idx| {
+                                try self.storeInternedConstInto(dst_ptr, base_off + idx * elem_size, elem, dst_flags, is_safe);
+                            }
+                        },
+                    }
+                },
                 else => return self.fail("agg_const_ty"),
             },
             else => return self.fail("mem_const_key"),
@@ -2071,7 +2121,7 @@ const LowerCtx = struct {
             }
         }
 
-        if (self.isSupportedMemType(ty)) {
+        if (self.isSupportedMemType(ty) or self.wideIntVecInfo(ty) != null) {
             // Compile-time constant arrays (e.g. lookup tables indexed via `array_elem_val`)
             // and large constant aggregates (>16B) are read-only values in AIR: emit a direct
             // `.rodata` UAV symbol address instead of allocating a stack slot and copying/storing
@@ -2539,7 +2589,7 @@ const LowerCtx = struct {
                     } else {
                         const size = child_ty.abiSize(zcu);
                         if (size > 262144) return self.fail("alloc_size_huge");
-                        const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(child_ty) != null) 32 else 16;
+                        const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(child_ty) != null or self.wideIntVecInfo(child_ty) != null) 32 else 16;
                         if (align_bytes > max_align) return self.fail("alloc_align_gt16");
                         const slot = try self.func.addSlot(self.gpa, .{
                             .size = @intCast(size),
@@ -3071,21 +3121,50 @@ const LowerCtx = struct {
                         const dst_ptr = try self.allocSlotForType(ty);
                         const al = ty.abiAlignment(zcu).toByteUnits() orelse 1;
                         const base_flags = memFlagsForAlign(al, false);
-                        for (0..wv.len) |idx| {
-                            const off: u64 = @as(u64, idx) * wv.elem_bytes;
-                            const fl = subFlags(base_flags, off);
-                            const ea = try self.func.appendInst(self.gpa, self.cur_bb, .load, wv.elem_sty, .{
-                                .load = .{ .ptr = a_ptr, .off = @intCast(off), .flags = fl },
-                            });
-                            const eb = try self.func.appendInst(self.gpa, self.cur_bb, .load, wv.elem_sty, .{
-                                .load = .{ .ptr = b_ptr, .off = @intCast(off), .flags = fl },
-                            });
-                            const er = try self.func.appendInst(self.gpa, self.cur_bb, op, wv.elem_sty, .{
-                                .bin = .{ .a = ea, .b = eb },
-                            });
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                .store = .{ .ptr = dst_ptr, .val = er, .off = @intCast(off), .flags = fl },
-                            });
+                        const total_bytes = wv.len * wv.elem_bytes;
+                        // Bitwise ops are lane-size independent: process 16-byte-multiple wide
+                        // vectors (e.g. `@Vector(32, u8)` on AArch64 NEON / non-AVX2 x86_64) as
+                        // `.v128` chunks instead of scalarizing into 32 byte loads/ops/stores.
+                        if (!self.is_spirv_kernel and total_bytes >= 16 and total_bytes % 16 == 0) {
+                            const vop: ir.VecBinOp = switch (tag) {
+                                .bit_and => .bit_and,
+                                .bit_or => .bit_or,
+                                .xor => .bit_xor,
+                                else => unreachable,
+                            };
+                            var off: u64 = 0;
+                            while (off < total_bytes) : (off += 16) {
+                                const fl = subFlags(base_flags, off);
+                                const ea = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                                    .load = .{ .ptr = a_ptr, .off = @intCast(off), .flags = fl },
+                                });
+                                const eb = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                                    .load = .{ .ptr = b_ptr, .off = @intCast(off), .flags = fl },
+                                });
+                                const er = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, .v128, .{
+                                    .vbin = .{ .op = vop, .elem = .i8, .a = ea, .b = eb },
+                                });
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                    .store = .{ .ptr = dst_ptr, .val = er, .off = @intCast(off), .flags = fl },
+                                });
+                            }
+                        } else {
+                            for (0..wv.len) |idx| {
+                                const off: u64 = @as(u64, idx) * wv.elem_bytes;
+                                const fl = subFlags(base_flags, off);
+                                const ea = try self.func.appendInst(self.gpa, self.cur_bb, .load, wv.elem_sty, .{
+                                    .load = .{ .ptr = a_ptr, .off = @intCast(off), .flags = fl },
+                                });
+                                const eb = try self.func.appendInst(self.gpa, self.cur_bb, .load, wv.elem_sty, .{
+                                    .load = .{ .ptr = b_ptr, .off = @intCast(off), .flags = fl },
+                                });
+                                const er = try self.func.appendInst(self.gpa, self.cur_bb, op, wv.elem_sty, .{
+                                    .bin = .{ .a = ea, .b = eb },
+                                });
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                    .store = .{ .ptr = dst_ptr, .val = er, .off = @intCast(off), .flags = fl },
+                                });
+                            }
                         }
                         self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = ty } };
                         continue;
@@ -4715,6 +4794,40 @@ const LowerCtx = struct {
                 },
                 .splat => {
                     const ty_op = datas[bi].ty_op;
+                    if (self.wideIntVecInfo(ty_op.ty)) |wv| {
+                        const a = try self.lowerScalarRef(ty_op.operand);
+                        const dst_ptr = try self.allocSlotForType(ty_op.ty);
+                        const al = ty_op.ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        const base_flags = memFlagsForAlign(al, false);
+                        const total_bytes = wv.len * wv.elem_bytes;
+                        const vec_elem: ?ir.VecElem = switch (wv.elem_sty) {
+                            .i8 => .i8,
+                            .i16 => .i16,
+                            .i32 => .i32,
+                            .i64 => .i64,
+                            else => null,
+                        };
+                        if (!self.is_spirv_kernel and vec_elem != null and total_bytes >= 16 and total_bytes % 16 == 0) {
+                            const v = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, .v128, .{
+                                .vsplat = .{ .elem = vec_elem.?, .a = a },
+                            });
+                            var off: u64 = 0;
+                            while (off < total_bytes) : (off += 16) {
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                    .store = .{ .ptr = dst_ptr, .val = v, .off = @intCast(off), .flags = subFlags(base_flags, off) },
+                                });
+                            }
+                        } else {
+                            for (0..wv.len) |idx| {
+                                const off: u64 = @as(u64, idx) * wv.elem_bytes;
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                    .store = .{ .ptr = dst_ptr, .val = a, .off = @intCast(off), .flags = subFlags(base_flags, off) },
+                                });
+                            }
+                        }
+                        self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = ty_op.ty } };
+                        continue;
+                    }
                     const vt = self.mapVectorType(ty_op.ty) orelse return self.fail("splat_ty");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, vt.sty, .{
@@ -4726,7 +4839,7 @@ const LowerCtx = struct {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
                     const dst_ty = ty_op.ty;
-                    if (self.mapVectorType(dst_ty) == null) return self.fail("array_to_vec_ty");
+                    if (self.mapVectorType(dst_ty) == null and self.wideIntVecInfo(dst_ty) == null) return self.fail("array_to_vec_ty");
                     if (src_ty.abiSize(zcu) != dst_ty.abiSize(zcu)) return self.fail("array_to_vec_size");
                     const src_val = try self.lowerRef(ty_op.operand);
                     const ptr = try self.ensureMemPtr(src_val, src_ty);
@@ -5434,7 +5547,7 @@ const LowerCtx = struct {
                         const p = try self.func.addBlockParam(self.gpa, cont_bb, sty);
                         break :blk .{ .scalar, .{ .scalar = p } };
                     } else if (blk_ty.isVector(zcu) and blk_ty.childType(zcu).zigTypeTag(zcu) == .bool and
-                        (blk_ty.vectorLen(zcu) == 16 or blk_ty.vectorLen(zcu) == 32))
+                        (blk_ty.vectorLen(zcu) == 16 or (self.has_avx2 and blk_ty.vectorLen(zcu) == 32)))
                     blk: {
                         const vlen: u32 = @intCast(blk_ty.vectorLen(zcu));
                         const vsty: ScalarType = if (vlen == 32) .v256 else .v128;
@@ -5446,7 +5559,7 @@ const LowerCtx = struct {
                             .len = vlen,
                             .inverted = false,
                         } } };
-                    } else if (self.isSupportedMemType(blk_ty)) blk: {
+                    } else if (self.isSupportedMemType(blk_ty) or self.wideIntVecInfo(blk_ty) != null) blk: {
                         // Allocate dominating result slot; M5 SROA + mem2reg promotes it into pure SSA!
                         const slot_ptr = try self.allocSlotForType(blk_ty);
                         break :blk .{ .mem, .{ .mem = .{ .ptr = slot_ptr, .ty = blk_ty } } };
@@ -7511,7 +7624,7 @@ const LowerCtx = struct {
             const src_align = src_ty.abiAlignment(zcu).toByteUnits() orelse 1;
             const dst_align = dst_ty.abiAlignment(zcu).toByteUnits() orelse 1;
             const slot_align = @max(src_align, dst_align);
-            const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(src_ty) != null or self.mapVectorType(dst_ty) != null) 32 else 16;
+            const max_align: u64 = if (self.isAarch64()) 32768 else if (self.mapVectorType(src_ty) != null or self.mapVectorType(dst_ty) != null or self.wideIntVecInfo(src_ty) != null or self.wideIntVecInfo(dst_ty) != null) 32 else 16;
             if (slot_align > max_align) return self.fail("slot_align_gt16");
 
             const slot_size = @max(src_size, dst_size);
@@ -7538,7 +7651,7 @@ const LowerCtx = struct {
 
     fn canBitCastMemType(self: *const LowerCtx, ty: Type) bool {
         return self.is128Int(ty) or self.isA64F128(ty) or self.isA64F80(ty) or self.isA64F16(ty) or
-            self.mapScalarType(ty) != null or self.isSupportedMemType(ty);
+            self.mapScalarType(ty) != null or self.isSupportedMemType(ty) or self.wideIntVecInfo(ty) != null;
     }
 
     fn lowerArith128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
