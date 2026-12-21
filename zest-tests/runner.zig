@@ -978,6 +978,7 @@ const infra_tests = [_]InfraTest{
     .{ .name = "macho_aarch64_zig_text_thunks", .func = infraMachoAarch64ZigTextThunks },
     .{ .name = "macho_aarch64_global_abi_alignment", .func = infraMachoAarch64GlobalAbiAlignment },
     .{ .name = "coff_x86_64_uav_alignment_upgrade", .func = infraCoffX8664UavAlignmentUpgrade },
+    .{ .name = "x86_64_sse2_unaligned_m128", .func = infraX8664Sse2UnalignedM128 },
 };
 
 fn runInfraSuite(
@@ -4952,6 +4953,242 @@ fn infraCoffX8664UavAlignmentUpgrade(
                 .{ pair.low, pair.high, low_target, high_target, expected_rva },
             );
             return error.StaleUavTargetRelocation;
+        }
+    }
+}
+
+/// Regression test for upstream x86_64 `CodeGen.zig` bug where legacy non-VEX
+/// SSE/SSE2 128-bit instructions (e.g. `pxor (%rax), %xmm0`, `por 0x10(%rsp), %xmm0`,
+/// `pand`, `paddb`) folded unaligned `.mem` operands without 16-byte alignment
+/// guarantees, causing `#GP(0)` / `0xC0000005` on baseline `x86_64` CPUs without AVX.
+fn infraX8664Sse2UnalignedM128(
+    _: mem.Allocator,
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    dir: []const u8,
+) !void {
+    const obj_src = try Dir.path.join(arena, &.{ dir, "sse2_obj.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = obj_src,
+        .data =
+        \\pub export fn testU128XorConst(a: u128) u128 {
+        \\    return a ^ 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\pub export fn testU128Or(p: u64, a: u128, b: u128) u128 {
+        \\    _ = p;
+        \\    return a | b;
+        \\}
+        \\pub export fn testU128And(p: u64, a: u128, b: u128) u128 {
+        \\    _ = p;
+        \\    return a & b;
+        \\}
+        \\pub export fn testU128Not(a: u128) u128 {
+        \\    return ~a;
+        \\}
+        \\pub export fn testU128EqConst(a: u128) bool {
+        \\    return a == 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\pub export fn testVec16Add(a: @Vector(16, u8), b: @Vector(16, u8)) @Vector(16, u8) {
+        \\    return a +% b;
+        \\}
+        \\
+        ,
+    });
+
+    const run_src = try Dir.path.join(arena, &.{ dir, "sse2_run.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = run_src,
+        .data =
+        \\const std = @import("std");
+        \\noinline fn xorConst(a: u128) u128 {
+        \\    return a ^ 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\noinline fn bitOr(a: u128, b: u128) u128 {
+        \\    return a | b;
+        \\}
+        \\noinline fn bitAnd(a: u128, b: u128) u128 {
+        \\    return a & b;
+        \\}
+        \\noinline fn bitNot(a: u128) u128 {
+        \\    return ~a;
+        \\}
+        \\noinline fn eqConst(a: u128) bool {
+        \\    return a == 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\noinline fn vecAdd(a: @Vector(16, u8), b: @Vector(16, u8)) @Vector(16, u8) {
+        \\    return a +% b;
+        \\}
+        \\noinline fn xorAlign1(a: u128, ptr: *align(1) const u128) u128 {
+        \\    return a ^ ptr.*;
+        \\}
+        \\noinline fn orAlign8(a: u128, ptr: *align(8) const u128) u128 {
+        \\    return a | ptr.*;
+        \\}
+        \\noinline fn andAlign1(a: u128, ptr: *align(1) const u128) u128 {
+        \\    return a & ptr.*;
+        \\}
+        \\noinline fn notAlign1(ptr: *align(1) const u128) u128 {
+        \\    return ~ptr.*;
+        \\}
+        \\noinline fn eqAlign8(ptr: *align(8) const u128, expected: u128) bool {
+        \\    return ptr.* == expected;
+        \\}
+        \\noinline fn vecAddAlign1(a: @Vector(16, u8), vptr: *align(1) const @Vector(16, u8)) @Vector(16, u8) {
+        \\    return a +% vptr.*;
+        \\}
+        \\pub fn main() void {
+        \\    const c: u128 = 0x0123456789abcdef_fedcba9876543210;
+        \\    if (xorConst(c) != 0) @panic("xorConst");
+        \\    if (bitOr(0x0f0f0f0f0f0f0f0f_0000000000000000, 0x0000000000000000_f0f0f0f0f0f0f0f0) != 0x0f0f0f0f0f0f0f0f_f0f0f0f0f0f0f0f0) @panic("bitOr");
+        \\    if (bitAnd(c, 0xffffffff00000000_00000000ffffffff) != 0x0123456700000000_0000000076543210) @panic("bitAnd");
+        \\    if (bitNot(c) != ~c) @panic("bitNot");
+        \\    if (!eqConst(c) or eqConst(c ^ 1)) @panic("eqConst");
+        \\    const v1: @Vector(16, u8) = @splat(10);
+        \\    const v2: @Vector(16, u8) = @splat(32);
+        \\    const v3 = vecAdd(v1, v2);
+        \\    if (v3[0] != 42 or v3[15] != 42) @panic("vecAdd");
+        \\
+        \\    // Guaranteed-misaligned pointers (`+1` and `+8` inside an align(16) buffer)
+        \\    // so any folded legacy SSE2 `m128` operand deterministically raises `#GP(0)` / SIGSEGV.
+        \\    var buf: [32]u8 align(16) = undefined;
+        \\    const c_bytes: [16]u8 = @bitCast(c);
+        \\    @memcpy(buf[1..17], &c_bytes);
+        \\    std.mem.doNotOptimizeAway(&buf);
+        \\    const p1: *align(1) const u128 = @ptrCast(&buf[1]);
+        \\    if (xorAlign1(c, p1) != 0) @panic("xorAlign1");
+        \\    if (andAlign1(0xffffffff00000000_00000000ffffffff, p1) != 0x0123456700000000_0000000076543210) @panic("andAlign1");
+        \\    if (notAlign1(p1) != ~c) @panic("notAlign1");
+        \\
+        \\    @memcpy(buf[8..24], &c_bytes);
+        \\    std.mem.doNotOptimizeAway(&buf);
+        \\    const p8: *align(8) const u128 = @ptrCast(@alignCast(&buf[8]));
+        \\    if (orAlign8(0, p8) != c) @panic("orAlign8");
+        \\    if (!eqAlign8(p8, c) or eqAlign8(p8, c ^ 1)) @panic("eqAlign8");
+        \\
+        \\    const v2_bytes: [16]u8 = @bitCast(v2);
+        \\    @memcpy(buf[1..17], &v2_bytes);
+        \\    std.mem.doNotOptimizeAway(&buf);
+        \\    const vp1: *align(1) const @Vector(16, u8) = @ptrCast(&buf[1]);
+        \\    const v4 = vecAddAlign1(v1, vp1);
+        \\    if (v4[0] != 42 or v4[15] != 42) @panic("vecAddAlign1");
+        \\}
+        \\
+        ,
+    });
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    // Force Zig's x86_64 CodeGen.zig backend (not ZestSSA) on baseline SSE2-only x86_64.
+    try env_map.put("ZEST_SSA", "0");
+
+    // 1. Build COFF object for baseline x86_64-windows-gnu (SSE2, no AVX).
+    const win_obj = try Dir.path.join(arena, &.{ dir, "sse2_obj_win.obj" });
+    const obj_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,
+            "build-obj",
+            "-target",
+            "x86_64-windows-gnu",
+            "-mcpu=x86_64",
+            "-fno-llvm",
+            "--zig-lib-dir",
+            lib_dir,
+            "--global-cache-dir",
+            global_cache,
+            "-femit-bin=sse2_obj_win.obj",
+            "sse2_obj.zig",
+        },
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (obj_res.term != .exited or obj_res.term.exited != 0) {
+        std.debug.print("[x86_64_sse2_unaligned_m128] build-obj failed (term={any}):\n{s}\n", .{ obj_res.term, obj_res.stderr });
+        return error.Sse2ObjBuildFailed;
+    }
+
+    // Disassemble and verify no legacy SSE2 128-bit memory-operand instructions
+    // (pxor/por/pand/paddb with a memory operand `(...)` or `[...]`) were emitted.
+    // Fall back from `objdump` to `llvm-objdump` on spawn failure OR non-zero exit,
+    // and fail explicitly if neither succeeds or if expected symbols are missing.
+    const dis = dis: {
+        if (std.process.run(arena, io, .{
+            .argv = &.{ "objdump", "-d", win_obj },
+            .cwd = .{ .path = dir },
+        })) |r| {
+            if (r.term == .exited and r.term.exited == 0) break :dis r;
+        } else |_| {}
+        if (std.process.run(arena, io, .{
+            .argv = &.{ "llvm-objdump", "-d", win_obj },
+            .cwd = .{ .path = dir },
+        })) |r| {
+            if (r.term == .exited and r.term.exited == 0) break :dis r;
+        } else |_| {}
+        std.debug.print("[x86_64_sse2_unaligned_m128] neither objdump nor llvm-objdump succeeded on {s}\n", .{win_obj});
+        return error.DisassemblerFailed;
+    };
+
+    if (mem.indexOf(u8, dis.stdout, "testU128XorConst") == null) {
+        std.debug.print("[x86_64_sse2_unaligned_m128] disassembly missing expected symbol testU128XorConst\n", .{});
+        return error.MissingDisassemblySymbol;
+    }
+
+    const forbidden = [_][]const u8{ "pxor", "por", "pand", "paddb" };
+    var line_it = mem.splitScalar(u8, dis.stdout, '\n');
+    while (line_it.next()) |line| {
+        for (forbidden) |mnem| {
+            var search_start: usize = 0;
+            while (mem.indexOfPos(u8, line, search_start, mnem)) |pos| {
+                search_start = pos + mnem.len;
+                const leading_ok = pos == 0 or line[pos - 1] == ' ' or line[pos - 1] == '\t';
+                const rest_raw = line[pos + mnem.len ..];
+                const trailing_ok = rest_raw.len > 0 and (rest_raw[0] == ' ' or rest_raw[0] == '\t');
+                if (!leading_ok or !trailing_ok) continue;
+                const operands = if (mem.indexOfScalar(u8, rest_raw, '#')) |hash| rest_raw[0..hash] else rest_raw;
+                if (mem.indexOfScalar(u8, operands, '(') != null or mem.indexOfScalar(u8, operands, '[') != null) {
+                    std.debug.print("[x86_64_sse2_unaligned_m128] forbidden unaligned legacy SSE2 mem op:\n  {s}\n", .{line});
+                    return error.UnalignedSse2MemoryOperand;
+                }
+            }
+        }
+    }
+
+    // 2. Compile and run on native x86_64-linux with baseline -mcpu=x86_64 -fno-llvm.
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        const exe_res = try std.process.run(arena, io, .{
+            .argv = &.{
+                compiler,
+                "build-exe",
+                "-target",
+                "x86_64-linux-none",
+                "-mcpu=x86_64",
+                "-fno-llvm",
+                "--zig-lib-dir",
+                lib_dir,
+                "--global-cache-dir",
+                global_cache,
+                "-femit-bin=sse2_run",
+                "sse2_run.zig",
+            },
+            .cwd = .{ .path = dir },
+            .environ_map = &env_map,
+        });
+        if (exe_res.term != .exited or exe_res.term.exited != 0) {
+            std.debug.print("[x86_64_sse2_unaligned_m128] build-exe failed (term={any}):\n{s}\n", .{ exe_res.term, exe_res.stderr });
+            return error.Sse2ExeBuildFailed;
+        }
+        const run_exe = try Dir.path.join(arena, &.{ dir, "sse2_run" });
+        const run_res = try std.process.run(arena, io, .{
+            .argv = &.{run_exe},
+            .cwd = .{ .path = dir },
+        });
+        if (run_res.term != .exited or run_res.term.exited != 0) {
+            std.debug.print("[x86_64_sse2_unaligned_m128] sse2_run failed (term={any}):\n{s}\n", .{ run_res.term, run_res.stderr });
+            return error.Sse2ExeRunFailed;
         }
     }
 }

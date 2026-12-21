@@ -192803,6 +192803,44 @@ const Select = struct {
         }
     };
 };
+/// Returns true when `(fixes, tag)` selects a VEX-encoded AVX/FMA instruction
+/// whose 128-bit (`xword`) memory operand allows arbitrary alignment.
+/// Legacy non-VEX SSE/SSE2/SSE3/SSSE3/SSE4 128-bit memory operands — as well as
+/// explicit aligned VEX moves (`vmovdqa`, `vmovaps`, `vmovapd`) — raise `#GP(0)`
+/// unless 16-byte aligned.
+fn allowsUnalignedM128(fixes: Mir.Inst.Fixes, tag: Mir.Inst.Tag) bool {
+    if (tag == .mova) return false;
+    return switch (fixes) {
+        .v_,
+        .v_b,
+        .v_w,
+        .v_d,
+        .v_q,
+        .v_dqu,
+        .v_i128,
+        .vp_,
+        .vp_b,
+        .vp_w,
+        .vp_d,
+        .vp_q,
+        .vp_dq,
+        .vp_udq,
+        .vpcl_qdq,
+        .vph_d,
+        .vph_sw,
+        .vph_w,
+        .v_ss,
+        .v_ps,
+        .v_sd,
+        .v_pd,
+        .v_f128,
+        .vh_ps,
+        .vh_pd,
+        => true,
+        else => false,
+    };
+}
+
 fn select(
     cg: *CodeGen,
     dst_temps: []Temp,
@@ -192839,6 +192877,41 @@ fn select(
         patterns: for (case.patterns) |pattern| {
             for (pattern.src[0..src_temps.len], src_temps) |src_pattern, src_temp| if (!src_pattern.matches(src_temp, cg)) continue :patterns;
             if (std.debug.runtime_safety) for (pattern.src[src_temps.len..]) |src_pattern| assert(src_pattern == .none);
+
+            // Reject folding a `.mem`/`.mut_mem` operand into a legacy non-VEX
+            // 128-bit (`.xword`) SSE/SSE2/SSE3/SSSE3/SSE4 instruction operand:
+            // hardware requires 16-byte alignment and raises `#GP(0)` otherwise,
+            // while `.load_uav`/`.load_frame`/`.indirect` temps are not guaranteed
+            // to be 16-byte aligned. Every such case has a register fallback in
+            // `case.patterns` that loads safely via `movdqu`/`movups`.
+            const has_mem_pattern = for (pattern.src[0..src_temps.len]) |src_pattern| {
+                if (src_pattern == .mem or src_pattern == .mut_mem) break true;
+            } else false;
+            if (has_mem_pattern) {
+                switch (case.each) {
+                    .once => |body| for (body) |inst| {
+                        if (allowsUnalignedM128(inst[1], inst[2])) continue;
+                        inline for (3..7) |op_idx| {
+                            const op = inst[op_idx];
+                            if (op.flags.tag == .ref and op.flags.base.size == .xword) {
+                                const ref_int = @backingInt(op.flags.base.ref);
+                                const src0_int = @backingInt(Select.Operand.Ref.src0);
+                                if (ref_int >= src0_int and ref_int < src0_int + src_temps.len) {
+                                    var src_idx: usize = ref_int - src0_int;
+                                    if (src_idx == pattern.commute[0]) {
+                                        src_idx = pattern.commute[1];
+                                    } else if (src_idx == pattern.commute[1]) {
+                                        src_idx = pattern.commute[0];
+                                    }
+                                    if (pattern.src[src_idx] == .mem or pattern.src[src_idx] == .mut_mem) {
+                                        continue :patterns;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
 
             if (case.call_frame.alignment != .none) {
                 const frame_allocs_slice = cg.frame_allocs.slice();
