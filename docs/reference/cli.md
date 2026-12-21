@@ -1,6 +1,6 @@
 # CLI & Environment Variable Reference
 
-The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source; release archives also include a `bin/zig -> zest` compatibility symlink on Unix). Zest preserves the standard Zig `0.17.1` command-line interface and adds Core Zest checking (`-fzest` / `zest check`), project scaffolding (`zest init --zest`), a built-in language server (`zest lsp`), `ZestSSA` CPU and GPU backend controls, static stack-budget reporting, and C/C++20 translation commands.
+The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source). Zest preserves the standard Zig `0.17.1` command-line interface and adds Core Zest checking (`-fzest` / `zest check`), project scaffolding (`zest init --zest`), a built-in language server (`zest lsp`), `ZestSSA` CPU and GPU backend controls, static stack-budget reporting, and C/C++20 translation commands.
 
 ---
 

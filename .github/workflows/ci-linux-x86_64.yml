@@ -20,16 +20,17 @@ env:
   ZEST_JOBS: "4"
 
 jobs:
-  ci-linux-x86_64:
-    name: Build, Test & Package (x86_64-linux)
+  build-linux:
+    name: Build (x86_64-linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - name: Restore Zig global cache
         uses: actions/cache@v4
@@ -40,7 +41,6 @@ jobs:
             zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
 
       - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
-        id: bootstrap-zig
         shell: bash
         run: |
           set -euo pipefail
@@ -62,7 +62,84 @@ jobs:
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
-      - name: Run unit tests & prebuild zest-runner (parallel)
+      - name: Build zest-runner once for downstream test jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts
+          timeout -k 2s 300s ./zest-out/bin/zest build-exe -OReleaseSafe \
+            --cache-dir "${RUNNER_TEMP}/ci-build-runner-cache" \
+            zest-tests/runner.zig \
+            -femit-bin=ci-artifacts/zest-runner
+
+      - name: Upload built Zest compiler artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zest-out-x86_64-linux
+          path: zest-out
+          retention-days: 1
+
+      - name: Upload zest-runner artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zest-runner-x86_64-linux
+          path: ci-artifacts/zest-runner
+          retention-days: 1
+
+  test-linux-unit-safety:
+    name: Unit Tests & Safety Corpus (x86_64-linux)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Restore Zig global cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache
+          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          restore-keys: |
+            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+
+      - name: Download built Zest compiler & zest-runner
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-out-x86_64-linux
+          path: zest-out
+
+      - name: Download zest-runner
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-runner-x86_64-linux
+          path: ci-artifacts
+
+      - name: Restore execute bits on downloaded binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x zest-out/bin/zest ci-artifacts/zest-runner
+          mkdir -p "${RUNNER_TEMP}/zig-global-cache"
+          echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
+
+      - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }} (for benchmark upstream comparison)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_TARBALL="zig-x86_64-linux-${ZIG_BOOTSTRAP_VERSION}.tar.xz"
+          ZIG_DIR="${RUNNER_TEMP}/zig-bootstrap"
+          mkdir -p "${ZIG_DIR}"
+          curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${RUNNER_TEMP}/${ZIG_TARBALL}"
+          tar -xJf "${RUNNER_TEMP}/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
+          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
+          "${ZIG_DIR}/zig" version
+
+      - name: Run unit tests (parallel)
         shell: bash
         run: |
           set -euo pipefail
@@ -112,8 +189,6 @@ jobs:
             timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/gpu_simgpu" --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
           run_task package_release_unit \
             timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/package_release_unit" scripts/package_release.zig
-          run_task build_runner \
-            timeout -k 2s 300s ./zest-out/bin/zest build-exe -OReleaseSafe --cache-dir "${CI_CACHE}/build_runner" zest-tests/runner.zig -femit-bin="${RUNNER_TEMP}/zest-runner"
 
           while (( ACTIVE > 0 )); do
             wait_one
@@ -137,6 +212,12 @@ jobs:
             exit 1
           fi
 
+      - name: Run Core Zest safety corpus (zest-tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout -k 2s 300s ./ci-artifacts/zest-runner -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
+
       - name: Run benchmarks/run_all.zig safety pillar
         shell: bash
         run: |
@@ -149,13 +230,87 @@ jobs:
             --upstream "$(which zig)" \
             --cache-dir "${RUNNER_TEMP}/bench-safety-cache"
 
-      - name: Run Core Zest safety corpus & infra tests (zest-tests)
+  test-linux-infra:
+    name: Infra Tests (x86_64-linux)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Restore Zig global cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache
+          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          restore-keys: |
+            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+
+      - name: Download built Zest compiler
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-out-x86_64-linux
+          path: zest-out
+
+      - name: Download zest-runner
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-runner-x86_64-linux
+          path: ci-artifacts
+
+      - name: Restore execute bits & cache env
         shell: bash
         run: |
           set -euo pipefail
-          RUNNER_BIN="${RUNNER_TEMP}/zest-runner"
-          timeout -k 2s 300s "${RUNNER_BIN}" -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
-          timeout -k 2s 900s "${RUNNER_BIN}" --infra -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
+          chmod +x zest-out/bin/zest ci-artifacts/zest-runner
+          mkdir -p "${RUNNER_TEMP}/zig-global-cache"
+          echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
+
+      - name: Run Core Zest infra tests (zest-tests --infra)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout -k 2s 900s ./ci-artifacts/zest-runner --infra -j "${ZEST_JOBS}" --compiler ./zest-out/bin/zest
+
+  package-linux:
+    name: Visibility Test, Package & Smoke (x86_64-linux)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Restore Zig global cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache
+          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          restore-keys: |
+            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+
+      - name: Download built Zest compiler
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-out-x86_64-linux
+          path: zest-out
+
+      - name: Restore execute bits & cache env
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x zest-out/bin/zest
+          mkdir -p "${RUNNER_TEMP}/zig-global-cache"
+          echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
 
       - name: Run elf_symbol_visibility standalone test
         shell: bash
@@ -200,10 +355,9 @@ jobs:
 
           # Run with ZIG_LIB_DIR unset to prove the tarball is 100% self-contained.
           unset ZIG_LIB_DIR
-          test -L "${UNPACK_DIR}/bin/zig"
+          test ! -e "${UNPACK_DIR}/bin/zig"
           "${UNPACK_DIR}/bin/zest" version
           "${UNPACK_DIR}/bin/zest" env
-          "${UNPACK_DIR}/bin/zig" version
 
           SMOKE_DIR="${RUNNER_TEMP}/zest-smoke"
           rm -rf "${SMOKE_DIR}"
@@ -227,7 +381,7 @@ jobs:
 
   release:
     name: Publish GitHub Release (x86_64-linux)
-    needs: ci-linux-x86_64
+    needs: [build-linux, test-linux-unit-safety, test-linux-infra, package-linux]
     if: startsWith(github.ref, 'refs/tags/zest-')
     runs-on: ubuntu-latest
     permissions:

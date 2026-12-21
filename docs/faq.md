@@ -21,9 +21,9 @@ Zest stays close to **Zig `0.17.1`** (`builtin.zig_version` stays `0.17.1`, `bui
 
 ---
 
-## Why is the binary named `zest`, and what is `bin/zig`?
+## Why is the binary named `zest`?
 
-The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source, `zest.exe` on Windows), and `zest build` writes outputs to `zest-out/` by default (instead of `zig-out/`). On Unix, prebuilt release archives also ship a `bin/zig -> zest` symlink so build scripts or tools that expect a `zig` executable in `PATH` work seamlessly.
+The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source, `zest.exe` on Windows), and `zest build` writes outputs to `zest-out/` by default (instead of `zig-out/`). Release archives intentionally ship only `bin/zest` (`bin/zest.exe` on Windows) so Zest never shadows an existing upstream `zig` installation on `PATH`. If you want a `zig` alias for scripts or tools that expect that name, you can symlink or alias it yourself.
 
 ---
 
