@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_BOOTSTRAP_VERSION: "0.17.1"
+  ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.1"
+  ZEST_BOOTSTRAP_SHA256: "2e9c2d2db05c3608d6fbaf147a1c2cb2b8a31e1b16b0509d0ccdca107bb57aac"
   ZEST_JOBS: "4"
 
 jobs:
@@ -31,6 +33,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Restore Zig global cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache
+          key: zest-gcache-macos-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          restore-keys: |
+            zest-gcache-macos-${{ env.ZEST_BOOTSTRAP_TAG }}-
+
       - name: Ensure xz is available for .tar.xz packaging
         shell: bash
         run: |
@@ -40,23 +50,28 @@ jobs:
           fi
           xz --version
 
-      - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
+      - name: Install bootstrap Zest ${{ env.ZEST_BOOTSTRAP_VERSION }} (pure ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          ZIG_TARBALL="zig-aarch64-macos-${ZIG_BOOTSTRAP_VERSION}.tar.xz"
-          ZIG_DIR="${RUNNER_TEMP}/zig-bootstrap"
-          mkdir -p "${ZIG_DIR}"
-          curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${RUNNER_TEMP}/${ZIG_TARBALL}"
-          tar -xJf "${RUNNER_TEMP}/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
-          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
-          "${ZIG_DIR}/zig" version
+          ZEST_TARBALL="zest-${ZEST_BOOTSTRAP_VERSION}-aarch64-macos.tar.xz"
+          ZEST_DIR="${RUNNER_TEMP}/zest-bootstrap"
+          mkdir -p "${ZEST_DIR}" "${RUNNER_TEMP}/zig-global-cache"
+          curl -fsSL "https://github.com/phildrip/zest/releases/download/${ZEST_BOOTSTRAP_TAG}/${ZEST_TARBALL}" -o "${RUNNER_TEMP}/${ZEST_TARBALL}"
+          echo "${ZEST_BOOTSTRAP_SHA256}  ${RUNNER_TEMP}/${ZEST_TARBALL}" | shasum -a 256 -c -
+          tar -xJf "${RUNNER_TEMP}/${ZEST_TARBALL}" -C "${ZEST_DIR}" --strip-components=1
+          # Clear macOS quarantine xattr if present and verify the bootstrap binary runs natively.
+          xattr -dr com.apple.quarantine "${ZEST_DIR}" 2>/dev/null || true
+          echo "${ZEST_DIR}/bin" >> "${GITHUB_PATH}"
+          echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
+          "${ZEST_DIR}/bin/zest" version
+          "${ZEST_DIR}/bin/zest" env
 
       - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
+          zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
