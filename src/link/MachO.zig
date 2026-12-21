@@ -1866,6 +1866,9 @@ fn calcSectionSizes(self: *MachO) !void {
                 if (atoms.items.len == 0) continue;
                 createThunksWorker(self, @as(u8, @intCast(i)));
             }
+            if (self.zig_text_sect_index) |sect_id| {
+                createZigTextThunksWorker(self, sect_id);
+            }
         }
 
         // At this point, we can also calculate most of the symtab and data-in-code linkedit section sizes
@@ -1968,6 +1971,20 @@ fn createThunksWorker(self: *MachO, sect_id: u8) void {
     self.createThunks(sect_id) catch |err| {
         const header = self.sections.items(.header)[sect_id];
         diags.addError("failed to create thunks and calculate size of section '{s},{s}': {s}", .{
+            header.segName(), header.sectName(), @errorName(err),
+        });
+    };
+}
+
+/// Worker wrapper around `createZigTextThunks` that reports errors into
+/// `link_diags`, matching `createThunksWorker`.
+fn createZigTextThunksWorker(self: *MachO, sect_id: u8) void {
+    const tracy = trace(@src());
+    defer tracy.end();
+    const diags = &self.base.comp.link_diags;
+    self.createZigTextThunks(sect_id) catch |err| {
+        const header = self.sections.items(.header)[sect_id];
+        diags.addError("failed to create thunks for Zig text section '{s},{s}': {s}", .{
             header.segName(), header.sectName(), @errorName(err),
         });
     };
@@ -2434,23 +2451,39 @@ fn writeAtomsWorker(self: *MachO, file: File) void {
     };
 }
 
+/// Writes a thunk's ARM64 trampolines either directly to the output file (for
+/// incremental Zig sections, whose `sections.items(.out)` buffer is intentionally
+/// empty) or into the in-memory output buffer for regular Mach-O sections.
 fn writeThunkWorker(self: *MachO, thunk: Thunk) void {
     const tracy = trace(@src());
     defer tracy.end();
 
+    if (thunk.size() == 0) return;
+
     const diags = &self.base.comp.link_diags;
 
     const doWork = struct {
-        fn doWork(th: Thunk, buffer: []u8, macho_file: *MachO) !void {
-            const off = try macho_file.cast(usize, th.value);
+        fn doWork(th: Thunk, macho_file: *MachO) !void {
             const size = th.size();
-            var stream: Writer = .fixed(buffer[off..][0..size]);
-            try th.write(macho_file, &stream);
+            if (macho_file.isZigSection(th.out_n_sect)) {
+                const gpa = macho_file.base.comp.gpa;
+                const buf = try gpa.alloc(u8, size);
+                defer gpa.free(buf);
+                var stream: Writer = .fixed(buf);
+                try th.write(macho_file, &stream);
+                const header = macho_file.sections.items(.header)[th.out_n_sect];
+                try macho_file.pwriteAll(buf, header.offset + th.value);
+            } else {
+                const out = macho_file.sections.items(.out)[th.out_n_sect].items;
+                const off = try macho_file.cast(usize, th.value);
+                var stream: Writer = .fixed(out[off..][0..size]);
+                try th.write(macho_file, &stream);
+            }
         }
     }.doWork;
-    const out = self.sections.items(.out)[thunk.out_n_sect].items;
-    doWork(thunk, out, self) catch |err| {
-        diags.addError("failed to write contents of thunk: {s}", .{@errorName(err)});
+    doWork(thunk, self) catch |err| switch (err) {
+        error.AlreadyReported => {},
+        else => diags.addError("failed to write contents of thunk: {s}", .{@errorName(err)}),
     };
 }
 
@@ -5174,11 +5207,76 @@ fn scanThunkRelocs(thunk_index: Thunk.Index, gpa: Allocator, atoms: []const Mach
     }
 }
 
+/// Creates range-extension thunks for `__TEXT_ZIG,__text_zig` on architectures
+/// with limited branch displacement (e.g. aarch64 +/-128 MiB `i28`).
+///
+/// Unlike regular Mach-O input object sections, `ZigObject` atoms are placed
+/// directly into `__TEXT_ZIG,__text_zig` during incremental codegen and are
+/// never appended to `sections.items(.atoms)[sect_id]`. As a result,
+/// `createThunks` skips `__TEXT_ZIG` completely, leaving every `ZigObject` atom
+/// with `extra.thunk == 0` (either out-of-bounds or pointing at `__TEXT,__text`'s
+/// thunk).
+///
+/// This pass scans all alive `ZigObject` atoms in `sect_id`, collects any
+/// `.branch` relocation targets that are not directly reachable (including all
+/// cross-section branches to `__TEXT,__stubs` or `__TEXT,__text`), and if any
+/// exist, appends a single `Thunk` at the end of `sect_id` via `growSection`
+/// and attaches its index to each atom that requires it.
+fn createZigTextThunks(macho_file: *MachO, sect_id: u8) !void {
+    const tracy = trace(@src());
+    defer tracy.end();
+
+    const zo = macho_file.getZigObject() orelse return;
+    const gpa = macho_file.base.comp.gpa;
+
+    var maybe_thunk_index: ?Thunk.Index = null;
+
+    for (zo.getAtoms()) |atom_index| {
+        const atom = zo.getAtom(atom_index) orelse continue;
+        if (!atom.isAlive()) continue;
+        if (atom.out_n_sect != sect_id) continue;
+
+        var needs_thunk = false;
+        for (atom.getRelocs(macho_file)) |rel| {
+            if (rel.type != .branch) continue;
+            if (isReachable(atom, rel, macho_file)) continue;
+
+            const thunk_index = maybe_thunk_index orelse blk: {
+                const idx = try macho_file.addThunk();
+                const th = macho_file.getThunk(idx);
+                th.out_n_sect = sect_id;
+                try macho_file.sections.items(.thunks)[sect_id].append(gpa, idx);
+                maybe_thunk_index = idx;
+                break :blk idx;
+            };
+            const thunk = macho_file.getThunk(thunk_index);
+            try thunk.symbols.put(gpa, rel.getTargetSymbolRef(atom.*, macho_file), {});
+            needs_thunk = true;
+        }
+        if (needs_thunk) {
+            atom.addExtra(.{ .thunk = maybe_thunk_index.? }, macho_file);
+        }
+    }
+
+    const thunk_index = maybe_thunk_index orelse return;
+    const thunk = macho_file.getThunk(thunk_index);
+    const thunk_size = thunk.size();
+    assert(thunk_size > 0);
+
+    const header = &macho_file.sections.items(.header)[sect_id];
+    const thunk_offset = Atom.Alignment.@"4".forward(header.size);
+    thunk.value = thunk_offset;
+    header.@"align" = @max(header.@"align", Atom.Alignment.@"4".toLog2Units());
+    try macho_file.growSection(sect_id, thunk_offset + thunk_size);
+
+    log.debug("zig text thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
+}
+
 fn isReachable(atom: *const Atom, rel: Relocation, macho_file: *MachO) bool {
     const target = rel.getTargetSymbol(atom.*, macho_file);
     if (target.getSectionFlags().stubs or target.getSectionFlags().objc_stubs) return false;
     if (atom.out_n_sect != target.getOutputSectionIndex(macho_file)) return false;
-    const target_atom = target.getAtom(macho_file).?;
+    const target_atom = target.getAtom(macho_file) orelse return false;
     if (target_atom.value == @as(u64, @bitCast(@as(i64, -1)))) return false;
     const saddr = @as(i64, @intCast(atom.getAddress(macho_file))) + @as(i64, @intCast(rel.offset - atom.off));
     const taddr: i64 = @intCast(rel.getTargetAddress(atom.*, macho_file));

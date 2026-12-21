@@ -745,6 +745,7 @@ fn runInfraSuite(
         .{ .name = "zest_build_default_prefix_zest_out", .func = infraBuildDefaultPrefixZestOut },
         .{ .name = "zest_build_windows_coff_no_pdb_crash", .func = infraBuildWindowsCoffNoPdbCrash },
         .{ .name = "zest_ssa_coff_zst_const_ptrs", .func = infraZestSsaCoffZstConstPtrs },
+        .{ .name = "macho_aarch64_zig_text_thunks", .func = infraMachoAarch64ZigTextThunks },
     };
 
     var passed: usize = 0;
@@ -4175,6 +4176,101 @@ fn infraZestSsaCoffZstConstPtrs(_: mem.Allocator, arena: mem.Allocator, io: Io, 
     if (run_res.term != .exited or run_res.term.exited != 0) {
         std.debug.print("[zst_ptrs native] run failed (term={any}):\n{s}\n", .{ run_res.term, run_res.stderr });
         return error.NativeRunFailed;
+    }
+}
+
+/// Regression test for `zest-lv3`: Mach-O aarch64 range-extension thunks for
+/// `__TEXT_ZIG,__text_zig`.
+///
+/// Three 32 MiB-aligned functions push at least one caller past `0x108000000`,
+/// overflowing ARM64's signed `i28` (+/-128 MiB) branch displacement when calling
+/// `_exit` in `__TEXT,__stubs` (~`0x100001748`). Before the fix, `createThunks`
+/// skipped `__TEXT_ZIG` completely, causing `getThunk` / `Thunk.getTargetAddress`
+/// to panic during `ZigObject.resolveRelocs`.
+fn infraMachoAarch64ZigTextThunks(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const far_src = try Dir.path.join(arena, &.{ dir, "far_branch.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = far_src,
+        .data =
+        \\extern "c" fn _exit(status: c_int) noreturn;
+        \\
+        \\export fn pad1() align(32 * 1024 * 1024) void {
+        \\    _exit(1);
+        \\}
+        \\export fn pad2() align(32 * 1024 * 1024) void {
+        \\    _exit(2);
+        \\}
+        \\export fn pad3() align(32 * 1024 * 1024) void {
+        \\    _exit(3);
+        \\}
+        \\
+        \\pub fn main() void {
+        \\    pad1();
+        \\    pad2();
+        \\    pad3();
+        \\}
+        \\
+        ,
+    });
+
+    const far_bin = try Dir.path.join(arena, &.{ dir, "far_branch_macos" });
+    const far_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "aarch64-macos",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-lc",                "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=far_branch_macos",
+            "far_branch.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (far_res.term != .exited or far_res.term.exited != 0) {
+        std.debug.print("[macho_aarch64_zig_text_thunks far] build failed (term={any}):\n{s}\n", .{ far_res.term, far_res.stderr });
+        return error.MachoFarBranchBuildFailed;
+    }
+
+    // Verify valid 64-bit Mach-O header magic (MH_MAGIC_64 = 0xfeedfacf LE).
+    {
+        const f = try Dir.cwd().openFile(io, far_bin, .{});
+        defer f.close(io);
+        var hdr: [4]u8 = undefined;
+        const n = try f.readPositionalAll(io, &hdr, 0);
+        if (n < 4 or !mem.eql(u8, &hdr, &.{ 0xcf, 0xfa, 0xed, 0xfe })) {
+            return error.InvalidMachoHeader;
+        }
+    }
+    // Remove the ~100 MiB sparse binary immediately to keep temp disk usage tiny.
+    Dir.cwd().deleteFile(io, far_bin) catch {};
+
+    // Also verify a normal small aarch64-macos binary still links cleanly.
+    const small_src = try Dir.path.join(arena, &.{ dir, "small_macos.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = small_src,
+        .data =
+        \\extern "c" fn _exit(status: c_int) noreturn;
+        \\pub fn main() void {
+        \\    _exit(0);
+        \\}
+        \\
+        ,
+    });
+    const small_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "aarch64-macos",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-lc",                "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=small_macos",
+            "small_macos.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (small_res.term != .exited or small_res.term.exited != 0) {
+        std.debug.print("[macho_aarch64_zig_text_thunks small] build failed (term={any}):\n{s}\n", .{ small_res.term, small_res.stderr });
+        return error.MachoSmallBuildFailed;
     }
 }
 
