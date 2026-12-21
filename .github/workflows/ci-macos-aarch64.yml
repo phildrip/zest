@@ -75,8 +75,8 @@ jobs:
           zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref || rc=$?
           if (( rc != 0 )); then
             echo "=== zest build failed (exit ${rc}); checking macOS crash reports ==="
-            sleep 3
-            for ips in ~/Library/Logs/DiagnosticReports/zest*.ips /Library/Logs/DiagnosticReports/zest*.ips; do
+            sleep 5
+            for ips in ~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips; do
               if [[ -f "${ips}" ]]; then
                 echo "=== CRASH REPORT: ${ips} ==="
                 cat "${ips}"
