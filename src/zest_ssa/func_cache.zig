@@ -67,6 +67,45 @@ pub const INST_DATA_WIRE_SIZE: usize = 8;
 pub const SYM_PATCH_WIRE_SIZE: usize = 12;
 /// Hard ceiling on cache file size read from disk to guard against corrupt/hostile files.
 pub const MAX_CACHE_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum lowered SSA instruction count for loop-free functions to be worth disk caching.
+///
+/// Why: Tiny straight-line/acyclic functions compile through ZestSSA in ~10-20 us, which is
+/// faster than computing the BLAKE3 key plus issuing 4-7 filesystem syscalls for cache probe/save.
+/// Functions with any loop backedge always qualify because loop optimization passes are expensive.
+pub const MIN_DISK_CACHE_INSTS: usize = 24;
+
+/// Returns `true` iff `func` is complex enough that disk caching saves net compile time.
+///
+/// How: Evaluated deterministically on the lowered `ir.Func` right before `computeKey` so
+/// trivial loop-free functions skip key hashing, disk probe, and disk write alike. Any
+/// CFG edge `u -> v` with `v <= u` is conservatively treated as a potential loop backedge
+/// (every directed cycle in indexed blocks must contain at least one non-increasing edge).
+pub fn shouldDiskCache(func: *const ir.Func) bool {
+    if (func.insts.items.len >= MIN_DISK_CACHE_INSTS) return true;
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const term_id = blk.terminator() orelse continue;
+        const term = func.instConst(term_id);
+        switch (term.op) {
+            .jmp => {
+                if (term.data.jmp.target.index() <= bi) return true;
+            },
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                if (br.then_bb.index() <= bi or br.else_bb.index() <= bi) return true;
+            },
+            .br_table => {
+                const view = func.getBrTable(term.data.br_table.payload);
+                if (view.default_bb.index() <= bi) return true;
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(func, @intCast(ci));
+                    if (c.target.index() <= bi) return true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
 
 /// Target-specific instruction-selection feature flags hashed into the BLAKE3 key.
 /// Kept decoupled from `arch/x86_64/isel.zig` so `func_cache.zig` has zero imports
@@ -785,7 +824,13 @@ pub fn formatCacheRelPath(digest: *const [32]u8, out_buf: *[96]u8) []const u8 {
 }
 
 /// Loads and validates a cached MIR blob from `cache_root_dir`.
-/// Returns `null` on cache miss, corrupt file, or any non-OOM I/O error.
+///
+/// Why/How: Opens the file, checks `stat()` for regular file and bounded size
+/// (`HEADER_SIZE ..= MAX_CACHE_FILE_BYTES`) before allocating exact `size` bytes,
+/// and reads via positional `readPositional` until `size` bytes are filled. That
+/// completes a warm cache hit in a single `pread` syscall without `readFileAlloc`'s
+/// extra EOF `read` syscall. Returns `null` on cache miss, corrupt/oversized/non-file
+/// entry, or any non-OOM I/O error.
 pub fn loadFromDir(
     gpa: Allocator,
     io: std.Io,
@@ -797,23 +842,36 @@ pub fn loadFromDir(
     var path_buf: [96]u8 = undefined;
     const rel_path = formatCacheRelPath(digest, &path_buf);
 
-    const file_bytes = cache_root_dir.readFileAlloc(
-        io,
-        rel_path,
-        gpa,
-        .limited(MAX_CACHE_FILE_BYTES),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    var file = cache_root_dir.openFile(io, rel_path, .{}) catch return null;
+    defer file.close(io);
+
+    const st = file.stat(io) catch return null;
+    if (st.kind != .file) return null;
+    if (st.size < HEADER_SIZE or st.size > MAX_CACHE_FILE_BYTES) return null;
+    const file_size: usize = @intCast(st.size);
+
+    const file_bytes = try gpa.alloc(u8, file_size);
     defer gpa.free(file_bytes);
+
+    var off: usize = 0;
+    while (off < file_size) {
+        const n = file.readPositional(io, &.{file_bytes[off..]}, off) catch return null;
+        if (n == 0) return null;
+        off += n;
+    }
 
     return deserialize(gpa, file_bytes, max_nav_count, max_uav_count);
 }
 
 /// Atomically writes `blob` into `cache_root_dir` using a random-suffixed temporary file
-/// followed by `rename`. Non-OOM I/O errors are ignored so a read-only cache directory or
-/// concurrent race never breaks compilation.
+/// followed by `rename`.
+///
+/// Why/How: Tries `writeFile` directly first and only calls `createDirPath` when
+/// `writeFile` returns `error.FileNotFound`. This is 100% stateless — safe across
+/// arbitrary `cache_root_dir` handles, test `tmpDir`s, and deleted directories — while
+/// eliminating redundant `mkdirat`/`fstatat` syscalls on ~99.9% of saves once the 256
+/// bucket directories exist. Non-OOM I/O errors are ignored so a read-only cache
+/// directory or concurrent race never breaks compilation.
 pub fn saveToDir(
     gpa: Allocator,
     io: std.Io,
@@ -825,13 +883,6 @@ pub fn saveToDir(
     defer gpa.free(encoded);
 
     const hex = std.fmt.bytesToHex(digest.*, .lower);
-    var dir_buf: [32]u8 = undefined;
-    const bucket_dir = std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{
-        CACHE_SUBDIR,
-        hex[0..2],
-    }) catch unreachable;
-
-    cache_root_dir.createDirPath(io, bucket_dir) catch return;
 
     var rand_bytes: [8]u8 = undefined;
     io.random(&rand_bytes);
@@ -848,9 +899,23 @@ pub fn saveToDir(
     var final_buf: [96]u8 = undefined;
     const final_path = formatCacheRelPath(digest, &final_buf);
 
-    cache_root_dir.writeFile(io, .{ .sub_path = tmp_path, .data = encoded }) catch {
-        cache_root_dir.deleteFile(io, tmp_path) catch {};
-        return;
+    cache_root_dir.writeFile(io, .{ .sub_path = tmp_path, .data = encoded }) catch |err| switch (err) {
+        error.FileNotFound => {
+            var dir_buf: [32]u8 = undefined;
+            const bucket_dir = std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{
+                CACHE_SUBDIR,
+                hex[0..2],
+            }) catch unreachable;
+            cache_root_dir.createDirPath(io, bucket_dir) catch return;
+            cache_root_dir.writeFile(io, .{ .sub_path = tmp_path, .data = encoded }) catch {
+                cache_root_dir.deleteFile(io, tmp_path) catch {};
+                return;
+            };
+        },
+        else => {
+            cache_root_dir.deleteFile(io, tmp_path) catch {};
+            return;
+        },
     };
 
     std.Io.Dir.rename(cache_root_dir, tmp_path, cache_root_dir, final_path, io) catch {

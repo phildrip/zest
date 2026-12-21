@@ -219,8 +219,9 @@ pub fn tryGenerateX86_64(
 
     // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
     // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
-    // Bypassed when tracing or collecting stack budgets (budget needs post-opt `ssa_func`).
-    const cache_enabled = !trace_matched and budget_mode == .off and !(if (comp.environ_map.get("ZEST_SSA_NO_CACHE")) |v|
+    // Bypassed for trivial loop-free functions (where syscalls cost more than compiling),
+    // when tracing, or when collecting stack budgets (budget needs post-opt `ssa_func`).
+    const cache_enabled = !trace_matched and budget_mode == .off and func_cache.shouldDiskCache(&ssa_func) and !(if (comp.environ_map.get("ZEST_SSA_NO_CACHE")) |v|
         std.mem.eql(u8, v, "1")
     else
         false);
@@ -593,132 +594,152 @@ pub fn tryGenerateAarch64(
         };
     }
 
-    // Target-independent SSA optimization pipeline (mem2reg, simplify_cfg, gvn, range, licm, schedule).
+    // Target-independent SSA middle-end pipeline.
     // Note: `func_cache` currently serializes `X86Mir` and is bypassed on AArch64 so x86_64 & aarch64
     // cache entries can never collide.
+    //
+    // Why `.debug` fast path: ZestSSA is enabled for `.debug` on AArch64 so `build_runner` and
+    // `zest test` avoid legacy `Select.zig`, but running full Release passes (`gvn`, `range`,
+    // 3x `licm`, `vec_loop`, loop rotation/unrolling, sinking, scheduling, `mach_licm`) wastes
+    // significant compile time on unoptimized builds. On `.debug`, we run only cheap O(N)
+    // `mem2reg` + unreachable-block compaction to keep stack traffic and CFG dense for ISel/regalloc.
+    const is_debug = mod.optimize_mode == .debug;
     var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     defer ssa_cfg.deinit(gpa);
 
+    var middle_end_changed = false;
     const m2r_stats = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
-    const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
-    if (scfg1.changedAny()) {
-        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+    if (m2r_stats.slots_promoted > 0 or m2r_stats.loads_eliminated > 0 or m2r_stats.stores_eliminated > 0) {
+        middle_end_changed = true;
     }
-    const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-    if (gvn_stats.dce_removed > 0 and ssa_func.slots.items.len > 0) {
-        _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
-    }
-    const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
-    if (scfg2.changedAny()) {
-        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-    }
-    if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
-        _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        const scfg_eq = try simplify_cfg.run(gpa, &ssa_func);
-        if (scfg_eq.changedAny()) {
+
+    if (is_debug) {
+        var scfg_dbg: simplify_cfg.Stats = .{};
+        if (try simplify_cfg.compactUnreachableBlocks(gpa, &ssa_func, &scfg_dbg)) {
+            middle_end_changed = true;
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         }
-    }
-    const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
-    if (range1.changedAny()) {
-        const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);
-        if (scfg_r1.changedAny()) {
+    } else {
+        const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg1.changedAny()) {
+            middle_end_changed = true;
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         }
-        const gvn_r1 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        if (gvn_r1.changedAny()) {
-            const scfg_g1 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg_g1.changedAny()) {
+        const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_stats.changedAny()) middle_end_changed = true;
+        if (gvn_stats.dce_removed > 0 and ssa_func.slots.items.len > 0) {
+            _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+        }
+        const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg2.changedAny()) {
+            middle_end_changed = true;
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
+            middle_end_changed = true;
+            _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_eq = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_eq.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
         }
-    }
-    var licm_changed_any = false;
-    var post_licm_changed = range1.changedAny();
-    var licm_round: usize = 0;
-    while (licm_round < 3) : (licm_round += 1) {
-        const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
-        if (!licm_stats.changedAny()) break;
-        licm_changed_any = true;
-        const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
-        if (scfg3.changedAny()) {
-            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-            post_licm_changed = true;
-        }
-        const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        if (gvn2.changedAny()) {
-            post_licm_changed = true;
-            const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg4.changedAny()) {
+        const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
+        if (range1.changedAny()) {
+            middle_end_changed = true;
+            const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_r1.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
-        }
-        const range2 = try range.run(gpa, &ssa_func, &ssa_cfg);
-        if (range2.changedAny()) {
-            post_licm_changed = true;
-            const scfg_r2 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg_r2.changedAny()) {
-                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-            }
-            if (scfg_r2.blocks_removed > 0) {
-                const m2r_post2 = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
-                if (m2r_post2.slots_promoted > 0) {
-                    const scfg_m2 = try simplify_cfg.run(gpa, &ssa_func);
-                    if (scfg_m2.changedAny()) {
-                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-                    }
-                }
-            }
-            const gvn_r2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-            if (gvn_r2.changedAny()) {
-                const scfg_g2 = try simplify_cfg.run(gpa, &ssa_func);
-                if (scfg_g2.changedAny()) {
+            const gvn_r1 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_r1.changedAny()) {
+                const scfg_g1 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_g1.changedAny()) {
                     try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
                 }
             }
         }
-        if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
-    }
+        var licm_round: usize = 0;
+        while (licm_round < 3) : (licm_round += 1) {
+            const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+            if (!licm_stats.changedAny()) break;
+            middle_end_changed = true;
+            const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg3.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+            const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn2.changedAny()) {
+                const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg4.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+            const range2 = try range.run(gpa, &ssa_func, &ssa_cfg);
+            if (range2.changedAny()) {
+                const scfg_r2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_r2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+                if (scfg_r2.blocks_removed > 0) {
+                    const m2r_post2 = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+                    if (m2r_post2.slots_promoted > 0) {
+                        const scfg_m2 = try simplify_cfg.run(gpa, &ssa_func);
+                        if (scfg_m2.changedAny()) {
+                            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                        }
+                    }
+                }
+                const gvn_r2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+                if (gvn_r2.changedAny()) {
+                    const scfg_g2 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_g2.changedAny()) {
+                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                    }
+                }
+            }
+            if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
+        }
 
-    const vec_cfg = vecConfigForTarget(target_res.*);
-    const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
-    if (vec_stats.changedAny()) {
-        post_licm_changed = true;
-        _ = try simplify_cfg.run(gpa, &ssa_func);
-        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-    }
-
-    if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
-        post_licm_changed = true;
-        const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
-        if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
+        const vec_cfg = vecConfigForTarget(target_res.*);
+        const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
+        if (vec_stats.changedAny()) {
+            middle_end_changed = true;
+            _ = try simplify_cfg.run(gpa, &ssa_func);
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         }
-    }
 
-    if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
-        post_licm_changed = true;
-        const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
-        if (gvn_u.changedAny() or scfg_u.changedAny()) {
-            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-        }
-        const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
-        if (licm_u.changedAny()) {
-            const scfg_u2 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg_u2.changedAny()) {
+        if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+            const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
+            if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
         }
+
+        if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+            const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
+            if (gvn_u.changedAny() or scfg_u.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+            const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
+            if (licm_u.changedAny()) {
+                const scfg_u2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_u2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+        }
+
+        const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
+        if (sunk_insts > 0) middle_end_changed = true;
+        const sched_stats = try schedule.run(gpa, &ssa_func);
+        if (sched_stats.blocks_scheduled > 0) middle_end_changed = true;
     }
 
-    const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
-    if (sunk_insts > 0) post_licm_changed = true;
-    const sched_stats = try schedule.run(gpa, &ssa_func);
-    if (sched_stats.blocks_scheduled > 0) post_licm_changed = true;
-
-    if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
+    if (run_verify and middle_end_changed) {
         verify.verify(gpa, &ssa_func) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -746,7 +767,9 @@ pub fn tryGenerateAarch64(
     defer isel_res.deinit(gpa);
 
     _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
-    _ = try mach_licm.run(gpa, &isel_res.vfunc);
+    if (!is_debug) {
+        _ = try mach_licm.run(gpa, &isel_res.vfunc);
+    }
 
     var alloc = regalloc.allocate(gpa, &isel_res.vfunc) catch |err| switch (err) {
         error.InsufficientRegisters => {

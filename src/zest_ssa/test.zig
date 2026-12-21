@@ -9789,6 +9789,234 @@ test "func_cache: disk round-trip and corrupt/truncated file recovery" {
     try testing.expectEqual(@as(u32, 64), recovered.total_stack_bytes);
 }
 
+test "func_cache: shouldDiskCache skips tiny loop-free functions and keeps loops or complex functions" {
+    const gpa = testing.allocator;
+
+    // 1. Tiny loop-free function below threshold -> false.
+    {
+        var f = Func.init("tiny_getter", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const c1 = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 1 });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = c1 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(!func_cache.shouldDiskCache(&f));
+    }
+
+    // 2. Boundary: MIN_DISK_CACHE_INSTS - 1 loop-free -> false; MIN_DISK_CACHE_INSTS -> true.
+    {
+        var f = Func.init("boundary_below", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        var cur = try f.addBlockParam(gpa, bb0, .i64);
+        const one = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 1 });
+        // Already have 2 insts (param + iconst); need MIN_DISK_CACHE_INSTS - 1 total including ret.
+        while (f.insts.items.len + 1 < func_cache.MIN_DISK_CACHE_INSTS - 1) {
+            cur = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = cur, .b = one } });
+        }
+        _ = try f.addRet(gpa, bb0, &.{cur});
+        try testing.expectEqual(func_cache.MIN_DISK_CACHE_INSTS - 1, f.insts.items.len);
+        try testing.expect(!func_cache.shouldDiskCache(&f));
+    }
+    {
+        var f = Func.init("boundary_at", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        var cur = try f.addBlockParam(gpa, bb0, .i64);
+        const one = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 1 });
+        while (f.insts.items.len + 1 < func_cache.MIN_DISK_CACHE_INSTS) {
+            cur = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = cur, .b = one } });
+        }
+        _ = try f.addRet(gpa, bb0, &.{cur});
+        try testing.expectEqual(func_cache.MIN_DISK_CACHE_INSTS, f.insts.items.len);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+
+    // 3. Forward-only diamond below threshold -> still loop-free -> false.
+    {
+        var f = Func.init("tiny_diamond", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+        const c1 = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 10 });
+        _ = try f.addJmp(gpa, bb1, bb3, &.{c1});
+        const c2 = try f.appendInst(gpa, bb2, .iconst, .i64, .{ .imm64 = 20 });
+        _ = try f.addJmp(gpa, bb2, bb3, &.{c2});
+        const merged = try f.addBlockParam(gpa, bb3, .i64);
+        _ = try f.addRet(gpa, bb3, &.{merged});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(!func_cache.shouldDiskCache(&f));
+    }
+
+    // 4. Tiny function with a `jmp` loop backedge -> true.
+    {
+        var f = Func.init("tiny_jmp_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{});
+        _ = try f.addJmp(gpa, bb1, bb1, &.{});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+
+    // 5. Tiny function with a `br_if` loop backedge -> true.
+    {
+        var f = Func.init("tiny_brif_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{n});
+        const iv = try f.addBlockParam(gpa, bb1, .i64);
+        const zero = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 0 });
+        const one = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 1 });
+        const next = try f.appendInst(gpa, bb1, .sub, .i64, .{ .bin = .{ .a = iv, .b = one } });
+        const keep = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = next, .b = zero } });
+        _ = try f.addBrIf(gpa, bb1, keep, bb1, &.{next}, bb2, &.{});
+        _ = try f.addRet(gpa, bb2, &.{zero});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+
+    // 6. Tiny function with a `br_table` loop backedge -> true.
+    {
+        var f = Func.init("tiny_brtable_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{n});
+        const state = try f.addBlockParam(gpa, bb1, .i64);
+        const zero = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 0 });
+        const cases = [_]Func.SwitchCaseInput{
+            .{ .lo = 1, .hi = 1, .target = bb1, .args = &.{zero} },
+        };
+        _ = try f.addBrTable(gpa, bb1, state, bb2, &.{}, &cases);
+        _ = try f.addRet(gpa, bb2, &.{zero});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+}
+
+test "func_cache: stateless saveToDir across buckets/tmpDirs and exact-size loadFromDir edge cases" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tags1 = [_]u8{ 7, 8 };
+    var ops1 = [_]u8{ 11, 22 };
+    var data1 = [_][func_cache.INST_DATA_WIRE_SIZE]u8{
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        .{ 8, 7, 6, 5, 4, 3, 2, 1 },
+    };
+    const blob1: func_cache.CachedMirBlob = .{
+        .total_stack_bytes = 32,
+        .tags = &tags1,
+        .ops = &ops1,
+        .data = &data1,
+        .extra = &.{},
+        .table = &.{},
+        .patches = &.{},
+    };
+
+    var tags2 = [_]u8{ 9, 10, 11 };
+    var ops2 = [_]u8{ 33, 44, 55 };
+    var data2 = [_][func_cache.INST_DATA_WIRE_SIZE]u8{
+        .{ 10, 20, 30, 40, 50, 60, 70, 80 },
+        .{ 11, 21, 31, 41, 51, 61, 71, 81 },
+        .{ 12, 22, 32, 42, 52, 62, 72, 82 },
+    };
+    const blob2: func_cache.CachedMirBlob = .{
+        .total_stack_bytes = 96,
+        .tags = &tags2,
+        .ops = &ops2,
+        .data = &data2,
+        .extra = &.{},
+        .table = &.{},
+        .patches = &.{},
+    };
+
+    // Two distinct digests sharing bucket byte 0xab.
+    var digest_a: [32]u8 = @splat(0);
+    digest_a[0] = 0xab;
+    digest_a[31] = 0x01;
+    var digest_b: [32]u8 = @splat(0);
+    digest_b[0] = 0xab;
+    digest_b[31] = 0x02;
+
+    // 1. Fresh tmpDir 1: first save hits FileNotFound -> createDirPath -> retry succeeds;
+    //    second save into the same bucket takes the fast path without createDirPath.
+    var tmp1 = testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    try func_cache.saveToDir(gpa, io, tmp1.dir, &digest_a, &blob1);
+    try func_cache.saveToDir(gpa, io, tmp1.dir, &digest_b, &blob2);
+
+    var hit_a = (try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_a.deinit(gpa);
+    try testing.expectEqual(@as(u32, 32), hit_a.total_stack_bytes);
+    try testing.expectEqualSlices(u8, &tags1, hit_a.tags);
+
+    var hit_b = (try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_b, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_b.deinit(gpa);
+    try testing.expectEqual(@as(u32, 96), hit_b.total_stack_bytes);
+    try testing.expectEqualSlices(u8, &tags2, hit_b.tags);
+
+    // 2. Distinct fresh tmpDir 2 using the SAME bucket 0xab must also create the bucket
+    //    and succeed (verifies zero stale global bucket state).
+    var tmp2 = testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    try func_cache.saveToDir(gpa, io, tmp2.dir, &digest_a, &blob1);
+    var hit_tmp2 = (try func_cache.loadFromDir(gpa, io, tmp2.dir, &digest_a, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_tmp2.deinit(gpa);
+    try testing.expectEqual(@as(u32, 32), hit_tmp2.total_stack_bytes);
+
+    // 3. Deleting the bucket dir under tmp1 and saving again must recover via FileNotFound.
+    try tmp1.dir.deleteTree(io, func_cache.CACHE_SUBDIR);
+    try func_cache.saveToDir(gpa, io, tmp1.dir, &digest_a, &blob1);
+    var hit_recreated = (try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_recreated.deinit(gpa);
+    try testing.expectEqual(@as(u32, 32), hit_recreated.total_stack_bytes);
+
+    // 4. loadFromDir edge cases: empty file, directory at path, oversized sparse file.
+    var rel_buf: [96]u8 = undefined;
+    const rel_a = func_cache.formatCacheRelPath(&digest_a, &rel_buf);
+
+    // Empty file (< HEADER_SIZE) -> clean miss.
+    try tmp1.dir.writeFile(io, .{ .sub_path = rel_a, .data = "" });
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) == null);
+
+    // Oversized file (> MAX_CACHE_FILE_BYTES) -> rejected cleanly BEFORE allocation.
+    {
+        var f = try tmp1.dir.createFile(io, rel_a, .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, func_cache.MAX_CACHE_FILE_BYTES + 1);
+    }
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) == null);
+
+    // Directory at cache file path -> clean miss (no error).
+    try tmp1.dir.deleteFile(io, rel_a);
+    try tmp1.dir.createDirPath(io, rel_a);
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) == null);
+}
+
 test "zest-ahp: vmovemask and vshufb verify, GVN, interpret, and invalidate func_cache on ISA flags" {
     const gpa = testing.allocator;
 
