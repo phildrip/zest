@@ -86,6 +86,68 @@ fn parseJobsArg(arg: []const u8, next_arg: ?[]const u8) JobsArgParseResult {
     return .not_jobs;
 }
 
+/// Result of attempting to parse `--global-cache-dir <path>` or `--global-cache-dir=<path>`.
+const GlobalCacheArgParseResult = union(enum) {
+    not_global_cache,
+    parsed: struct {
+        path: []const u8,
+        consumed_next: bool,
+    },
+    missing_value,
+};
+
+/// Parses `--global-cache-dir <path>` and `--global-cache-dir=<path>` CLI flags.
+/// Rejects missing or empty paths so callers always receive a non-empty directory override.
+fn parseGlobalCacheDirArg(arg: []const u8, next_arg: ?[]const u8) GlobalCacheArgParseResult {
+    if (mem.eql(u8, arg, "--global-cache-dir")) {
+        const val_str = next_arg orelse return .missing_value;
+        if (val_str.len == 0) return .missing_value;
+        return .{ .parsed = .{ .path = val_str, .consumed_next = true } };
+    }
+    if (mem.startsWith(u8, arg, "--global-cache-dir=")) {
+        const val_str = arg["--global-cache-dir=".len..];
+        if (val_str.len == 0) return .missing_value;
+        return .{ .parsed = .{ .path = val_str, .consumed_next = false } };
+    }
+    return .not_global_cache;
+}
+
+/// Resolves the global Zig/Zest cache directory shared across compiler invocations so CI
+/// and local runs reuse compiled std/compiler-rt artifacts instead of rebuilding per suite.
+///
+/// Priority:
+/// 1. Explicit `--global-cache-dir` CLI flag (`cli_arg`, when non-null and non-empty).
+/// 2. `ZIG_GLOBAL_CACHE_DIR` environment variable (`env_val`, when non-null and non-empty).
+/// 3. Default `<cwd_path>/.zig-cache/zest-tests-global`.
+///
+/// Relative overrides are anchored against `cwd_path` because worker subprocesses run with
+/// per-test working directories (`work_dir`) rather than the repository root. Always returns
+/// an owned slice allocated with `allocator`.
+fn resolveGlobalCacheDir(
+    allocator: mem.Allocator,
+    cwd_path: []const u8,
+    cli_arg: ?[]const u8,
+    env_val: ?[]const u8,
+) ![]u8 {
+    const chosen: ?[]const u8 = blk: {
+        if (cli_arg) |p| {
+            if (p.len > 0) break :blk p;
+        }
+        if (env_val) |p| {
+            if (p.len > 0) break :blk p;
+        }
+        break :blk null;
+    };
+
+    if (chosen) |p| {
+        if (Dir.path.isAbsolute(p)) {
+            return allocator.dupe(u8, p);
+        }
+        return Dir.path.join(allocator, &.{ cwd_path, p });
+    }
+    return Dir.path.join(allocator, &.{ cwd_path, ".zig-cache", "zest-tests-global" });
+}
+
 /// Computes the default worker count, bounded to `[1, 6]` so 4-core CI runners default to 4
 /// and larger dev boxes avoid oversubscribing memory with too many concurrent compilers.
 fn defaultJobs() usize {
@@ -139,6 +201,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var compiler_arg: ?[]const u8 = null;
+    var global_cache_arg: ?[]const u8 = null;
     var verify_baseline = false;
     var core_mode = false;
     var run_infra = false;
@@ -160,6 +223,15 @@ pub fn main(init: std.process.Init) !void {
             .missing_value => fatal("missing value after {s}", .{arg}),
             .invalid_value => |v| fatal("invalid --jobs value: {s} (must be integer >= 1)", .{v}),
             .not_jobs => {},
+        }
+        switch (parseGlobalCacheDirArg(arg, next_arg)) {
+            .parsed => |p| {
+                global_cache_arg = p.path;
+                if (p.consumed_next) i += 1;
+                continue;
+            },
+            .missing_value => fatal("missing value after {s}", .{arg}),
+            .not_global_cache => {},
         }
         if (mem.eql(u8, arg, "--verify-baseline")) {
             verify_baseline = true;
@@ -185,14 +257,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
             std.debug.print(
                 \\Usage: zest run zest-tests/runner.zig -- [options]
-                \\  --compiler <path>    Path to compiler binary (default: ./zest-out/bin/zest)
-                \\  --core               (Alias; Core Zest is now the default mode)
-                \\  --infra              Run CLI/infra tests (check, .zest imports, JSON diagnostics)
-                \\  --verify-baseline    Verify all .zest cases compile cleanly as plain Zig 0.17.1
-                \\  --pass <N>           Run only tests for PASS N (0 = positive safe cases)
-                \\  --filter <substr>    Run only tests whose path contains <substr>
-                \\  -j, --jobs <N>       Max concurrent worker tasks (default: min(cpu_count, 6))
-                \\  -v, --verbose        Print passing tests as well
+                \\  --compiler <path>          Path to compiler binary (default: ./zest-out/bin/zest)
+                \\  --global-cache-dir <path>  Shared global cache directory (env: ZIG_GLOBAL_CACHE_DIR)
+                \\  --core                     (Alias; Core Zest is now the default mode)
+                \\  --infra                    Run CLI/infra tests (check, .zest imports, JSON diagnostics)
+                \\  --verify-baseline          Verify all .zest cases compile cleanly as plain Zig 0.17.1
+                \\  --pass <N>                 Run only tests for PASS N (0 = positive safe cases)
+                \\  --filter <substr>          Run only tests whose path contains <substr>
+                \\  -j, --jobs <N>             Max concurrent worker tasks (default: min(cpu_count, 6))
+                \\  -v, --verbose              Print passing tests as well
                 \\
             , .{});
             return;
@@ -207,7 +280,8 @@ pub fn main(init: std.process.Init) !void {
 
     const cwd_path = try Dir.cwd().realPathFileAlloc(io, ".", arena);
     const lib_dir = try Dir.path.join(arena, &.{ cwd_path, "lib" });
-    const global_cache = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-tests-global" });
+    const env_global_cache = init.environ_map.get("ZIG_GLOBAL_CACHE_DIR");
+    const global_cache = try resolveGlobalCacheDir(arena, cwd_path, global_cache_arg, env_global_cache);
     try Dir.cwd().createDirPath(io, global_cache);
 
     const compiler = blk: {
@@ -4491,5 +4565,95 @@ test "bounded worker pool executes all items once" {
         try runBoundedPool(io, 8, counts.len, &ctx, worker);
         for (&counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
         try testing.expect(ctx.max_active.load(.monotonic) <= 3);
+    }
+}
+
+test "parseGlobalCacheDirArg handles separate, equals, missing, and empty values" {
+    const testing = std.testing;
+
+    switch (parseGlobalCacheDirArg("--global-cache-dir", "/tmp/zig-global")) {
+        .parsed => |p| {
+            try testing.expectEqualStrings("/tmp/zig-global", p.path);
+            try testing.expect(p.consumed_next);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseGlobalCacheDirArg("--global-cache-dir=/tmp/zig-global", null)) {
+        .parsed => |p| {
+            try testing.expectEqualStrings("/tmp/zig-global", p.path);
+            try testing.expect(!p.consumed_next);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseGlobalCacheDirArg("--global-cache-dir=rel/cache", "ignored")) {
+        .parsed => |p| {
+            try testing.expectEqualStrings("rel/cache", p.path);
+            try testing.expect(!p.consumed_next);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir", null));
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir", ""));
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir=", null));
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir=", "/ignored"));
+
+    try testing.expectEqual(GlobalCacheArgParseResult.not_global_cache, parseGlobalCacheDirArg("--compiler", "./zest"));
+    try testing.expectEqual(GlobalCacheArgParseResult.not_global_cache, parseGlobalCacheDirArg("--global-cache-dir-other", "/tmp/x"));
+}
+
+test "resolveGlobalCacheDir respects CLI > env > default priority and anchors relative paths" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const cwd = "/work/repo";
+
+    // CLI absolute overrides env.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, "/ci/global-cache", "/env/cache");
+        defer alloc.free(resolved);
+        try testing.expectEqualStrings("/ci/global-cache", resolved);
+    }
+
+    // CLI relative is anchored against cwd and overrides env.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, "custom/cache", "/env/cache");
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, "custom/cache" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    // Env absolute is used when CLI is unset.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, "/runner/tmp/zig-global-cache");
+        defer alloc.free(resolved);
+        try testing.expectEqualStrings("/runner/tmp/zig-global-cache", resolved);
+    }
+
+    // Env relative is anchored against cwd when CLI is unset.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, "env-cache/zig");
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, "env-cache/zig" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    // Empty env string is ignored and falls back to default.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, "");
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, ".zig-cache", "zest-tests-global" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    // Both unset falls back to <cwd>/.zig-cache/zest-tests-global.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, null);
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, ".zig-cache", "zest-tests-global" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
     }
 }
