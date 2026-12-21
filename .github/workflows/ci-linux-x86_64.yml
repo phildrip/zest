@@ -31,6 +31,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Restore Zig global cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache
+          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          restore-keys: |
+            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+
       - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
         id: bootstrap-zig
         shell: bash
