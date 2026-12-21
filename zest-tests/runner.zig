@@ -918,6 +918,65 @@ fn runInfraWorker(ctx: *const InfraWorkerCtx, idx: usize) void {
     }
 }
 
+/// Ordered registry of `--infra` tests executed by `runInfraSuite`.
+///
+/// Uses Longest-Processing-Time-first (LPT) scheduling: the 3 slowest tests
+/// (`zest_build_windows_coff_no_pdb_crash` ~267s, `zest_build_default_prefix_zest_out` ~260s,
+/// `zest_ssa_coff_zst_const_ptrs` ~54s) are placed first so that under `-j N` parallel
+/// execution, workers 0..2 launch these long poles at `t=0` while the remaining worker(s)
+/// overlap all fast `check` tests against them instead of sitting idle at the tail.
+const infra_tests = [_]InfraTest{
+    // Long-pole tests first (LPT order):
+    .{ .name = "zest_build_windows_coff_no_pdb_crash", .func = infraBuildWindowsCoffNoPdbCrash },
+    .{ .name = "zest_build_default_prefix_zest_out", .func = infraBuildDefaultPrefixZestOut },
+    .{ .name = "zest_ssa_coff_zst_const_ptrs", .func = infraZestSsaCoffZstConstPtrs },
+    // Fast check/fmt/fzest tests:
+    .{ .name = "check_subcommand_on_zest_file", .func = infraCheckZest },
+    .{ .name = "zest_imports_zest_and_zig", .func = infraZestImports },
+    .{ .name = "error_format_json_on_compile_error", .func = infraJsonError },
+    .{ .name = "error_format_invalid_rejected", .func = infraInvalidErrorFormat },
+    .{ .name = "check_plain_zig_compat", .func = infraPlainZigCompat },
+    .{ .name = "check_rejects_femit_bin", .func = infraCheckRejectsEmitBin },
+    .{ .name = "fmt_dir_formats_zest_files", .func = infraFmtDirZest },
+    .{ .name = "json_includes_compile_log", .func = infraJsonCompileLog },
+    .{ .name = "fzest_checks_plain_zig_file", .func = infraFzestChecksPlainZig },
+    .{ .name = "fzest_safe_zig_with_std_passes", .func = infraFzestSafeZigWithStd },
+    .{ .name = "no_fzest_plain_zig_allows_unsafe", .func = infraNoFzestAllowsUnsafe },
+    .{ .name = "zest_file_ignores_fno_zest", .func = infraZestFileIgnoresFnoZest },
+    .{ .name = "fzest_multi_module_isolation", .func = infraFzestMultiModuleIsolation },
+    .{ .name = "fzest_cyclic_doubly_linked_list_no_hang", .func = infraFzestCyclicDoublyLinkedListNoHang },
+    .{ .name = "fzest_cyclic_doubly_linked_list_detects_uninit", .func = infraFzestCyclicDoublyLinkedListDetectsUninit },
+    .{ .name = "fzest_cyclic_mutually_recursive_types_no_hang", .func = infraFzestCyclicMutuallyRecursiveTypesNoHang },
+    .{ .name = "fzest_cyclic_mutually_recursive_types_detects_allowzero", .func = infraFzestCyclicMutuallyRecursiveTypesDetectsAllowZero },
+    .{ .name = "fzest_cyclic_bounded_array_no_hang", .func = infraFzestCyclicBoundedArrayNoHang },
+    .{ .name = "fzest_deep_wrapper_does_not_poison_untrusted_memo", .func = infraFzestDeepWrapperNoMemoPoison },
+    .{ .name = "fzest_std_testing_allocator_allowed", .func = infraFzestStdTestingAllocatorAllowed },
+    .{ .name = "fzest_user_safe_allocator_global_rejected", .func = infraFzestUserSafeAllocatorGlobalRejected },
+    .{ .name = "fzest_memmove_overlap_allowed_memcpy_rejected", .func = infraFzestMemmoveOverlapAllowedMemcpyRejected },
+    .{ .name = "fzest_io_writer_fixed_and_reader_out_bufs", .func = infraFzestIoWriterFixedAndReaderOutBufs },
+    .{ .name = "fzest_std_io_type_wall_and_soundness", .func = infraFzestStdIoTypeWallAndSoundness },
+    .{ .name = "fzest_neon_r1_testing_alloc_field_ptr_bypass", .func = infraFzestNeonR1TestingAllocFieldPtrBypass },
+    .{ .name = "fzest_neon_r1_short_read_wildcard_and_elem_size", .func = infraFzestNeonR1ShortReadWildcardAndElemSize },
+    .{ .name = "fzest_neon_r1_stale_ok_out_buf_resurrects_undef", .func = infraFzestNeonR1StaleOkOutBufResurrectsUndef },
+    .{ .name = "fzest_neon_r1_writer_allocating_uninit_and_escape_methods", .func = infraFzestNeonR1WriterAllocatingUninitAndEscapeMethods },
+    .{ .name = "fzest_neon_r1_reader_rodata_segfault_and_struct_ptr", .func = infraFzestNeonR1ReaderRodataSegfaultAndStructPtr },
+    .{ .name = "fzest_neon_r1_allocating_internal_field_access", .func = infraFzestNeonR1AllocatingInternalFieldAccess },
+    .{ .name = "fzest_neon_r1_reader_buffer_uninit_taint", .func = infraFzestNeonR1ReaderBufferUninitTaint },
+    .{ .name = "fzest_diag_ux_type_wall_hints", .func = infraFzestDiagUxTypeWallHints },
+    .{ .name = "fzest_diag_ux_reassigned_ref_and_return_borrow", .func = infraFzestDiagUxReassignedRefAndReturnBorrow },
+    .{ .name = "fzest_diag_ux_alias_conflict_three_spans", .func = infraFzestDiagUxAliasConflictThreeSpans },
+    .{ .name = "fzest_diag_ux_double_free_and_leak_hints", .func = infraFzestDiagUxDoubleFreeAndLeakHints },
+    .{ .name = "fzest_diag_ux_uninit_call_arg_hint", .func = infraFzestDiagUxUninitCallArgHint },
+    .{ .name = "fzest_diag_ux_fzest_context_and_no_air_jargon", .func = infraFzestDiagUxFzestContextAndNoAirJargon },
+    .{ .name = "fzest_array_to_vector_simd", .func = infraFzestArrayToVectorSimd },
+    .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
+    .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
+    .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
+    .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
+    .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
+    .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
+};
+
 fn runInfraSuite(
     gpa: mem.Allocator,
     arena: mem.Allocator,
@@ -934,58 +993,8 @@ fn runInfraSuite(
     try Dir.cwd().createDirPath(io, work_root);
     defer Dir.cwd().deleteTree(io, work_root) catch {};
 
-    const tests = [_]InfraTest{
-        .{ .name = "check_subcommand_on_zest_file", .func = infraCheckZest },
-        .{ .name = "zest_imports_zest_and_zig", .func = infraZestImports },
-        .{ .name = "error_format_json_on_compile_error", .func = infraJsonError },
-        .{ .name = "error_format_invalid_rejected", .func = infraInvalidErrorFormat },
-        .{ .name = "check_plain_zig_compat", .func = infraPlainZigCompat },
-        .{ .name = "check_rejects_femit_bin", .func = infraCheckRejectsEmitBin },
-        .{ .name = "fmt_dir_formats_zest_files", .func = infraFmtDirZest },
-        .{ .name = "json_includes_compile_log", .func = infraJsonCompileLog },
-        .{ .name = "fzest_checks_plain_zig_file", .func = infraFzestChecksPlainZig },
-        .{ .name = "fzest_safe_zig_with_std_passes", .func = infraFzestSafeZigWithStd },
-        .{ .name = "no_fzest_plain_zig_allows_unsafe", .func = infraNoFzestAllowsUnsafe },
-        .{ .name = "zest_file_ignores_fno_zest", .func = infraZestFileIgnoresFnoZest },
-        .{ .name = "fzest_multi_module_isolation", .func = infraFzestMultiModuleIsolation },
-        .{ .name = "fzest_cyclic_doubly_linked_list_no_hang", .func = infraFzestCyclicDoublyLinkedListNoHang },
-        .{ .name = "fzest_cyclic_doubly_linked_list_detects_uninit", .func = infraFzestCyclicDoublyLinkedListDetectsUninit },
-        .{ .name = "fzest_cyclic_mutually_recursive_types_no_hang", .func = infraFzestCyclicMutuallyRecursiveTypesNoHang },
-        .{ .name = "fzest_cyclic_mutually_recursive_types_detects_allowzero", .func = infraFzestCyclicMutuallyRecursiveTypesDetectsAllowZero },
-        .{ .name = "fzest_cyclic_bounded_array_no_hang", .func = infraFzestCyclicBoundedArrayNoHang },
-        .{ .name = "fzest_deep_wrapper_does_not_poison_untrusted_memo", .func = infraFzestDeepWrapperNoMemoPoison },
-        .{ .name = "fzest_std_testing_allocator_allowed", .func = infraFzestStdTestingAllocatorAllowed },
-        .{ .name = "fzest_user_safe_allocator_global_rejected", .func = infraFzestUserSafeAllocatorGlobalRejected },
-        .{ .name = "fzest_memmove_overlap_allowed_memcpy_rejected", .func = infraFzestMemmoveOverlapAllowedMemcpyRejected },
-        .{ .name = "fzest_io_writer_fixed_and_reader_out_bufs", .func = infraFzestIoWriterFixedAndReaderOutBufs },
-        .{ .name = "fzest_std_io_type_wall_and_soundness", .func = infraFzestStdIoTypeWallAndSoundness },
-        .{ .name = "fzest_neon_r1_testing_alloc_field_ptr_bypass", .func = infraFzestNeonR1TestingAllocFieldPtrBypass },
-        .{ .name = "fzest_neon_r1_short_read_wildcard_and_elem_size", .func = infraFzestNeonR1ShortReadWildcardAndElemSize },
-        .{ .name = "fzest_neon_r1_stale_ok_out_buf_resurrects_undef", .func = infraFzestNeonR1StaleOkOutBufResurrectsUndef },
-        .{ .name = "fzest_neon_r1_writer_allocating_uninit_and_escape_methods", .func = infraFzestNeonR1WriterAllocatingUninitAndEscapeMethods },
-        .{ .name = "fzest_neon_r1_reader_rodata_segfault_and_struct_ptr", .func = infraFzestNeonR1ReaderRodataSegfaultAndStructPtr },
-        .{ .name = "fzest_neon_r1_allocating_internal_field_access", .func = infraFzestNeonR1AllocatingInternalFieldAccess },
-        .{ .name = "fzest_neon_r1_reader_buffer_uninit_taint", .func = infraFzestNeonR1ReaderBufferUninitTaint },
-        .{ .name = "fzest_diag_ux_type_wall_hints", .func = infraFzestDiagUxTypeWallHints },
-        .{ .name = "fzest_diag_ux_reassigned_ref_and_return_borrow", .func = infraFzestDiagUxReassignedRefAndReturnBorrow },
-        .{ .name = "fzest_diag_ux_alias_conflict_three_spans", .func = infraFzestDiagUxAliasConflictThreeSpans },
-        .{ .name = "fzest_diag_ux_double_free_and_leak_hints", .func = infraFzestDiagUxDoubleFreeAndLeakHints },
-        .{ .name = "fzest_diag_ux_uninit_call_arg_hint", .func = infraFzestDiagUxUninitCallArgHint },
-        .{ .name = "fzest_diag_ux_fzest_context_and_no_air_jargon", .func = infraFzestDiagUxFzestContextAndNoAirJargon },
-        .{ .name = "fzest_array_to_vector_simd", .func = infraFzestArrayToVectorSimd },
-        .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
-        .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
-        .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
-        .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
-        .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
-        .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
-        .{ .name = "zest_build_default_prefix_zest_out", .func = infraBuildDefaultPrefixZestOut },
-        .{ .name = "zest_build_windows_coff_no_pdb_crash", .func = infraBuildWindowsCoffNoPdbCrash },
-        .{ .name = "zest_ssa_coff_zst_const_ptrs", .func = infraZestSsaCoffZstConstPtrs },
-    };
-
     var matched_tests: std.ArrayList(InfraTest) = .empty;
-    for (tests) |t| {
+    for (infra_tests) |t| {
         if (filter_substr) |f| {
             if (mem.indexOf(u8, t.name, f) == null) continue;
         }
@@ -4655,5 +4664,22 @@ test "resolveGlobalCacheDir respects CLI > env > default priority and anchors re
         const expected = try Dir.path.join(alloc, &.{ cwd, ".zig-cache", "zest-tests-global" });
         defer alloc.free(expected);
         try testing.expectEqualStrings(expected, resolved);
+    }
+}
+
+test "infra_tests uses LPT ordering with long-pole tests first and unique entries" {
+    const testing = std.testing;
+
+    try testing.expect(infra_tests.len >= 3);
+    try testing.expectEqualStrings("zest_build_windows_coff_no_pdb_crash", infra_tests[0].name);
+    try testing.expectEqualStrings("zest_build_default_prefix_zest_out", infra_tests[1].name);
+    try testing.expectEqualStrings("zest_ssa_coff_zst_const_ptrs", infra_tests[2].name);
+
+    for (infra_tests, 0..) |a, i| {
+        try testing.expect(a.name.len > 0);
+        for (infra_tests[i + 1 ..]) |b| {
+            try testing.expect(!mem.eql(u8, a.name, b.name));
+            try testing.expect(a.func != b.func);
+        }
     }
 }
