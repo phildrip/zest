@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_BOOTSTRAP_VERSION: "0.17.1"
+  ZEST_BOOTSTRAP_TAG: "zest-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0"
+  ZEST_BOOTSTRAP_SHA256: "f0c3e6afe9994fe1ff82b4654675ba480281d9be26c2d22d4ff0d2007bf8cde9"
   ZEST_JOBS: "4"
 
 jobs:
@@ -32,37 +34,68 @@ jobs:
           fetch-depth: 0
           filter: blob:none
 
+      # Exclude temp and workspace directories from Windows Defender real-time scanning.
+      # Scanning lib/zig/ during archive extraction added ~4m25s even under 7z.
+      - name: Add Windows Defender exclusions (non-fatal)
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:RUNNER_TEMP, $PWD
+          } catch {
+            Write-Warning "Could not add Windows Defender exclusions: $_"
+          }
+
       - name: Restore Zig global cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: zest-gcache-windows-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          key: zest-gcache-windows-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
           restore-keys: |
-            zest-gcache-windows-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+            zest-gcache-windows-${{ env.ZEST_BOOTSTRAP_TAG }}-
 
-      - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
+      - name: Install bootstrap Zest ${{ env.ZEST_BOOTSTRAP_VERSION }} (pure ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $zipName = "zig-x86_64-windows-$env:ZIG_BOOTSTRAP_VERSION.zip"
+          $zipName = "zest-$env:ZEST_BOOTSTRAP_VERSION-x86_64-windows.zip"
           $zipPath = Join-Path $env:RUNNER_TEMP $zipName
-          $zigDir = Join-Path $env:RUNNER_TEMP "zig-bootstrap"
+          $stageDir = Join-Path $env:RUNNER_TEMP "zest-bootstrap-stage"
+          $zestDir = Join-Path $env:RUNNER_TEMP "zest-bootstrap"
           $gcacheDir = Join-Path $env:RUNNER_TEMP "zig-global-cache"
-          Invoke-WebRequest -Uri "https://ziglang.org/download/$env:ZIG_BOOTSTRAP_VERSION/$zipName" -OutFile $zipPath
-          New-Item -ItemType Directory -Force -Path $zigDir | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/phildrip/zest/releases/download/$env:ZEST_BOOTSTRAP_TAG/$zipName" -OutFile $zipPath
+          $expectedHash = $env:ZEST_BOOTSTRAP_SHA256.ToLowerInvariant()
+          $actualHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA256 mismatch for ${zipName}: expected $expectedHash, got $actualHash"
+          }
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          if (Test-Path $zestDir) { Remove-Item -Recurse -Force $zestDir }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           New-Item -ItemType Directory -Force -Path $gcacheDir | Out-Null
-          tar -xf $zipPath -C $zigDir --strip-components=1
-          "$zigDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if ($sevenZip) {
+            & $sevenZip.Source x -y "-o$stageDir" $zipPath | Out-Null
+            $topDirs = Get-ChildItem -Path $stageDir -Directory
+            if ($topDirs.Count -ne 1) {
+              throw "Expected single top-level directory in archive, found $($topDirs.Count)"
+            }
+            Move-Item -Path $topDirs[0].FullName -Destination $zestDir
+          } else {
+            New-Item -ItemType Directory -Force -Path $zestDir | Out-Null
+            tar -xf $zipPath -C $zestDir --strip-components=1
+          }
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          "$zestDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "ZIG_GLOBAL_CACHE_DIR=$gcacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          & "$zigDir\zig.exe" version
+          & "$zestDir\bin\zest.exe" version
 
       - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          zig build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseSafe" -Dstrip "-Duse-llvm=false" -Dno-langref
+          zest.exe build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseSafe" -Dstrip "-Duse-llvm=false" -Dno-langref
           .\zest-out\bin\zest.exe version
           .\zest-out\bin\zest.exe env
 

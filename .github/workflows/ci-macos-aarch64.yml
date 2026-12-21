@@ -16,9 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZEST_BOOTSTRAP_TAG: "bootstrap-0.1.0"
-  ZEST_BOOTSTRAP_VERSION: "0.1.0-bootstrap.4"
-  ZEST_BOOTSTRAP_SHA256: "e58e5ca80a33a6b2606e39fe2e4e82cd852891fd6553b6965bf58ca1c8130d58"
+  ZEST_BOOTSTRAP_TAG: "zest-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0"
+  ZEST_BOOTSTRAP_SHA256: "545e6e111c672df7ddffcc3d5fc17493cae9861da73945ce477007aef6ac0234"
   ZEST_JOBS: "4"
 
 jobs:

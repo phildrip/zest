@@ -16,6 +16,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  ZEST_BOOTSTRAP_TAG: "zest-0.1.0"
+  ZEST_BOOTSTRAP_VERSION: "0.1.0"
+  ZEST_BOOTSTRAP_SHA256: "d403e269ebcbb6f3b14e73e497cdc39fc5176f3c2bc086e1b4e7ce0f0af4d7a0"
   ZIG_BOOTSTRAP_VERSION: "0.17.1"
   ZEST_JOBS: "4"
 
@@ -36,29 +39,30 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          key: zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
           restore-keys: |
-            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+            zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-
 
-      - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
+      - name: Install bootstrap Zest ${{ env.ZEST_BOOTSTRAP_VERSION }} (pure ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          ZIG_TARBALL="zig-x86_64-linux-${ZIG_BOOTSTRAP_VERSION}.tar.xz"
-          ZIG_DIR="${RUNNER_TEMP}/zig-bootstrap"
-          mkdir -p "${ZIG_DIR}"
-          curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${RUNNER_TEMP}/${ZIG_TARBALL}"
-          tar -xJf "${RUNNER_TEMP}/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
-          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
-          mkdir -p "${RUNNER_TEMP}/zig-global-cache"
+          ZEST_TARBALL="zest-${ZEST_BOOTSTRAP_VERSION}-x86_64-linux.tar.xz"
+          ZEST_DIR="${RUNNER_TEMP}/zest-bootstrap"
+          mkdir -p "${ZEST_DIR}" "${RUNNER_TEMP}/zig-global-cache"
+          curl -fsSL "https://github.com/phildrip/zest/releases/download/${ZEST_BOOTSTRAP_TAG}/${ZEST_TARBALL}" -o "${RUNNER_TEMP}/${ZEST_TARBALL}"
+          echo "${ZEST_BOOTSTRAP_SHA256}  ${RUNNER_TEMP}/${ZEST_TARBALL}" | sha256sum -c -
+          tar -xJf "${RUNNER_TEMP}/${ZEST_TARBALL}" -C "${ZEST_DIR}" --strip-components=1
+          echo "${ZEST_DIR}/bin" >> "${GITHUB_PATH}"
           echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
-          "${ZIG_DIR}/zig" version
+          "${ZEST_DIR}/bin/zest" version
+          "${ZEST_DIR}/bin/zest" env
 
       - name: Build self-hosted Zest compiler (ReleaseSafe, stripped, ZestSSA)
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 900s zig build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
+          timeout -k 2s 900s zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseSafe -Dstrip -Duse-llvm=false -Dno-langref
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
@@ -103,9 +107,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          key: zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
           restore-keys: |
-            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+            zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-
 
       - name: Download built Zest compiler
         uses: actions/download-artifact@v4
@@ -127,15 +131,25 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/zig-global-cache"
           echo "ZIG_GLOBAL_CACHE_DIR=${RUNNER_TEMP}/zig-global-cache" >> "${GITHUB_ENV}"
 
+      - name: Cache upstream Zig ${{ env.ZIG_BOOTSTRAP_VERSION }} archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig-download
+          key: zig-archive-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}
+
       - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }} (for benchmark upstream comparison)
         shell: bash
         run: |
           set -euo pipefail
           ZIG_TARBALL="zig-x86_64-linux-${ZIG_BOOTSTRAP_VERSION}.tar.xz"
+          ZIG_DL_DIR="${RUNNER_TEMP}/zig-download"
+          ZIG_ARCHIVE="${ZIG_DL_DIR}/${ZIG_TARBALL}"
           ZIG_DIR="${RUNNER_TEMP}/zig-bootstrap"
-          mkdir -p "${ZIG_DIR}"
-          curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${RUNNER_TEMP}/${ZIG_TARBALL}"
-          tar -xJf "${RUNNER_TEMP}/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
+          mkdir -p "${ZIG_DL_DIR}" "${ZIG_DIR}"
+          if [[ ! -f "${ZIG_ARCHIVE}" ]]; then
+            curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${ZIG_ARCHIVE}"
+          fi
+          tar -xJf "${ZIG_ARCHIVE}" -C "${ZIG_DIR}" --strip-components=1
           echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
           "${ZIG_DIR}/zig" version
 
@@ -247,9 +261,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          key: zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
           restore-keys: |
-            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+            zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-
 
       - name: Download built Zest compiler
         uses: actions/download-artifact@v4
@@ -294,9 +308,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
+          key: zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-${{ hashFiles('src/**', 'lib/compiler_rt/**', 'lib/std/Build/**', 'build.zig') }}
           restore-keys: |
-            zest-gcache-linux-${{ env.ZIG_BOOTSTRAP_VERSION }}-
+            zest-gcache-linux-${{ env.ZEST_BOOTSTRAP_TAG }}-
 
       - name: Download built Zest compiler
         uses: actions/download-artifact@v4
