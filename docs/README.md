@@ -17,7 +17,7 @@ Existing `.zig` files continue to compile identically to stock Zig `0.17.1`.
 
 ### Start Here (Tutorials)
 
-- [Install & Build](start/install.md) — Download prebuilt archives (Linux, macOS, Windows), verify `SHA256SUMS.txt`, or build from source without LLVM.
+- [Install & Build](start/install.md) — Download prebuilt archives (Linux, macOS, Windows), verify `SHA256SUMS-*.txt`, or build from source without LLVM.
 - [Your First Zest Project](start/first-project.md) — Write a Core `.zest` program, catch a real use-after-free at compile time, fix it, and build with `ZestSSA`.
 - [Your First Safe GPU Kernel](start/first-gpu-kernel.md) — Write a `.zest` SAXPY compute kernel, compile it without LLVM, and run it on `SimGpu` and live Vulkan/KFD.
 - [Your First Zero-Sync GPU Trace](start/first-gpu-trace.md) — Capture CPU+GPU Wave64 timings with `std.zest.gpu.trace`, read the CLI bottleneck summary, and open Perfetto JSON.

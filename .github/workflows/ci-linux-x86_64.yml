@@ -192,6 +192,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c SHA256SUMS.txt)
+          mv -f dist/SHA256SUMS.txt dist/SHA256SUMS-x86_64-linux.txt
           UNPACK_DIR="${RUNNER_TEMP}/zest-unpacked"
           rm -rf "${UNPACK_DIR}"
           mkdir -p "${UNPACK_DIR}"
@@ -221,11 +222,11 @@ jobs:
           name: zest-x86_64-linux-release
           path: |
             dist/zest-*-x86_64-linux.tar.xz
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS-x86_64-linux.txt
           retention-days: 14
 
   release:
-    name: Publish GitHub Release
+    name: Publish GitHub Release (x86_64-linux)
     needs: ci-linux-x86_64
     if: startsWith(github.ref, 'refs/tags/zest-')
     runs-on: ubuntu-latest
@@ -239,11 +240,40 @@ jobs:
           name: zest-x86_64-linux-release
           path: dist
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          prerelease: true
-          generate_release_notes: true
-          files: |
-            dist/zest-*-x86_64-linux.tar.xz
-            dist/SHA256SUMS.txt
+      - name: Create release (if missing) & upload x86_64-linux assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVES=(dist/zest-*-x86_64-linux.tar.xz)
+          CHECKSUM="dist/SHA256SUMS-x86_64-linux.txt"
+          if (( ${#ARCHIVES[@]} == 0 )); then
+            echo "ERROR: no matching archive in dist/" >&2
+            ls -la dist/ >&2 || true
+            exit 1
+          fi
+          if [[ ! -f "${CHECKSUM}" ]]; then
+            echo "ERROR: missing ${CHECKSUM}" >&2
+            ls -la dist/ >&2 || true
+            exit 1
+          fi
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --verify-tag --title "${TAG}" --generate-notes || gh release view "${TAG}" >/dev/null
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" "${ARCHIVES[@]}" "${CHECKSUM}" --clobber; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then
+              echo "ERROR: failed to upload assets after ${attempt} attempts" >&2
+              exit 1
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in 3s..." >&2
+            sleep 3
+          done
