@@ -50,6 +50,88 @@ const JsonReport = struct {
     compile_log: ?[]const u8 = null,
 };
 
+/// Result of attempting to parse `-j<N>`, `-j <N>`, `--jobs=<N>`, or `--jobs <N>`.
+const JobsArgParseResult = union(enum) {
+    not_jobs,
+    parsed: struct {
+        jobs: usize,
+        consumed_next: bool,
+    },
+    missing_value,
+    invalid_value: []const u8,
+};
+
+/// Parses worker concurrency flags (`-j4`, `-j 4`, `--jobs 4`, `--jobs=4`).
+/// Rejects zero and non-numeric values so callers always receive a positive worker count.
+fn parseJobsArg(arg: []const u8, next_arg: ?[]const u8) JobsArgParseResult {
+    if (mem.eql(u8, arg, "-j") or mem.eql(u8, arg, "--jobs")) {
+        const val_str = next_arg orelse return .missing_value;
+        const n = std.fmt.parseInt(usize, val_str, 10) catch return .{ .invalid_value = val_str };
+        if (n == 0) return .{ .invalid_value = val_str };
+        return .{ .parsed = .{ .jobs = n, .consumed_next = true } };
+    }
+    if (mem.startsWith(u8, arg, "--jobs=")) {
+        const val_str = arg["--jobs=".len..];
+        if (val_str.len == 0) return .missing_value;
+        const n = std.fmt.parseInt(usize, val_str, 10) catch return .{ .invalid_value = val_str };
+        if (n == 0) return .{ .invalid_value = val_str };
+        return .{ .parsed = .{ .jobs = n, .consumed_next = false } };
+    }
+    if (mem.startsWith(u8, arg, "-j") and arg.len > 2) {
+        const val_str = arg["-j".len..];
+        const n = std.fmt.parseInt(usize, val_str, 10) catch return .{ .invalid_value = val_str };
+        if (n == 0) return .{ .invalid_value = val_str };
+        return .{ .parsed = .{ .jobs = n, .consumed_next = false } };
+    }
+    return .not_jobs;
+}
+
+/// Computes the default worker count, bounded to `[1, 6]` so 4-core CI runners default to 4
+/// and larger dev boxes avoid oversubscribing memory with too many concurrent compilers.
+fn defaultJobs() usize {
+    return @min(@max(std.Thread.getCpuCount() catch 4, 1), 6);
+}
+
+/// Executes `worker_fn(ctx, idx)` exactly once for every `idx` in `0..total_tasks` using at
+/// most `min(max(jobs, 1), total_tasks)` concurrent workers via `Io.Group`.
+///
+/// Uses a single atomic work cursor (`fetchAdd(1, .monotonic)`) for lock-free dynamic load
+/// balancing across tasks of uneven duration; falls back to direct inline execution when
+/// `num_workers == 1` for zero scheduling overhead and deterministic ordering.
+fn runBoundedPool(
+    io: Io,
+    jobs: usize,
+    total_tasks: usize,
+    ctx: anytype,
+    comptime worker_fn: fn (@TypeOf(ctx), usize) void,
+) !void {
+    if (total_tasks == 0) return;
+    const num_workers = @min(@max(jobs, 1), total_tasks);
+    if (num_workers == 1) {
+        for (0..total_tasks) |idx| {
+            worker_fn(ctx, idx);
+        }
+        return;
+    }
+
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    const WorkerLoop = struct {
+        fn run(next: *std.atomic.Value(usize), total: usize, c: @TypeOf(ctx)) void {
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= total) break;
+                worker_fn(c, idx);
+            }
+        }
+    };
+
+    var group: Io.Group = .init;
+    for (0..num_workers) |_| {
+        group.async(io, WorkerLoop.run, .{ &next_idx, total_tasks, ctx });
+    }
+    try group.await(io);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
@@ -63,10 +145,22 @@ pub fn main(init: std.process.Init) !void {
     var filter_substr: ?[]const u8 = null;
     var pass_filter: ?u32 = null;
     var verbose = false;
+    var jobs: usize = defaultJobs();
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        const next_arg: ?[]const u8 = if (i + 1 < args.len) args[i + 1] else null;
+        switch (parseJobsArg(arg, next_arg)) {
+            .parsed => |p| {
+                jobs = p.jobs;
+                if (p.consumed_next) i += 1;
+                continue;
+            },
+            .missing_value => fatal("missing value after {s}", .{arg}),
+            .invalid_value => |v| fatal("invalid --jobs value: {s} (must be integer >= 1)", .{v}),
+            .not_jobs => {},
+        }
         if (mem.eql(u8, arg, "--verify-baseline")) {
             verify_baseline = true;
         } else if (mem.eql(u8, arg, "--core")) {
@@ -97,6 +191,7 @@ pub fn main(init: std.process.Init) !void {
                 \\  --verify-baseline    Verify all .zest cases compile cleanly as plain Zig 0.17.1
                 \\  --pass <N>           Run only tests for PASS N (0 = positive safe cases)
                 \\  --filter <substr>    Run only tests whose path contains <substr>
+                \\  -j, --jobs <N>       Max concurrent worker tasks (default: min(cpu_count, 6))
                 \\  -v, --verbose        Print passing tests as well
                 \\
             , .{});
@@ -132,7 +227,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (run_infra) {
-        const ok = try runInfraSuite(gpa, arena, io, compiler, lib_dir, global_cache, cwd_path, filter_substr);
+        const ok = try runInfraSuite(gpa, arena, io, compiler, lib_dir, global_cache, cwd_path, filter_substr, jobs);
         if (!ok) std.process.exit(1);
         return;
     }
@@ -147,7 +242,8 @@ pub fn main(init: std.process.Init) !void {
     for (cases) |tc| total_checks_all += tc.check_count;
 
     const mode_label = if (verify_baseline) "BASELINE (Zig 0.17.1)" else "ZEST";
-    std.debug.print("Running {d} test files ({d} checks) in {s} mode using {s}...\n", .{ cases.len, total_checks_all, mode_label, compiler });
+    const effective_jobs = @min(@max(jobs, 1), cases.len);
+    std.debug.print("Running {d} test files ({d} checks) in {s} mode ({d} workers) using {s}...\n", .{ cases.len, total_checks_all, mode_label, effective_jobs, compiler });
 
     const work_root = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-test-work" });
     try Dir.cwd().deleteTree(io, work_root);
@@ -156,22 +252,19 @@ pub fn main(init: std.process.Init) !void {
 
     const results = try arena.alloc(TestResult, cases.len);
 
-    var group: Io.Group = .init;
-    for (cases, 0..) |tc, idx| {
-        group.async(io, runCaseTask, .{
-            gpa,
-            io,
-            tc,
-            compiler,
-            lib_dir,
-            global_cache,
-            work_root,
-            verify_baseline,
-            core_mode,
-            &results[idx],
-        });
-    }
-    try group.await(io);
+    const case_ctx: CaseWorkerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .cases = cases,
+        .compiler = compiler,
+        .lib_dir = lib_dir,
+        .global_cache = global_cache,
+        .work_root = work_root,
+        .verify_baseline = verify_baseline,
+        .core_mode = core_mode,
+        .results = results,
+    };
+    try runBoundedPool(io, jobs, cases.len, &case_ctx, runCaseWorker);
 
     var passed: usize = 0;
     var failed: usize = 0;
@@ -304,19 +397,34 @@ fn printBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
     }
 }
 
-fn runCaseTask(
+/// Immutable shared context for corpus test workers. Each worker writes only to
+/// `results[idx]` and uses its own local `ArenaAllocator` inside `runOneCase`.
+const CaseWorkerCtx = struct {
     gpa: mem.Allocator,
     io: Io,
-    tc: TestCase,
+    cases: []const TestCase,
     compiler: []const u8,
     lib_dir: []const u8,
     global_cache: []const u8,
     work_root: []const u8,
     verify_baseline: bool,
     core_mode: bool,
-    out: *TestResult,
-) void {
-    out.* = runOneCase(gpa, io, tc, compiler, lib_dir, global_cache, work_root, verify_baseline, core_mode) catch |err| .{
+    results: []TestResult,
+};
+
+fn runCaseWorker(ctx: *const CaseWorkerCtx, idx: usize) void {
+    const tc = ctx.cases[idx];
+    ctx.results[idx] = runOneCase(
+        ctx.gpa,
+        ctx.io,
+        tc,
+        ctx.compiler,
+        ctx.lib_dir,
+        ctx.global_cache,
+        ctx.work_root,
+        ctx.verify_baseline,
+        ctx.core_mode,
+    ) catch |err| .{
         .case = tc,
         .passed = false,
         .error_code = @errorName(err),
@@ -678,6 +786,64 @@ fn parseCase(arena: mem.Allocator, io: Io, rel: []const u8, abs: []const u8) !Te
     };
 }
 
+const InfraTest = struct {
+    name: []const u8,
+    func: *const fn (mem.Allocator, mem.Allocator, Io, []const u8, []const u8, []const u8, []const u8) anyerror!void,
+};
+
+/// Outcome of a single infra test recorded into a pre-allocated slot by its worker.
+/// `err_name` is a static comptime string from `@errorName(err)` so it safely outlives the
+/// worker's task-local arena.
+const InfraResult = struct {
+    name: []const u8,
+    err_name: ?[]const u8 = null,
+    elapsed_ms: i64 = 0,
+};
+
+/// Immutable shared context for parallel infra test workers. Each worker allocates from its
+/// own task-local `ArenaAllocator`, creates its own isolated subdirectory under `work_root`,
+/// and writes exclusively to `results[idx]`.
+const InfraWorkerCtx = struct {
+    gpa: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    work_root: []const u8,
+    tests: []const InfraTest,
+    results: []InfraResult,
+};
+
+fn runOneInfraTest(ctx: *const InfraWorkerCtx, t: InfraTest, task_arena: mem.Allocator) !void {
+    const sub = try Dir.path.join(task_arena, &.{ ctx.work_root, t.name });
+    try Dir.cwd().createDirPath(ctx.io, sub);
+    try t.func(ctx.gpa, task_arena, ctx.io, ctx.compiler, ctx.lib_dir, ctx.global_cache, sub);
+}
+
+fn runInfraWorker(ctx: *const InfraWorkerCtx, idx: usize) void {
+    const t = ctx.tests[idx];
+    var task_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer task_arena.deinit();
+
+    const start_ts = Io.Clock.awake.now(ctx.io);
+    const err_name: ?[]const u8 = if (runOneInfraTest(ctx, t, task_arena.allocator())) |_|
+        null
+    else |err|
+        @errorName(err);
+    const elapsed_ms = start_ts.durationTo(Io.Clock.awake.now(ctx.io)).toMilliseconds();
+
+    ctx.results[idx] = .{
+        .name = t.name,
+        .err_name = err_name,
+        .elapsed_ms = elapsed_ms,
+    };
+    if (err_name) |e| {
+        std.debug.print("[FAIL] {s}: {s} ({d}ms)\n", .{ t.name, e, elapsed_ms });
+    } else {
+        std.debug.print("[PASS] {s} ({d}ms)\n", .{ t.name, elapsed_ms });
+    }
+}
+
 fn runInfraSuite(
     gpa: mem.Allocator,
     arena: mem.Allocator,
@@ -687,16 +853,13 @@ fn runInfraSuite(
     global_cache: []const u8,
     cwd_path: []const u8,
     filter_substr: ?[]const u8,
+    jobs: usize,
 ) !bool {
     const work_root = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-infra-work" });
     try Dir.cwd().deleteTree(io, work_root);
     try Dir.cwd().createDirPath(io, work_root);
     defer Dir.cwd().deleteTree(io, work_root) catch {};
 
-    const InfraTest = struct {
-        name: []const u8,
-        func: *const fn (mem.Allocator, mem.Allocator, Io, []const u8, []const u8, []const u8, []const u8) anyerror!void,
-    };
     const tests = [_]InfraTest{
         .{ .name = "check_subcommand_on_zest_file", .func = infraCheckZest },
         .{ .name = "zest_imports_zest_and_zig", .func = infraZestImports },
@@ -747,26 +910,56 @@ fn runInfraSuite(
         .{ .name = "zest_ssa_coff_zst_const_ptrs", .func = infraZestSsaCoffZstConstPtrs },
     };
 
-    var passed: usize = 0;
-    var failed: usize = 0;
-    var matched: usize = 0;
+    var matched_tests: std.ArrayList(InfraTest) = .empty;
     for (tests) |t| {
         if (filter_substr) |f| {
             if (mem.indexOf(u8, t.name, f) == null) continue;
         }
-        matched += 1;
-        const sub = try Dir.path.join(arena, &.{ work_root, t.name });
-        try Dir.cwd().createDirPath(io, sub);
-        if (t.func(gpa, arena, io, compiler, lib_dir, global_cache, sub)) |_| {
-            passed += 1;
-            std.debug.print("[PASS] {s}\n", .{t.name});
-        } else |err| {
+        try matched_tests.append(arena, t);
+    }
+
+    if (matched_tests.items.len == 0) {
+        std.debug.print("\nInfra tests: 0/0 passed, 0 failed\n", .{});
+        return false;
+    }
+
+    const effective_jobs = @min(@max(jobs, 1), matched_tests.items.len);
+    std.debug.print("Running {d} infra tests ({d} workers) using {s}...\n", .{
+        matched_tests.items.len, effective_jobs, compiler,
+    });
+
+    const results = try arena.alloc(InfraResult, matched_tests.items.len);
+    const worker_ctx: InfraWorkerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .compiler = compiler,
+        .lib_dir = lib_dir,
+        .global_cache = global_cache,
+        .work_root = work_root,
+        .tests = matched_tests.items,
+        .results = results,
+    };
+    try runBoundedPool(io, jobs, matched_tests.items.len, &worker_ctx, runInfraWorker);
+
+    var passed: usize = 0;
+    var failed: usize = 0;
+    for (results) |r| {
+        if (r.err_name != null) {
             failed += 1;
-            std.debug.print("[FAIL] {s}: {s}\n", .{ t.name, @errorName(err) });
+        } else {
+            passed += 1;
         }
     }
-    std.debug.print("\nInfra tests: {d}/{d} passed, {d} failed\n", .{ passed, matched, failed });
-    return failed == 0 and matched > 0;
+    if (failed > 0) {
+        std.debug.print("\nFailed infra tests:\n", .{});
+        for (results) |r| {
+            if (r.err_name) |err_name| {
+                std.debug.print("  [FAIL] {s}: {s} ({d}ms)\n", .{ r.name, err_name, r.elapsed_ms });
+            }
+        }
+    }
+    std.debug.print("\nInfra tests: {d}/{d} passed, {d} failed\n", .{ passed, results.len, failed });
+    return failed == 0 and results.len > 0;
 }
 
 fn infraCheckZest(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
@@ -4181,4 +4374,122 @@ fn infraZestSsaCoffZstConstPtrs(_: mem.Allocator, arena: mem.Allocator, io: Io, 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("error: " ++ fmt ++ "\n", args);
     std.process.exit(1);
+}
+
+test "parseJobsArg" {
+    const testing = std.testing;
+
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 4, .consumed_next = false } }, parseJobsArg("-j4", null));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 12, .consumed_next = false } }, parseJobsArg("-j12", "ignored"));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 4, .consumed_next = true } }, parseJobsArg("-j", "4"));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 6, .consumed_next = true } }, parseJobsArg("--jobs", "6"));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 4, .consumed_next = false } }, parseJobsArg("--jobs=4", null));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 1, .consumed_next = false } }, parseJobsArg("--jobs=1", null));
+
+    try testing.expectEqual(JobsArgParseResult.missing_value, parseJobsArg("-j", null));
+    try testing.expectEqual(JobsArgParseResult.missing_value, parseJobsArg("--jobs", null));
+    try testing.expectEqual(JobsArgParseResult.missing_value, parseJobsArg("--jobs=", null));
+
+    switch (parseJobsArg("-j0", null)) {
+        .invalid_value => |v| try testing.expectEqualStrings("0", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("--jobs=0", null)) {
+        .invalid_value => |v| try testing.expectEqualStrings("0", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("-j", "0")) {
+        .invalid_value => |v| try testing.expectEqualStrings("0", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("--jobs", "abc")) {
+        .invalid_value => |v| try testing.expectEqualStrings("abc", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("-jabc", null)) {
+        .invalid_value => |v| try testing.expectEqualStrings("abc", v),
+        else => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectEqual(JobsArgParseResult.not_jobs, parseJobsArg("--infra", null));
+    try testing.expectEqual(JobsArgParseResult.not_jobs, parseJobsArg("-v", null));
+    try testing.expectEqual(JobsArgParseResult.not_jobs, parseJobsArg("--compiler", "./zest"));
+}
+
+test "bounded worker pool executes all items once" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    const PoolTestCtx = struct {
+        counts: []std.atomic.Value(u32),
+        active: std.atomic.Value(usize),
+        max_active: std.atomic.Value(usize),
+    };
+    const worker = struct {
+        fn run(ctx: *PoolTestCtx, idx: usize) void {
+            const cur = ctx.active.fetchAdd(1, .acq_rel) + 1;
+            var prev_max = ctx.max_active.load(.monotonic);
+            while (cur > prev_max) {
+                if (ctx.max_active.cmpxchgWeak(prev_max, cur, .acq_rel, .monotonic)) |actual| {
+                    prev_max = actual;
+                } else break;
+            }
+            _ = ctx.counts[idx].fetchAdd(1, .monotonic);
+            _ = ctx.active.fetchSub(1, .acq_rel);
+        }
+    }.run;
+
+    // 1. Empty task list (no-op).
+    {
+        var empty_counts = [_]std.atomic.Value(u32){};
+        var ctx: PoolTestCtx = .{
+            .counts = &empty_counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 4, 0, &ctx, worker);
+        try testing.expectEqual(@as(usize, 0), ctx.max_active.load(.monotonic));
+    }
+
+    // 2. Single worker (deterministic sequential path).
+    {
+        var counts: [16]std.atomic.Value(u32) = undefined;
+        for (&counts) |*c| c.* = .init(0);
+        var ctx: PoolTestCtx = .{
+            .counts = &counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 1, counts.len, &ctx, worker);
+        for (&counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), ctx.max_active.load(.monotonic));
+    }
+
+    // 3. Multi-worker bounded concurrency (jobs = 4, total = 64).
+    {
+        var counts: [64]std.atomic.Value(u32) = undefined;
+        for (&counts) |*c| c.* = .init(0);
+        var ctx: PoolTestCtx = .{
+            .counts = &counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 4, counts.len, &ctx, worker);
+        for (&counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
+        try testing.expect(ctx.max_active.load(.monotonic) <= 4);
+    }
+
+    // 4. More jobs than tasks (jobs = 8, total = 3).
+    {
+        var counts: [3]std.atomic.Value(u32) = undefined;
+        for (&counts) |*c| c.* = .init(0);
+        var ctx: PoolTestCtx = .{
+            .counts = &counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 8, counts.len, &ctx, worker);
+        for (&counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
+        try testing.expect(ctx.max_active.load(.monotonic) <= 3);
+    }
 }
