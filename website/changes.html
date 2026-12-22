@@ -59,7 +59,7 @@
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3 incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster on 10 CPU benchmarks and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
+                <td>Self-hosted optimizing backend <code>ZestSSA</code> written in Zest, with a BLAKE3 incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster on 10 CPU benchmarks and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use the built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
