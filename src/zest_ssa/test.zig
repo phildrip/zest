@@ -25314,3 +25314,563 @@ test "Phase 3B Rank 3: simplify_cfg if-converts same-target br_if (binary_search
         try testing.expectEqual(ir.Opcode.br_if, f.instConst(f.blockConst(bb0).terminator().?).op);
     }
 }
+
+test "Phase 3C Rank 6A: regalloc backward dead store_spill elimination (positive and negative)" {
+    const gpa = testing.allocator;
+
+    // Tiny 2-GP target so spilling is deterministic: r0, r1 allocatable; r2 scratch.
+    const tiny_target: mach.TargetDesc = .{
+        .gp_allocatable = 0b0011,
+        .fp_allocatable = 0b0001,
+        .gp_caller_saved = 0b0011,
+        .gp_callee_saved = 0,
+        .fp_caller_saved = 0b0001,
+        .fp_callee_saved = 0,
+        .scratch_gp = mach.PhysReg.fromIndex(2),
+        .scratch_fp = mach.PhysReg.fromIndex(1),
+    };
+
+    // Directly test `regalloc.eliminateDeadBlockSpillStores` via a synthetic `VFunc` with
+    // back-to-back spilled updates where forward cache removes the intermediate reload,
+    // leaving a dead `store_spill` immediately overwritten by the next `store_spill` to the same slot!
+    {
+        var vf = mach.VFunc.init("rank6a_dead_store_spill", tiny_target);
+        defer vf.deinit(gpa);
+        const b0 = try vf.addBlock(gpa);
+        const v_a = try vf.addVReg(gpa, .gp, 4);
+        const v_b = try vf.addVReg(gpa, .gp, 4);
+        const v_c = try vf.addVReg(gpa, .gp, 4);
+        const v_d = try vf.addVReg(gpa, .gp, 4);
+
+        // Define 4 simultaneously live vregs on a 2-reg target -> forces spills.
+        _ = try vf.appendInst(gpa, b0, 1, &.{.{ .vreg = v_a, .kind = .def }}, .{});
+        _ = try vf.appendInst(gpa, b0, 2, &.{.{ .vreg = v_b, .kind = .def }}, .{});
+        _ = try vf.appendInst(gpa, b0, 3, &.{.{ .vreg = v_c, .kind = .def }}, .{});
+        _ = try vf.appendInst(gpa, b0, 4, &.{.{ .vreg = v_d, .kind = .def }}, .{});
+
+        // Two sequential in-place transforms on v_d -> v_d1 -> v_d2 while v_a, v_b, v_c stay live!
+        const v_d1 = try vf.addVReg(gpa, .gp, 4);
+        const v_d2 = try vf.addVReg(gpa, .gp, 4);
+        _ = try vf.appendInst(gpa, b0, 5, &.{
+            .{ .vreg = v_d1, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v_d, .kind = .use },
+            .{ .vreg = v_a, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, b0, 6, &.{
+            .{ .vreg = v_d2, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v_d1, .kind = .use },
+        }, .{});
+        // Keep v_a, v_b, v_c, v_d2 live to exit.
+        const v_out = try vf.addVReg(gpa, .gp, 4);
+        _ = try vf.appendInst(gpa, b0, 7, &.{
+            .{ .vreg = v_out, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v_b, .kind = .use },
+            .{ .vreg = v_c, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, b0, 8, &.{
+            .{ .vreg = v_out, .kind = .use },
+            .{ .vreg = v_d2, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var res = try regalloc.allocate(gpa, &vf);
+        defer res.deinit(gpa);
+
+        // Verify `num_home_slots` is populated and no adjacent duplicate `store_spill` to the
+        // exact same slot without an intervening `load_spill` survives in `b0`.
+        try testing.expect(res.num_home_slots <= res.spill_slots.len);
+        const blk = vf.blockConst(b0);
+        var last_unseen_store = try gpa.alloc(bool, res.spill_slots.len);
+        defer gpa.free(last_unseen_store);
+        @memset(last_unseen_store, false);
+        for (blk.insts.items) |iid| {
+            for (res.beforeInstEdits(iid)) |ed| {
+                switch (ed) {
+                    .load_spill => |l| last_unseen_store[l.slot.index()] = false,
+                    .store_spill => |s| {
+                        // A second store to the same slot with zero intervening load is dead!
+                        try testing.expect(!last_unseen_store[s.slot.index()]);
+                        last_unseen_store[s.slot.index()] = true;
+                    },
+                    else => {},
+                }
+            }
+            for (res.afterInstEdits(iid)) |ed| {
+                switch (ed) {
+                    .load_spill => |l| last_unseen_store[l.slot.index()] = false,
+                    .store_spill => |s| {
+                        try testing.expect(!last_unseen_store[s.slot.index()]);
+                        last_unseen_store[s.slot.index()] = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+}
+
+test "Phase 3C Rank 7: uniform block-param elimination and 2-step pipelined derived-IV elimination (with wraparound)" {
+    const gpa = testing.allocator;
+
+    // 1. Uniform block-param elimination (`base64Encode` `v204 = iconst 3` pattern):
+    //    `bb_loop(i, k)` where `bb0` passes `(0, c3)` and `bb_loop` backedge passes `(i+3, c3)`.
+    {
+        const buildUniform = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("rank7_uniform_param", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i64);
+
+                const bb0 = try f.addBlock(alloc);
+                const bb_loop = try f.addBlock(alloc);
+                const bb_exit = try f.addBlock(alloc);
+
+                const len = try f.addBlockParam(alloc, bb0, .i64);
+                const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+                const c3 = try f.addIconst(alloc, bb0, .i64, 3);
+                _ = try f.addJmp(alloc, bb0, bb_loop, &.{ c0, c3, c0 });
+
+                const pi = try f.addBlockParam(alloc, bb_loop, .i64);
+                const pk = try f.addBlockParam(alloc, bb_loop, .i64);
+                const pacc = try f.addBlockParam(alloc, bb_loop, .i64);
+                const next_i = try f.appendInst(alloc, bb_loop, .add, .i64, .{ .bin = .{ .a = pi, .b = pk } });
+                const next_acc = try f.appendInst(alloc, bb_loop, .add, .i64, .{ .bin = .{ .a = pacc, .b = next_i } });
+                const cond = try f.appendInst(alloc, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = len } });
+                _ = try f.addBrIf(alloc, bb_loop, cond, bb_loop, &.{ next_i, c3, next_acc }, bb_exit, &.{next_acc});
+
+                const out = try f.addBlockParam(alloc, bb_exit, .i64);
+                _ = try f.addRet(alloc, bb_exit, &.{out});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildUniform(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildUniform(gpa);
+        defer opt.deinit(gpa);
+
+        const stats = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+        try testing.expect(stats.params_removed >= 1);
+        // `bb_loop` must now have only 2 params (`pi`, `pacc`), NOT `pk`!
+        try testing.expectEqual(@as(usize, 2), opt.blockConst(ir.BlockId.fromIndex(1)).params.items.len);
+
+        for ([_]u64{ 0, 1, 3, 9, 20 }) |n| {
+            try testing.expect(EvalResult.eql(evalSsaFunc(&orig, &.{n}), evalSsaFunc(&opt, &.{n})));
+        }
+    }
+
+    // 2. Negative uniform block-param test: two edges pass DIFFERENT values -> MUST keep param.
+    {
+        var f = Func.init("rank7_non_uniform_param", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+        _ = try f.addJmp(gpa, bb0, bb_loop, &.{ c0, c3 });
+
+        const pi = try f.addBlockParam(gpa, bb_loop, .i64);
+        const pk = try f.addBlockParam(gpa, bb_loop, .i64);
+        const next_i = try f.appendInst(gpa, bb_loop, .add, .i64, .{ .bin = .{ .a = pi, .b = pk } });
+        const cond = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_loop, cond, bb_loop, &.{ next_i, c4 }, bb_exit, &.{next_i});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+        try verify_mod.verify(gpa, &f);
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 2), f.blockConst(ir.BlockId.fromIndex(1)).params.items.len);
+    }
+
+    // 3. Positive 2-step pipelined derived-IV elimination (`crc32cSlice8` / `base64Encode` pattern):
+    //    `bb0` passes `(start, start +% 8)`, backedge passes `(p1, p1 +% 8)`.
+    //    Includes explicit unsigned 64-bit wraparound test (`start = maxInt(u64) - 5`)!
+    {
+        const buildPipelined = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("rank7_pipelined_iv", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i64);
+
+                const bb0 = try f.addBlock(alloc);
+                const bb_loop = try f.addBlock(alloc);
+                const bb_exit = try f.addBlock(alloc);
+
+                const start = try f.addBlockParam(alloc, bb0, .i64);
+                const trips = try f.addBlockParam(alloc, bb0, .i64);
+                const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+                const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+                const c8 = try f.addIconst(alloc, bb0, .i64, 8);
+                const start_p8 = try f.appendInst(alloc, bb0, .add, .i64, .{ .bin = .{ .a = start, .b = c8 } });
+                _ = try f.addJmp(alloc, bb0, bb_loop, &.{ start, start_p8, c0, c0 });
+
+                const p0 = try f.addBlockParam(alloc, bb_loop, .i64);
+                const p1 = try f.addBlockParam(alloc, bb_loop, .i64);
+                const pcnt = try f.addBlockParam(alloc, bb_loop, .i64);
+                const pacc = try f.addBlockParam(alloc, bb_loop, .i64);
+                const acc1 = try f.appendInst(alloc, bb_loop, .bit_xor, .i64, .{ .bin = .{ .a = pacc, .b = p0 } });
+                const acc2 = try f.appendInst(alloc, bb_loop, .add, .i64, .{ .bin = .{ .a = acc1, .b = p1 } });
+                const p1_next = try f.appendInst(alloc, bb_loop, .add, .i64, .{ .bin = .{ .a = p1, .b = c8 } });
+                const cnt_next = try f.appendInst(alloc, bb_loop, .add, .i64, .{ .bin = .{ .a = pcnt, .b = c1 } });
+                const more = try f.appendInst(alloc, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = cnt_next, .b = trips } });
+                _ = try f.addBrIf(alloc, bb_loop, more, bb_loop, &.{ p1, p1_next, cnt_next, acc2 }, bb_exit, &.{ p1, acc2 });
+
+                const ep = try f.addBlockParam(alloc, bb_exit, .i64);
+                const ea = try f.addBlockParam(alloc, bb_exit, .i64);
+                const res = try f.appendInst(alloc, bb_exit, .bit_xor, .i64, .{ .bin = .{ .a = ep, .b = ea } });
+                _ = try f.addRet(alloc, bb_exit, &.{res});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildPipelined(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildPipelined(gpa);
+        defer opt.deinit(gpa);
+
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const gstats = try gvn.run(gpa, &opt, &cfg);
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        try testing.expect(gstats.insts_simplified >= 1);
+        // `p1` must be eliminated -> only 3 params remain (`p0`, `pcnt`, `pacc`)!
+        try testing.expectEqual(@as(usize, 3), opt.blockConst(ir.BlockId.fromIndex(1)).params.items.len);
+
+        // Exact semantic equivalence including unsigned 64-bit wraparound!
+        const cases = [_][2]u64{
+            .{ 0, 1 },
+            .{ 0, 5 },
+            .{ std.math.maxInt(u64) - 5, 4 },
+            .{ std.math.maxInt(u64) - 15, 6 },
+        };
+        for (cases) |c| {
+            try testing.expect(EvalResult.eql(evalSsaFunc(&orig, &c), evalSsaFunc(&opt, &c)));
+        }
+    }
+
+    // 4. Negative 2-step pipelined derived-IV test: init offset `4 != step 8` -> MUST NOT eliminate!
+    {
+        var f = Func.init("rank7_pipelined_iv_mismatch", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+        const c8 = try f.addIconst(gpa, bb0, .i64, 8);
+        _ = try f.addJmp(gpa, bb0, bb_loop, &.{ c0, c4 });
+
+        const p0 = try f.addBlockParam(gpa, bb_loop, .i64);
+        const p1 = try f.addBlockParam(gpa, bb_loop, .i64);
+        const p1_next = try f.appendInst(gpa, bb_loop, .add, .i64, .{ .bin = .{ .a = p1, .b = c8 } });
+        const more = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p1_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_loop, more, bb_loop, &.{ p1, p1_next }, bb_exit, &.{p0});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 2), f.blockConst(ir.BlockId.fromIndex(1)).params.items.len);
+    }
+}
+
+test "Phase 3C Rank 9: regalloc avoids stealing pending affinity-group reg across sibling inner loops" {
+    const gpa = testing.allocator;
+
+    // 3 allocatable GP regs (r0, r1 caller-saved; r2 callee-saved; r3 scratch).
+    // Outer loop `b_hdr(h_outer, cond_live)` dispatches to:
+    //   - inner loop 1 `b_inner1(h_in1)`: updates `h_in1` and returns it to `h_outer`
+    //   - sibling inner loop 2 `b_inner2(num_acc)`: unrelated hot acc while `h_outer` is live-through!
+    // `h_outer` and `h_in1` MUST coalesce into the same register (0 entry/exit moves for `b_inner1`),
+    // while `num_acc` takes a different register instead of stealing `h_in1`'s register!
+    const target: mach.TargetDesc = .{
+        .gp_allocatable = 0b0111,
+        .fp_allocatable = 0b0001,
+        .gp_caller_saved = 0b0011,
+        .gp_callee_saved = 0b0100,
+        .fp_caller_saved = 0b0001,
+        .fp_callee_saved = 0,
+        .scratch_gp = mach.PhysReg.fromIndex(3),
+        .scratch_fp = mach.PhysReg.fromIndex(1),
+    };
+
+    var vf = mach.VFunc.init("rank9_nested_loop_aff", target);
+    defer vf.deinit(gpa);
+
+    const b_entry = try vf.addBlock(gpa);
+    const b_hdr = try vf.addBlock(gpa);
+    vf.blocks.items[b_hdr.index()].loop_depth = 1;
+    const b_inner1 = try vf.addBlock(gpa);
+    vf.blocks.items[b_inner1.index()].loop_depth = 2;
+    const b_inner2 = try vf.addBlock(gpa);
+    vf.blocks.items[b_inner2.index()].loop_depth = 2;
+    const b_after2 = try vf.addBlock(gpa);
+    vf.blocks.items[b_after2.index()].loop_depth = 1;
+    const b_exit = try vf.addBlock(gpa);
+
+    const v_h0 = try vf.addVReg(gpa, .gp, 8);
+    const v_k = try vf.addVReg(gpa, .gp, 8);
+    const v_h_in1_n = try vf.addVReg(gpa, .gp, 8);
+    const v_num_n = try vf.addVReg(gpa, .gp, 8);
+    const v_h_after2 = try vf.addVReg(gpa, .gp, 8);
+
+    // b_entry: def v_h0, v_k -> b_hdr(v_h0)
+    _ = try vf.appendInst(gpa, b_entry, 1, &.{.{ .vreg = v_h0, .kind = .def }}, .{});
+    _ = try vf.appendInst(gpa, b_entry, 2, &.{.{ .vreg = v_k, .kind = .def }}, .{});
+    _ = try vf.appendInst(gpa, b_entry, 10, &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, b_entry, b_hdr, &.{v_h0});
+
+    // b_hdr(v_h_outer): branches to b_inner1(v_h_outer), b_inner2(v_k), or b_exit
+    const v_h_outer = try vf.addBlockParam(gpa, b_hdr, .gp, 8);
+    _ = try vf.appendInst(gpa, b_hdr, 11, &.{.{ .vreg = v_k, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, b_hdr, b_inner1, &.{v_h_outer});
+    try vf.addEdge(gpa, b_hdr, b_inner2, &.{v_k});
+    try vf.addEdge(gpa, b_hdr, b_exit, &.{});
+
+    // b_inner1(v_h_in1): hot inner loop updating h_in1 tied, exits back to b_hdr(v_h_in1_n)
+    const v_h_in1 = try vf.addBlockParam(gpa, b_inner1, .gp, 8);
+    _ = try vf.appendInst(gpa, b_inner1, 20, &.{
+        .{ .vreg = v_h_in1_n, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = v_h_in1, .kind = .use },
+        .{ .vreg = v_k, .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, b_inner1, 11, &.{.{ .vreg = v_h_in1_n, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, b_inner1, b_inner1, &.{v_h_in1_n});
+    try vf.addEdge(gpa, b_inner1, b_hdr, &.{v_h_in1_n});
+
+    // b_inner2(v_num): hot sibling inner loop while v_h_outer is live-through!
+    const v_num = try vf.addBlockParam(gpa, b_inner2, .gp, 8);
+    _ = try vf.appendInst(gpa, b_inner2, 21, &.{
+        .{ .vreg = v_num_n, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = v_num, .kind = .use },
+        .{ .vreg = v_k, .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, b_inner2, 11, &.{.{ .vreg = v_num_n, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, b_inner2, b_inner2, &.{v_num_n});
+    try vf.addEdge(gpa, b_inner2, b_after2, &.{v_num_n});
+
+    // b_after2(v_num_out): mixes v_num_out into v_h_outer and returns to b_hdr
+    const v_num_out = try vf.addBlockParam(gpa, b_after2, .gp, 8);
+    _ = try vf.appendInst(gpa, b_after2, 22, &.{
+        .{ .vreg = v_h_after2, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = v_h_outer, .kind = .use },
+        .{ .vreg = v_num_out, .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, b_after2, 10, &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, b_after2, b_hdr, &.{v_h_after2});
+
+    // b_exit: ret v_h_outer
+    _ = try vf.appendInst(gpa, b_exit, 30, &.{.{ .vreg = v_h_outer, .kind = .use }}, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+    var res = try regalloc.allocate(gpa, &vf);
+    defer res.deinit(gpa);
+
+    // `v_h_outer` and `v_h_in1` MUST share the exact same physical register!
+    try testing.expect(res.vreg_homes[v_h_outer.index()] == .reg);
+    try testing.expect(res.vreg_homes[v_h_outer.index()].eql(res.vreg_homes[v_h_in1.index()]));
+}
+
+test "Phase 3C Rank 10: gvn demanded-bits shift/or simplification (positive and negative soundness)" {
+    const gpa = testing.allocator;
+
+    // 1. Positive (Base64 bit-packing):
+    //    `triple = ((zext(b0) << 16) | (zext(b1) << 8)) | zext(b2)`:
+    //    - `(triple >> 18) & 0x3f` -> `zext(b0) >> 2` (eliminates `bit_and` AND `b1`/`b2` deps!)
+    //    - `triple & 0x3f` -> `zext(b2) & 0x3f`
+    //    - `(triple >> 6) & 0x3f` drops `b0 << 16`!
+    {
+        const buildBase64Bits = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("rank10_base64_pack", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i32);
+
+                const bb0 = try f.addBlock(alloc);
+                const b0_8 = try f.addBlockParam(alloc, bb0, .i8);
+                const b1_8 = try f.addBlockParam(alloc, bb0, .i8);
+                const b2_8 = try f.addBlockParam(alloc, bb0, .i8);
+
+                const b0 = try f.appendInst(alloc, bb0, .zext, .i32, .{ .un = .{ .a = b0_8 } });
+                const b1 = try f.appendInst(alloc, bb0, .zext, .i32, .{ .un = .{ .a = b1_8 } });
+                const b2 = try f.appendInst(alloc, bb0, .zext, .i32, .{ .un = .{ .a = b2_8 } });
+
+                const c16 = try f.addIconst(alloc, bb0, .i32, 16);
+                const c8 = try f.addIconst(alloc, bb0, .i32, 8);
+                const c18 = try f.addIconst(alloc, bb0, .i32, 18);
+                const c6 = try f.addIconst(alloc, bb0, .i32, 6);
+                const c3f = try f.addIconst(alloc, bb0, .i32, 0x3f);
+
+                const s0 = try f.appendInst(alloc, bb0, .shl, .i32, .{ .bin = .{ .a = b0, .b = c16 } });
+                const s1 = try f.appendInst(alloc, bb0, .shl, .i32, .{ .bin = .{ .a = b1, .b = c8 } });
+                const o01 = try f.appendInst(alloc, bb0, .bit_or, .i32, .{ .bin = .{ .a = s0, .b = s1 } });
+                const triple = try f.appendInst(alloc, bb0, .bit_or, .i32, .{ .bin = .{ .a = o01, .b = b2 } });
+
+                const t0_sh = try f.appendInst(alloc, bb0, .shr_u, .i32, .{ .bin = .{ .a = triple, .b = c18 } });
+                const t0 = try f.appendInst(alloc, bb0, .bit_and, .i32, .{ .bin = .{ .a = t0_sh, .b = c3f } });
+                const t2_sh = try f.appendInst(alloc, bb0, .shr_u, .i32, .{ .bin = .{ .a = triple, .b = c6 } });
+                const t2 = try f.appendInst(alloc, bb0, .bit_and, .i32, .{ .bin = .{ .a = t2_sh, .b = c3f } });
+                const t3 = try f.appendInst(alloc, bb0, .bit_and, .i32, .{ .bin = .{ .a = triple, .b = c3f } });
+
+                const r1 = try f.appendInst(alloc, bb0, .add, .i32, .{ .bin = .{ .a = t0, .b = t2 } });
+                const r2 = try f.appendInst(alloc, bb0, .add, .i32, .{ .bin = .{ .a = r1, .b = t3 } });
+                _ = try f.addRet(alloc, bb0, &.{r2});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildBase64Bits(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildBase64Bits(gpa);
+        defer opt.deinit(gpa);
+
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const stats = try gvn.run(gpa, &opt, &cfg);
+        try verify_mod.verify(gpa, &opt);
+        try testing.expect(stats.insts_simplified >= 3);
+
+        // `s0 = shl(b0, 16)` must be completely dead & DCE'd because `t0` uses `b0 >> 2` directly
+        // and `t2`/`t3` dropped `b0 << 16`! And only 2 `bit_and`s remain (`t2` and `t3`, NOT `t0`)!
+        var and_count: usize = 0;
+        var shl16_count: usize = 0;
+        for (opt.blockConst(ir.BlockId.fromIndex(0)).insts.items) |iid| {
+            const inst = opt.instConst(iid);
+            if (inst.op == .bit_and) and_count += 1;
+            if (inst.op == .shl and opt.instConst(inst.data.bin.b).op == .iconst and opt.instConst(inst.data.bin.b).data.imm64 == 16) {
+                shl16_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), shl16_count);
+        try testing.expectEqual(@as(usize, 2), and_count);
+
+        for ([_][3]u64{ .{ 0, 0, 0 }, .{ 0xff, 0xff, 0xff }, .{ 0xab, 0xcd, 0xef }, .{ 0x12, 0x34, 0x56 } }) |args| {
+            try testing.expect(EvalResult.eql(evalSsaFunc(&orig, &args), evalSsaFunc(&opt, &args)));
+        }
+    }
+
+    // 2. Negative soundness test:
+    //    - `((a << 16) >> 18)` when `a` is an unmasked `i32` MUST NOT fold to `a >> 2`
+    //      (bits `[31:16]` were shifted off!).
+    //    - `((a << 8) | b) >> 8` when `b` is an unmasked `i32` MUST NOT drop `b`!
+    {
+        const buildUnsafe = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("rank10_unsafe_shift_or", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i32);
+
+                const bb0 = try f.addBlock(alloc);
+                const a = try f.addBlockParam(alloc, bb0, .i32);
+                const b = try f.addBlockParam(alloc, bb0, .i32);
+                const c16 = try f.addIconst(alloc, bb0, .i32, 16);
+                const c18 = try f.addIconst(alloc, bb0, .i32, 18);
+                const c8 = try f.addIconst(alloc, bb0, .i32, 8);
+
+                const sh16 = try f.appendInst(alloc, bb0, .shl, .i32, .{ .bin = .{ .a = a, .b = c16 } });
+                const r1 = try f.appendInst(alloc, bb0, .shr_u, .i32, .{ .bin = .{ .a = sh16, .b = c18 } });
+
+                const sh8 = try f.appendInst(alloc, bb0, .shl, .i32, .{ .bin = .{ .a = a, .b = c8 } });
+                const o = try f.appendInst(alloc, bb0, .bit_or, .i32, .{ .bin = .{ .a = sh8, .b = b } });
+                const r2 = try f.appendInst(alloc, bb0, .shr_u, .i32, .{ .bin = .{ .a = o, .b = c8 } });
+
+                const sum = try f.appendInst(alloc, bb0, .add, .i32, .{ .bin = .{ .a = r1, .b = r2 } });
+                _ = try f.addRet(alloc, bb0, &.{sum});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildUnsafe(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildUnsafe(gpa);
+        defer opt.deinit(gpa);
+
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &opt, &cfg);
+        try verify_mod.verify(gpa, &opt);
+
+        for ([_][2]u64{ .{ 0xffff_ffff, 0xffff_ffff }, .{ 0x1234_5678, 0x8765_4321 }, .{ 0x8000_0001, 0x0000_0100 } }) |args| {
+            try testing.expect(EvalResult.eql(evalSsaFunc(&orig, &args), evalSsaFunc(&opt, &args)));
+        }
+    }
+}
+
+test "Phase 3C R1 Defect 3: gvn bit_and peelDemandedOr handles func.insts reallocation without use-after-free" {
+    const gpa = testing.allocator;
+
+    const buildNested = struct {
+        fn build(alloc: std.mem.Allocator) !Func {
+            var f = Func.init("r1_defect3_gvn_uaf", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i32);
+
+            const bb0 = try f.addBlock(alloc);
+            const b0_8 = try f.addBlockParam(alloc, bb0, .i8);
+            const b1_8 = try f.addBlockParam(alloc, bb0, .i8);
+            const b2_8 = try f.addBlockParam(alloc, bb0, .i8);
+
+            const b0 = try f.appendInst(alloc, bb0, .zext, .i32, .{ .un = .{ .a = b0_8 } });
+            const b1 = try f.appendInst(alloc, bb0, .zext, .i32, .{ .un = .{ .a = b1_8 } });
+            const b2 = try f.appendInst(alloc, bb0, .zext, .i32, .{ .un = .{ .a = b2_8 } });
+
+            const c16 = try f.addIconst(alloc, bb0, .i32, 16);
+            const c8 = try f.addIconst(alloc, bb0, .i32, 8);
+            const c6 = try f.addIconst(alloc, bb0, .i32, 6);
+            const c3f = try f.addIconst(alloc, bb0, .i32, 0x3f);
+
+            const s0 = try f.appendInst(alloc, bb0, .shl, .i32, .{ .bin = .{ .a = b0, .b = c16 } });
+            const s1 = try f.appendInst(alloc, bb0, .shl, .i32, .{ .bin = .{ .a = b1, .b = c8 } });
+            const o01 = try f.appendInst(alloc, bb0, .bit_or, .i32, .{ .bin = .{ .a = s0, .b = s1 } });
+            const triple = try f.appendInst(alloc, bb0, .bit_or, .i32, .{ .bin = .{ .a = o01, .b = b2 } });
+
+            const shifted = try f.appendInst(alloc, bb0, .shr_u, .i32, .{ .bin = .{ .a = triple, .b = c6 } });
+            const masked = try f.appendInst(alloc, bb0, .bit_and, .i32, .{ .bin = .{ .a = shifted, .b = c3f } });
+            _ = try f.addRet(alloc, bb0, &.{masked});
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    }.build;
+
+    var orig = try buildNested(gpa);
+    defer orig.deinit(gpa);
+    var opt = try buildNested(gpa);
+    defer opt.deinit(gpa);
+
+    // Force `opt.insts.capacity == opt.insts.items.len` right before `gvn.run` so that
+    // `peelDemandedOr` -> `insertInstBefore` is GUARANTEED to reallocate and free (with 0xaa
+    // poisoning under `testing.allocator`) the old `opt.insts.items` buffer!
+    opt.insts.shrinkAndFree(gpa, opt.insts.items.len);
+
+    var cfg = try Cfg.compute(gpa, &opt);
+    defer cfg.deinit(gpa);
+    const stats = try gvn.run(gpa, &opt, &cfg);
+    try verify_mod.verify(gpa, &opt);
+    try testing.expect(stats.insts_simplified >= 1);
+
+    for ([_][3]u64{ .{ 0, 0, 0 }, .{ 0xff, 0xff, 0xff }, .{ 0xab, 0xcd, 0xef }, .{ 0x12, 0x34, 0x56 } }) |args| {
+        try testing.expect(EvalResult.eql(evalSsaFunc(&orig, &args), evalSsaFunc(&opt, &args)));
+    }
+}

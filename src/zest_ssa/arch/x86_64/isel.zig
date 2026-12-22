@@ -60,7 +60,9 @@ pub const X86Op = enum(u16) {
     blsi, // BMI1 2-addr non-destructive extract lowest set bit: def0 = use0 & (-use0) (32/64-bit)
     blsmsk, // BMI1 2-addr non-destructive mask up to lowest set bit: def0 = use0 ^ (use0 - 1) (32/64-bit)
     gp_alu_mem, // def0(tied to use0) = alu(use0, [use1 + disp] or [rbp - slot + disp])
-    gp_alu_sib, // def0(tied to use0) = alu(use0, [use1 + use2*scale + disp])
+    gp_alu_sib, // def0(tied to use0) = alu(use0, [use1 + use2*scale + disp] or [uav + use1*scale + disp])
+    gp_rmw_mem, // [use0 + disp] or [rbp - slot + disp] op= imm32 / reg (gp_rmw_mem_ops[payload])
+    gp_rmw_sib, // [use0 + use1*scale + disp] op= imm32 / reg (gp_rmw_mem_ops[payload])
 
     // 2-address GP ALU (def0 tied to use0)
     add,
@@ -176,12 +178,18 @@ pub const X86Op = enum(u16) {
     unreach,
 };
 
+pub const NONE_UAV: u32 = std.math.maxInt(u32);
+
 pub const MemOp = struct {
     slot: ir.SlotId = .none,
     disp: i32 = 0,
     byte_size: u8 = 8,
     scale: u8 = 1,
     is_fp: bool = false,
+    /// When `!= NONE_UAV`, `load_sib` / `gp_alu_sib` addresses `ssa_func.uavs[uav_id]`
+    /// directly via an absolute 32-bit symbol SIB (`disp32(,%idx,scale)`) with zero base
+    /// register (enabled strictly for non-PIC small-model ELF targets).
+    uav_id: u32 = NONE_UAV,
 };
 
 pub const CmpOp = struct {
@@ -240,6 +248,15 @@ pub const GpAluMemKind = enum(u8) {
 pub const GpAluMemOp = struct {
     kind: GpAluMemKind,
     mem: MemOp,
+};
+
+/// Payload for fused memory-destination read-modify-write instructions (`gp_rmw_mem`, `gp_rmw_sib`):
+/// `[mem] op= imm32` (when `is_imm == true`) or `[mem] op= reg` (last operand when `is_imm == false`).
+pub const GpRmwMemOp = struct {
+    kind: GpAluMemKind,
+    mem: MemOp,
+    is_imm: bool = false,
+    imm32: i32 = 0,
 };
 
 pub const JumpTableMeta = struct {
@@ -310,6 +327,9 @@ pub const IselOptions = struct {
     has_avx2: bool = false,
     has_fma: bool = false,
     needs_stack_probe: bool = false,
+    /// Enables direct `[uav_sym + idx*scale + disp]` SIB addressing (non-PIC small-model ELF
+    /// only, where `Emit.zig` lowers `.uav` SIB operands to `R_X86_64_32S` disp32 relocations).
+    allow_abs_sym_sib: bool = false,
 };
 
 pub const IselResult = struct {
@@ -319,6 +339,7 @@ pub const IselResult = struct {
     vbin_mem_ops: std.ArrayListUnmanaged(VecMemOp) = .empty,
     vload_ext_ops: std.ArrayListUnmanaged(VecLoadExtOp) = .empty,
     gp_alu_mem_ops: std.ArrayListUnmanaged(GpAluMemOp) = .empty,
+    gp_rmw_mem_ops: std.ArrayListUnmanaged(GpRmwMemOp) = .empty,
     cmp_ops: std.ArrayListUnmanaged(CmpOp) = .empty,
     cast_ops: std.ArrayListUnmanaged(CastOp) = .empty,
     br_tables: std.ArrayListUnmanaged(BrTableData) = .empty,
@@ -335,6 +356,7 @@ pub const IselResult = struct {
         self.vbin_mem_ops.deinit(gpa);
         self.vload_ext_ops.deinit(gpa);
         self.gp_alu_mem_ops.deinit(gpa);
+        self.gp_rmw_mem_ops.deinit(gpa);
         self.cmp_ops.deinit(gpa);
         self.cast_ops.deinit(gpa);
         self.br_tables.deinit(gpa);
@@ -878,6 +900,94 @@ pub fn select(
         }
     }
 
+    // GP memory-destination RMW fusion: `ld = load [addr]; op = alu(ld, rhs); store [addr], op`
+    // (same block, single-use `ld` & `op`, non-volatile/non-atomic, exact same `(ptr, off)`,
+    // and zero intervening stores/calls/barriers/traps) -> single `add/sub/and/or/xor [mem], imm/reg`.
+    // Runs BEFORE `gp_alu_fused_mem` so histogram loops (`counts[b] += 1`) fuse all 3 ops into 1!
+    const fused_rmw_load = try gpa.alloc(bool, num_insts);
+    defer gpa.free(fused_rmw_load);
+    @memset(fused_rmw_load, false);
+    const fused_rmw_alu = try gpa.alloc(bool, num_insts);
+    defer gpa.free(fused_rmw_alu);
+    @memset(fused_rmw_alu, false);
+    const rmw_store_match = try gpa.alloc(RmwStoreInfo, num_insts);
+    defer gpa.free(rmw_store_match);
+    @memset(rmw_store_match, .{});
+
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
+        const insts = blk.insts.items;
+        for (insts, 0..) |st_id, st_pos| {
+            const st_inst = func.instConst(st_id);
+            if (st_inst.op != .store) continue;
+            if (st_inst.data.store.flags.is_volatile or st_inst.data.store.flags.is_atomic) continue;
+            const alu_id = st_inst.data.store.val;
+            const alu_inst = func.instConst(alu_id);
+            if (alu_inst.block != bid or use_counts[alu_id.index()] != 1) continue;
+            if (alu_inst.ty != .i32 and alu_inst.ty != .i64) continue;
+            const is_comm = switch (alu_inst.op) {
+                .add, .bit_and, .bit_or, .bit_xor => true,
+                .sub => false,
+                else => continue,
+            };
+            const cands: [2]struct { ld: InstId, rhs: InstId } = if (is_comm) .{
+                .{ .ld = alu_inst.data.bin.a, .rhs = alu_inst.data.bin.b },
+                .{ .ld = alu_inst.data.bin.b, .rhs = alu_inst.data.bin.a },
+            } else .{
+                .{ .ld = alu_inst.data.bin.a, .rhs = alu_inst.data.bin.b },
+                .{ .ld = .none, .rhs = .none },
+            };
+            for (cands) |cand| {
+                if (cand.ld == .none) continue;
+                const ld_inst = func.instConst(cand.ld);
+                if (ld_inst.op != .load or ld_inst.ty != alu_inst.ty or ld_inst.block != bid) continue;
+                if (use_counts[cand.ld.index()] != 1) continue;
+                if (ld_inst.data.load.flags.is_volatile or ld_inst.data.load.flags.is_atomic) continue;
+                if (ld_inst.data.load.ptr != st_inst.data.store.ptr or ld_inst.data.load.off != st_inst.data.store.off) continue;
+                if (fused_zext_load[cand.ld.index()] or fused_cmp_load[cand.ld.index()] or
+                    fused_vbin_load[cand.ld.index()] or fused_rmw_load[cand.ld.index()]) continue;
+
+                var ld_pos_opt: ?usize = null;
+                for (insts[0..st_pos], 0..) |bi_id, bi_idx| {
+                    if (bi_id == cand.ld) {
+                        ld_pos_opt = bi_idx;
+                        break;
+                    }
+                }
+                const ld_pos = ld_pos_opt orelse continue;
+                var safe = true;
+                for (insts[ld_pos + 1 .. st_pos]) |mid_id| {
+                    const mid = func.instConst(mid_id);
+                    switch (mid.op) {
+                        .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => {
+                            safe = false;
+                            break;
+                        },
+                        .load => if (mid.data.load.flags.is_volatile or mid.data.load.flags.is_atomic) {
+                            safe = false;
+                            break;
+                        },
+                        .vload_ext => if (mid.data.vload_ext.flags.is_volatile or mid.data.vload_ext.flags.is_atomic) {
+                            safe = false;
+                            break;
+                        },
+                        else => {},
+                    }
+                }
+                if (safe) {
+                    fused_rmw_load[cand.ld.index()] = true;
+                    fused_rmw_alu[alu_id.index()] = true;
+                    rmw_store_match[st_id.index()] = .{
+                        .ld = cand.ld,
+                        .alu = alu_id,
+                        .rhs = cand.rhs,
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
     // GP `alu(reg, load32/64)` memory-operand fusion (`add`/`sub`/`and`/`or`/`xor`
     // directly against `[base + idx*scale + disp]`, `[base + disp]`, or `[rbp - slot + disp]`).
     const fused_gp_alu_load = try gpa.alloc(bool, num_insts);
@@ -891,6 +1001,7 @@ pub fn select(
         const blk = func.blockConst(bid);
         const insts = blk.insts.items;
         for (insts, 0..) |iid, cur_pos| {
+            if (fused_rmw_alu[iid.index()]) continue;
             const inst = func.instConst(iid);
             if (inst.ty != .i32 and inst.ty != .i64) continue;
             const is_comm = switch (inst.op) {
@@ -912,7 +1023,8 @@ pub fn select(
                 if (use_counts[cand_id.index()] != 1) continue;
                 if (ci_ld.data.load.flags.is_volatile or ci_ld.data.load.flags.is_atomic) continue;
                 if (fused_zext_load[cand_id.index()] or fused_cmp_load[cand_id.index()] or
-                    fused_vbin_load[cand_id.index()] or fused_gp_alu_load[cand_id.index()]) continue;
+                    fused_vbin_load[cand_id.index()] or fused_gp_alu_load[cand_id.index()] or
+                    fused_rmw_load[cand_id.index()]) continue;
                 var cand_pos: ?usize = null;
                 for (insts[0..cur_pos], 0..) |bi_id, bi_idx| {
                     if (bi_id == cand_id) {
@@ -990,6 +1102,16 @@ pub fn select(
                     .reg => |r| try self.mark(r),
                 }
             }
+
+            fn markReadAddr(self: *@This(), f: *const Func, ptr_id: InstId, base_off: i32, allow_uav_sib: bool) Allocator.Error!void {
+                if (allow_uav_sib) {
+                    if (matchUavSib(f, ptr_id, base_off, self.use_counts)) |us| {
+                        try self.mark(us.index);
+                        return;
+                    }
+                }
+                try self.markAddr(f, ptr_id, base_off);
+            }
         };
         var dh: DemandHelper = .{ .needed = needed, .use_counts = use_counts, .work = &work, .gpa = gpa };
 
@@ -1026,7 +1148,7 @@ pub fn select(
                     .trap,
                     .unreach,
                     => true,
-                    .load => !fused_zext_load[iid.index()] and !fused_cmp_load[iid.index()] and !fused_vbin_load[iid.index()] and !fused_gp_alu_load[iid.index()],
+                    .load => !fused_zext_load[iid.index()] and !fused_cmp_load[iid.index()] and !fused_vbin_load[iid.index()] and !fused_gp_alu_load[iid.index()] and !fused_rmw_load[iid.index()],
                     .vload_ext => true,
                     .zext => fused_zext_load[inst.data.un.a.index()],
                     .vbin => vbin_fused_mem[iid.index()] != .none,
@@ -1057,11 +1179,23 @@ pub fn select(
                     try dh.mark(inst.data.atomic_cmpxchg.expected);
                     try dh.mark(inst.data.atomic_cmpxchg.new_val);
                 },
-                .load => try dh.markAddr(func, inst.data.load.ptr, inst.data.load.off),
+                .load => {
+                    const allow_uav = opts.allow_abs_sym_sib and !inst.ty.isFloat() and !inst.ty.isVector();
+                    try dh.markReadAddr(func, inst.data.load.ptr, inst.data.load.off, allow_uav);
+                },
                 .vload_ext => try dh.markAddr(func, inst.data.vload_ext.ptr, inst.data.vload_ext.off),
                 .store => {
                     try dh.markAddr(func, inst.data.store.ptr, inst.data.store.off);
-                    try dh.mark(inst.data.store.val);
+                    const rmw = rmw_store_match[iid.index()];
+                    if (rmw.alu != .none) {
+                        const alu_ty = func.instConst(rmw.alu).ty;
+                        const bs = scalarByteSize(alu_ty) orelse 8;
+                        if (constI32Func(func, rmw.rhs, bs) == null) {
+                            try dh.mark(rmw.rhs);
+                        }
+                    } else {
+                        try dh.mark(inst.data.store.val);
+                    }
                 },
                 .memset => {
                     if (matchSmallZeroMemset(func, inst, use_counts)) |m| {
@@ -1078,7 +1212,7 @@ pub fn select(
                     const src_id = inst.data.un.a;
                     if (fused_zext_load[src_id.index()]) {
                         const ld = func.instConst(src_id);
-                        try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                        try dh.markReadAddr(func, ld.data.load.ptr, ld.data.load.off, opts.allow_abs_sym_sib);
                     } else {
                         try dh.mark(src_id);
                     }
@@ -1089,7 +1223,7 @@ pub fn select(
                         const other = if (inst.data.bin.a == fused_ld) inst.data.bin.b else inst.data.bin.a;
                         try dh.mark(other);
                         const ld = func.instConst(fused_ld);
-                        try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                        try dh.markReadAddr(func, ld.data.load.ptr, ld.data.load.off, opts.allow_abs_sym_sib);
                     } else if (matchBmi1Bls(func, inst, opts)) |bls| {
                         try dh.mark(bls.src);
                     } else if (matchAndn(func, inst, opts)) |an| {
@@ -1293,6 +1427,9 @@ pub fn select(
         .fused_cmp_load = fused_cmp_load,
         .fused_vbin_load = fused_vbin_load,
         .fused_gp_alu_load = fused_gp_alu_load,
+        .fused_rmw_load = fused_rmw_load,
+        .fused_rmw_alu = fused_rmw_alu,
+        .rmw_store_alu = rmw_store_match,
         .vbin_fused_mem = vbin_fused_mem,
         .gp_alu_fused_mem = gp_alu_fused_mem,
         .use_counts = use_counts,
@@ -1312,6 +1449,7 @@ pub fn select(
         .fused_cmp_load = fused_cmp_load,
         .vbin_fused_mem = vbin_fused_mem,
         .gp_alu_fused_mem = gp_alu_fused_mem,
+        .rmw_store_match = rmw_store_match,
         .use_counts = use_counts,
         .fused_mul_partner = fused_mul_partner,
         .fusion = fusion,
@@ -1325,7 +1463,7 @@ pub fn select(
         var ii: usize = 0;
         while (ii < blk.insts.items.len) : (ii += 1) {
             const iid = blk.insts.items[ii];
-            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()] or fused_vbin_load[iid.index()] or fused_gp_alu_load[iid.index()] or fused_mul_skip[iid.index()]) continue;
+            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()] or fused_vbin_load[iid.index()] or fused_gp_alu_load[iid.index()] or fused_rmw_load[iid.index()] or fused_rmw_alu[iid.index()] or fused_mul_skip[iid.index()]) continue;
             const ret2_id: ?InstId = if (ii + 1 < blk.insts.items.len and
                 func.instConst(blk.insts.items[ii + 1]).op == .call_ret2)
             blk: {
@@ -1506,6 +1644,12 @@ const CrossBlockLiveness = struct {
     }
 };
 
+const RmwStoreInfo = struct {
+    ld: InstId = .none,
+    alu: InstId = .none,
+    rhs: InstId = .none,
+};
+
 /// Read-only view of all isel fusion decisions, shared by `forEachEffectiveOperand`,
 /// `computeCrossBlockLiveness`, and `isUsedLaterInBlock` so liveness mirrors `DemandHelper` 1:1.
 const FusionInfo = struct {
@@ -1514,6 +1658,9 @@ const FusionInfo = struct {
     fused_cmp_load: []const bool,
     fused_vbin_load: []const bool,
     fused_gp_alu_load: []const bool,
+    fused_rmw_load: []const bool,
+    fused_rmw_alu: []const bool,
+    rmw_store_alu: []const RmwStoreInfo,
     vbin_fused_mem: []const InstId,
     gp_alu_fused_mem: []const InstId,
     use_counts: []const u32,
@@ -1522,9 +1669,28 @@ const FusionInfo = struct {
     inline fn isSkipped(self: FusionInfo, id: InstId) bool {
         const i = id.index();
         return self.fused_cmp[i] or self.fused_zext_load[i] or self.fused_cmp_load[i] or
-            self.fused_vbin_load[i] or self.fused_gp_alu_load[i];
+            self.fused_vbin_load[i] or self.fused_gp_alu_load[i] or
+            self.fused_rmw_load[i] or self.fused_rmw_alu[i];
     }
 };
+
+fn visitReadMemAddr(
+    func: *const Func,
+    ptr_id: InstId,
+    base_off: i32,
+    use_counts: []const u32,
+    allow_uav_sib: bool,
+    ctx: anytype,
+    comptime visitFn: fn (@TypeOf(ctx), InstId) void,
+) void {
+    if (allow_uav_sib) {
+        if (matchUavSib(func, ptr_id, base_off, use_counts)) |us| {
+            visitFn(ctx, us.index);
+            return;
+        }
+    }
+    visitMemAddr(func, ptr_id, base_off, use_counts, ctx, visitFn);
+}
 
 fn visitMemAddr(
     func: *const Func,
@@ -1560,11 +1726,23 @@ fn forEachEffectiveOperand(
     const inst = func.instConst(iid);
     switch (inst.op) {
         .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
-        .load => visitMemAddr(func, inst.data.load.ptr, inst.data.load.off, fusion.use_counts, ctx, visitFn),
+        .load => {
+            const allow_uav = fusion.opts.allow_abs_sym_sib and !inst.ty.isFloat() and !inst.ty.isVector();
+            visitReadMemAddr(func, inst.data.load.ptr, inst.data.load.off, fusion.use_counts, allow_uav, ctx, visitFn);
+        },
         .vload_ext => visitMemAddr(func, inst.data.vload_ext.ptr, inst.data.vload_ext.off, fusion.use_counts, ctx, visitFn),
         .store => {
             visitMemAddr(func, inst.data.store.ptr, inst.data.store.off, fusion.use_counts, ctx, visitFn);
-            visitFn(ctx, inst.data.store.val);
+            const rmw = fusion.rmw_store_alu[iid.index()];
+            if (rmw.alu != .none) {
+                const alu_ty = func.instConst(rmw.alu).ty;
+                const bs = scalarByteSize(alu_ty) orelse 8;
+                if (constI32Func(func, rmw.rhs, bs) == null) {
+                    visitFn(ctx, rmw.rhs);
+                }
+            } else {
+                visitFn(ctx, inst.data.store.val);
+            }
         },
         .memset => {
             if (matchSmallZeroMemset(func, inst, fusion.use_counts)) |m| {
@@ -1579,7 +1757,7 @@ fn forEachEffectiveOperand(
             const src_id = inst.data.un.a;
             if (fusion.fused_zext_load[src_id.index()]) {
                 const ld = func.instConst(src_id);
-                visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, fusion.use_counts, ctx, visitFn);
+                visitReadMemAddr(func, ld.data.load.ptr, ld.data.load.off, fusion.use_counts, fusion.opts.allow_abs_sym_sib, ctx, visitFn);
             } else {
                 visitFn(ctx, src_id);
             }
@@ -1590,7 +1768,7 @@ fn forEachEffectiveOperand(
                 const other = if (inst.data.bin.a == fused_ld) inst.data.bin.b else inst.data.bin.a;
                 visitFn(ctx, other);
                 const ld = func.instConst(fused_ld);
-                visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, fusion.use_counts, ctx, visitFn);
+                visitReadMemAddr(func, ld.data.load.ptr, ld.data.load.off, fusion.use_counts, fusion.opts.allow_abs_sym_sib, ctx, visitFn);
             } else if (matchBmi1Bls(func, inst, fusion.opts)) |bls| {
                 visitFn(ctx, bls.src);
             } else if (matchAndn(func, inst, fusion.opts)) |an| {
@@ -2172,6 +2350,34 @@ fn matchMemAddr(func: *const Func, ptr_id: InstId, base_off: i32, use_counts: []
     return .{ .reg = ptr_id };
 }
 
+/// Matches a direct static `.uav` SIB read address `[uav_sym + idx*scale + disp]`
+/// (for non-PIC small-model ELF targets where `Emit.zig` lowers `.uav` SIB operands to
+/// `R_X86_64_32S` disp32 relocations with zero base register).
+/// Only called for read-only instructions with NO trailing immediate operand (`load`,
+/// `zext(load)`, `gp_alu_mem`) so `Emit.zig`'s `end_offset - 4` relocation offset is exact.
+fn matchUavSib(
+    func: *const Func,
+    ptr_id: InstId,
+    base_off: i32,
+    use_counts: []const u32,
+) ?struct { uav_id: u32, index: InstId, scale: u8, disp: i32 } {
+    switch (matchMemAddr(func, ptr_id, base_off, use_counts)) {
+        .sib => |s| {
+            const base_inst = func.instConst(s.base);
+            if (base_inst.op == .sym_addr and base_inst.data.sym.kind == .uav) {
+                return .{
+                    .uav_id = base_inst.data.sym.id,
+                    .index = s.index,
+                    .scale = s.scale,
+                    .disp = s.disp,
+                };
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 const Ctx = struct {
     gpa: Allocator,
     func: *const Func,
@@ -2182,6 +2388,7 @@ const Ctx = struct {
     fused_cmp_load: []const bool,
     vbin_fused_mem: []const InstId,
     gp_alu_fused_mem: []const InstId,
+    rmw_store_match: []const RmwStoreInfo,
     use_counts: []const u32,
     fused_mul_partner: []const InstId,
     fusion: FusionInfo,
@@ -2251,6 +2458,12 @@ const Ctx = struct {
         return idx;
     }
 
+    fn addGpRmwMemOp(self: *Ctx, m: GpRmwMemOp) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.out.gp_rmw_mem_ops.items.len);
+        try self.out.gp_rmw_mem_ops.append(self.gpa, m);
+        return idx;
+    }
+
     fn addCmpOp(self: *Ctx, c: CmpOp) Allocator.Error!u32 {
         const idx: u32 = @intCast(self.out.cmp_ops.items.len);
         try self.out.cmp_ops.append(self.gpa, c);
@@ -2280,6 +2493,23 @@ const Ctx = struct {
         const vf = &self.out.vfunc;
         const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
         const is_fp = inst.ty.isFloat() or inst.ty.isVector();
+        if (self.opts.allow_abs_sym_sib and !is_fp) {
+            if (matchUavSib(self.func, inst.data.load.ptr, inst.data.load.off, self.use_counts)) |us| {
+                const idx_v = self.vregOf(us.index);
+                const payload = try self.addMemOp(.{
+                    .disp = us.disp,
+                    .byte_size = bs,
+                    .scale = us.scale,
+                    .is_fp = false,
+                    .uav_id = us.uav_id,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load_sib), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = idx_v, .kind = .use },
+                }, .{ .payload = payload });
+                return;
+            }
+        }
         switch (matchMemAddr(self.func, inst.data.load.ptr, inst.data.load.off, self.use_counts)) {
             .stack => |st| {
                 const payload = try self.addMemOp(.{
@@ -2816,6 +3046,96 @@ const Ctx = struct {
                 if (inst.data.store.flags.is_atomic and (val_ty.isFloat() or val_ty.isVector() or val_ty == .i1)) {
                     return error.Unsupported;
                 }
+                const rmw = self.rmw_store_match[iid.index()];
+                if (rmw.alu != .none) {
+                    const alu_inst = self.func.instConst(rmw.alu);
+                    const bs = scalarByteSize(alu_inst.ty) orelse return error.Unsupported;
+                    const kind: GpAluMemKind = switch (alu_inst.op) {
+                        .add => .add,
+                        .sub => .sub,
+                        .bit_and => .bit_and,
+                        .bit_or => .bit_or,
+                        .bit_xor => .bit_xor,
+                        else => unreachable,
+                    };
+                    const imm_opt = self.constI32(rmw.rhs, bs);
+                    const is_imm = imm_opt != null;
+                    const imm32: i32 = imm_opt orelse 0;
+                    switch (matchMemAddr(self.func, inst.data.store.ptr, inst.data.store.off, self.use_counts)) {
+                        .stack => |st| {
+                            const payload = try self.addGpRmwMemOp(.{
+                                .kind = kind,
+                                .mem = .{ .slot = st.slot, .disp = st.disp, .byte_size = bs },
+                                .is_imm = is_imm,
+                                .imm32 = imm32,
+                            });
+                            if (is_imm) {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_mem), &.{}, .{ .payload = payload });
+                            } else {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_mem), &.{
+                                    .{ .vreg = self.vregOf(rmw.rhs), .kind = .use },
+                                }, .{ .payload = payload });
+                            }
+                        },
+                        .sib => |s| {
+                            const payload = try self.addGpRmwMemOp(.{
+                                .kind = kind,
+                                .mem = .{ .disp = s.disp, .byte_size = bs, .scale = s.scale },
+                                .is_imm = is_imm,
+                                .imm32 = imm32,
+                            });
+                            if (is_imm) {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_sib), &.{
+                                    .{ .vreg = self.vregOf(s.base), .kind = .use },
+                                    .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                }, .{ .payload = payload });
+                            } else {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_sib), &.{
+                                    .{ .vreg = self.vregOf(s.base), .kind = .use },
+                                    .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                    .{ .vreg = self.vregOf(rmw.rhs), .kind = .use },
+                                }, .{ .payload = payload });
+                            }
+                        },
+                        .reg_disp => |rd| {
+                            const payload = try self.addGpRmwMemOp(.{
+                                .kind = kind,
+                                .mem = .{ .disp = rd.disp, .byte_size = bs },
+                                .is_imm = is_imm,
+                                .imm32 = imm32,
+                            });
+                            if (is_imm) {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_mem), &.{
+                                    .{ .vreg = self.vregOf(rd.base), .kind = .use },
+                                }, .{ .payload = payload });
+                            } else {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_mem), &.{
+                                    .{ .vreg = self.vregOf(rd.base), .kind = .use },
+                                    .{ .vreg = self.vregOf(rmw.rhs), .kind = .use },
+                                }, .{ .payload = payload });
+                            }
+                        },
+                        .reg => |r| {
+                            const payload = try self.addGpRmwMemOp(.{
+                                .kind = kind,
+                                .mem = .{ .disp = inst.data.store.off, .byte_size = bs },
+                                .is_imm = is_imm,
+                                .imm32 = imm32,
+                            });
+                            if (is_imm) {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_mem), &.{
+                                    .{ .vreg = self.vregOf(r), .kind = .use },
+                                }, .{ .payload = payload });
+                            } else {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_mem), &.{
+                                    .{ .vreg = self.vregOf(r), .kind = .use },
+                                    .{ .vreg = self.vregOf(rmw.rhs), .kind = .use },
+                                }, .{ .payload = payload });
+                            }
+                        },
+                    }
+                    return;
+                }
                 const bs = scalarByteSize(val_ty) orelse return error.Unsupported;
                 const is_fp = val_ty.isFloat() or val_ty.isVector();
                 const val_v = self.vregOf(inst.data.store.val);
@@ -2977,6 +3297,25 @@ const Ctx = struct {
                         .bit_xor => .bit_xor,
                         else => unreachable,
                     };
+                    if (self.opts.allow_abs_sym_sib) {
+                        if (matchUavSib(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) |us| {
+                            const payload = try self.addGpAluMemOp(.{
+                                .kind = kind,
+                                .mem = .{
+                                    .disp = us.disp,
+                                    .byte_size = bs,
+                                    .scale = us.scale,
+                                    .uav_id = us.uav_id,
+                                },
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_alu_sib), &.{
+                                .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                                .{ .vreg = other_v, .kind = .use },
+                                .{ .vreg = self.vregOf(us.index), .kind = .use },
+                            }, .{ .payload = payload });
+                            return;
+                        }
+                    }
                     switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
                         .sib => |s| {
                             const payload = try self.addGpAluMemOp(.{
@@ -3052,6 +3391,27 @@ const Ctx = struct {
                 else
                     inst.op;
                 const use_lea = (eff_op == .add or eff_op == .ptr_add) and (bs == 4 or bs == 8);
+                if (eff_op == .bit_and and (bs == 4 or bs == 8)) {
+                    // Non-destructive byte/word mask: `(x & 0xff)` -> `movzbl r8, r32` and
+                    // `(x & 0xffff)` -> `movzwl r16, r32` (3-4B, zero-extends to 64b, NOT tied
+                    // so regalloc avoids pre-op copies when `x` stays live!).
+                    const b_inst = self.func.instConst(inst.data.bin.b);
+                    if (b_inst.op == .iconst) {
+                        const width_mask: u64 = if (bs == 8) std.math.maxInt(u64) else std.math.maxInt(u32);
+                        const mask_val = b_inst.data.imm64 & width_mask;
+                        if (mask_val == 0xff or mask_val == 0xffff) {
+                            const payload = try self.addCastOp(.{
+                                .src_bytes = if (mask_val == 0xff) 1 else 2,
+                                .dst_bytes = bs,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.zext), &.{
+                                .{ .vreg = dst, .kind = .def },
+                                .{ .vreg = a_v, .kind = .use },
+                            }, .{ .payload = payload });
+                            return;
+                        }
+                    }
+                }
                 if (self.constI32(inst.data.bin.b, bs)) |imm| {
                     const use_lea_sub = eff_op == .sub and (bs == 4 or bs == 8) and imm != std.math.minInt(i32);
                     if (use_lea or use_lea_sub) {
@@ -3182,6 +3542,39 @@ const Ctx = struct {
                             .{ .vreg = a_v, .kind = .use },
                         }, .{ .payload = ror_amt });
                         return;
+                    }
+                    // BMI2 non-destructive `rorx` for masked logical right shift `(x >>u sh) & mask`:
+                    // when the single user in `blk` masks off all `sh` rotated-in top bits (`mask >> (bits - sh) == 0`,
+                    // e.g. `(lo >> 8) & 0xff` in CRC-32C or `(triple >> 12) & 0x3f` in Base64), `rorx dst, x, sh`
+                    // produces identical low bits in 3-address form with ZERO pre-shift register copy!
+                    if (self.opts.has_bmi2 and inst.op == .shr_u and (inst.ty == .i32 or inst.ty == .i64) and self.use_counts[iid.index()] == 1) {
+                        const bits: u64 = if (inst.ty == .i64) 64 else 32;
+                        const sh = b_inst.data.imm64;
+                        if (sh > 0 and sh < bits) {
+                            const width_mask: u64 = if (inst.ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+                            const keep_shift: u6 = @intCast(bits - sh);
+                            var mask_discards_top = false;
+                            for (blk.insts.items[inst_idx + 1 ..]) |later_id| {
+                                const later = self.func.instConst(later_id);
+                                if (later.op == .bit_and and later.ty == inst.ty and
+                                    (later.data.bin.a == iid or later.data.bin.b == iid))
+                                {
+                                    const other_id = if (later.data.bin.a == iid) later.data.bin.b else later.data.bin.a;
+                                    const oi = self.func.instConst(other_id);
+                                    if (oi.op == .iconst and ((oi.data.imm64 & width_mask) >> keep_shift) == 0) {
+                                        mask_discards_top = true;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (mask_discards_top) {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.rorx_imm), &.{
+                                    .{ .vreg = dst, .kind = .def },
+                                    .{ .vreg = a_v, .kind = .use },
+                                }, .{ .payload = @truncate(sh) });
+                                return;
+                            }
+                        }
                     }
                     const op: X86Op = switch (inst.op) {
                         .shl => .shl_imm,
@@ -6084,5 +6477,214 @@ test "Phase 3B Rank 4: isel marks 32-bit zero-extending zext elidable and guards
         }
         try testing.expectEqual(@as(usize, 3), non_elidable);
         try testing.expectEqual(@as(usize, 1), elidable);
+    }
+}
+
+test "Phase 3C Rank 8: isel movzbl/movzwl byte-mask, memory RMW fusion, and direct static UAV SIB (pos & neg)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Rank 8A: `(x & 0xff)` -> `.zext(1->4)`, `(x & 0xffff)` -> `.zext(2->8)`,
+    //    while `(x & 0x7f)` keeps `.bit_and_imm`, and `icmp eq (x & 0xff), 0` fuses into `icmp` test!
+    {
+        var f = Func.init("rank8a_movzbl_mask", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+
+        const x32 = try f.addBlockParam(gpa, bb0, .i32);
+        const x64 = try f.addBlockParam(gpa, bb0, .i64);
+        const cff32 = try f.addIconst(gpa, bb0, .i32, 0xff);
+        const cffff64 = try f.addIconst(gpa, bb0, .i64, 0xffff);
+        const c7f32 = try f.addIconst(gpa, bb0, .i32, 0x7f);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+
+        const m8 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = x32, .b = cff32 } });
+        const m16 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = x64, .b = cffff64 } });
+        const m7 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = x32, .b = c7f32 } });
+        const m8_cmp = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = x32, .b = cff32 } });
+        const is_zero = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = m8_cmp, .b = c0 } });
+        const m8_64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = m8 } });
+        const m7_64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = m7 } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = m8_64, .b = m16 } });
+        _ = try f.addBrIf(gpa, bb0, is_zero, bb_t, &.{}, bb_f, &.{});
+        _ = try f.addRet(gpa, bb_t, &.{sum});
+        _ = try f.addRet(gpa, bb_f, &.{m7_64});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var saw_zext_1 = false;
+        var saw_zext_2 = false;
+        var bit_and_imm_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .zext) {
+                const c = res.cast_ops.items[vi.payload];
+                if (c.src_bytes == 1) saw_zext_1 = true;
+                if (c.src_bytes == 2) saw_zext_2 = true;
+            } else if (xop == .bit_and_imm) {
+                bit_and_imm_count += 1;
+            }
+        }
+        try testing.expect(saw_zext_1);
+        try testing.expect(saw_zext_2);
+        // Only `m7 = x & 0x7f` stays `.bit_and_imm` (`m8_cmp` is fused into `br_if_icmp` or `.zext`).
+        try testing.expectEqual(@as(usize, 1), bit_and_imm_count);
+    }
+
+    // 2. Rank 8B: Memory RMW `counts[idx] += 1` (positive) AND intervening store / multi-use (negative).
+    {
+        var f = Func.init("rank8b_rmw_positive", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const delta = try f.addBlockParam(gpa, bb0, .i32);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c2 } });
+        const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = sh } });
+
+        // counts[idx] += 1 (imm RMW)
+        const v1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const a1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = v1, .b = c1 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = a1, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+
+        // counts[idx] ^= delta (reg RMW)
+        const v2 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 4, .flags = ir.MemFlags.fromAlign(4) } });
+        const a2 = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = v2, .b = delta } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = a2, .off = 4, .flags = ir.MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var rmw_imm_count: usize = 0;
+        var rmw_reg_count: usize = 0;
+        var load_or_store_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .gp_rmw_sib) {
+                if (res.gp_rmw_mem_ops.items[vi.payload].is_imm) rmw_imm_count += 1 else rmw_reg_count += 1;
+            } else if (xop == .load or xop == .load_sib or xop == .store or xop == .store_sib) {
+                load_or_store_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), rmw_imm_count);
+        try testing.expectEqual(@as(usize, 1), rmw_reg_count);
+        try testing.expectEqual(@as(usize, 0), load_or_store_count);
+    }
+
+    // Negative RMW: intervening potentially-aliasing store between `load` and `store` MUST NOT fuse!
+    {
+        var f = Func.init("rank8b_rmw_alias_negative", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const q = try f.addBlockParam(gpa, bb0, .ptr);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+
+        const v1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = q, .val = c1, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const a1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = v1, .b = c1 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = a1, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            try testing.expect(xop != .gp_rmw_mem and xop != .gp_rmw_sib);
+        }
+    }
+
+    // 3. Rank 8C: Direct static UAV SIB (`allow_abs_sym_sib = true` vs `false`).
+    inline for (.{ true, false }) |allow_sib| {
+        var f = Func.init("rank8c_uav_sib", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const uav0 = try f.addUav(gpa, 10, 20);
+        const uav1 = try f.addUav(gpa, 11, 21);
+
+        const bb0 = try f.addBlock(gpa);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c2 } });
+        const sym0 = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav0 } });
+        const sym1 = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav1 } });
+        const p0 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sym0, .b = sh } });
+        const p1 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sym1, .b = sh } });
+        const v0 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p0, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const v1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const x = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = v0, .b = v1 } });
+        _ = try f.addRet(gpa, bb0, &.{x});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .allow_abs_sym_sib = allow_sib });
+        defer res.deinit(gpa);
+
+        var sym_uav_count: usize = 0;
+        var uav_sib_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .sym_uav) sym_uav_count += 1;
+            if (xop == .load_sib and res.mem_ops.items[vi.payload].uav_id != NONE_UAV) uav_sib_count += 1;
+            if (xop == .gp_alu_sib and res.gp_alu_mem_ops.items[vi.payload].mem.uav_id != NONE_UAV) uav_sib_count += 1;
+        }
+        if (allow_sib) {
+            try testing.expectEqual(@as(usize, 0), sym_uav_count);
+            try testing.expectEqual(@as(usize, 2), uav_sib_count);
+        } else {
+            try testing.expectEqual(@as(usize, 2), sym_uav_count);
+            try testing.expectEqual(@as(usize, 0), uav_sib_count);
+        }
+    }
+
+    // 4. Rank 8D: BMI2 non-destructive `rorx` for masked `shr_u` (`(x >> 8) & 0xff` -> `rorx_imm` + `zext(1)`),
+    //    while a mask keeping rotated-in top bits (`(x >> 8) & 0x01ff_ffff`) MUST stay `shr_imm`!
+    {
+        var f = Func.init("rank8d_bmi2_rorx_masked_shr", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c8 = try f.addIconst(gpa, bb0, .i32, 8);
+        const cff = try f.addIconst(gpa, bb0, .i32, 0xff);
+        const cwide = try f.addIconst(gpa, bb0, .i32, 0x01ff_ffff);
+
+        const sh_ok = try f.appendInst(gpa, bb0, .shr_u, .i32, .{ .bin = .{ .a = x, .b = c8 } });
+        const m_ok = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = sh_ok, .b = cff } });
+        const sh_bad = try f.appendInst(gpa, bb0, .shr_u, .i32, .{ .bin = .{ .a = x, .b = c8 } });
+        const m_bad = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = sh_bad, .b = cwide } });
+        const out = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = m_ok, .b = m_bad } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer res.deinit(gpa);
+
+        var rorx_count: usize = 0;
+        var shr_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .rorx_imm) rorx_count += 1;
+            if (xop == .shr_imm) shr_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), rorx_count);
+        try testing.expectEqual(@as(usize, 1), shr_count);
     }
 }

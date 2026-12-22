@@ -201,6 +201,8 @@ pub fn tryGenerateX86_64(
     }
 
     const vec_cfg = vecConfigForTarget(target_res.*);
+    const allow_abs_sym_sib = !mod.pic and target_res.ofmt == .elf and
+        (mod.code_model == .default or mod.code_model == .small);
     const isel_opts: x86_64.isel.IselOptions = .{
         .any_error_tracing = comp.config.any_error_tracing,
         .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
@@ -213,6 +215,7 @@ pub fn tryGenerateX86_64(
         .has_avx2 = has_avx2,
         .has_fma = target_res.cpu.has(.x86, .fma),
         .needs_stack_probe = target_res.os.tag == .windows,
+        .allow_abs_sym_sib = allow_abs_sym_sib,
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
@@ -261,6 +264,7 @@ pub fn tryGenerateX86_64(
                 .has_avx2 = isel_opts.has_avx2,
                 .has_fma = isel_opts.has_fma,
                 .needs_stack_probe = isel_opts.needs_stack_probe,
+                .allow_abs_sym_sib = isel_opts.allow_abs_sym_sib,
             },
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
@@ -654,6 +658,7 @@ pub fn tryGenerateAarch64(
                 .has_avx2 = false,
                 .has_fma = false,
                 .needs_stack_probe = false,
+                .allow_abs_sym_sib = false,
             },
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);

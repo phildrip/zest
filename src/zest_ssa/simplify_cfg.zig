@@ -106,6 +106,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try tailMergeIdenticalReturnBlocks(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
         if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
+        if (try eliminateUniformBlockParams(gpa, func, &stats)) round_changed = true;
         if (try mergeLinearBlocks(gpa, func, &stats)) round_changed = true;
 
         if (!round_changed) break;
@@ -2561,6 +2562,136 @@ fn eliminateSinglePredBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Al
         }
     }
 
+    return true;
+}
+
+/// Replaces any block parameter `p = B.params[i]` (on a multi-predecessor block `B != bb0`)
+/// where every incoming edge passes either `p` itself or the exact same dominating value `v`
+/// (with at least one non-self edge).
+///
+/// Why: Loop rotation (`licm.rotateLoops`) and CFG transformations often leave invariant
+/// constants (e.g. `iconst 3` in `base64Encode`) threaded as a loop-header block parameter.
+/// Replacing `p` with `v` removes the redundant parameter and restores immediate/displacement
+/// folding (`add(di, 3)` -> `0x3(%base,%idx)`).
+///
+/// How: Runs after `compactUnreachableBlocks` so every block is reachable. Tracks per-param
+/// uniform incoming value in one pass over all CFG edges, lazily computes `Cfg` only when a
+/// candidate exists to verify `cfg.strictlyDominates(v.block, B)`, and rewrites all uses so
+/// `removeUnusedBlockParams` deletes the parameter cleanly.
+fn eliminateUniformBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks <= 1) return false;
+
+    const block_param_base = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(block_param_base);
+    var total_params: u32 = 0;
+    for (func.blocks.items, 0..) |*blk, bi| {
+        block_param_base[bi] = total_params;
+        if (bi > 0) total_params += @intCast(blk.params.items.len);
+    }
+    if (total_params == 0) return false;
+
+    const NONE_VAL: InstId = .none;
+    const param_val = try gpa.alloc(InstId, total_params);
+    defer gpa.free(param_val);
+    @memset(param_val, NONE_VAL);
+
+    const param_mixed = try gpa.alloc(bool, total_params);
+    defer gpa.free(param_mixed);
+    @memset(param_mixed, false);
+
+    for (func.blocks.items) |*blk| {
+        if (blk.insts.items.len == 0) continue;
+        const term = func.instConst(blk.insts.items[blk.insts.items.len - 1]);
+        const EdgeScan = struct {
+            f: *const Func,
+            base: []const u32,
+            vals: []InstId,
+            mixed: []bool,
+
+            fn visit(c: *@This(), target: BlockId, edge_args: ExtraRange) error{}!void {
+                const ti = target.index();
+                if (ti == 0) return;
+                const tgt_params = c.f.blockConst(target).params.items;
+                if (tgt_params.len == 0) return;
+                const args = c.f.extraInsts(edge_args);
+                assert(args.len == tgt_params.len);
+                const off = c.base[ti];
+                for (tgt_params, args, 0..) |pid, arg_id, pi| {
+                    if (arg_id == pid) continue; // ignore self-loop edges
+                    const slot = off + pi;
+                    if (c.mixed[slot]) continue;
+                    if (c.vals[slot] == .none) {
+                        c.vals[slot] = arg_id;
+                    } else if (c.vals[slot] != arg_id) {
+                        c.mixed[slot] = true;
+                    }
+                }
+            }
+        };
+        var es: EdgeScan = .{
+            .f = func,
+            .base = block_param_base,
+            .vals = param_val,
+            .mixed = param_mixed,
+        };
+        func.forEachSuccEdge(term, &es, error{}, EdgeScan.visit) catch unreachable;
+    }
+
+    var any_cand = false;
+    for (0..total_params) |si| {
+        if (!param_mixed[si] and param_val[si] != .none) {
+            any_cand = true;
+            break;
+        }
+    }
+    if (!any_cand) return false;
+
+    var cfg = try Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+
+    const replace = try gpa.alloc(InstId, func.insts.items.len);
+    defer gpa.free(replace);
+    @memset(replace, .none);
+
+    var any_replaced = false;
+    for (1..num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const params = func.blockConst(bb).params.items;
+        if (params.len == 0) continue;
+        const off = block_param_base[bi];
+        for (params, 0..) |pid, pi| {
+            const slot = off + pi;
+            if (param_mixed[slot] or param_val[slot] == .none) continue;
+            const v = param_val[slot];
+            const v_blk = func.instConst(v).block;
+            if (v_blk == .none or !cfg.strictlyDominates(v_blk, bb)) continue;
+            replace[pid.index()] = v;
+            any_replaced = true;
+        }
+    }
+    if (!any_replaced) return false;
+
+    // Path-compress replacement chains (e.g. nested uniform params) before rewriting.
+    for (replace, 0..) |r, idx| {
+        if (r == .none) continue;
+        var cur = r;
+        var steps: usize = 0;
+        while (cur.index() < replace.len and replace[cur.index()] != .none and steps < replace.len) : (steps += 1) {
+            const next = replace[cur.index()];
+            if (next == cur) break;
+            cur = next;
+        }
+        replace[idx] = cur;
+    }
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            rewriteOperands(func, iid, replace);
+        }
+    }
+
+    // Immediately prune the now-unused parameters so follow-up passes see clean block signatures.
+    _ = try removeUnusedBlockParams(gpa, func, stats);
     return true;
 }
 

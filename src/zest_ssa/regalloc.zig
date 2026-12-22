@@ -77,6 +77,10 @@ pub const AllocResult = struct {
     vreg_homes: []Location,
     /// Allocated spill slots (stack frame spill area).
     spill_slots: []SpillSlotInfo,
+    /// Number of vreg home spill slots (`0..num_home_slots`). Slots at index
+    /// `>= num_home_slots` are intra-instruction emergency save slots or parallel-copy
+    /// cycle temp slots that are never live across basic-block boundaries.
+    num_home_slots: u32,
     /// Flat arena of inserted move / spill / reload edits.
     edits: []Edit,
     /// Edits to emit immediately before each `VInst` (indexed by `VInstId`).
@@ -470,6 +474,10 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         );
     }
 
+    // Record the boundary between vreg home spill slots (which may be live across blocks)
+    // and Phase 2 emergency save / cycle-temp slots (strictly intra-instruction / intra-edge).
+    const num_home_slots: u32 = @intCast(spill_slots.items.len);
+
     // 5. Phase 2: Per-instruction legalization & edge parallel-copy resolution.
     const operand_regs = try gpa.alloc(PhysReg, vfunc.operands.items.len);
     errdefer gpa.free(operand_regs);
@@ -611,14 +619,15 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         }
     }
 
-    // 5b. Intra-block redundant spill-reload elimination (kills back-to-back reloads
-    //     of the exact same spill slot + size, or converts reloads to reg-reg moves).
+    // 5b. Intra-block redundant spill-reload, dead-load, and dead-store elimination.
     try optimizeBlockSpillReloads(
         gpa,
         vfunc,
         rpo_blocks,
         &split_state,
         operand_regs,
+        num_home_slots,
+        spill_slots.items.len,
         before_inst,
         after_inst,
         edge_edits,
@@ -674,6 +683,7 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         .operand_regs = operand_regs,
         .vreg_homes = vreg_homes,
         .spill_slots = final_slots,
+        .num_home_slots = num_home_slots,
         .edits = final_edits,
         .before_inst = before_inst,
         .after_inst = after_inst,
@@ -1670,7 +1680,7 @@ fn buildAffinityGroups(
         }
     }.lessThan);
 
-    const max_group_size: u16 = 16;
+    const max_group_size: u16 = 32;
     for (edges_in) |e| {
         if (e.u == e.v) continue;
         const ru = ufFind(aff_root_out, e.u);
@@ -2293,6 +2303,27 @@ fn allocateClass(
     var heap: MaxBundleHeap = .{};
     defer heap.deinit(gpa);
 
+    // Per-affinity-group remaining heap bundle count and bounding live interval
+    // `[group_min_pos, group_max_pos]`. Used in Step 1b so an unrelated inner-loop
+    // bundle (e.g. a sibling loop accumulator) avoids stealing a register already
+    // claimed by an overlapping affinity group that still has unallocated members
+    // (e.g. an outer-loop accumulator shared with another inner loop).
+    const group_remaining = try gpa.alloc(u32, num_vregs);
+    defer gpa.free(group_remaining);
+    @memset(group_remaining, 0);
+    const group_min_pos = try gpa.alloc(u32, num_vregs);
+    defer gpa.free(group_min_pos);
+    @memset(group_min_pos, std.math.maxInt(u32));
+    const group_max_pos = try gpa.alloc(u32, num_vregs);
+    defer gpa.free(group_max_pos);
+    @memset(group_max_pos, 0);
+    const group_first_bid = try gpa.alloc(MBlockId, num_vregs);
+    defer gpa.free(group_first_bid);
+    @memset(group_first_bid, .none);
+    const group_multi_block = try gpa.alloc(bool, num_vregs);
+    defer gpa.free(group_multi_block);
+    @memset(group_multi_block, false);
+
     var num_vregs_in_class: u32 = 0;
     for (vfunc.vregs.items, 0..) |info, vi| {
         if (info.class != rc) continue;
@@ -2315,13 +2346,33 @@ fn allocateClass(
             0,
             0,
         );
+        const g_root = aff_root[vi];
+        group_remaining[g_root] += 1;
+        if (b.segs.len > 0) {
+            group_min_pos[g_root] = @min(group_min_pos[g_root], b.segs[0].start);
+            group_max_pos[g_root] = @max(group_max_pos[g_root], b.segs[b.segs.len - 1].end);
+        }
+        if (!group_multi_block[g_root]) {
+            for (span_indices) |si| {
+                const sbid = all_spans[si].bid;
+                if (group_first_bid[g_root] == .none) {
+                    group_first_bid[g_root] = sbid;
+                } else if (group_first_bid[g_root] != sbid) {
+                    group_multi_block[g_root] = true;
+                    break;
+                }
+            }
+        }
         heap.pushAssumeCapacity(b);
     }
 
-    // Dynamic preferred register per affinity group (updated as members are allocated).
+    // Dynamic preferred register per affinity group (updated as members are allocated),
+    // plus the most recent affinity group root owning each physical register.
     const group_reg = try gpa.alloc(PhysReg, num_vregs);
     defer gpa.free(group_reg);
     @memset(group_reg, .none);
+    const NONE_GROUP: u32 = std.math.maxInt(u32);
+    var reg_group_owner: [64]u32 = @splat(NONE_GROUP);
 
     const caller_saved = vfunc.target.callerSavedMask(rc);
     const callee_saved = vfunc.target.calleeSavedMask(rc);
@@ -2393,6 +2444,7 @@ fn allocateClass(
             scratch: *std.ArrayListUnmanaged(LiveSeg),
             a_root: []const u32,
             g_reg: []PhysReg,
+            r_owner: *[64]u32,
         ) Allocator.Error!void {
             const ri = reg.index();
             const rec_id: u32 = @intCast(recs.items.len);
@@ -2419,7 +2471,9 @@ fn allocateClass(
                 .alive = true,
             });
             r_recs[ri].appendAssumeCapacity(rec_id);
-            g_reg[a_root[vreg.index()]] = reg;
+            const gr = a_root[vreg.index()];
+            g_reg[gr] = reg;
+            r_owner[ri] = gr;
         }
     }.commit;
 
@@ -2432,6 +2486,8 @@ fn allocateClass(
 
         const vi = cur.vreg.index();
         const root = aff_root[vi];
+        assert(group_remaining[root] > 0);
+        group_remaining[root] -= 1;
         const allowed = allocatable & ~cur.forb;
         const first_rpo = all_spans[cur.span_indices[0]].rpo_idx;
 
@@ -2470,15 +2526,63 @@ fn allocateClass(
                 }
             }
 
-            // 1b. Scan preferred registers (caller-saved first, then callee-saved), then fallback `allowed`.
+            // 1b. Scan preferred registers (avoiding registers claimed by an overlapping
+            //     pending affinity group so sibling inner loops don't steal an outer-loop
+            //     accumulator's coalesced register), then fallback `allowed`.
             if (chosen == .none) {
-                const search_order = [_]u64{
-                    pref_mask & caller_saved,
-                    pref_mask & callee_saved,
+                var pending_conflict: u64 = 0;
+                if (cur.segs.len > 0) {
+                    const cur_start = cur.segs[0].start;
+                    const cur_end = cur.segs[cur.segs.len - 1].end;
+                    // Only apply cross-group conflict avoidance for multi-block affinity groups
+                    // (e.g. outer-loop accumulators shared with inner loops). Single-block tied
+                    // chains in unrolled loops (e.g. SHA-256) should stay in caller-saved regs
+                    // so callee-saved regs remain intact for long-lived loop-invariant pointers.
+                    const has_multi_peers = group_remaining[root] > 0 and group_multi_block[root];
+                    var pm = pref_mask;
+                    while (pm != 0) {
+                        const r_idx: u6 = @intCast(@ctz(pm));
+                        pm &= pm - 1;
+                        const g = reg_group_owner[r_idx];
+                        const other_group_claims = g != NONE_GROUP and g != root and
+                            group_multi_block[g] and group_remaining[g] > 0 and
+                            group_reg[g].isValid() and group_reg[g].index() == r_idx and
+                            group_min_pos[g] <= cur_end and cur_start <= group_max_pos[g];
+                        const blocks_own_group = has_multi_peers and
+                            group_min_pos[root] <= group_max_pos[root] and
+                            regOverlapsRange(reg_occ[r_idx].items, group_min_pos[root], group_max_pos[root]);
+                        if (other_group_claims or blocks_own_group) {
+                            pending_conflict |= (@as(u64, 1) << r_idx);
+                        }
+                    }
+                }
+                const free_pref = pref_mask & ~pending_conflict;
+                const conf_pref = pref_mask & pending_conflict;
+                // Inside loops (`cur.weight > 1`), prefer a non-conflicting callee-saved
+                // register over stealing a pending affinity group's caller-saved register
+                // (avoids per-iteration copies without increasing total register pressure).
+                // Outside loops, keep caller-saved strictly first so leaf functions never
+                // pay an extra prologue push/pop.
+                const search_order = if (cur.weight > 1) [_]u64{
+                    free_pref & caller_saved,
+                    free_pref & callee_saved,
+                    free_pref & ~(caller_saved | callee_saved),
+                    conf_pref & caller_saved,
+                    conf_pref & callee_saved,
+                    conf_pref & ~(caller_saved | callee_saved),
+                    (allowed & ~pref_mask) & caller_saved,
+                    (allowed & ~pref_mask) & callee_saved,
+                    (allowed & ~pref_mask) & ~(caller_saved | callee_saved),
+                } else [_]u64{
+                    free_pref & caller_saved,
+                    conf_pref & caller_saved,
+                    free_pref & callee_saved,
+                    conf_pref & callee_saved,
                     pref_mask & ~(caller_saved | callee_saved),
                     (allowed & ~pref_mask) & caller_saved,
                     (allowed & ~pref_mask) & callee_saved,
                     (allowed & ~pref_mask) & ~(caller_saved | callee_saved),
+                    0,
                 };
                 for (search_order) |mask| {
                     var m = mask;
@@ -2519,6 +2623,7 @@ fn allocateClass(
                 &seg_scratch,
                 aff_root,
                 group_reg,
+                &reg_group_owner,
             );
             owns_cur = false;
             continue;
@@ -2666,6 +2771,7 @@ fn allocateClass(
                     // Transfer slice ownership cleanly back to `heap` so `assigned` won't double-free.
                     rec.span_indices = &.{};
                     rec.segs = &.{};
+                    group_remaining[aff_root[evicted_bundle.vreg.index()]] += 1;
                     heap.pushAssumeCapacity(evicted_bundle);
                 }
 
@@ -2705,6 +2811,7 @@ fn allocateClass(
                     &seg_scratch,
                     aff_root,
                     group_reg,
+                    &reg_group_owner,
                 );
                 owns_cur = false;
                 total_evictions += 1;
@@ -2786,6 +2893,7 @@ fn allocateClass(
                                 gpa.free(b_spans);
                                 return err;
                             };
+                            group_remaining[root] += 2;
                             heap.pushAssumeCapacity(ba);
                             heap.pushAssumeCapacity(bb);
                             continue;
@@ -2906,7 +3014,9 @@ fn allocateClass(
                     &seg_scratch,
                     aff_root,
                     group_reg,
+                    &reg_group_owner,
                 );
+                group_remaining[root] += 1;
                 heap.pushAssumeCapacity(rest_bundle);
                 continue;
             }
@@ -3078,6 +3188,8 @@ fn optimizeBlockSpillReloads(
     rpo_blocks: []const MBlockId,
     split_state: *const SplitState,
     operand_regs: []const PhysReg,
+    num_home_slots: u32,
+    num_spill_slots: usize,
     before_inst: []ExtraRange,
     after_inst: []ExtraRange,
     edge_edits: []ExtraRange,
@@ -3086,31 +3198,8 @@ fn optimizeBlockSpillReloads(
 ) Allocator.Error!void {
     if (edits.items.len == 0) return;
 
-    try runForwardSpillCachePass(
-        gpa,
-        vfunc,
-        rpo_blocks,
-        split_state,
-        operand_regs,
-        before_inst,
-        after_inst,
-        edge_edits,
-        block_edge_base,
-        edits,
-    );
-    const dead_removed = try eliminateDeadBlockSpillLoads(
-        gpa,
-        vfunc,
-        rpo_blocks,
-        split_state,
-        operand_regs,
-        before_inst,
-        after_inst,
-        edge_edits,
-        block_edge_base,
-        edits,
-    );
-    if (dead_removed > 0) {
+    var round: usize = 0;
+    while (round < 2) : (round += 1) {
         try runForwardSpillCachePass(
             gpa,
             vfunc,
@@ -3123,7 +3212,185 @@ fn optimizeBlockSpillReloads(
             block_edge_base,
             edits,
         );
+        const dead_loads = try eliminateDeadBlockSpillLoads(
+            gpa,
+            vfunc,
+            rpo_blocks,
+            split_state,
+            operand_regs,
+            before_inst,
+            after_inst,
+            edge_edits,
+            block_edge_base,
+            edits,
+        );
+        const dead_stores = try eliminateDeadBlockSpillStores(
+            gpa,
+            vfunc,
+            rpo_blocks,
+            split_state,
+            num_home_slots,
+            num_spill_slots,
+            before_inst,
+            after_inst,
+            edge_edits,
+            block_edge_base,
+            edits,
+        );
+        if (dead_loads == 0 and dead_stores == 0) break;
     }
+}
+
+/// Backward intra-block pass that deletes dead `store_spill(r, slot, w)` edits whose
+/// spill slot is overwritten at `>= w` bytes before any intervening `load_spill` or
+/// potential block-exit read.
+///
+/// Why: Once `runForwardSpillCachePass` eliminates a reload between two back-to-back
+/// updates of a spilled vreg (e.g. ChaCha20 `xor; rorx` writing the same slot `-0x48`),
+/// the first `store_spill` becomes completely dead. Deleting it also exposes dead-load
+/// / dead-move cleanup on the next round.
+///
+/// How: Walks each block backward over `after_inst` and `before_inst` edits maintaining
+/// `slot_dead_w[s]` (`0` = live, `w > 0` = guaranteed overwritten at `>= w` bytes before
+/// any read). Home spill slots (`< num_home_slots`) start live (`0`) at block exit and
+/// before `.before_terminator` edge edits; intra-instruction emergency save slots
+/// (`>= num_home_slots`) are never live across blocks so they start dead (`255`) at
+/// block exit (and reset to `0` at `.before_terminator` edge edits in case `cycle_tmp_slot`
+/// is referenced). Every `load_spill(_, s, _)` (including `foldable` ones) marks `s` live.
+fn eliminateDeadBlockSpillStores(
+    gpa: Allocator,
+    vfunc: *const VFunc,
+    rpo_blocks: []const MBlockId,
+    split_state: *const SplitState,
+    num_home_slots: u32,
+    num_spill_slots: usize,
+    before_inst: []ExtraRange,
+    after_inst: []ExtraRange,
+    edge_edits: []ExtraRange,
+    block_edge_base: []const u32,
+    edits: *std.ArrayListUnmanaged(Edit),
+) Allocator.Error!u32 {
+    const old_edits = edits.items;
+    if (old_edits.len == 0 or num_spill_slots == 0) return 0;
+
+    const keep = try gpa.alloc(bool, old_edits.len);
+    defer gpa.free(keep);
+    @memset(keep, true);
+
+    const slot_dead_w = try gpa.alloc(u8, num_spill_slots);
+    defer gpa.free(slot_dead_w);
+
+    var deleted: u32 = 0;
+
+    const scanReverse = struct {
+        fn run(
+            all_edits: []const Edit,
+            range: ExtraRange,
+            keep_mask: []bool,
+            dead_w: []u8,
+            del_count: *u32,
+        ) void {
+            if (range.len == 0) return;
+            var ei: usize = range.len;
+            while (ei > 0) {
+                ei -= 1;
+                const abs_idx = range.start + ei;
+                switch (all_edits[abs_idx]) {
+                    .load_spill => |l| {
+                        dead_w[l.slot.index()] = 0;
+                    },
+                    .store_spill => |s| {
+                        const si = s.slot.index();
+                        if (dead_w[si] >= s.byte_size) {
+                            keep_mask[abs_idx] = false;
+                            del_count.* += 1;
+                        } else {
+                            dead_w[si] = @max(dead_w[si], s.byte_size);
+                        }
+                    },
+                    .move_reg, .remat => {},
+                }
+            }
+        }
+    }.run;
+
+    const home_bound = @min(@as(usize, num_home_slots), num_spill_slots);
+    for (rpo_blocks) |bid| {
+        const blk = vfunc.blockConst(bid);
+        @memset(slot_dead_w[0..home_bound], 0);
+        if (home_bound < num_spill_slots) {
+            @memset(slot_dead_w[home_bound..num_spill_slots], 255);
+        }
+
+        var k: usize = blk.insts.items.len;
+        while (k > 0) {
+            k -= 1;
+            const iid = blk.insts.items[k];
+            const inst = vfunc.insts.items[iid.index()];
+            const ops = vfunc.instOperands(iid);
+            if (inst.flags.is_remat and ops.len == 1 and ops[0].kind == .def) {
+                const h = split_state.vreg_homes[ops[0].vreg.index()];
+                if (h == .remat and h.remat == iid) continue;
+            }
+
+            scanReverse(old_edits, after_inst[iid.index()], keep, slot_dead_w, &deleted);
+            scanReverse(old_edits, before_inst[iid.index()], keep, slot_dead_w, &deleted);
+
+            // Edge edits for `.before_terminator` blocks execute immediately before the
+            // terminator's `before_inst`, so mark all slots live above them.
+            if (inst.flags.is_terminator and blk.succs.items.len == 1 and
+                AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
+            {
+                @memset(slot_dead_w, 0);
+            }
+        }
+    }
+
+    if (deleted == 0) return 0;
+
+    var new_edits: std.ArrayListUnmanaged(Edit) = .empty;
+    errdefer new_edits.deinit(gpa);
+    try new_edits.ensureTotalCapacity(gpa, old_edits.len - deleted);
+
+    const compactRange = struct {
+        fn run(src: []const Edit, keep_mask: []const bool, range: *ExtraRange, out: *std.ArrayListUnmanaged(Edit)) void {
+            if (range.len == 0) {
+                range.* = .{};
+                return;
+            }
+            const out_start: u32 = @intCast(out.items.len);
+            for (range.start .. range.start + range.len) |abs_idx| {
+                if (keep_mask[abs_idx]) {
+                    out.appendAssumeCapacity(src[abs_idx]);
+                }
+            }
+            const new_len: u32 = @intCast(out.items.len - out_start);
+            range.* = if (new_len == 0) .{} else .{ .start = out_start, .len = new_len };
+        }
+    }.run;
+
+    for (rpo_blocks) |bid| {
+        const bi = bid.index();
+        const blk = vfunc.blockConst(bid);
+        for (blk.insts.items) |iid| {
+            compactRange(old_edits, keep, &before_inst[iid.index()], &new_edits);
+            compactRange(old_edits, keep, &after_inst[iid.index()], &new_edits);
+        }
+        for (0..blk.succs.items.len) |si| {
+            const er = &edge_edits[block_edge_base[bi] + si];
+            if (er.len == 0) {
+                er.* = .{};
+                continue;
+            }
+            const out_start: u32 = @intCast(new_edits.items.len);
+            new_edits.appendSliceAssumeCapacity(old_edits[er.start .. er.start + er.len]);
+            er.start = out_start;
+        }
+    }
+
+    edits.deinit(gpa);
+    edits.* = new_edits;
+    return deleted;
 }
 
 /// Forward intra-block pass over `before_inst` / `after_inst` edits that tracks which

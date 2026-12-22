@@ -365,6 +365,11 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
     //    Frees a loop register and lets ISel fold `load [ptr_add(base, idx)]` into SIB addressing!
     try eliminateDerivedPtrParams(gpa, func, cfg, &stats);
 
+    // 0b. Eliminate 2-step pipelined derived-IV pairs `(p0, p1)` on single-latch loop headers
+    //     (e.g. rotated `while (i + K <= len)` where `p1 == p0 +% K` on every entry edge,
+    //     `p0_back == p1`, and `p1_back == p1 +% K`). Breaks the 2-register backedge swap cycle!
+    try eliminatePipelinedDerivedIvParams(gpa, func, cfg, &stats);
+
     const orig_num_insts = func.insts.items.len;
 
     var replace: std.ArrayListUnmanaged(InstId) = .empty;
@@ -903,6 +908,35 @@ const GvnCtx = struct {
         return id;
     }
 
+    /// Recursively peels arms of a `bit_or` tree that have zero possible 1-bits inside
+    /// `demanded`. Synthesizes a smaller `bit_or` only when a nested child actually drops
+    /// an unused arm (e.g. `(((b0 << 16) | (b1 << 8)) | b2)` under mask `0x0fc0` -> `(b1 << 8) | b2`).
+    fn peelDemandedOr(
+        self: *GvnCtx,
+        bb: BlockId,
+        idx: *usize,
+        ty: ScalarType,
+        id: InstId,
+        demanded: u64,
+        target: ir.TargetConfig,
+        depth: u8,
+    ) Allocator.Error!InstId {
+        if (depth == 0) return id;
+        const inst = self.func.instConst(id);
+        if (inst.op != .bit_or) return id;
+        const x_id = inst.data.bin.a;
+        const y_id = inst.data.bin.b;
+        const x_dead = (knownPossibleOneBits(self.func, x_id, target, 6) & demanded) == 0;
+        const y_dead = (knownPossibleOneBits(self.func, y_id, target, 6) & demanded) == 0;
+        if (x_dead and !y_dead) return self.peelDemandedOr(bb, idx, ty, y_id, demanded, target, depth - 1);
+        if (y_dead and !x_dead) return self.peelDemandedOr(bb, idx, ty, x_id, demanded, target, depth - 1);
+        if (x_dead and y_dead) return id;
+        const new_x = try self.peelDemandedOr(bb, idx, ty, x_id, demanded, target, depth - 1);
+        const new_y = try self.peelDemandedOr(bb, idx, ty, y_id, demanded, target, depth - 1);
+        if (new_x == x_id and new_y == y_id) return id;
+        return self.insertInstBefore(bb, idx, .bit_or, ty, .{ .bin = .{ .a = new_x, .b = new_y } });
+    }
+
     fn foldToIconst(self: *GvnCtx, iid: InstId, val: u64) void {
         const inst = self.func.instPtr(iid);
         const mask = typeMask(inst.ty, self.func.target) orelse return;
@@ -957,6 +991,11 @@ const GvnCtx = struct {
                         else
                             (b_i.data.imm64 -% a_rhs.data.imm64) & mask;
                         if (c_sum == 0) return base;
+                        // Preserve `add(p_next, c2)` when `p_next = add(p, c1)` is `p`'s own
+                        // loop-backedge increment in `bb`: folding back to `add(p, c1 + c2)`
+                        // extends `p`'s live range past `p_next`, preventing in-place `addq $c1, %p`
+                        // coalescing and breaking `cmp; jbe` macro-fusion on the hot latch.
+                        if (isBlockParamBackedgeStep(self.func, bb, a_id, base)) return null;
                         const sum_c = try self.getOrCreateHoistedIconst(inst.ty, c_sum);
                         const m = self.func.instPtr(iid);
                         m.data = .{ .bin = .{ .a = base, .b = sum_c } };
@@ -1115,11 +1154,14 @@ const GvnCtx = struct {
                 }
             },
             .bit_and => {
-                const mask = typeMask(inst.ty, target) orelse return null;
-                const a_id = inst.data.bin.a;
+                // Cache `ty` upfront: `peelDemandedOr` / `insertInstBefore` below may append to
+                // `self.func.insts`, reallocating and invalidating the `inst` pointer.
+                const ty = inst.ty;
+                const mask = typeMask(ty, target) orelse return null;
+                var a_id = inst.data.bin.a;
                 const b_id = inst.data.bin.b;
                 if (a_id == b_id) return a_id;
-                const a_i = self.func.instConst(a_id);
+                var a_i = self.func.instConst(a_id);
                 const b_i = self.func.instConst(b_id);
                 if (a_i.op == .iconst and b_i.op == .iconst) {
                     self.foldToIconst(iid, a_i.data.imm64 & b_i.data.imm64);
@@ -1132,9 +1174,48 @@ const GvnCtx = struct {
                         return null;
                     }
                     if (c == mask) return a_id;
-                    if ((knownPossibleOneBits(self.func, a_id, target, 4) & ~c) == 0) return a_id;
+                    // Peel `(x | y) & c` when one arm has zero possible 1-bits inside `c`.
+                    var peeled = false;
+                    var peel_steps: usize = 0;
+                    while (peel_steps < 4 and a_i.op == .bit_or) : (peel_steps += 1) {
+                        const x_id = a_i.data.bin.a;
+                        const y_id = a_i.data.bin.b;
+                        if ((knownPossibleOneBits(self.func, x_id, target, 6) & c) == 0) {
+                            a_id = y_id;
+                            a_i = self.func.instConst(a_id);
+                            peeled = true;
+                        } else if ((knownPossibleOneBits(self.func, y_id, target, 6) & c) == 0) {
+                            a_id = x_id;
+                            a_i = self.func.instConst(a_id);
+                            peeled = true;
+                        } else break;
+                    }
+                    if (peeled) {
+                        self.func.instPtr(iid).data.bin.a = a_id;
+                        self.stats.insts_simplified += 1;
+                    }
+                    if ((knownPossibleOneBits(self.func, a_id, target, 6) & ~c) == 0) return a_id;
+                    // Peel `((x | y) >> sh) & c` when any arm of a nested `bit_or` tree contributes
+                    // zero bits to `demanded = c << sh` (distributivity of `shr_u` and `bit_and` over `bit_or`).
+                    if (a_i.op == .shr_u) {
+                        const sh_c_id = a_i.data.bin.b;
+                        const sh_c = self.func.instConst(sh_c_id);
+                        const bits = ty.bitSize(target);
+                        if (sh_c.op == .iconst and sh_c.data.imm64 > 0 and sh_c.data.imm64 < bits) {
+                            const sh6: u6 = @intCast(sh_c.data.imm64);
+                            const demanded = (c << sh6) & mask;
+                            const orig_src = a_i.data.bin.a;
+                            const new_src = try self.peelDemandedOr(bb, idx, ty, orig_src, demanded, target, 4);
+                            if (new_src != orig_src) {
+                                const new_shr = try self.insertInstBefore(bb, idx, .shr_u, ty, .{ .bin = .{ .a = new_src, .b = sh_c_id } });
+                                self.func.instPtr(iid).data.bin.a = new_shr;
+                                self.stats.insts_simplified += 1;
+                                if ((knownPossibleOneBits(self.func, new_shr, target, 6) & ~c) == 0) return new_shr;
+                            }
+                        }
+                    }
                 }
-                if (inst.ty == .i1) {
+                if (ty == .i1) {
                     if (try self.tryFuseDisjointBitfieldAnd(bb, idx, iid, a_id, b_id)) return null;
                 }
             },
@@ -1208,9 +1289,9 @@ const GvnCtx = struct {
             .shl, .shr_u, .shr_s => {
                 const bits = inst.ty.bitSize(target);
                 const mask = typeMask(inst.ty, target) orelse return null;
-                const a_id = inst.data.bin.a;
+                var a_id = inst.data.bin.a;
                 const b_id = inst.data.bin.b;
-                const a_i = self.func.instConst(a_id);
+                var a_i = self.func.instConst(a_id);
                 const b_i = self.func.instConst(b_id);
                 if (b_i.op == .iconst) {
                     const sh = b_i.data.imm64;
@@ -1225,6 +1306,63 @@ const GvnCtx = struct {
                         };
                         self.foldToIconst(iid, res);
                         return null;
+                    }
+                    // Demanded-bits simplification for logical right shifts (`shr_u`):
+                    // 1) All bits shifted out -> `0`.
+                    // 2) `(x | y) >> sh` drops whichever arm has zero bits at positions `>= sh`.
+                    // 3) `(x << k) >> sh` folds to `x`, `x >> (sh - k)`, or `x << (k - sh)`
+                    //    iff `<< k` shifted out ZERO possible 1-bits of `x`!
+                    if (inst.op == .shr_u and sh < bits) {
+                        const sh6: u6 = @intCast(sh);
+                        if ((knownPossibleOneBits(self.func, a_id, target, 6) >> sh6) == 0) {
+                            self.foldToIconst(iid, 0);
+                            return null;
+                        }
+                        var peeled = false;
+                        var peel_steps: usize = 0;
+                        while (peel_steps < 4 and a_i.op == .bit_or) : (peel_steps += 1) {
+                            const x_id = a_i.data.bin.a;
+                            const y_id = a_i.data.bin.b;
+                            if ((knownPossibleOneBits(self.func, y_id, target, 6) >> sh6) == 0) {
+                                a_id = x_id;
+                                a_i = self.func.instConst(a_id);
+                                peeled = true;
+                            } else if ((knownPossibleOneBits(self.func, x_id, target, 6) >> sh6) == 0) {
+                                a_id = y_id;
+                                a_i = self.func.instConst(a_id);
+                                peeled = true;
+                            } else break;
+                        }
+                        if (peeled) {
+                            self.func.instPtr(iid).data.bin.a = a_id;
+                            self.stats.insts_simplified += 1;
+                        }
+                        if (a_i.op == .shl) {
+                            const k_i = self.func.instConst(a_i.data.bin.b);
+                            if (k_i.op == .iconst and k_i.data.imm64 > 0 and k_i.data.imm64 < bits) {
+                                const k = k_i.data.imm64;
+                                const x_id = a_i.data.bin.a;
+                                const x_ones = knownPossibleOneBits(self.func, x_id, target, 6);
+                                const top_shift: u6 = @intCast(bits - k);
+                                if ((x_ones >> top_shift) == 0) {
+                                    if (sh == k) return x_id;
+                                    const ty = self.func.instConst(iid).ty;
+                                    if (sh > k) {
+                                        const diff_c = try self.getOrCreateHoistedIconst(ty, sh - k);
+                                        const m = self.func.instPtr(iid);
+                                        m.op = .shr_u;
+                                        m.data = .{ .bin = .{ .a = x_id, .b = diff_c } };
+                                    } else {
+                                        const diff_c = try self.getOrCreateHoistedIconst(ty, k - sh);
+                                        const m = self.func.instPtr(iid);
+                                        m.op = .shl;
+                                        m.data = .{ .bin = .{ .a = x_id, .b = diff_c } };
+                                    }
+                                    self.stats.insts_simplified += 1;
+                                    return null;
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -1790,8 +1928,20 @@ fn knownPossibleOneBits(func: *const Func, id: InstId, target: ir.TargetConfig, 
         .iconst => inst.data.imm64 & full,
         .bit_and => knownPossibleOneBits(func, inst.data.bin.a, target, depth - 1) &
             knownPossibleOneBits(func, inst.data.bin.b, target, depth - 1),
+        .bit_or, .bit_xor => (knownPossibleOneBits(func, inst.data.bin.a, target, depth - 1) |
+            knownPossibleOneBits(func, inst.data.bin.b, target, depth - 1)) & full,
+        .select => (knownPossibleOneBits(func, inst.data.select.t, target, depth - 1) |
+            knownPossibleOneBits(func, inst.data.select.f, target, depth - 1)) & full,
         .zext => knownPossibleOneBits(func, inst.data.un.a, target, depth - 1) & full,
         .trunc => knownPossibleOneBits(func, inst.data.un.a, target, depth - 1) & full,
+        .shl => blk: {
+            const b_i = func.instConst(inst.data.bin.b);
+            if (b_i.op != .iconst) break :blk full;
+            const bits = inst.ty.bitSize(target);
+            if (bits == 0 or bits > 64 or b_i.data.imm64 >= bits) break :blk full;
+            const sh: u6 = @intCast(b_i.data.imm64);
+            break :blk (knownPossibleOneBits(func, inst.data.bin.a, target, depth - 1) << sh) & full;
+        },
         .shr_u => blk: {
             const b_i = func.instConst(inst.data.bin.b);
             if (b_i.op != .iconst) break :blk full;
@@ -2039,6 +2189,255 @@ fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats
                 }
                 stats.insts_simplified += 1;
             }
+        }
+    }
+}
+
+/// Returns true iff `param_id` is a `block_param` of `bb` and `bb`'s terminator passes
+/// `step_id` back into `param_id`'s slot on a self-backedge to `bb`.
+fn isBlockParamBackedgeStep(func: *const Func, bb: BlockId, step_id: InstId, param_id: InstId) bool {
+    const p_inst = func.instConst(param_id);
+    if (p_inst.op != .block_param or p_inst.block != bb) return false;
+    const blk = func.blockConst(bb);
+    const param_idx: usize = blk_find: {
+        for (blk.params.items, 0..) |pid, pi| {
+            if (pid == param_id) break :blk_find pi;
+        }
+        return false;
+    };
+    const term_id = blk.terminator() orelse return false;
+    const term = func.instConst(term_id);
+    switch (term.op) {
+        .jmp => if (term.data.jmp.target == bb) {
+            const args = func.extraInsts(term.data.jmp.args);
+            if (param_idx < args.len and args[param_idx] == step_id) return true;
+        },
+        .br_if => {
+            const br = func.getBrIf(term.data.br_if.payload);
+            if (br.then_bb == bb) {
+                const args = func.extraInsts(br.then_args);
+                if (param_idx < args.len and args[param_idx] == step_id) return true;
+            }
+            if (br.else_bb == bb) {
+                const args = func.extraInsts(br.else_args);
+                if (param_idx < args.len and args[param_idx] == step_id) return true;
+            }
+        },
+        else => {},
+    }
+    return false;
+}
+
+/// Extracts `(base, step_mod_mask)` if `id` is `add(base, iconst k)`, `add(iconst k, base)`,
+/// or `sub(base, iconst k)` with a non-zero wrapping delta `step` masked to `mask`.
+fn matchConstStepDelta(func: *const Func, id: InstId, expected_base: InstId, mask: u64) ?u64 {
+    const inst = func.instConst(id);
+    switch (inst.op) {
+        .add => {
+            if (inst.data.bin.a == expected_base) {
+                const bi = func.instConst(inst.data.bin.b);
+                if (bi.op == .iconst) return bi.data.imm64 & mask;
+            }
+            if (inst.data.bin.b == expected_base) {
+                const ai = func.instConst(inst.data.bin.a);
+                if (ai.op == .iconst) return ai.data.imm64 & mask;
+            }
+        },
+        .sub => {
+            if (inst.data.bin.a == expected_base) {
+                const bi = func.instConst(inst.data.bin.b);
+                if (bi.op == .iconst) return (0 -% bi.data.imm64) & mask;
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// Eliminates 2-step pipelined derived-IV pairs `(p0, p1)` on single-latch loop headers:
+/// - On the unique backedge `L -> H`: `arg[p0] == p1` and `arg[p1] == p1 +% K` (`K != 0`).
+/// - On every non-backedge incoming edge `e -> H`: `arg_e[p1] == arg_e[p0] +% K` (mod `2^W`).
+///
+/// Why: Loop rotation of `while (i + K <= len)` (`base64Encode`, `crc32cSlice8`) creates a
+/// 2-step pipelined IV `(i, i + K)` that forces a 3-move swap cycle on the hot backedge and
+/// blocks single-branch backedge inversion (`ja exit; <swaps>; jmp hdr` -> `jbe hdr`).
+///
+/// How: Because `p1 == p0 +% K` (mod `2^W`) holds unconditionally on every iteration even
+/// under unsigned wraparound (zero overflow/UB assumptions needed!), replacing every use of
+/// `p1` with `p0_next = add(p0, iconst K)` inserted immediately before `p1`'s first use in `H`
+/// updates `p0` in-place (`p0_back = p0_next`), eliminates the swap cycle, and lets
+/// `simplify_cfg` delete the now-dead `p1` block parameter.
+fn eliminatePipelinedDerivedIvParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Allocator.Error!void {
+    if (cfg.rpo.len <= 1 or cfg.is_irreducible) return;
+
+    const IncomingEdge = struct {
+        pred: BlockId,
+        args: ir.ExtraRange,
+        is_backedge: bool,
+    };
+    var incoming: std.ArrayListUnmanaged(IncomingEdge) = .empty;
+    defer incoming.deinit(gpa);
+
+    for (cfg.rpo) |bb| {
+        if (bb.index() == 0) continue;
+        const param_count = func.blockConst(bb).params.items.len;
+        if (param_count < 2) continue;
+
+        incoming.clearRetainingCapacity();
+        const preds = cfg.preds(bb);
+        if (preds.len == 0) continue;
+
+        // Guard against unreachable predecessors targeting `bb`.
+        var ok_preds = true;
+        var backedge_idx: ?usize = null;
+        var backedge_count: usize = 0;
+
+        for (preds, 0..) |p, pi| {
+            var dup = false;
+            for (preds[0..pi]) |prev| {
+                if (prev == p) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const term_id = func.blockConst(p).terminator() orelse {
+                ok_preds = false;
+                break;
+            };
+            const term = func.instConst(term_id);
+            const is_back = cfg.dominates(bb, p);
+            switch (term.op) {
+                .jmp => {
+                    if (term.data.jmp.target == bb) {
+                        if (is_back) {
+                            backedge_idx = incoming.items.len;
+                            backedge_count += 1;
+                        }
+                        try incoming.append(gpa, .{ .pred = p, .args = term.data.jmp.args, .is_backedge = is_back });
+                    }
+                },
+                .br_if => {
+                    const br = func.getBrIf(term.data.br_if.payload);
+                    if (br.then_bb == bb) {
+                        if (is_back) {
+                            backedge_idx = incoming.items.len;
+                            backedge_count += 1;
+                        }
+                        try incoming.append(gpa, .{ .pred = p, .args = br.then_args, .is_backedge = is_back });
+                    }
+                    if (br.else_bb == bb) {
+                        if (is_back) {
+                            backedge_idx = incoming.items.len;
+                            backedge_count += 1;
+                        }
+                        try incoming.append(gpa, .{ .pred = p, .args = br.else_args, .is_backedge = is_back });
+                    }
+                },
+                else => {
+                    ok_preds = false;
+                    break;
+                },
+            }
+        }
+        // Require exactly one backedge and at least one non-backedge entry edge.
+        if (!ok_preds or backedge_count != 1 or incoming.items.len < 2) continue;
+
+        const back_args = func.extraInsts(incoming.items[backedge_idx.?].args);
+        if (back_args.len != param_count) continue;
+
+        // Track already-eliminated param indices in this block so chains don't collide.
+        var eliminated_mask: u64 = 0;
+
+        for (0..param_count) |pi0| {
+            if (pi0 < 64 and (eliminated_mask & (@as(u64, 1) << @intCast(pi0))) != 0) continue;
+            const p0 = func.blockConst(bb).params.items[pi0];
+            const ty = func.instConst(p0).ty;
+            if (!ty.isInt() or ty == .i1) continue;
+            const mask = typeMask(ty, func.target) orelse continue;
+
+            // Backedge must pass another block parameter `p1` of `bb` into `p0`.
+            const back_p0 = back_args[pi0];
+            var pi1_opt: ?usize = null;
+            for (0..param_count) |cand_i1| {
+                if (cand_i1 == pi0) continue;
+                if (func.blockConst(bb).params.items[cand_i1] == back_p0) {
+                    pi1_opt = cand_i1;
+                    break;
+                }
+            }
+            const pi1 = pi1_opt orelse continue;
+            if (pi1 < 64 and (eliminated_mask & (@as(u64, 1) << @intCast(pi1))) != 0) continue;
+            const p1 = func.blockConst(bb).params.items[pi1];
+            if (func.instConst(p1).ty != ty) continue;
+
+            // Backedge must pass `p1 +% K` (`K != 0`) into `p1`.
+            const step = matchConstStepDelta(func, back_args[pi1], p1, mask) orelse continue;
+            if (step == 0) continue;
+
+            // Every non-backedge incoming edge must satisfy `arg[pi1] == arg[pi0] +% step (mod 2^W)`.
+            var all_entries_match = true;
+            for (incoming.items) |inc| {
+                if (inc.is_backedge) continue;
+                const eargs = func.extraInsts(inc.args);
+                if (eargs.len != param_count) {
+                    all_entries_match = false;
+                    break;
+                }
+                const a0 = eargs[pi0];
+                const a1 = eargs[pi1];
+                const a0_i = func.instConst(a0);
+                const a1_i = func.instConst(a1);
+                const const_ok = a0_i.op == .iconst and a1_i.op == .iconst and
+                    ((a1_i.data.imm64 & mask) == ((a0_i.data.imm64 +% step) & mask));
+                const expr_ok = if (matchConstStepDelta(func, a1, a0, mask)) |d| d == step else false;
+                if (!const_ok and !expr_ok) {
+                    all_entries_match = false;
+                    break;
+                }
+            }
+            if (!all_entries_match) continue;
+
+            // Insert `k_const = iconst step; p0_next = add(p0, k_const)` immediately before the
+            // first use of `p1` in `bb` (or before `bb`'s terminator if `p1` is only used in
+            // dominated blocks / terminator), so `p0` can die before `p0_next` and coalesce in-place!
+            const blk_insts_slice = func.blockConst(bb).insts.items;
+            if (blk_insts_slice.len == 0) continue;
+            var insert_pos: usize = blk_insts_slice.len - 1;
+            for (blk_insts_slice, 0..) |iid, pos| {
+                const Finder = struct {
+                    target: InstId,
+                    found: bool = false,
+                    fn visit(s: *@This(), ref: InstId) error{}!void {
+                        if (ref == s.target) s.found = true;
+                    }
+                };
+                var finder: Finder = .{ .target = p1 };
+                func.forEachOperand(func.instConst(iid), &finder, error{}, Finder.visit) catch unreachable;
+                if (finder.found) {
+                    insert_pos = pos;
+                    break;
+                }
+            }
+
+            const k_const = try func.addIconst(gpa, bb, ty, step);
+            const p0_next = try func.appendInst(gpa, bb, .add, ty, .{ .bin = .{ .a = p0, .b = k_const } });
+            // Move `[k_const, p0_next]` from the end of `bb.insts` to `insert_pos`.
+            const blk_insts = &func.blockPtr(bb).insts;
+            blk_insts.items.len -= 2;
+            try blk_insts.insertSlice(gpa, insert_pos, &.{ k_const, p0_next });
+
+            const rep = try gpa.alloc(InstId, func.insts.items.len);
+            defer gpa.free(rep);
+            @memset(rep, .none);
+            rep[p1.index()] = p0_next;
+            for (func.blocks.items) |*rb| {
+                for (rb.insts.items) |iid| {
+                    simplify_cfg.rewriteOperands(func, iid, rep);
+                }
+            }
+            if (pi1 < 64) eliminated_mask |= (@as(u64, 1) << @intCast(pi1));
+            stats.insts_simplified += 1;
         }
     }
 }
