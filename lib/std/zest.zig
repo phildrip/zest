@@ -1428,17 +1428,11 @@ pub fn Box(comptime T: type) type {
             ptr: ?*anyopaque,
             vtable: *const BoxVTable,
 
-            /// Allocates heap storage for concrete `value` implementing `T` using `alloc`
-            /// and packs an owned 16-byte `{ ptr, vtable }` interface box.
-            ///
-            /// Boxed concrete types that own heap resources (`typeRequiresOwnedDeinit(Concrete)`)
-            /// MUST be container types providing a consuming 1-arg `fn deinit(self: Concrete) void`
-            /// (except `std.zest.Arena` whose stdlib `deinit` takes `*Arena`) so Core `.zest`
-            /// statically proves every owned field is destroyed without leaking. Plain `Value`
-            /// types may omit `deinit` or provide a 1-arg `fn (*Self) void` / `fn (Self) void`.
-            /// Allocator-taking `deinit(self, alloc)` is always rejected at compile time.
-            pub fn init(alloc: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!Self {
-                const Concrete = @TypeOf(value);
+            /// Validates at comptime that `Concrete` satisfies interface `T` and conforms
+            /// to `Box(T)`'s 1-arg ownership teardown contract (`fn deinit(Self) void` for
+            /// heap-owning types except `std.zest.Arena`; optional 1-arg `deinit` for plain
+            /// `Value` types; allocator-taking `deinit` is always rejected).
+            fn validateBoxedConcrete(comptime Concrete: type) void {
                 comptime {
                     T.assertImpl(Concrete);
                     const cinfo = @typeInfo(Concrete);
@@ -1476,7 +1470,11 @@ pub fn Box(comptime T: type) type {
                         }
                     }
                 }
+            }
 
+            /// Returns the canonical static `.rodata` `BoxVTable` pairing `T.vtableFor(Concrete)`
+            /// with the typed destructor thunk so `init` and `fromBox` share one static table.
+            fn boxVTableFor(comptime Concrete: type) *const BoxVTable {
                 const Holder = struct {
                     fn destroy(raw: *anyopaque, box_alloc: std.mem.Allocator) void {
                         const typed: *Concrete = @ptrCast(@alignCast(raw));
@@ -1497,12 +1495,57 @@ pub fn Box(comptime T: type) type {
                         .destroy = &destroy,
                     };
                 };
+                return &Holder.vtable;
+            }
+
+            /// Allocates heap storage for concrete `value` implementing `T` using `alloc`
+            /// and packs an owned 16-byte `{ ptr, vtable }` interface box.
+            ///
+            /// Boxed concrete types that own heap resources (`typeRequiresOwnedDeinit(Concrete)`)
+            /// MUST be container types providing a consuming 1-arg `fn deinit(self: Concrete) void`
+            /// (except `std.zest.Arena` whose stdlib `deinit` takes `*Arena`) so Core `.zest`
+            /// statically proves every owned field is destroyed without leaking. Plain `Value`
+            /// types may omit `deinit` or provide a 1-arg `fn (*Self) void` / `fn (Self) void`.
+            /// Allocator-taking `deinit(self, alloc)` is always rejected at compile time.
+            pub fn init(alloc: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!Self {
+                const Concrete = @TypeOf(value);
+                comptime validateBoxedConcrete(Concrete);
 
                 const p = try alloc.create(Concrete);
                 p.* = value;
                 return .{
                     .ptr = @ptrCast(p),
-                    .vtable = &Holder.vtable,
+                    .vtable = boxVTableFor(Concrete),
+                };
+            }
+
+            /// Transfers ownership of a heap-allocated `std.zest.Box(Concrete)` directly into
+            /// a 16-byte `std.zest.Box(T)` with zero copies and zero heap reallocation.
+            ///
+            /// Why: Polymorphic factories frequently allocate `Box(Concrete)`, run fallible
+            /// initialization through `box.getMut()`, and then return `Box(Iface)` without
+            /// unboxing or reallocating the concrete object.
+            ///
+            /// How: Consumes `box` by value (enforcing Core `.zest` affine move semantics and
+            /// propagating `box`'s allocator origin), validates `T.assertImpl(Concrete)` and
+            /// `Box(T)`'s 1-arg `deinit` contract at comptime, and reuses the existing heap
+            /// pointer paired with `boxVTableFor(Concrete)`.
+            pub fn fromBox(box: anytype) Self {
+                const BoxType = @TypeOf(box);
+                comptime {
+                    if (!isStdZestBoxType(BoxType)) {
+                        @compileError("std.zest.Box(" ++ @typeName(T) ++ ").fromBox: expected concrete 'std.zest.Box(Concrete)', found '" ++ @typeName(BoxType) ++ "'");
+                    }
+                    if (@hasDecl(BoxType.Child, "__zest_is_interface")) {
+                        @compileError("std.zest.Box(" ++ @typeName(T) ++ ").fromBox: cannot convert interface box '" ++ @typeName(BoxType) ++ "' (expected concrete 'std.zest.Box(Concrete)')");
+                    }
+                    validateBoxedConcrete(BoxType.Child);
+                }
+
+                const p = box.ptr orelse @panic("std.zest.Box(" ++ @typeName(T) ++ ").fromBox: empty or already-moved Box");
+                return .{
+                    .ptr = @ptrCast(p),
+                    .vtable = boxVTableFor(BoxType.Child),
                 };
             }
 

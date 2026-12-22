@@ -5670,6 +5670,32 @@ pub const InterfaceVtableKey = struct {
     concrete_ty: InternPool.Index,
 };
 
+/// Returns true iff `name` is a compiler-reserved or synthetic interface member
+/// name that user declarations and embedded-interface auto-forwarding must never expose.
+pub fn isReservedInterfaceMemberName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "ptr") or
+        std.mem.eql(u8, name, "vtable") or
+        std.mem.eql(u8, name, "as") or
+        std.mem.eql(u8, name, "from") or
+        std.mem.eql(u8, name, "assertImpl") or
+        std.mem.eql(u8, name, "vtableFor") or
+        std.mem.eql(u8, name, "VTable") or
+        std.mem.eql(u8, name, "__zest_is_interface") or
+        std.mem.eql(u8, name, "__zest_is_mut") or
+        std.mem.startsWith(u8, name, "__zest_default_");
+}
+
+/// Returns true iff resolved interface `sub_ty` transitively embeds `super_ty`.
+/// Because `InterfaceInfo.embeds` already stores the transitive closure of embedded
+/// super-interfaces, this is a flat linear scan over the small `embeds` slice.
+pub fn interfaceEmbeds(zcu: *const Zcu, sub_ty: InternPool.Index, super_ty: InternPool.Index) bool {
+    const info = zcu.interface_types.get(sub_ty) orelse return false;
+    for (info.embeds) |emb| {
+        if (emb.super_ty == super_ty) return true;
+    }
+    return false;
+}
+
 /// Returns true iff `ty` is a declared Core `.zest` `interface { ... }` struct type.
 /// Works even before `ty`'s layout has been resolved by inspecting its ZIR opcode.
 pub fn isInterfaceType(zcu: *const Zcu, ty: Type) bool {

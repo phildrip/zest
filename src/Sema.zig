@@ -12995,7 +12995,10 @@ fn zirHasDecl(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
 
     const namespace = container_type.getNamespace(zcu).unwrap() orelse return .bool_false;
     if (try sema.lookupInNamespace(block, namespace, decl_name)) |lookup| {
-        if (lookup.accessible == .public) {
+        return if (lookup.accessible == .public) .bool_true else .bool_false;
+    }
+    if (zcu.isInterfaceType(container_type)) {
+        if (try sema.lookupEmbeddedInterfaceDecl(block, rhs_src, container_type, decl_name, "declaration", false)) |_| {
             return .bool_true;
         }
     }
@@ -26653,6 +26656,11 @@ fn fieldVal(
                         if (try sema.namespaceLookupVal(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                             return inst;
                         }
+                        if (zcu.isInterfaceType(child_type)) {
+                            if (try sema.lookupEmbeddedInterfaceDecl(block, field_name_src, child_type, field_name, "declaration", true)) |emb_decl| {
+                                return try sema.analyzeNavVal(block, src, emb_decl.nav);
+                            }
+                        }
                     }
                     return sema.failWithBadMemberAccess(block, child_type, src, field_name);
                 },
@@ -26986,6 +26994,11 @@ fn fieldPtr(
                     if (try sema.namespaceLookupRef(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                         return inst;
                     }
+                    if (zcu.isInterfaceType(child_type)) {
+                        if (try sema.lookupEmbeddedInterfaceDecl(block, field_name_src, child_type, field_name, "declaration", true)) |emb_decl| {
+                            return try sema.analyzeNavRef(block, src, emb_decl.nav);
+                        }
+                    }
                     return sema.failWithBadMemberAccess(block, child_type, field_name_src, field_name);
                 },
                 else => return sema.fail(block, src, "type '{f}' has no members", .{child_type.fmt(zcu)}),
@@ -27128,64 +27141,129 @@ fn fieldCallBind(
     const found_nav = found_nav: {
         const namespace = concrete_ty.getNamespace(zcu).unwrap() orelse
             break :found_nav null;
-        const nav_index = try sema.namespaceLookup(block, src, namespace, field_name) orelse
-            break :found_nav null;
+        if (try sema.namespaceLookup(block, src, namespace, field_name)) |nav_index| {
+            const decl_val = try sema.analyzeNavVal(block, src, nav_index);
+            const decl_type = sema.typeOf(decl_val);
+            if (zcu.typeToFunc(decl_type)) |func_type| f: {
+                if (func_type.param_types.len == 0) break :f;
 
-        const decl_val = try sema.analyzeNavVal(block, src, nav_index);
-        const decl_type = sema.typeOf(decl_val);
-        if (zcu.typeToFunc(decl_type)) |func_type| f: {
-            if (func_type.param_types.len == 0) break :f;
-
-            const first_param_type: Type = .fromInterned(func_type.param_types.get(ip)[0]);
-            if (first_param_type.isGenericPoison() or
-                (first_param_type.zigTypeTag(zcu) == .pointer and
-                    (first_param_type.ptrSize(zcu) == .one or
-                        first_param_type.ptrSize(zcu) == .c) and
-                    first_param_type.childType(zcu).eql(concrete_ty)))
-            {
-                // Note that if the param type is generic poison, we know that it must
-                // specifically be `anytype` since it's the first parameter, meaning we
-                // can safely assume it can be a pointer.
-                // TODO: bound fn calls on rvalues should probably
-                // generate a by-value argument somehow.
-                return .{ .method = .{
-                    .func_inst = decl_val,
-                    .arg0_inst = object_ptr,
-                } };
-            } else if (first_param_type.eql(concrete_ty)) {
-                const deref = try sema.analyzeLoad(block, src, object_ptr, src);
-                return .{ .method = .{
-                    .func_inst = decl_val,
-                    .arg0_inst = deref,
-                } };
-            } else if (first_param_type.zigTypeTag(zcu) == .optional) {
-                const child = first_param_type.optionalChild(zcu);
-                if (child.eql(concrete_ty)) {
+                const first_param_type: Type = .fromInterned(func_type.param_types.get(ip)[0]);
+                if (first_param_type.isGenericPoison() or
+                    (first_param_type.zigTypeTag(zcu) == .pointer and
+                        (first_param_type.ptrSize(zcu) == .one or
+                            first_param_type.ptrSize(zcu) == .c) and
+                        first_param_type.childType(zcu).eql(concrete_ty)))
+                {
+                    // Note that if the param type is generic poison, we know that it must
+                    // specifically be `anytype` since it's the first parameter, meaning we
+                    // can safely assume it can be a pointer.
+                    // TODO: bound fn calls on rvalues should probably
+                    // generate a by-value argument somehow.
+                    return .{ .method = .{
+                        .func_inst = decl_val,
+                        .arg0_inst = object_ptr,
+                    } };
+                } else if (first_param_type.eql(concrete_ty)) {
                     const deref = try sema.analyzeLoad(block, src, object_ptr, src);
                     return .{ .method = .{
                         .func_inst = decl_val,
                         .arg0_inst = deref,
                     } };
-                } else if (child.zigTypeTag(zcu) == .pointer and
-                    child.ptrSize(zcu) == .one and
-                    child.childType(zcu).eql(concrete_ty))
+                } else if (first_param_type.zigTypeTag(zcu) == .optional) {
+                    const child = first_param_type.optionalChild(zcu);
+                    if (child.eql(concrete_ty)) {
+                        const deref = try sema.analyzeLoad(block, src, object_ptr, src);
+                        return .{ .method = .{
+                            .func_inst = decl_val,
+                            .arg0_inst = deref,
+                        } };
+                    } else if (child.zigTypeTag(zcu) == .pointer and
+                        child.ptrSize(zcu) == .one and
+                        child.childType(zcu).eql(concrete_ty))
+                    {
+                        return .{ .method = .{
+                            .func_inst = decl_val,
+                            .arg0_inst = object_ptr,
+                        } };
+                    }
+                } else if (first_param_type.zigTypeTag(zcu) == .error_union and
+                    first_param_type.errorUnionPayload(zcu).eql(concrete_ty))
                 {
+                    const deref = try sema.analyzeLoad(block, src, object_ptr, src);
                     return .{ .method = .{
                         .func_inst = decl_val,
-                        .arg0_inst = object_ptr,
+                        .arg0_inst = deref,
                     } };
                 }
-            } else if (first_param_type.zigTypeTag(zcu) == .error_union and
-                first_param_type.errorUnionPayload(zcu).eql(concrete_ty))
-            {
-                const deref = try sema.analyzeLoad(block, src, object_ptr, src);
-                return .{ .method = .{
-                    .func_inst = decl_val,
-                    .arg0_inst = deref,
-                } };
+            }
+            break :found_nav nav_index;
+        }
+
+        // For interfaces, auto-forward uniquely inherited `pub fn` helpers from
+        // embedded super-interfaces by O(1) upcasting the receiver to the owning Super.
+        if (zcu.isInterfaceType(concrete_ty)) {
+            if (try sema.lookupEmbeddedInterfaceDecl(block, field_name_src, concrete_ty, field_name, "method", true)) |emb_decl| {
+                const super_ty: Type = .fromInterned(emb_decl.embed.super_ty);
+                const decl_val = try sema.analyzeNavVal(block, src, emb_decl.nav);
+                const decl_type = sema.typeOf(decl_val);
+                if (zcu.typeToFunc(decl_type)) |func_type| f: {
+                    if (func_type.param_types.len == 0) break :f;
+
+                    const first_param_type: Type = .fromInterned(func_type.param_types.get(ip)[0]);
+                    const BindKind = enum { none, by_val, by_const_ptr };
+                    const bind_kind: BindKind = blk_bk: {
+                        if (first_param_type.isGenericPoison() or first_param_type.eql(super_ty)) {
+                            break :blk_bk .by_val;
+                        }
+                        if (first_param_type.zigTypeTag(zcu) == .pointer and
+                            (first_param_type.ptrSize(zcu) == .one or first_param_type.ptrSize(zcu) == .c) and
+                            first_param_type.ptrInfo(zcu).flags.is_const and
+                            first_param_type.childType(zcu).eql(super_ty))
+                        {
+                            break :blk_bk .by_const_ptr;
+                        }
+                        if (first_param_type.zigTypeTag(zcu) == .optional) {
+                            const child = first_param_type.optionalChild(zcu);
+                            if (child.eql(super_ty)) break :blk_bk .by_val;
+                            if (child.zigTypeTag(zcu) == .pointer and
+                                child.ptrSize(zcu) == .one and
+                                child.ptrInfo(zcu).flags.is_const and
+                                child.childType(zcu).eql(super_ty))
+                            {
+                                break :blk_bk .by_const_ptr;
+                            }
+                        }
+                        if (first_param_type.zigTypeTag(zcu) == .error_union and
+                            first_param_type.errorUnionPayload(zcu).eql(super_ty))
+                        {
+                            break :blk_bk .by_val;
+                        }
+                        break :blk_bk .none;
+                    };
+                    if (bind_kind != .none) {
+                        const sub_val = try sema.analyzeLoad(block, src, object_ptr, src);
+                        const upcasted_super = try sema.upcastInterface(
+                            block,
+                            src,
+                            super_ty,
+                            sub_val,
+                            emb_decl.embed.vtable_field_name,
+                        );
+                        const arg0 = switch (bind_kind) {
+                            .by_val => upcasted_super,
+                            .by_const_ptr => try sema.analyzeRef(block, src, upcasted_super, .none),
+                            .none => unreachable,
+                        };
+                        return .{ .method = .{
+                            .func_inst = decl_val,
+                            .arg0_inst = arg0,
+                        } };
+                    }
+                }
+                break :found_nav emb_decl.nav;
             }
         }
-        break :found_nav nav_index;
+        break :found_nav null;
     };
 
     const msg = msg: {
@@ -36473,6 +36551,150 @@ fn tryInterfaceSpecialCall(
     return null;
 }
 
+/// Result of resolving an auto-forwarded `pub` declaration from a transitive
+/// embedded super-interface.
+const EmbeddedInterfaceDecl = struct {
+    embed: Zcu.InterfaceEmbed,
+    nav: InternPool.Nav.Index,
+};
+
+/// Searches `iface_ty`'s transitive embedded super-interfaces for a unique `pub`
+/// declaration named `decl_name` (ignoring private decls, reserved/synthetic names,
+/// and names shadowed by `iface_ty`'s own virtual methods).
+///
+/// Why: Sub-interfaces embedding a super-interface inherit its virtual methods, and
+/// should also inherit its associated `pub const` types/constants and `pub fn` helpers
+/// without forcing manual forwarding boilerplate on every sub-interface.
+///
+/// How: Deduplicates identical `Nav.Index` entries across diamond embeddings and applies
+/// DAG dominance filtering (if matching super-interface B embeds matching super-interface A,
+/// B's declaration shadows A's). If multiple unrelated super-interfaces remain, either
+/// reports a compile error with notes (`report_ambiguity == true`) or returns `null`
+/// (for `@hasDecl`).
+fn lookupEmbeddedInterfaceDecl(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    iface_ty: Type,
+    decl_name: InternPool.NullTerminatedString,
+    kind_label: []const u8,
+    report_ambiguity: bool,
+) CompileError!?EmbeddedInterfaceDecl {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = sema.gpa;
+
+    if (Zcu.isReservedInterfaceMemberName(decl_name.toSlice(ip))) return null;
+
+    try sema.ensureLayoutResolved(iface_ty, src, .type_info);
+    const iface_info = zcu.interface_types.get(iface_ty.toIntern()) orelse return null;
+    if (iface_info.embeds.len == 0) return null;
+
+    // A virtual method on `iface_ty` shadows any non-virtual embedded decl of the same name.
+    for (iface_info.methods) |m| {
+        if (m.name == decl_name) return null;
+    }
+
+    // Copy slice header (backed by zcu.gpa allocation, stable across lookupInNamespace).
+    const embeds = iface_info.embeds;
+
+    var matches: std.ArrayListUnmanaged(EmbeddedInterfaceDecl) = .empty;
+    defer matches.deinit(gpa);
+
+    for (embeds) |emb| {
+        const super_ty: Type = .fromInterned(emb.super_ty);
+        const super_ns = super_ty.getNamespace(zcu).unwrap() orelse continue;
+        const lookup = try sema.lookupInNamespace(block, super_ns, decl_name) orelse continue;
+        // Forward strictly `pub` declarations (never private helpers or `__zest_default_*`,
+        // even when declared in the same file).
+        if (lookup.accessible != .public) continue;
+        var already = false;
+        for (matches.items) |prev| {
+            if (prev.nav == lookup.nav) {
+                already = true;
+                break;
+            }
+        }
+        if (!already) {
+            try matches.append(gpa, .{ .embed = emb, .nav = lookup.nav });
+        }
+    }
+
+    if (matches.items.len == 0) return null;
+    if (matches.items.len == 1) return matches.items[0];
+
+    // Dominance filter: if a more-derived embedded super-interface overrides an ancestor's
+    // declaration, the descendant embeds the ancestor and shadows it cleanly.
+    var winners: std.ArrayListUnmanaged(EmbeddedInterfaceDecl) = .empty;
+    defer winners.deinit(gpa);
+    for (matches.items, 0..) |cand, i| {
+        var dominated = false;
+        for (matches.items, 0..) |other, j| {
+            if (i == j) continue;
+            if (zcu.interfaceEmbeds(other.embed.super_ty, cand.embed.super_ty)) {
+                dominated = true;
+                break;
+            }
+        }
+        if (!dominated) {
+            try winners.append(gpa, cand);
+        }
+    }
+
+    if (winners.items.len == 1) return winners.items[0];
+    if (!report_ambiguity) return null;
+
+    const msg = msg: {
+        const msg = try sema.errMsg(src, "ambiguous embedded interface {s} '{f}' inherited from multiple interfaces in '{f}'", .{
+            kind_label,
+            decl_name.fmt(ip),
+            iface_ty.fmt(zcu),
+        });
+        errdefer msg.destroy(gpa);
+        for (winners.items) |w| {
+            try sema.errNote(zcu.navSrcLoc(w.nav), msg, "inherited from '{f}' here", .{
+                Type.fromInterned(w.embed.super_ty).fmt(zcu),
+            });
+        }
+        break :msg msg;
+    };
+    return sema.failWithOwnedErrorMsg(block, msg);
+}
+
+/// Emits an O(1) `std.zest.interface.upcast(super_ty, sub_val, vtable_field_name)` call,
+/// preserving exact `&VTable(Super, Concrete)` identity and Core `.zest` borrow/constness tracking.
+fn upcastInterface(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    super_ty: Type,
+    sub_val: Air.Inst.Ref,
+    vtable_field_name: InternPool.NullTerminatedString,
+) CompileError!Air.Inst.Ref {
+    const upcast_fn = try sema.getStdZestInterfaceDecl(block, src, "upcast");
+    const upcast_fn_ty = sema.typeOf(upcast_fn);
+    const field_slice_ref = try sema.makeInterfaceNameSlice(vtable_field_name);
+    return try sema.analyzeCall(
+        block,
+        upcast_fn,
+        upcast_fn_ty,
+        src,
+        src,
+        .auto,
+        false,
+        .{ .resolved = .{
+            .src = src,
+            .args = &.{
+                .fromType(super_ty),
+                sub_val,
+                field_slice_ref,
+            },
+        } },
+        null,
+        .call,
+    );
+}
+
 /// Handles implicit coercions to an interface type `dest_ty`:
 /// - `&concrete` (`*Concrete` / `*const Concrete`) -> `I` (pointer-only, const-checked)
 /// - `Sub` -> `Super` (O(1) embedded super-interface upcast preserving VTable identity)
@@ -36499,28 +36721,7 @@ fn coerceToInterface(
         const sub_embeds = zcu.interface_types.get(inst_ty.toIntern()).?.embeds;
         for (sub_embeds) |emb| {
             if (emb.super_ty == dest_ty.toIntern()) {
-                const upcast_fn = try sema.getStdZestInterfaceDecl(block, inst_src, "upcast");
-                const upcast_fn_ty = sema.typeOf(upcast_fn);
-                const field_slice_ref = try sema.makeInterfaceNameSlice(emb.vtable_field_name);
-                return try sema.analyzeCall(
-                    block,
-                    upcast_fn,
-                    upcast_fn_ty,
-                    inst_src,
-                    inst_src,
-                    .auto,
-                    false,
-                    .{ .resolved = .{
-                        .src = inst_src,
-                        .args = &.{
-                            .fromType(dest_ty),
-                            inst,
-                            field_slice_ref,
-                        },
-                    } },
-                    null,
-                    .call,
-                );
+                return try sema.upcastInterface(block, inst_src, dest_ty, inst, emb.vtable_field_name);
             }
         }
         return error.NotCoercible;

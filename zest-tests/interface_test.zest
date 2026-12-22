@@ -1361,3 +1361,326 @@ test "round 4A feature 3: safe *View read-only cursor structs, re-slicing, and m
     backing[0] = 'X';
     try std.testing.expectEqual(@as(u8, 'X'), backing[0]);
 }
+
+// ---------------------------------------------------------------------------
+// 17. Round 5A Feature 1: Auto-forwarding of embedded interface pub fn & pub const
+// ---------------------------------------------------------------------------
+
+const BaseWriteStream = interface {
+    pub const Status = enum { ok, full };
+    pub const MAGIC: u32 = 0x5A57_5254;
+    const private_secret: u32 = 99;
+
+    fn writeBlock(self: *Self, bytes: []const u8) usize;
+    fn bytesWritten(self: *const Self) usize;
+
+    pub fn makeStatus(written: usize) Status {
+        return if (written > 0) .ok else .full;
+    }
+
+    pub fn writeString(self: Self, s: []const u8) usize {
+        return self.writeBlock(s);
+    }
+
+    pub fn peekWritten(self: Self) usize {
+        return self.bytesWritten();
+    }
+};
+
+const ArchiveWriteStream = interface {
+    BaseWriteStream;
+    fn currentOffset(self: *const Self) usize;
+};
+
+const MemArchiveStream = struct {
+    written: usize = 0,
+
+    pub fn writeBlock(self: *MemArchiveStream, bytes: []const u8) usize {
+        self.written += bytes.len;
+        return bytes.len;
+    }
+
+    pub fn bytesWritten(self: *const MemArchiveStream) usize {
+        return self.written;
+    }
+
+    pub fn currentOffset(self: *const MemArchiveStream) usize {
+        return self.written;
+    }
+};
+
+const DiamondRoot = interface {
+    pub const ROOT_TAG: u32 = 77;
+    fn getSeed(self: *const Self) u32;
+    pub fn rootHelper(self: Self) u32 {
+        return self.getSeed() + ROOT_TAG;
+    }
+};
+
+const DiamondLeft = interface {
+    DiamondRoot;
+    fn leftVal(self: *const Self) u32;
+};
+
+const DiamondRight = interface {
+    DiamondRoot;
+    fn rightVal(self: *const Self) u32;
+};
+
+const DiamondLeaf = interface {
+    DiamondLeft;
+    DiamondRight;
+};
+
+const ShadowMid = interface {
+    DiamondRoot;
+    pub const ROOT_TAG: u32 = 88;
+    pub fn rootHelper(self: Self) u32 {
+        return self.getSeed() + ROOT_TAG;
+    }
+};
+
+const ShadowLeaf = interface {
+    ShadowMid;
+    fn extra(self: *const Self) u32;
+};
+
+const PrivateShadowSub = interface {
+    DiamondRoot;
+    const ROOT_TAG: u32 = 999;
+};
+
+const DiamondImpl = struct {
+    seed: u32,
+    pub fn getSeed(self: *const DiamondImpl) u32 {
+        return self.seed;
+    }
+    pub fn leftVal(self: *const DiamondImpl) u32 {
+        return self.seed + 1;
+    }
+    pub fn rightVal(self: *const DiamondImpl) u32 {
+        return self.seed + 2;
+    }
+    pub fn extra(self: *const DiamondImpl) u32 {
+        return self.seed + 3;
+    }
+};
+
+const RoHelperBase = interface {
+    fn getTag(self: *const Self) u32;
+    pub fn doubledTag(self: Self) u32 {
+        return self.getTag() * 2;
+    }
+    pub fn peekConstPtr(self: *const Self) u32 {
+        return self.getTag();
+    }
+};
+
+const MutHelperSub = interface {
+    RoHelperBase;
+    fn bumpTag(self: *Self) void;
+    fn readDoubled(self: *const Self) u32 {
+        return self.doubledTag();
+    }
+};
+
+const TagNode = struct {
+    t: u32,
+    pub fn getTag(self: *const TagNode) u32 {
+        return self.t;
+    }
+    pub fn bumpTag(self: *TagNode) void {
+        self.t += 1;
+    }
+};
+
+const SubGenericU32 = interface {
+    GenericBoxed(u32);
+    fn tag(self: *const Self) u32 {
+        return self.get() + 1;
+    }
+};
+
+test "round 5A feature 1: embedded interface auto-forwarding of pub fn helpers & pub const decls" {
+    // Type-level auto-forwarding: pub const types/values and static pub fn helpers.
+    try std.testing.expectEqual(@as(u32, 0x5A57_5254), ArchiveWriteStream.MAGIC);
+    try std.testing.expectEqual(ArchiveWriteStream.Status.ok, ArchiveWriteStream.makeStatus(4));
+    try std.testing.expectEqual(ArchiveWriteStream.Status.full, ArchiveWriteStream.makeStatus(0));
+    try std.testing.expect(@hasDecl(ArchiveWriteStream, "Status"));
+    try std.testing.expect(@hasDecl(ArchiveWriteStream, "writeString"));
+    try std.testing.expect(!@hasDecl(ArchiveWriteStream, "private_secret"));
+
+    // Value-level auto-forwarding (`self: Self` helpers) + explicit type call.
+    var mas: MemArchiveStream = .{};
+    const arch: ArchiveWriteStream = &mas;
+    try std.testing.expectEqual(@as(usize, 5), arch.writeString("hello"));
+    try std.testing.expectEqual(@as(usize, 6), ArchiveWriteStream.writeString(arch, " world"));
+    try std.testing.expectEqual(@as(usize, 11), arch.peekWritten());
+    try std.testing.expectEqual(@as(usize, 11), arch.currentOffset());
+
+    // Diamond embedding deduplicates identical Nav.Index cleanly with no ambiguity.
+    const di: DiamondImpl = .{ .seed = 10 };
+    const leaf: DiamondLeaf = &di;
+    try std.testing.expectEqual(@as(u32, 77), DiamondLeaf.ROOT_TAG);
+    try std.testing.expectEqual(@as(u32, 87), leaf.rootHelper());
+
+    // Direct override on ShadowMid shadows DiamondRoot and dominates it transitively in ShadowLeaf.
+    const sm: ShadowMid = &di;
+    try std.testing.expectEqual(@as(u32, 88), ShadowMid.ROOT_TAG);
+    try std.testing.expectEqual(@as(u32, 98), sm.rootHelper());
+    const sl: ShadowLeaf = &di;
+    try std.testing.expectEqual(@as(u32, 88), ShadowLeaf.ROOT_TAG);
+    try std.testing.expectEqual(@as(u32, 98), sl.rootHelper());
+    // Private decl on Sub shadowing Super's pub decl must make @hasDecl return false.
+    try std.testing.expect(!@hasDecl(PrivateShadowSub, "ROOT_TAG"));
+    try std.testing.expect(@hasDecl(PrivateShadowSub, "rootHelper"));
+
+    // Mutable Sub embedding read-only Super: calling Super.doubledTag() directly,
+    // calling `self: *const Self` helper on read-only Super, AND from `*const Self` default method!
+    var tn: TagNode = .{ .t = 6 };
+    const msub: MutHelperSub = &tn;
+    try std.testing.expectEqual(@as(u32, 12), msub.readDoubled());
+    try std.testing.expectEqual(@as(u32, 6), msub.peekConstPtr());
+    msub.bumpTag();
+    try std.testing.expectEqual(@as(u32, 14), msub.doubledTag());
+    try std.testing.expectEqual(@as(u32, 14), msub.readDoubled());
+    try std.testing.expectEqual(@as(u32, 7), msub.peekConstPtr());
+
+    // Generic embedded interface auto-forwarding (`GenericBoxed(u32)` -> `SubGenericU32`).
+    try std.testing.expect(SubGenericU32.Elem == u32);
+    try std.testing.expectEqual(@as(u32, 7), SubGenericU32.DEFAULT_TAG);
+    const holder: U32Holder = .{ .val = 21 };
+    const sg: SubGenericU32 = &holder;
+    const pair = sg.getTwice();
+    try std.testing.expectEqual(@as(u32, 21), pair[0]);
+    try std.testing.expectEqual(@as(u32, 21), pair[1]);
+    try std.testing.expectEqual(@as(u32, 21), sg.peekPtr());
+    try std.testing.expectEqual(@as(u32, 22), sg.tag());
+}
+
+// ---------------------------------------------------------------------------
+// 18. Round 5A Feature 2: Zero-reallocation `std.zest.Box(I).fromBox(Box(T))`
+// ---------------------------------------------------------------------------
+
+fn makeCounterFactory(
+    alloc: std.mem.Allocator,
+    initial: i64,
+    fail_init: bool,
+) std.mem.Allocator.Error!?std.zest.Box(Counter) {
+    var concrete = try std.zest.Box(MemCounter).init(alloc, .{ .value = initial });
+    concrete.getMut().value += 10;
+    if (fail_init) {
+        concrete.deinit(alloc);
+        return null;
+    }
+    return std.zest.Box(Counter).fromBox(concrete);
+}
+
+fn convertBoxParam(b: std.zest.Box(MemCounter)) std.zest.Box(Counter) {
+    std.mem.doNotOptimizeAway(b.get().value);
+    return std.zest.Box(Counter).fromBox(b);
+}
+
+test "round 5A feature 2: zero-reallocation std.zest.Box(I).fromBox(Box(Concrete))" {
+    const alloc = std.testing.allocator;
+
+    // 1. Concrete Box(MemCounter) -> Box(Counter): verify ZERO reallocation (exact same heap address!).
+    {
+        var b = try std.zest.Box(MemCounter).init(alloc, .{ .value = 1 });
+        b.getMut().value = 42;
+        const addr_before = std.zest.identityOf(b.get());
+
+        var bi = std.zest.Box(Counter).fromBox(b);
+        defer bi.deinit(alloc);
+
+        const addr_after = std.zest.identityOf(bi.view());
+        try std.testing.expect(std.zest.Identity.eql(addr_before, addr_after));
+        try std.testing.expectEqual(@as(i64, 42), bi.view().get());
+        bi.view().add(8);
+        try std.testing.expectEqual(@as(i64, 50), bi.view().get());
+        const hit = bi.as(MemCounter) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i64, 50), hit.value);
+        try std.testing.expect(bi.as(StepCounter) == null);
+    }
+
+    // 2. Zero-sized concrete type `Box(SpanishGreeter)` -> `Box(Greeter)`.
+    {
+        const b = try std.zest.Box(SpanishGreeter).init(alloc, .{});
+        var bi = std.zest.Box(Greeter).fromBox(b);
+        defer bi.deinit(alloc);
+        try std.testing.expectEqualStrings("hola", bi.view().greet());
+        try std.testing.expect(bi.as(SpanishGreeter) != null);
+    }
+
+    // 3. Concrete type with 1-arg `fn (*Self) void` deinit hook fires exactly once on `bi.deinit(alloc)`.
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            const b = try std.zest.Box(TrackedCounter).init(alloc, .{ .value = 7 });
+            var bi = std.zest.Box(Counter).fromBox(b);
+            defer bi.deinit(alloc);
+            bi.view().add(3);
+            try std.testing.expectEqual(@as(i64, 10), bi.view().get());
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 4. `Arena`-owning concrete type (`Resource` with consuming `fn deinit(self: Self) void`):
+    //    exact same heap address, zero copies, 0 leaks under `std.testing.allocator`!
+    {
+        const b_res = blk: {
+            var res: Resource = .{ .id = 5, .arena = std.zest.Arena.init(alloc) };
+            errdefer res.deinit();
+            _ = try res.arena.dupe(u8, "fromBox-owned-arena");
+            break :blk try std.zest.Box(Resource).init(alloc, res);
+        };
+        const res_addr = std.zest.identityOf(b_res.get());
+        var bi_res = std.zest.Box(Counter).fromBox(b_res);
+        defer bi_res.deinit(alloc);
+
+        try std.testing.expect(std.zest.Identity.eql(res_addr, std.zest.identityOf(bi_res.view())));
+        bi_res.view().add(7);
+        try std.testing.expectEqual(@as(i64, 12), bi_res.view().get());
+    }
+
+    // 5. Polymorphic factory returning `!?Box(I)` (early fail vs success) + `ArrayList(Box(I))`.
+    {
+        if (try makeCounterFactory(alloc, 5, true)) |c_unexp| {
+            var c = c_unexp;
+            c.deinit(alloc);
+            return error.TestUnexpectedResult;
+        }
+
+        var list: std.ArrayList(std.zest.Box(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        {
+            var c1 = (try makeCounterFactory(alloc, 5, false)) orelse return error.TestUnexpectedResult;
+            errdefer c1.deinit(alloc);
+            try list.append(alloc, c1);
+        }
+        {
+            const b2 = try std.zest.Box(StepCounter).init(alloc, .{ .value = 3, .step = 4 });
+            var c2 = std.zest.Box(Counter).fromBox(b2);
+            errdefer c2.deinit(alloc);
+            try list.append(alloc, c2);
+        }
+        var sum: i64 = 0;
+        for (list.items) |*item| {
+            const v = item.view();
+            v.add(2);
+            sum += v.get();
+        }
+        // MemCounter: (5 + 10) + 2 = 17; StepCounter: 3 + 2*4 = 11; total = 28.
+        try std.testing.expectEqual(@as(i64, 28), sum);
+    }
+
+    // 6. By-value `Box(Concrete)` param: inspect via `b.get()` then move via `Box(I).fromBox(b)`.
+    {
+        const b = try std.zest.Box(MemCounter).init(alloc, .{ .value = 77 });
+        const addr_before = std.zest.identityOf(b.get());
+        var bi = convertBoxParam(b);
+        defer bi.deinit(alloc);
+        try std.testing.expect(std.zest.Identity.eql(addr_before, std.zest.identityOf(bi.view())));
+        try std.testing.expectEqual(@as(i64, 77), bi.view().get());
+    }
+}

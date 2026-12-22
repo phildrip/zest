@@ -1292,7 +1292,10 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
                 if (zcu.isInterfaceType(elem)) return .owner;
                 const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
                 if (eu == .value) return .owner;
-                if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
+                // Permit `std.zest.Arena`-owning concrete structs inside `Box(Concrete)`
+                // (destructible via `deinitOwned` -> `arena.deinit()`) so polymorphic
+                // factories can allocate `Box(Concrete)` and convert via `Box(I).fromBox`.
+                if (eu == .owner and isBoxInterfaceSafeOwnerType(elem, zcu)) return .owner;
                 return .forbidden;
             }
             if (ZestCommon.isStdZestRc(u, zcu)) {
@@ -1772,7 +1775,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                     if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                    if (eu == .owner and !isContainerSafeOwnerType(elem, zcu)) {
+                    if (eu == .owner and !isBoxInterfaceSafeOwnerType(elem, zcu)) {
                         return formatForbiddenReason(buf, p, "container 'Box' cannot store non-movable lock/scope/allocator owner '{f}'", .{elem.fmt(zcu)});
                     }
                     if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'Box' requires Value or movable Owner payload (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
@@ -2552,6 +2555,10 @@ const CoreChecker = struct {
     named_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     alloc_names: std.AutoHashMapUnmanaged(Air.Inst.Index, []const u8) = .empty,
     spilled_ssas: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
+    const_spill_cands: std.AutoHashMapUnmanaged(Air.Inst.Index, ConstOwnerSpillCand) = .empty,
+    const_spill_casts: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
+    const_owner_spills: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
+    ssa_const_spills: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)) = .empty,
     slot_places: std.AutoHashMapUnmanaged(Air.Inst.Index, Place) = .empty,
     ssa_places: std.AutoHashMapUnmanaged(Air.Inst.Index, Place) = .empty,
     alt_places: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Place)) = .empty,
@@ -2584,6 +2591,7 @@ const CoreChecker = struct {
     blk_all_static: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
     blk_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, OwnerMap) = .empty,
     blk_ssa_owners: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    blk_live_ssa_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, std.AutoHashMapUnmanaged(Air.Inst.Index, void)) = .empty,
     blk_consumed_ssa_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, std.AutoHashMapUnmanaged(Air.Inst.Index, ZestCommon.DbgLoc)) = .empty,
     blk_err_uninit: std.AutoHashMapUnmanaged(Air.Inst.Index, Place) = .empty,
     blk_err_restored: std.AutoHashMapUnmanaged(Air.Inst.Index, ErrRestoredOwner) = .empty,
@@ -2629,6 +2637,12 @@ const CoreChecker = struct {
         self.named_allocs.deinit(gpa);
         self.alloc_names.deinit(gpa);
         self.spilled_ssas.deinit(gpa);
+        self.const_spill_cands.deinit(gpa);
+        self.const_spill_casts.deinit(gpa);
+        self.const_owner_spills.deinit(gpa);
+        var scsit = self.ssa_const_spills.valueIterator();
+        while (scsit.next()) |l| l.deinit(gpa);
+        self.ssa_const_spills.deinit(gpa);
         self.slot_places.deinit(gpa);
         self.ssa_places.deinit(gpa);
         var apit = self.alt_places.valueIterator();
@@ -2667,6 +2681,9 @@ const CoreChecker = struct {
         while (it.next()) |m| m.deinit(gpa);
         self.blk_joins.deinit(gpa);
         self.blk_ssa_owners.deinit(gpa);
+        var blit = self.blk_live_ssa_joins.valueIterator();
+        while (blit.next()) |m| m.deinit(gpa);
+        self.blk_live_ssa_joins.deinit(gpa);
         var bcit = self.blk_consumed_ssa_joins.valueIterator();
         while (bcit.next()) |m| m.deinit(gpa);
         self.blk_consumed_ssa_joins.deinit(gpa);
@@ -2853,12 +2870,21 @@ const CoreChecker = struct {
     /// Classifies how an AIR instruction uses an operand during `prescanBody`, so
     /// `.load` can detect mutable slice/pointer loads consumed exclusively by
     /// const-widening `ptr_cast`s (`[]T -> []const T`, `*T -> *const T`).
+    const ConstOwnerSpillCand = struct {
+        rhs: ?Air.Inst.Index = null,
+        store_count: u32 = 0,
+        bad_use: bool = false,
+    };
+
     const RefUseKind = enum {
         normal,
         ptr_read,
         const_widening_cast,
         readonly_meta,
         std_owner_method_recv,
+        const_spill_store_lhs,
+        const_spill_ptr_cast,
+        const_spill_call_arg,
     };
 
     fn touchRef(self: *CoreChecker, ref: Air.Inst.Ref, pos: u32) !void {
@@ -2871,6 +2897,18 @@ const CoreChecker = struct {
     /// and whether pointer instructions have any non-read use.
     fn touchRefWithUseKind(self: *CoreChecker, ref: Air.Inst.Ref, pos: u32, use_kind: RefUseKind) !void {
         const inst = ref.toIndex() orelse return;
+        if (use_kind != .const_spill_store_lhs and use_kind != .const_spill_ptr_cast and use_kind != .const_widening_cast) {
+            if (self.const_spill_cands.getPtr(inst)) |cand| {
+                cand.bad_use = true;
+            }
+        }
+        if (use_kind != .const_spill_call_arg and use_kind != .readonly_meta) {
+            if (self.const_spill_casts.get(inst)) |parent_alloc| {
+                if (self.const_spill_cands.getPtr(parent_alloc)) |cand| {
+                    cand.bad_use = true;
+                }
+            }
+        }
         switch (use_kind) {
             .const_widening_cast => {
                 try self.load_has_const_cast.put(self.zcu.gpa, inst, {});
@@ -2886,7 +2924,7 @@ const CoreChecker = struct {
                 try self.owner_load_std_method_use.put(self.zcu.gpa, inst, {});
                 try self.ptr_non_read_use.put(self.zcu.gpa, inst, {});
             },
-            .normal => {
+            .normal, .const_spill_store_lhs, .const_spill_ptr_cast, .const_spill_call_arg => {
                 try self.load_has_other_use.put(self.zcu.gpa, inst, {});
                 try self.owner_load_other_use.put(self.zcu.gpa, inst, {});
                 try self.ptr_non_read_use.put(self.zcu.gpa, inst, {});
@@ -3000,11 +3038,36 @@ const CoreChecker = struct {
                         .dbg = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column },
                     });
                 },
-                .dbg_empty_stmt, .arg, .alloc, .unreach, .trap, .breakpoint, .inferred_alloc, .inferred_alloc_comptime, .ret_addr, .frame_addr, .err_return_trace, .ret_ptr => {},
+                .dbg_empty_stmt, .arg, .unreach, .trap, .breakpoint, .inferred_alloc, .inferred_alloc_comptime, .ret_addr, .frame_addr, .err_return_trace, .ret_ptr => {},
+                .alloc => {
+                    const elem_ty = self.air.typeOfIndex(inst, ip).childType(self.zcu);
+                    if (isHeapOwnerType(elem_ty, self.zcu)) {
+                        try self.const_spill_cands.put(self.zcu.gpa, inst, .{});
+                    }
+                },
 
                 .store, .store_safe => {
                     try self.markStoreLhsChain(data.bin_op.lhs, pos);
-                    try self.touchRef(data.bin_op.lhs, pos);
+                    var is_cand_store_lhs = false;
+                    if (data.bin_op.lhs.toIndex()) |lhs_inst| {
+                        if (self.const_spill_cands.getPtr(lhs_inst)) |cand| {
+                            is_cand_store_lhs = true;
+                            if (data.bin_op.rhs.toIndex()) |rhs_inst| {
+                                const rtag = tags[@backingInt(rhs_inst)];
+                                const lhs_elem = self.air.typeOfIndex(lhs_inst, ip).childType(self.zcu);
+                                const rhs_ty = self.air.typeOfIndex(rhs_inst, ip);
+                                if (rtag != .load and rtag != .alloc and !self.isUndefRef(data.bin_op.rhs) and rhs_ty.eql(lhs_elem)) {
+                                    cand.store_count +|= 1;
+                                    cand.rhs = rhs_inst;
+                                } else {
+                                    cand.bad_use = true;
+                                }
+                            } else {
+                                cand.bad_use = true;
+                            }
+                        }
+                    }
+                    try self.touchRefWithUseKind(data.bin_op.lhs, pos, if (is_cand_store_lhs) .const_spill_store_lhs else .normal);
                     try self.touchRef(data.bin_op.rhs, pos);
                 },
                 .memmove => {
@@ -3026,10 +3089,30 @@ const CoreChecker = struct {
                 },
 
                 .ptr_cast => {
+                    const is_ro_owner_cast = blk_roc: {
+                        const dst_ty = self.air.typeOfIndex(inst, ip);
+                        break :blk_roc dst_ty.zigTypeTag(self.zcu) == .pointer and
+                            dst_ty.ptrSize(self.zcu) == .one and
+                            dst_ty.ptrInfo(self.zcu).flags.is_const;
+                    };
+                    if (data.ty_op.operand.toIndex()) |op_inst| {
+                        if (self.const_spill_cands.getPtr(op_inst)) |cand| {
+                            if (is_ro_owner_cast) {
+                                try self.const_spill_casts.put(self.zcu.gpa, inst, op_inst);
+                            } else {
+                                cand.bad_use = true;
+                            }
+                        }
+                    }
                     try self.touchRefWithUseKind(
                         data.ty_op.operand,
                         pos,
-                        if (self.isConstWideningPtrCast(inst)) .const_widening_cast else .normal,
+                        if (self.isConstWideningPtrCast(inst))
+                            .const_widening_cast
+                        else if (is_ro_owner_cast)
+                            .const_spill_ptr_cast
+                        else
+                            .normal,
                     );
                 },
                 .slice_len => {
@@ -3078,6 +3161,8 @@ const CoreChecker = struct {
                     for (call.args, 0..) |a, ai| {
                         if (ai == 0 and recv_is_std_owner_method) {
                             try self.touchRefWithUseKind(a, pos, .std_owner_method_recv);
+                        } else if (a.toIndex() != null and self.const_spill_casts.contains(a.toIndex().?)) {
+                            try self.touchRefWithUseKind(a, pos, .const_spill_call_arg);
                         } else {
                             try self.touchRef(a, pos);
                         }
@@ -3173,6 +3258,36 @@ const CoreChecker = struct {
                 else => {},
             }
         }
+    }
+
+    /// Identifies compiler-generated unnamed `*const` borrow spills of `const` SSA
+    /// owners (e.g. `b.get()` on `const b = try Box(T).init(...)`), where an unnamed
+    /// stack `.alloc` is written once with a non-load SSA owner and ONLY read through
+    /// single-item `*const` `ptr_cast`s.
+    ///
+    /// Why: Zig requires `const` for bindings that are never mutated, and calling any
+    /// `*const Self` method (`Box.get`, `Rc.strongCount`, `Rc.identity`) spills the SSA
+    /// value into a temporary stack slot. Treating that spill as a read-only borrow proxy
+    /// instead of a consuming move lets callers inspect a `const` owner before moving it
+    /// (e.g. `Box(I).fromBox(b)`) while `consumeSsaOwner` still checks active borrows on
+    /// every spill slot (`alias_conflict`), rejects post-move reads (`use_after_move`),
+    /// and catches unconsumed SSA owners (`leak`).
+    fn finalizeConstOwnerSpills(self: *CoreChecker) !void {
+        const gpa = self.zcu.gpa;
+        var it = self.const_spill_cands.iterator();
+        while (it.next()) |kv| {
+            const alloc_inst = kv.key_ptr.*;
+            const cand = kv.value_ptr.*;
+            if (cand.bad_use or cand.store_count != 1 or cand.rhs == null) continue;
+            if (self.named_allocs.contains(alloc_inst)) continue;
+            const rhs_inst = cand.rhs.?;
+            try self.const_owner_spills.put(gpa, alloc_inst, rhs_inst);
+            const gop = try self.ssa_const_spills.getOrPut(gpa, rhs_inst);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(gpa, alloc_inst);
+        }
+        self.const_spill_cands.clearRetainingCapacity();
+        self.const_spill_casts.clearRetainingCapacity();
     }
 
     // --- Global & Place resolution ---
@@ -4244,6 +4359,15 @@ const CoreChecker = struct {
                 "zest.core.use_after_move: affine owner '{f}' was already moved/consumed",
                 .{ty.fmt(self.zcu)},
             );
+        }
+        if (self.ssa_const_spills.get(inst)) |spills| {
+            const access_pos = self.cur_pos -| 1;
+            for (spills.items) |spill_alloc| {
+                try self.checkAccessAgainstAllBorrows(.{
+                    .root = .{ .alloc = spill_alloc },
+                    .is_mut = true,
+                }, access_pos, false);
+            }
         }
         const tags = self.air.instructions.items(.tag);
         const was_live = self.ssa_owners.remove(inst);
@@ -5834,6 +5958,16 @@ const CoreChecker = struct {
             .alloc => |a| a,
             .param => return,
         };
+        if (self.const_owner_spills.get(alloc_inst)) |src_ssa| {
+            if (self.consumed_ssa_owners.get(src_ssa)) |prev_loc| {
+                return self.failWithNote(
+                    prev_loc,
+                    "owner previously moved/consumed here",
+                    "zest.core.use_after_move: using moved owner '{f}' in call to '{s}' (pass '*const T' to borrow without moving ownership)",
+                    .{ ty.fmt(self.zcu), callee_name },
+                );
+            }
+        }
         if (!self.hasOwnerEntries(alloc_inst)) return;
         const path = extractOwnerPath(place);
         const prefix = path.slice();
@@ -7512,6 +7646,28 @@ const CoreChecker = struct {
                         }
                     }
                 }
+                if (ZestCommon.isStdZestBox(ret_unwrapped_for_policy, self.zcu) and
+                    ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(") and
+                    std.mem.eql(u8, callee_name, "fromBox") and
+                    arg_refs.len >= 1)
+                {
+                    if (extractBoxChildType(ret_unwrapped_for_policy, self.zcu)) |box_child| {
+                        if (self.zcu.isInterfaceType(box_child)) {
+                            const src_box_ty = self.air.typeOf(arg_refs[0], ip);
+                            const concrete_ty = extractBoxChildType(src_box_ty, self.zcu) orelse src_box_ty;
+                            const vu = classifyType(concrete_ty, self.zcu);
+                            const ok = (vu == .value or (vu == .owner and isBoxInterfaceSafeOwnerType(concrete_ty, self.zcu))) and
+                                !ZestCommon.typeCanContainScope(concrete_ty, self.zcu, 0);
+                            if (!ok) {
+                                return self.fail("zest.core.type_wall: std.zest.Box({f}).fromBox cannot box borrowed/non-movable type '{f}' ({s})", .{
+                                    box_child.fmt(self.zcu),
+                                    concrete_ty.fmt(self.zcu),
+                                    universeDisplayName(vu),
+                                });
+                            }
+                        }
+                    }
+                }
                 if (ZestCommon.isStdZestRc(ret_unwrapped_for_policy, self.zcu) and
                     ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(") and
                     std.mem.eql(u8, callee_name, "init") and
@@ -7604,7 +7760,8 @@ const CoreChecker = struct {
                             !std.mem.eql(u8, callee_name, "get") and
                             !std.mem.eql(u8, callee_name, "getMut") and
                             !std.mem.eql(u8, callee_name, "intoInner") and
-                            !std.mem.eql(u8, callee_name, "replace"))
+                            !std.mem.eql(u8, callee_name, "replace") and
+                            !std.mem.eql(u8, callee_name, "fromBox"))
                         {
                             return self.fail("zest.core.unsupported_op: Box.{s} is not allowed on Owner-payload Box '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
                         }
@@ -8602,8 +8759,25 @@ const CoreChecker = struct {
             const arg_u = classifyType(arg_ty, self.zcu);
             if (arg_ty.zigTypeTag(self.zcu) == .pointer or arg_u == .ref or arg_u == .view) {
                 try self.collectRefOriginPlaces(arg, false, &arg_origins, &arg_has_unknown);
-            } else if (self.resolvePlace(arg)) |ap_raw| {
-                try arg_origins.append(self.zcu.gpa, ap_raw);
+            } else {
+                if (self.resolvePlace(arg)) |ap_raw| {
+                    try arg_origins.append(self.zcu.gpa, ap_raw);
+                }
+                // Include every read-only const spill slot of a consumed SSA owner so
+                // intra-call aliasing like `takeBoth(alloc, &b, b)` is caught by the
+                // pairwise `arg_places` overlap check and `checkAccessAgainstAllBorrows`.
+                if (!is_non_consuming_std_recv and !is_mut_borrow_std_recv) {
+                    if (arg.toIndex()) |arg_i| {
+                        if (self.ssa_const_spills.get(arg_i)) |spills| {
+                            for (spills.items) |spill_alloc| {
+                                try self.appendUniquePlace(&arg_origins, .{
+                                    .root = .{ .alloc = spill_alloc },
+                                    .is_mut = true,
+                                });
+                            }
+                        }
+                    }
+                }
             }
             if (ai == 0 and arg_ty.zigTypeTag(self.zcu) == .pointer and (is_destroy_call or is_async_await or is_async_cancel)) {
                 const child_ty = arg_ty.childType(self.zcu);
@@ -8927,11 +9101,22 @@ const CoreChecker = struct {
                         try self.checkOwnerNotMovedByPlace(src_p, arg_ty, callee_name);
                     } else if (is_non_consuming_std_recv) {
                         try self.checkOwnerNotMovedByPlace(src_p, arg_ty, callee_name);
-                    } else {
+                    } else if (!(src_p.root == .param and owner_load_ptr == null and src_p.len == 0)) {
                         const restored = self.snapshotLiveOwnerKeysForPlace(src_p);
                         try self.markOwnerMovedByPlace(src_p, arg_ty, "zest.core.use_after_move: passing already moved owner '{f}' by value");
                         if (is_std and ret_ty.zigTypeTag(self.zcu) == .error_union and !restored.isEmpty()) {
                             try self.err_restored_owners.put(self.zcu.gpa, inst, restored);
+                        }
+                    } else if (is_std and ret_ty.zigTypeTag(self.zcu) == .error_union and arg_was_ssa_owner) {
+                        // A direct by-value `.arg` owner tracked in `ssa_owners` (e.g.
+                        // after a read-only const spill `b.get()`) is NOT freed by `std`
+                        // on OOM: restore it in `ssa_owners` on the error branch so Core
+                        // Zest reports the leak unless the error path frees it.
+                        if (arg.toIndex()) |arg_i| {
+                            try self.err_restored_owners.put(self.zcu.gpa, inst, .{
+                                .ssa_inst = arg_i,
+                                .ssa_loc = arg_ssa_loc,
+                            });
                         }
                     }
                 } else if (is_mut_borrow_std_recv) {
@@ -9698,12 +9883,15 @@ const CoreChecker = struct {
             const arg_ty = self.air.typeOf(arg, ip);
             _ = try self.checkTypeAllowed(arg_ty, "interface call argument");
             if (isHeapOwnerType(arg_ty, self.zcu)) {
-                const src_place_opt: ?Place = if (self.unwrapOwnerLoadOperand(arg)) |src_ptr|
+                const owner_load_ptr = self.unwrapOwnerLoadOperand(arg);
+                const src_place_opt: ?Place = if (owner_load_ptr) |src_ptr|
                     self.resolvePlace(src_ptr)
                 else
                     self.resolvePlace(arg);
                 if (src_place_opt) |src_p| {
-                    try self.markOwnerMovedByPlace(src_p, arg_ty, "zest.core.use_after_move: moving already moved owner '{f}' into interface call");
+                    if (!(src_p.root == .param and owner_load_ptr == null and src_p.len == 0)) {
+                        try self.markOwnerMovedByPlace(src_p, arg_ty, "zest.core.use_after_move: moving already moved owner '{f}' into interface call");
+                    }
                 }
             }
 
@@ -9724,8 +9912,27 @@ const CoreChecker = struct {
             if (arg_ty.zigTypeTag(self.zcu) == .pointer or arg_u == .ref or arg_u == .view) {
                 try self.collectRefOriginPlaces(arg, false, &arg_origins, &arg_has_unknown);
                 if (arg_has_unknown) ret_has_unknown.* = true;
-            } else if (self.resolvePlace(arg)) |ap_raw| {
-                try arg_origins.append(gpa, ap_raw);
+            } else {
+                if (self.resolvePlace(arg)) |ap_raw| {
+                    try arg_origins.append(gpa, ap_raw);
+                }
+                if (arg.toIndex()) |arg_i| {
+                    if (self.ssa_const_spills.get(arg_i)) |spills| {
+                        for (spills.items) |spill_alloc| {
+                            try self.appendUniquePlace(&arg_origins, .{
+                                .root = .{ .alloc = spill_alloc },
+                                .is_mut = true,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if (arg_ty.zigTypeTag(self.zcu) == .pointer) {
+                const child_ty = arg_ty.childType(self.zcu);
+                for (arg_origins.items) |cand| {
+                    try self.checkOwnerNotMovedByPlace(cand, child_ty, method_name);
+                }
             }
 
             for (arg_origins.items) |ap_raw| {
@@ -9895,7 +10102,7 @@ const CoreChecker = struct {
                     const elem_ty = self.air.typeOfIndex(inst, ip).childType(self.zcu);
                     if (self.cur_is_core) {
                         _ = try self.checkTypeAllowed(elem_ty, "local variable");
-                        if (isHeapOwnerType(elem_ty, self.zcu)) {
+                        if (isHeapOwnerType(elem_ty, self.zcu) and !self.const_owner_spills.contains(inst)) {
                             try self.registerOwnerAlloc(inst, elem_ty);
                         }
                     }
@@ -9913,7 +10120,37 @@ const CoreChecker = struct {
                         try self.checkGlobalAccess(data.bin_op.lhs);
                         try self.checkGlobalAccess(data.bin_op.rhs);
                         try self.checkNoForgedHandleConstRef(data.bin_op.rhs);
-                        try self.consumeSsaOwner(data.bin_op.rhs);
+                        const is_const_owner_spill = if (data.bin_op.lhs.toIndex()) |di|
+                            self.const_owner_spills.contains(di)
+                        else
+                            false;
+                        if (is_const_owner_spill) {
+                            if (data.bin_op.rhs.toIndex()) |ri| {
+                                if (self.consumed_ssa_owners.get(ri)) |prev_loc| {
+                                    const ty = self.air.typeOfIndex(ri, ip);
+                                    return self.failWithNote(
+                                        prev_loc,
+                                        "owner previously moved/consumed here",
+                                        "zest.core.use_after_move: affine owner '{f}' was already moved/consumed",
+                                        .{ty.fmt(self.zcu)},
+                                    );
+                                }
+                                // Ensure by-value owner parameters (`b: Box(T)`) and unwrapped
+                                // optional owner payloads (`if (opt) |b|`) that were not yet in
+                                // `ssa_owners` are tracked as live SSA owners so forgetting to
+                                // consume/deinit them is caught as a leak (and double-moves as
+                                // `use_after_move`) even though the read-only spill slot itself
+                                // does not own the value.
+                                if (!self.ssa_owners.contains(ri) and
+                                    isHeapOwnerType(self.air.typeOfIndex(ri, ip), self.zcu) and
+                                    !self.isNonOwningOwnerValue(data.bin_op.rhs))
+                                {
+                                    try self.addSsaOwner(ri);
+                                }
+                            }
+                        } else {
+                            try self.consumeSsaOwner(data.bin_op.rhs);
+                        }
 
                         const dst_ptr = data.bin_op.lhs;
                         if (self.resolvePlace(dst_ptr)) |dp| {
@@ -10980,6 +11217,10 @@ const CoreChecker = struct {
                             }
                         }
                     }
+                    if (self.blk_live_ssa_joins.fetchRemove(inst)) |lkv| {
+                        self.ssa_owners.deinit(self.zcu.gpa);
+                        self.ssa_owners = lkv.value;
+                    }
                     if (self.blk_ssa_owners.fetchRemove(inst) != null and self.cur_is_core) {
                         try self.addSsaOwner(inst);
                     }
@@ -11098,6 +11339,22 @@ const CoreChecker = struct {
                         if (br_was_ssa and isHeapOwnerType(blk_ty, self.zcu)) {
                             try self.blk_ssa_owners.put(self.zcu.gpa, target_blk, {});
                         }
+                    }
+                    // Join remaining live SSA owners AFTER `consumeSsaOwner(br_op)` so
+                    // SSA owners created inside a terminating branch (e.g. `if (opt) |b|`)
+                    // propagate across `br` to the enclosing block for leak detection,
+                    // while a `break :blk owner` result is not double-counted.
+                    if (self.blk_live_ssa_joins.getPtr(target_blk)) |lm| {
+                        var lit = self.ssa_owners.keyIterator();
+                        while (lit.next()) |k| {
+                            try lm.put(self.zcu.gpa, k.*, {});
+                        }
+                    } else {
+                        try self.blk_live_ssa_joins.put(self.zcu.gpa, target_blk, try self.ssa_owners.clone(self.zcu.gpa));
+                    }
+                    if (self.cur_is_core) {
+                        const br_op = data.br.operand;
+                        const blk_ty = self.air.typeOfIndex(target_blk, ip);
                         if (br_op.toIndex()) |bi| {
                             if (self.err_uninit_owners.get(bi)) |pl| {
                                 try self.blk_err_uninit.put(self.zcu.gpa, target_blk, pl);
@@ -11331,6 +11588,10 @@ const CoreChecker = struct {
                                 try self.recordAllocatorOriginForInst(inst, inst, ao);
                             }
                         }
+                    }
+                    if (self.blk_live_ssa_joins.fetchRemove(inst)) |lkv| {
+                        self.ssa_owners.deinit(self.zcu.gpa);
+                        self.ssa_owners = lkv.value;
                     }
                     if (self.blk_ssa_owners.fetchRemove(inst) != null and saved_is_core) {
                         try self.addSsaOwner(inst);
@@ -11996,6 +12257,16 @@ const CoreChecker = struct {
                             return self.fail("zest.core.unsafe_cast: ptr_cast changes pointee type '{f}' -> '{f}'", .{ src_ty.fmt(self.zcu), dst_ty.fmt(self.zcu) });
                         }
                         if (data.ty_op.operand.toIndex()) |oi| {
+                            if (self.const_owner_spills.get(oi)) |src_ssa| {
+                                if (self.consumed_ssa_owners.get(src_ssa)) |prev_loc| {
+                                    return self.failWithNote(
+                                        prev_loc,
+                                        "owner previously moved/consumed here",
+                                        "zest.core.use_after_move: affine owner '{f}' was already moved/consumed",
+                                        .{sc.fmt(self.zcu)},
+                                    );
+                                }
+                            }
                             if (self.alt_places.contains(oi) and oi != inst and !self.borrow_parent.contains(inst)) {
                                 try self.borrow_parent.put(self.zcu.gpa, inst, oi);
                             }
@@ -12740,6 +13011,7 @@ pub fn checkFunc(
     defer checker.deinit();
     const main_body = air.getMainBody();
     try checker.prescanBody(main_body);
+    try checker.finalizeConstOwnerSpills();
     try checker.prescanInterfaceDispatches();
     checker.cur_pos = 0;
     const term = try checker.checkBody(main_body);

@@ -1567,19 +1567,6 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
     }
 }
 
-fn isReservedInterfaceMethodName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "ptr") or
-        std.mem.eql(u8, name, "vtable") or
-        std.mem.eql(u8, name, "as") or
-        std.mem.eql(u8, name, "from") or
-        std.mem.eql(u8, name, "assertImpl") or
-        std.mem.eql(u8, name, "vtableFor") or
-        std.mem.eql(u8, name, "VTable") or
-        std.mem.eql(u8, name, "__zest_is_interface") or
-        std.mem.eql(u8, name, "__zest_is_mut") or
-        std.mem.startsWith(u8, name, "__zest_default_");
-}
-
 /// Resolves embedded super-interfaces and direct method prototypes for a `.zest`-only
 /// `interface_decl`, synthesizes its flat reified `VTable` struct, populates the two
 /// fat-pointer fields (`ptr`, `vtable`) on `struct_obj`, and registers `InterfaceInfo`
@@ -1690,7 +1677,7 @@ fn resolveInterfaceFields(
     var method_it = iface_decl.iterateMethods();
     while (method_it.next()) |method| {
         const name_slice = sema.code.nullTerminatedString(method.name);
-        if (isReservedInterfaceMethodName(name_slice)) {
+        if (Zcu.isReservedInterfaceMemberName(name_slice)) {
             return sema.fail(block, iface_src, "interface method name '{s}' is reserved", .{name_slice});
         }
         const method_name = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
@@ -1824,7 +1811,7 @@ fn resolveInterfaceFields(
                 if (is_priv and std.mem.startsWith(u8, nav_slice, "__zest_default_")) {
                     continue;
                 }
-                if (isReservedInterfaceMethodName(nav_slice)) {
+                if (Zcu.isReservedInterfaceMemberName(nav_slice)) {
                     return sema.fail(block, iface_src, "interface declaration name '{s}' is reserved", .{nav_slice});
                 }
                 for (methods.items) |m| {

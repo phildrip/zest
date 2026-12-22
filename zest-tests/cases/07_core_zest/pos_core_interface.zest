@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 18
+// CHECKS: 20
 // CORE-ONLY
 // PASS: 0
-// DESC: Positive Core Zest tests for Go-style structural interfaces, Box(I), Identity, Rc(T)/Rc(I), and safe *View cursors
+// DESC: Positive Core Zest tests for Go-style structural interfaces, Box(I), Identity, Rc(T)/Rc(I), safe *View cursors, embedded helper auto-forwarding, and Box(I).fromBox
 
 const std = @import("std");
 
@@ -478,6 +478,136 @@ const case_pos_ro_view_cursor_iface_helpers_and_upcast = struct {
     }
 };
 
+const case_pos_interface_embed_helper_autoforward = struct {
+    const RoBase = interface {
+        pub const Status = enum { ok, empty };
+        pub const MAGIC: u32 = 42;
+        fn getVal(self: *const Self) u32;
+        pub fn statusOf(v: u32) Status {
+            return if (v > 0) .ok else .empty;
+        }
+        pub fn doubled(self: Self) u32 {
+            return self.getVal() * 2;
+        }
+    };
+    const Left = interface {
+        RoBase;
+        fn leftOnly(self: *const Self) u32;
+    };
+    const Right = interface {
+        RoBase;
+        fn rightOnly(self: *const Self) u32;
+    };
+    const DiamondMut = interface {
+        Left;
+        Right;
+        fn bump(self: *Self) void;
+        fn readDoubled(self: *const Self) u32 {
+            return self.doubled();
+        }
+    };
+    const Impl = struct {
+        v: u32,
+        pub fn getVal(self: *const Impl) u32 {
+            return self.v;
+        }
+        pub fn leftOnly(self: *const Impl) u32 {
+            return self.v + 1;
+        }
+        pub fn rightOnly(self: *const Impl) u32 {
+            return self.v + 2;
+        }
+        pub fn bump(self: *Impl) void {
+            self.v += 1;
+        }
+    };
+    fn callRoOnConstPtr(p: *const Left) u32 {
+        return p.doubled();
+    }
+    pub fn zest_entry() void {
+        var impl: Impl = .{ .v = 5 };
+        {
+            const l: Left = &impl;
+            std.mem.doNotOptimizeAway(callRoOnConstPtr(&l));
+        }
+        const d: DiamondMut = &impl;
+        const st: DiamondMut.Status = DiamondMut.statusOf(d.readDoubled());
+        d.bump();
+        std.mem.doNotOptimizeAway(DiamondMut.MAGIC + d.doubled() + @intFromBool(st == .ok));
+    }
+};
+
+const case_pos_interface_box_from_box = struct {
+    const Resource = struct {
+        id: u32,
+        arena: std.zest.Arena,
+        pub fn get(self: *const Resource) i64 {
+            return @intCast(self.id);
+        }
+        pub fn add(self: *Resource, delta: i64) void {
+            self.id = @intCast(@as(i64, @intCast(self.id)) + delta);
+        }
+        pub fn deinit(self: Resource) void {
+            var r = self;
+            r.arena.deinit();
+        }
+    };
+    fn convertBoxParam(b: std.zest.Box(MemCounter)) std.zest.Box(Counter) {
+        std.mem.doNotOptimizeAway(b.get().val);
+        return std.zest.Box(Counter).fromBox(b);
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        {
+            const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 11 }) catch return;
+            var bi = convertBoxParam(b);
+            defer bi.deinit(alloc);
+            std.mem.doNotOptimizeAway(bi.view().get());
+        }
+        {
+            var b = std.zest.Box(MemCounter).init(alloc, .{ .val = 1 }) catch return;
+            b.getMut().val = 42;
+            const id1 = std.zest.identityOf(b.get());
+            var bi = std.zest.Box(Counter).fromBox(b);
+            defer bi.deinit(alloc);
+            const id2 = std.zest.identityOf(bi.view());
+            bi.view().add(3);
+            std.mem.doNotOptimizeAway(std.zest.Identity.eql(id1, id2));
+            std.mem.doNotOptimizeAway(bi.view().get());
+        }
+        {
+            const b_res = blk: {
+                var res: Resource = .{ .id = 7, .arena = std.zest.Arena.init(alloc) };
+                errdefer res.deinit();
+                _ = res.arena.dupe(u8, "core-fromBox") catch {
+                    res.deinit();
+                    return;
+                };
+                break :blk std.zest.Box(Resource).init(alloc, res) catch {
+                    res.deinit();
+                    return;
+                };
+            };
+            var bi_res = std.zest.Box(Counter).fromBox(b_res);
+            defer bi_res.deinit(alloc);
+            bi_res.view().add(2);
+            std.mem.doNotOptimizeAway(bi_res.view().get());
+        }
+        {
+            var list: std.ArrayList(std.zest.Box(Counter)) = .empty;
+            defer std.zest.deinitOwnedList(&list, alloc);
+            const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 9 }) catch return;
+            const bi = std.zest.Box(Counter).fromBox(b);
+            list.append(alloc, bi) catch {
+                var bi_err = bi;
+                bi_err.deinit(alloc);
+                return;
+            };
+            std.mem.doNotOptimizeAway(list.items[0].view().get());
+        }
+    }
+};
+
 pub fn main() void {
     case_pos_interface_readonly_and_mut.zest_entry();
     case_pos_interface_downcast.zest_entry();
@@ -497,4 +627,6 @@ pub fn main() void {
     case_pos_rc_concrete_and_interface.zest_entry();
     case_pos_ro_view_cursor_and_interface.zest_entry();
     case_pos_ro_view_cursor_iface_helpers_and_upcast.zest_entry();
+    case_pos_interface_embed_helper_autoforward.zest_entry();
+    case_pos_interface_box_from_box.zest_entry();
 }

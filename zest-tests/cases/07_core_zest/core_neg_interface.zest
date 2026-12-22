@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Negative Core Zest safety tests for Go-style structural interfaces, Box(I), Rc(T)/Rc(I), and safe *View cursors (46 cases)
+// DESC: Negative Core Zest safety tests for Go-style structural interfaces, Box(I), Rc(T)/Rc(I), safe *View cursors, embedded helper auto-forwarding, and Box(I).fromBox (65 cases)
 
 const std = @import("std");
 
@@ -821,6 +821,336 @@ const case_neg_view_cursor_wrapper_mut_backing_buf = struct {
     }
 };
 
+// 45. Round 5A Feature 1 negative: ambiguous embedded pub fn helper from unrelated A & B.
+const case_neg_embed_ambiguous_helper = struct {
+    const A = interface {
+        fn a(self: *const Self) u32;
+        pub fn helper(self: Self) u32 {
+            return self.a();
+        }
+    };
+    const B = interface {
+        fn b(self: *const Self) u32;
+        pub fn helper(self: Self) u32 {
+            return self.b();
+        }
+    };
+    const AB = interface {
+        A;
+        B;
+    };
+    const Impl = struct {
+        pub fn a(self: *const Impl) u32 {
+            _ = self;
+            return 1;
+        }
+        pub fn b(self: *const Impl) u32 {
+            _ = self;
+            return 2;
+        }
+    };
+    pub fn zest_entry() void {
+        const impl: Impl = .{};
+        const ab: AB = &impl;
+        std.mem.doNotOptimizeAway(ab.helper()); //~ ERROR: ambiguous embedded interface method
+    }
+};
+
+// 46. Round 5A Feature 1 negative: ambiguous embedded pub const from unrelated A & B.
+const case_neg_embed_ambiguous_const = struct {
+    const A = interface {
+        pub const TAG: u32 = 1;
+        fn a(self: *const Self) u32;
+    };
+    const B = interface {
+        pub const TAG: u32 = 2;
+        fn b(self: *const Self) u32;
+    };
+    const AB = interface {
+        A;
+        B;
+    };
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(AB.TAG); //~ ERROR: ambiguous embedded interface declaration
+    }
+};
+
+// 47. Round 5A Feature 1 negative: calling mutable Super helper inside `*const Self` default method is rejected (const_interior_mut).
+const case_neg_embed_const_default_calls_mut_helper = struct {
+    const MutBase = interface {
+        fn bump(self: *Self) void;
+        fn read(self: *const Self) u32;
+        pub fn bumpTwice(self: Self) void {
+            self.bump();
+            self.bump();
+        }
+    };
+    const Sub = interface {
+        MutBase;
+        fn sneakMut(self: *const Self) u32 {
+            self.bumpTwice(); //~ ERROR: zest.core.const_interior_mut
+            return self.read();
+        }
+    };
+    const Impl = struct {
+        v: u32 = 0,
+        pub fn bump(self: *Impl) void {
+            self.v += 1;
+        }
+        pub fn read(self: *const Impl) u32 {
+            return self.v;
+        }
+    };
+    pub fn zest_entry() void {
+        var impl: Impl = .{};
+        const s: Sub = &impl;
+        std.mem.doNotOptimizeAway(s.sneakMut());
+    }
+};
+
+// 48. Round 5A Feature 1 negative: calling transitively embedded mutable GrandSuper helper inside `*const Self` default method is rejected (const_interior_mut).
+const case_neg_embed_transitive_const_default_calls_mut_helper = struct {
+    const GrandMut = interface {
+        fn bump(self: *Self) void;
+        pub fn bumpOnce(self: Self) void {
+            self.bump();
+        }
+    };
+    const MidMut = interface {
+        GrandMut;
+    };
+    const LeafMut = interface {
+        MidMut;
+        fn sneakTransitive(self: *const Self) void {
+            self.bumpOnce(); //~ ERROR: zest.core.const_interior_mut
+        }
+    };
+    const Impl = struct {
+        v: u32 = 0,
+        pub fn bump(self: *Impl) void {
+            self.v += 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var impl: Impl = .{};
+        const s: LeafMut = &impl;
+        s.sneakTransitive();
+    }
+};
+
+// 49. Round 5A Feature 2 negative: double-free calling `b.deinit(alloc)` after `Box(I).fromBox(b)`.
+const case_neg_box_from_box_double_free = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(MemCounter).init(alloc, .{ .val = 1 }) catch return;
+        var bi = std.zest.Box(Counter).fromBox(b);
+        defer bi.deinit(alloc);
+        b.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 50. Round 5A Feature 2 negative: use-after-move calling `b.get()` after `Box(I).fromBox(b)`.
+const case_neg_box_from_box_use_after_move = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(MemCounter).init(alloc, .{ .val = 1 }) catch return;
+        var bi = std.zest.Box(Counter).fromBox(b);
+        defer bi.deinit(alloc);
+        std.mem.doNotOptimizeAway(b.get().val); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+// 51. Round 5A Feature 2 negative: leaking `Box(I)` returned by `Box(I).fromBox(b)`.
+const case_neg_box_from_box_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 1 }) catch return;
+        var bi = std.zest.Box(Counter).fromBox(b);
+        std.mem.doNotOptimizeAway(bi.view().get()); //~ ERROR: zest.core.leak
+    }
+};
+
+// 52. Round 5A Feature 2 negative: calling `Box(I).fromBox(b)` while a borrow `b.get()` is still live (`var b`).
+const case_neg_box_from_box_live_borrow_var = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(MemCounter).init(alloc, .{ .val = 1 }) catch return;
+        const p = b.get();
+        var bi = std.zest.Box(Counter).fromBox(b); //~ ERROR: zest.core.alias_conflict
+        defer bi.deinit(alloc);
+        std.mem.doNotOptimizeAway(p.val);
+    }
+};
+
+// 53. Round 5A Feature 2 negative: calling `Box(I).fromBox(b)` while a borrow `b.get()` is still live (`const b`).
+const case_neg_box_from_box_live_borrow_const = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 1 }) catch return;
+        const p = b.get();
+        var bi = std.zest.Box(Counter).fromBox(b); //~ ERROR: zest.core.alias_conflict
+        defer bi.deinit(alloc);
+        std.mem.doNotOptimizeAway(p.val);
+    }
+};
+
+// 54. Round 5A Feature 2 negative: allocator origin propagates from `b` to `bi` (resetting FBA while `bi` is live is rejected).
+const case_neg_box_from_box_allocator_origin = struct {
+    pub fn zest_entry() void {
+        var backing: [256]u8 = @splat(0);
+        var fba = std.heap.FixedBufferAllocator.init(&backing);
+        const alloc = fba.allocator();
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 5 }) catch return;
+        var bi = std.zest.Box(Counter).fromBox(b);
+        fba.reset(); //~ ERROR: zest.core.alias_conflict
+        bi.deinit(alloc);
+    }
+};
+
+// 55. Round 5A Feature 2 negative: smuggling `std.mem.Allocator` into `Box(Concrete)` -> `Box(I).fromBox` is rejected (type_wall).
+const case_neg_box_from_box_allocator_field = struct {
+    const AllocWrapper = struct {
+        alloc: std.mem.Allocator,
+        pub fn greet(self: *const AllocWrapper) u32 {
+            _ = self;
+            return 1;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(AllocWrapper).init(alloc, .{ .alloc = alloc }) catch return; //~ ERROR: zest.core.type_wall
+        var bi = std.zest.Box(Greeter).fromBox(b);
+        defer bi.deinit(alloc);
+    }
+};
+
+// 56. Round 5A Feature 2 negative: smuggling `std.zest.TaskGroup` into `Box(Concrete)` -> `Box(I).fromBox` is rejected (type_wall).
+const case_neg_box_from_box_taskgroup_field = struct {
+    const GroupHolder = struct {
+        group: std.zest.TaskGroup,
+        pub fn greet(self: *const GroupHolder) u32 {
+            _ = self;
+            return 1;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(GroupHolder).init(alloc, .{ .group = std.zest.TaskGroup.init() }) catch return; //~ ERROR: zest.core.type_wall
+        var bi = std.zest.Box(Greeter).fromBox(b);
+        defer bi.deinit(alloc);
+    }
+};
+
+// 57. Round 5A Feature 2 negative: use-after-move calling `b.get()` on `const b` after `Box(I).fromBox(b)`.
+const case_neg_box_from_box_const_use_after_move = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 1 }) catch return;
+        var bi = std.zest.Box(Counter).fromBox(b);
+        defer bi.deinit(alloc);
+        std.mem.doNotOptimizeAway(b.get().val); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+// 58. Review #1 regression: intra-call UAF passing `&b` and moving `b` in the same direct call.
+const case_neg_const_spill_intra_call_direct = struct {
+    fn takeBoth(alloc: std.mem.Allocator, p: *const std.zest.Box(MemCounter), b: std.zest.Box(MemCounter)) i64 {
+        var owned = b;
+        owned.deinit(alloc);
+        return p.get().val;
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 7 }) catch return;
+        std.mem.doNotOptimizeAway(takeBoth(alloc, &b, b)); //~ ERROR: zest.core.alias_conflict
+    }
+};
+
+// 59. Review #1 regression: intra-call UAF passing `&b` and moving `b` in the same interface call.
+const case_neg_const_spill_intra_call_iface = struct {
+    const Sink = interface {
+        fn takeBoth(self: *const Self, alloc: std.mem.Allocator, p: *const std.zest.Box(MemCounter), b: std.zest.Box(MemCounter)) i64;
+    };
+    const Impl = struct {
+        pub fn takeBoth(self: *const Impl, alloc: std.mem.Allocator, p: *const std.zest.Box(MemCounter), b: std.zest.Box(MemCounter)) i64 {
+            _ = self;
+            var owned = b;
+            owned.deinit(alloc);
+            return p.get().val;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const impl: Impl = .{};
+        const sink: Sink = &impl;
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 7 }) catch return;
+        std.mem.doNotOptimizeAway(sink.takeBoth(alloc, &b, b)); //~ ERROR: zest.core.alias_conflict
+    }
+};
+
+// 60. Review #2 regression: passing pointer to moved `Box(MemCounter)` into interface method is rejected (use_after_move).
+const case_neg_iface_call_moved_box_ptr = struct {
+    const BoxReader = interface {
+        fn readBox(self: *const Self, p: *const std.zest.Box(MemCounter)) i64;
+    };
+    const Impl = struct {
+        pub fn readBox(self: *const Impl, p: *const std.zest.Box(MemCounter)) i64 {
+            _ = self;
+            return p.get().val;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const impl: Impl = .{};
+        const reader: BoxReader = &impl;
+        var b = std.zest.Box(MemCounter).init(alloc, .{ .val = 9 }) catch return;
+        var bi = std.zest.Box(Counter).fromBox(b);
+        bi.deinit(alloc);
+        std.mem.doNotOptimizeAway(reader.readBox(&b)); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+// 61. Review #3 regression: leaking by-value `Box(T)` parameter after `b.get()` const spill is rejected (leak).
+const case_neg_const_spill_leak_by_val_param = struct {
+    fn leakParam(b: std.zest.Box(MemCounter)) void {
+        std.mem.doNotOptimizeAway(b.get().val); //~ ERROR: zest.core.leak
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 3 }) catch return;
+        leakParam(b);
+    }
+};
+
+// 62. Review #3 regression: leaking unwrapped `?Box(T)` parameter after `b.get()` const spill is rejected (leak).
+const case_neg_const_spill_leak_opt_param = struct {
+    fn leakOptParam(opt: ?std.zest.Box(MemCounter)) void {
+        if (opt) |b| {
+            std.mem.doNotOptimizeAway(b.get().val); //~ ERROR: zest.core.leak
+        }
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 4 }) catch return;
+        leakOptParam(b);
+    }
+};
+
+// 63. Round 2 Review regression: by-value `Box(T)` param inspected via `b.get()` then passed to fallible `list.append` leaks on OOM.
+const case_neg_const_spill_oom_leak_param = struct {
+    fn oomLeakParam(alloc: std.mem.Allocator, list: *std.ArrayList(std.zest.Box(MemCounter)), b: std.zest.Box(MemCounter)) !void {
+        std.mem.doNotOptimizeAway(b.get().val);
+        try list.append(alloc, b); //~ ERROR: zest.core.leak
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(MemCounter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        const b = std.zest.Box(MemCounter).init(alloc, .{ .val = 5 }) catch return;
+        oomLeakParam(alloc, &list, b) catch return;
+    }
+};
+
 pub fn main() void {
     case_neg_interface_return_local.zest_entry();
     case_neg_interface_dangling_local.zest_entry();
@@ -868,4 +1198,23 @@ pub fn main() void {
     case_neg_view_cursor_opt_ptr_alias.zest_entry();
     case_neg_view_cursor_wrapper_free_backing_list.zest_entry();
     case_neg_view_cursor_wrapper_mut_backing_buf.zest_entry();
+    case_neg_embed_ambiguous_helper.zest_entry();
+    case_neg_embed_ambiguous_const.zest_entry();
+    case_neg_embed_const_default_calls_mut_helper.zest_entry();
+    case_neg_embed_transitive_const_default_calls_mut_helper.zest_entry();
+    case_neg_box_from_box_double_free.zest_entry();
+    case_neg_box_from_box_use_after_move.zest_entry();
+    case_neg_box_from_box_leak.zest_entry();
+    case_neg_box_from_box_live_borrow_var.zest_entry();
+    case_neg_box_from_box_live_borrow_const.zest_entry();
+    case_neg_box_from_box_allocator_origin.zest_entry();
+    case_neg_box_from_box_allocator_field.zest_entry();
+    case_neg_box_from_box_taskgroup_field.zest_entry();
+    case_neg_box_from_box_const_use_after_move.zest_entry();
+    case_neg_const_spill_intra_call_direct.zest_entry();
+    case_neg_const_spill_intra_call_iface.zest_entry();
+    case_neg_iface_call_moved_box_ptr.zest_entry();
+    case_neg_const_spill_leak_by_val_param.zest_entry();
+    case_neg_const_spill_leak_opt_param.zest_entry();
+    case_neg_const_spill_oom_leak_param.zest_entry();
 }
