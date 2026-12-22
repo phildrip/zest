@@ -39,7 +39,7 @@
   <main class="container">
     <h2>Compiler Backend vs LLVM</h2>
     <p>
-      A compiler backend turns your program into CPU machine instructions. Most native languages, including Zig and Rust, rely on LLVM for this step: it generates fast code, but it is a huge dependency that slows down builds. Zest replaces LLVM with <code>ZestSSA</code>, its own smaller backend written in Zig.
+      Most native compilers, including Zig and Rust, rely on LLVM, which generates fast code at the cost of a large dependency and slow builds. Zest replaces LLVM with <code>ZestSSA</code>, a smaller backend written in Zig.
     </p>
     <div class="table-wrap">
       <table>
@@ -52,7 +52,7 @@
         </thead>
         <tbody>
           <tr>
-            <td>10 compute kernels, <code>ReleaseFast</code></td>
+            <td>10 CPU benchmarks, <code>ReleaseFast</code></td>
             <td class="num">135.1 ms / 159.0 ms</td>
             <td><strong>1.18&times; faster</strong>, 10/10 bit-exact</td>
           </tr>
@@ -80,7 +80,7 @@
 
     <h2>Details &amp; Reproduction</h2>
     <p>
-      Native async I/O (such as Linux <code>io_uring</code>) lets a server handle thousands of simultaneous network connections on a handful of CPU threads instead of one OS thread per connection. <code>SimIo</code> lets you test that async code deterministically in memory without real sockets or clocks, replaying failures from a seed.
+      The async harness benchmarks keep-alive HTTP/1.1 servers and in-process concurrency across <code>std.zest.Uring</code> (<code>io_uring</code>), Zig, Rust, Go, and C. <code>SimIo</code> runs the same async code deterministically in memory with fault injection and exact seed replay.
     </p>
 
     <details class="disclosure">
@@ -261,11 +261,11 @@
             <tbody>
               <tr>
                 <td class="mono">x86_64-linux</td>
-                <td>ELF / SysV ABI. 10/10 bit-exact kernels. BLAKE3 (fast content hash) incremental cache cuts rebuild codegen by 35%, 22 ms with <code>-fincremental</code>.</td>
+                <td>ELF / SysV ABI. 10/10 bit-exact CPU benchmarks. BLAKE3 incremental cache cuts rebuild codegen by 35%, 22 ms with <code>-fincremental</code>.</td>
               </tr>
               <tr>
                 <td class="mono">x86_64-windows</td>
-                <td>COFF / Win64 ABI. 1,485 functions compiled in <code>kernels.exe</code>. 10/10 kernels bit-exact.</td>
+                <td>COFF / Win64 ABI. 1,485 functions compiled in <code>kernels.exe</code>. 10/10 CPU benchmarks bit-exact.</td>
               </tr>
               <tr>
                 <td class="mono">aarch64-linux / macos</td>
@@ -285,9 +285,9 @@
       <summary>Where LLVM Still Wins</summary>
       <div class="disclosure-body">
         <ul>
-          <li><strong>Code size (<code>.text</code>, compiled machine-code size on disk):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.2.0</code>.</li>
-          <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>, source-text lexing):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
-          <li><strong><code>aarch64</code> <code>sret</code> (returning large structs by value):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
+          <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.2.0</code>.</li>
+          <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
+          <li><strong>Large struct returns on <code>aarch64</code> (<code>sret</code>):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
         </ul>
       </div>
     </details>

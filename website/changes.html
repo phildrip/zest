@@ -31,7 +31,7 @@
     <div class="container hero-inner">
       <h1>Changes &amp; Roadmap</h1>
       <p class="lead">
-        Zig is a modern C-like systems language focused on explicit control over memory and hardware. Zest is an independent fork of Zig <code>0.17.1</code> (respecting upstream's policy against AI-assisted contributions) that adds compile-time memory safety, a faster non-LLVM backend, and built-in async and profiling tools while keeping existing <code>.zig</code> code working.
+        Zest is an independent fork of Zig <code>0.17.1</code>. Upstream does not accept AI-assisted contributions, so Zest tracks its own path: compile-time memory safety, a non-LLVM backend, and built-in async and GPU tooling while keeping existing <code>.zig</code> code working.
       </p>
     </div>
   </section>
@@ -59,7 +59,7 @@
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3 (fast content hash) incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster kernels and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
+                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3 incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster on 10 CPU benchmarks and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
@@ -88,11 +88,12 @@
     </details>
 
     <h2>What Is Still Rough</h2>
+    <p>Known gaps in <code>v0.1.2</code>:</p>
     <ul>
-      <li><strong><code>aarch64</code> <code>sret</code> (returning large structs by value):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
+      <li><strong>Large struct returns on <code>aarch64</code> (<code>sret</code>):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
       <li><strong>Standalone <code>.c</code> files without LLVM:</strong> <code>-Duse-llvm=false</code> builds compile <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) requires an LLVM-enabled compiler or external C compiler (<code>aro</code> does not yet emit C object files).</li>
-      <li><strong>Code size (<code>.text</code>, compiled machine-code size on disk):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
-      <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>, source-text lexing):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
+      <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
+      <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
       <li><strong>Interfaces:</strong> Go-style <code>interface</code> dynamic dispatch for <code>View</code> and <code>Box</code> is designed, not yet landed.</li>
       <li><strong>GPU backends:</strong> Experimental <code>std.zest.gpu</code> (SPIR-V 1.6, bare-metal AMD <code>/dev/kfd</code> <code>gfx90c</code>, <code>SimGpu</code>, and <code>std.zest.gpu.trace</code>) ships as a <code>v0.1.2</code> preview; NVIDIA PTX and Apple Metal backends are planned.</li>
     </ul>
@@ -112,6 +113,7 @@
       <li>Finish <code>aarch64</code> large struct returns (<code>sret</code>).</li>
       <li>Shrink <code>.text</code> code size toward LLVM parity and close the <code>Tokenizer.next</code> gap.</li>
       <li>Land Go-style <code>interface</code> support for <code>View</code> and <code>Box</code> in <code>.zest</code>.</li>
+      <li>Expand ergonomics tooling: fuller <code>zest lsp</code>, <code>zest mcp</code>, <code>zest explain</code>, and editor integration.</li>
       <li>Add a parallel cold linker plus fast incremental relinking.</li>
     </ul>
 

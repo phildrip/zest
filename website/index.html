@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zest — Fast, safe code, fast.</title>
-  <meta name="description" content="Fast, safe code, fast. Zest is a fork of Zig, with Rust-style safety, no LLVM dependency, and faster build and run speeds.">
+  <meta name="description" content="Fast like C at runtime, fast like Go at build, safe like Rust. Zest is a Zig fork with compile-time memory safety, no LLVM, io_uring, and experimental GPU compute.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -31,35 +31,38 @@
     <div class="container hero-inner">
       <h1>Fast, safe code, fast.</h1>
       <p class="lead">
-        Zest is a fork of Zig, with Rust-style safety, no LLVM dependency, and faster build and run speeds.
+        Fast like C at runtime, fast like Go at build, safe like Rust. A pragmatic Zig fork with compile-time memory safety, no LLVM, and experimental GPU compute.
       </p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="install.html">Install v0.1.2</a>
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
       <ul class="stat-chips" aria-label="Verified v0.1.2 measurements">
-        <li class="stat-chip"><strong>1.18&times;</strong><span>vs LLVM (kernels)</span></li>
-        <li class="stat-chip"><strong>12&times;</strong><span>faster builds vs Zig</span></li>
-        <li class="stat-chip"><strong>50</strong><span>Lean 4 formal proofs</span></li>
+        <li class="stat-chip"><strong>0.95 s</strong><span>clean HTTP build (vs 12.2 s Zig)</span></li>
+        <li class="stat-chip"><strong>0</strong><span>LLVM dependencies</span></li>
+        <li class="stat-chip"><strong>8 / 8</strong><span>memory bugs caught at compile time</span></li>
       </ul>
     </div>
   </section>
 
   <main class="container">
     <section class="page-section">
-      <h2>Overview</h2>
+      <h2>Why Zest</h2>
       <p>
-        Zest compiles directly to native machine code with no garbage collector. In <code>.zest</code> files, the compiler catches memory bugs before your program runs, without requiring lifetime annotations. It skips LLVM in favor of its own smaller compiler backend (<code>ZestSSA</code>) so builds finish in seconds.
+        I forked Zig as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those lightweight restrictions also pair cleanly with a self-hosted backend (<code>ZestSSA</code>) that drops LLVM, brings clean builds under a second, and compiles straight to GPUs.
       </p>
       <p>
-        Existing <code>.zig</code> files and C/C++ code continue to work in the same project, kept in separate files from checked <code>.zest</code> code.
+        I like where Zig has been heading, but its policy against AI-assisted contributions meant I could never meaningfully contribute there. Forking was the only way to experiment at this pace with AI-assisted development: a non-LLVM compiler, <code>io_uring</code>, experimental GPU compute, and Go-style interfaces on the way in <code>v0.2</code>.
+      </p>
+      <p>
+        Zest is still young. Even in the AI age, a compiler and ecosystem take time to bake. Existing <code>.zig</code> files still compile unchanged alongside <code>.zest</code> files, so you can try it one file at a time.
       </p>
     </section>
 
     <section class="page-section">
       <h2>What Zest Looks Like</h2>
       <p>
-        This program allocates an array on the heap, splits it into two halves that the compiler proves do not overlap, and fills a separate output buffer. The <code>defer</code> line frees the array automatically when the function exits with no garbage collector; forgetting to free it or freeing it twice is a compile error.
+        This program allocates an array on the heap, splits it into two non-overlapping halves, and writes to a separate output buffer. <code>defer</code> frees the array when the function exits, with no garbage collector. Forgetting to free it or freeing twice is a compile error.
       </p>
       <div class="code-block">
         <div class="code-block-header">
@@ -87,7 +90,7 @@ pub fn main() !void {
     <section class="page-section">
       <h2>Benchmarks vs Zig &amp; Rust</h2>
       <p>
-        These rows measure how fast the compiler builds real programs, how fast the compiled code runs, and how much RAM (RSS) an async server uses under 2,048 simultaneous connections.
+        Build times, runtime speed, and server RAM (RSS) under 2,048 concurrent connections.
       </p>
       <p class="muted">
         Ryzen 7 5700G, Linux <code>x86_64</code>, release builds (<code>-mcpu=native</code>), bit-exact verified outputs. Lower is better except throughput (req/s).
@@ -122,7 +125,7 @@ pub fn main() !void {
               <td class="num">&mdash;</td>
             </tr>
             <tr>
-              <td>10 compute kernels</td>
+              <td>10 CPU benchmarks</td>
               <td class="num"><strong>135.1 ms</strong></td>
               <td class="num">159.0 ms</td>
               <td class="num">&mdash;</td>
@@ -155,7 +158,7 @@ pub fn main() !void {
         </table>
       </div>
       <p class="muted">
-        Zest uses its own <code>ZestSSA</code> backend and Linux <code>io_uring</code> async I/O; Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile); Rust uses <code>rustc 1.99.1</code> and <code>tokio</code> (warm crate cache, ThinLTO). <a href="benchmarks.html">Full methodology &amp; known gaps &rarr;</a>
+        Zest uses <code>ZestSSA</code> and Linux <code>io_uring</code>; Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile); Rust uses <code>rustc 1.99.1</code> and <code>tokio</code> (warm crate cache, ThinLTO). <a href="benchmarks.html">Full methodology &amp; known gaps &rarr;</a>
       </p>
     </section>
 

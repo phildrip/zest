@@ -39,7 +39,7 @@
   <main class="container">
     <h2>Three Type Categories</h2>
     <p>
-      Languages without a garbage collector make it easy to free memory too early, free it twice, or let two threads write the same memory at once. Zest prevents these bugs by separating every type in a <code>.zest</code> file into three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), and temporary references (<code>View</code>) that cannot outlive a function call.
+      Without a garbage collector, it is easy to free memory early, free it twice, or race two threads on the same memory. Zest prevents these bugs by sorting every type in a <code>.zest</code> file into three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), and temporary references (<code>View</code>) that cannot outlive a call.
     </p>
     <p>
       Because temporary references cannot be stored in structs, globals, or heap containers, the compiler checks them locally with no lifetime annotations. Regular <code>.zig</code> files remain unchecked behind a strict per-file boundary.
@@ -225,10 +225,10 @@
 
     <h2>Formal Proofs in Lean 4</h2>
     <p>
-      Lean 4 is a proof assistant that mathematically checks theorems, like a compiler for math. Zest uses it in <code>proofs/lean4/</code> to prove that its core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key optimizer rewrites preserve exact program behavior.
+      <code>proofs/lean4/</code> holds 50 machine-checked Lean 4 theorems proving that Zest's core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key <code>ZestSSA</code> optimizer rewrites preserve exact program behavior.
     </p>
     <p>
-      In Lean, <code>sorry</code> is a placeholder for an unfinished proof; Zest has zero. The <code>zest_verify</code> tool seals verified build artifacts with a BLAKE3 (fast content hash) proof receipt.
+      Zest has zero <code>sorry</code> placeholders (unfinished proofs). <code>zest_verify</code> seals verified build artifacts with a BLAKE3 proof receipt.
     </p>
 
     <ul class="stat-chips" aria-label="Lean 4 verification metrics">
