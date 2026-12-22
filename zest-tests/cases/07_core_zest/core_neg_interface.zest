@@ -1639,6 +1639,305 @@ const case_neg_iface_const_list_interior_mut = struct {
     }
 };
 
+// 89. Round 7A: mutating local variable while `I.Const` view is live is rejected (alias_conflict).
+const case_neg_iface_const_mut_local = struct {
+    pub fn zest_entry() void {
+        var mc: MemCounter = .{ .val = 1 };
+        const c: Counter.Const = &mc;
+        mc.val = 2; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(c.get());
+    }
+};
+
+// 90. Round 7A: calling mutable method on `I` while `I.Const` projection is live is rejected (alias_conflict).
+const case_neg_iface_const_mut_during_projection = struct {
+    pub fn zest_entry() void {
+        var mc: MemCounter = .{ .val = 1 };
+        const m: Counter = &mc;
+        const c: Counter.Const = m;
+        m.add(1); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(c.get());
+    }
+};
+
+// 91. Round 7A: deiniting `Box(I)` while `b.viewConst()` is live is rejected (alias_conflict).
+const case_neg_box_deinit_while_view_const_live = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 5 }) catch return;
+        const v = b.viewConst();
+        b.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(v.get());
+    }
+};
+
+// 92. Round 7A: mutating `Box(I)` via `b.view().add()` while `b.viewConst()` is live is rejected (alias_conflict).
+const case_neg_box_mut_while_view_const_live = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 5 }) catch return;
+        defer b.deinit(alloc);
+        const v = b.viewConst();
+        b.view().add(1); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(v.get());
+    }
+};
+
+// 93. Round 7A: deiniting `Rc(I)` while `rc.viewConst()` is live is rejected (alias_conflict).
+const case_neg_rc_deinit_while_view_const_live = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(Counter).init(alloc, MemCounter{ .val = 5 }) catch return;
+        const v = rc.viewConst();
+        rc.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(v.get());
+    }
+};
+
+// 94. Round 7A: returning `I.Const` borrowed from a local variable (with param) is rejected (dangling_return).
+const case_neg_iface_const_dangling_local = struct {
+    fn makeDangling(other: *const MemCounter) Counter.Const {
+        _ = other;
+        var local: MemCounter = .{ .val = 1 };
+        const c: Counter.Const = &local;
+        return c; //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry() void {
+        const m: MemCounter = .{ .val = 2 };
+        const c = makeDangling(&m);
+        std.mem.doNotOptimizeAway(c.get());
+    }
+};
+
+// 95. Round 7A: returning `I.Const` borrowed from param 1 (not param 0) is rejected (return_borrow).
+const case_neg_iface_const_return_param1 = struct {
+    fn pickSecond(a: *const MemCounter, b: *const MemCounter) Counter.Const {
+        _ = a;
+        const c: Counter.Const = b;
+        return c; //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry() void {
+        const m1: MemCounter = .{ .val = 1 };
+        const m2: MemCounter = .{ .val = 2 };
+        std.mem.doNotOptimizeAway(pickSecond(&m1, &m2).get());
+    }
+};
+
+// 96. Round 7A: returning `Box(I).viewConst()` from param 1 is rejected (return_borrow).
+const case_neg_box_view_const_return_param1 = struct {
+    fn pickSecond(a: *const std.zest.Box(Counter), b: *const std.zest.Box(Counter)) Counter.Const {
+        _ = a;
+        return b.viewConst(); //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b1 = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 1 }) catch return;
+        defer b1.deinit(alloc);
+        var b2 = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 2 }) catch return;
+        defer b2.deinit(alloc);
+        std.mem.doNotOptimizeAway(pickSecond(&b1, &b2).get());
+    }
+};
+
+// 97. Round 7A: returning `Rc(I).viewConst()` from param 1 is rejected (return_borrow).
+const case_neg_rc_view_const_return_param1 = struct {
+    fn pickSecond(a: *const std.zest.Rc(Counter), b: *const std.zest.Rc(Counter)) Counter.Const {
+        _ = a;
+        return b.viewConst(); //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var r1 = std.zest.Rc(Counter).init(alloc, MemCounter{ .val = 1 }) catch return;
+        defer r1.deinit(alloc);
+        var r2 = std.zest.Rc(Counter).init(alloc, MemCounter{ .val = 2 }) catch return;
+        defer r2.deinit(alloc);
+        std.mem.doNotOptimizeAway(pickSecond(&r1, &r2).get());
+    }
+};
+
+// 98. Round 7A: storing `I.Const` directly in `ArrayList` is rejected (type_wall).
+const case_neg_iface_const_in_arraylist = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(Counter.Const) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+    }
+};
+
+// 99. Round 7A: erasing a Scope/TaskGroup-containing concrete type into `I.Const` is rejected (type_wall).
+const case_neg_iface_const_erase_taskgroup = struct {
+    const GroupHolder = struct {
+        group: std.zest.TaskGroup,
+        pub fn get(self: *const GroupHolder) i64 {
+            _ = self;
+            return 1;
+        }
+        pub fn add(self: *GroupHolder, delta: i64) void {
+            _ = self;
+            _ = delta;
+        }
+    };
+    pub fn zest_entry() void {
+        var h: GroupHolder = .{ .group = std.zest.TaskGroup.init() };
+        const c: Counter.Const = &h; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(c.get());
+    }
+};
+
+// 100. Round 7A: mutating through a returned read-only map iterator (`struct { map: *const Map }`) is STILL rejected (const_interior_mut).
+const case_neg_const_map_iter_interior_mut = struct {
+    const Map = std.AutoArrayHashMapUnmanaged(i32, std.ArrayListUnmanaged(u8));
+    const IterFor = struct {
+        map: *const Map,
+        idx: usize,
+        pub fn sneakMut(self: IterFor) void {
+            if (self.idx < self.map.count()) {
+                const vals = self.map.values(); //~ ERROR: zest.core.const_interior_mut
+                if (vals[self.idx].items.len > 0) vals[self.idx].items[0] = 99;
+            }
+        }
+    };
+    fn fromMapBegin(m: *const Map) IterFor {
+        return .{ .map = m, .idx = 0 };
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var m: Map = .empty;
+        defer std.zest.deinitOwnedMap(&m, alloc);
+        var v: std.ArrayListUnmanaged(u8) = .empty;
+        v.append(alloc, 7) catch {
+            v.deinit(alloc);
+            return;
+        };
+        m.putNoClobber(alloc, 1, v) catch {
+            v.deinit(alloc);
+            return;
+        };
+        const it = fromMapBegin(&m);
+        it.sneakMut();
+    }
+};
+
+// 101. Round 7A Defect 2: returning mutable `[]u8` from `ListIter { list: *const List }` is rejected (const_interior_mut).
+const case_neg_list_iter_return_mut_slice = struct {
+    const List = std.ArrayListUnmanaged(u8);
+    const ListIter = struct {
+        list: *const List,
+    };
+    fn escapeSlice(it: ListIter) []u8 {
+        return it.list.items; //~ ERROR: zest.core.const_interior_mut
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var l: List = .empty;
+        defer l.deinit(alloc);
+        l.append(alloc, 1) catch return;
+        const s = escapeSlice(.{ .list = &l });
+        s[0] = 9;
+    }
+};
+
+// 102. Round 7A Defect 2: mutating `it.list.items[0]` via `ListIter { list: *const List }` is rejected (const_interior_mut).
+const case_neg_list_iter_mutate_elem = struct {
+    const List = std.ArrayListUnmanaged(u8);
+    const ListIter = struct {
+        list: *const List,
+    };
+    fn mutateIter(it: ListIter) void {
+        if (it.list.items.len > 0) it.list.items[0] = 99; //~ ERROR: zest.core.const_interior_mut
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var l: List = .empty;
+        defer l.deinit(alloc);
+        l.append(alloc, 1) catch return;
+        mutateIter(.{ .list = &l });
+    }
+};
+
+// 103. Round 7A Defect 2: mutating through `[1]*const List` array is rejected (const_interior_mut).
+const case_neg_array_const_owner_mutate = struct {
+    const List = std.ArrayListUnmanaged(u8);
+    fn mutateArr(arr: [1]*const List) void {
+        if (arr[0].items.len > 0) arr[0].items[0] = 99; //~ ERROR: zest.core.const_interior_mut
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var l: List = .empty;
+        defer l.deinit(alloc);
+        l.append(alloc, 1) catch return;
+        mutateArr(.{&l});
+    }
+};
+
+// 104. Round 7A Defect 2: mutating through `union(enum) { list: *const List, none: void }` is rejected (const_interior_mut).
+const case_neg_union_const_owner_mutate = struct {
+    const List = std.ArrayListUnmanaged(u8);
+    const UnionIter = union(enum) {
+        list: *const List,
+        none: void,
+    };
+    fn mutateUnion(u: UnionIter) void {
+        switch (u) {
+            .list => |l| {
+                if (l.items.len > 0) l.items[0] = 99; //~ ERROR: zest.core.const_interior_mut
+            },
+            .none => {},
+        }
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var l: List = .empty;
+        defer l.deinit(alloc);
+        l.append(alloc, 1) catch return;
+        mutateUnion(.{ .list = &l });
+    }
+};
+
+// 105. Round 7A Defect 3: mutating element through `?[]const List` inside callee is rejected (const_interior_mut).
+const case_neg_slice_const_owner_mutate_direct = struct {
+    const List = std.ArrayListUnmanaged(u8);
+    fn sneakSlice(s: ?[]const List) void {
+        const sl = s orelse return;
+        if (sl.len > 0 and sl[0].items.len > 0) {
+            sl[0].items[0] = 99; //~ ERROR: zest.core.const_interior_mut
+        }
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var outer: std.ArrayListUnmanaged(List) = .empty;
+        defer std.zest.deinitOwnedList(&outer, alloc);
+        var inner: List = .empty;
+        inner.append(alloc, 1) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        outer.append(alloc, inner) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        sneakSlice(outer.items);
+    }
+};
+
+// 106. Round 7A Defect 3: passing `outer.items` from `*const ArrayListUnmanaged(List)` to `?[]const List` is rejected (const_interior_mut).
+const case_neg_slice_const_owner_pass_from_const_outer = struct {
+    const List = std.ArrayListUnmanaged(u8);
+    fn takeSlice(s: ?[]const List) usize {
+        const sl = s orelse return 0;
+        return sl.len;
+    }
+    fn forwardConst(outer: *const std.ArrayListUnmanaged(List)) usize {
+        return takeSlice(outer.items); //~ ERROR: zest.core.const_interior_mut
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var outer: std.ArrayListUnmanaged(List) = .empty;
+        defer std.zest.deinitOwnedList(&outer, alloc);
+        std.mem.doNotOptimizeAway(forwardConst(&outer));
+    }
+};
+
 pub fn main() void {
     case_neg_interface_return_local.zest_entry();
     case_neg_interface_dangling_local.zest_entry();
@@ -1730,4 +2029,22 @@ pub fn main() void {
     case_neg_cursor_smuggle_mixed_global_opt.zest_entry();
     case_neg_cursor_smuggle_iface_mix_field_ptr.zest_entry();
     case_neg_iface_const_list_interior_mut.zest_entry();
+    case_neg_iface_const_mut_local.zest_entry();
+    case_neg_iface_const_mut_during_projection.zest_entry();
+    case_neg_box_deinit_while_view_const_live.zest_entry();
+    case_neg_box_mut_while_view_const_live.zest_entry();
+    case_neg_rc_deinit_while_view_const_live.zest_entry();
+    case_neg_iface_const_dangling_local.zest_entry();
+    case_neg_iface_const_return_param1.zest_entry();
+    case_neg_box_view_const_return_param1.zest_entry();
+    case_neg_rc_view_const_return_param1.zest_entry();
+    case_neg_iface_const_in_arraylist.zest_entry();
+    case_neg_iface_const_erase_taskgroup.zest_entry();
+    case_neg_const_map_iter_interior_mut.zest_entry();
+    case_neg_list_iter_return_mut_slice.zest_entry();
+    case_neg_list_iter_mutate_elem.zest_entry();
+    case_neg_array_const_owner_mutate.zest_entry();
+    case_neg_union_const_owner_mutate.zest_entry();
+    case_neg_slice_const_owner_mutate_direct.zest_entry();
+    case_neg_slice_const_owner_pass_from_const_outer.zest_entry();
 }

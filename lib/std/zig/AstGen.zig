@@ -5663,6 +5663,7 @@ fn isReservedInterfaceMemberName(name: []const u8) bool {
         mem.eql(u8, name, "assertImpl") or
         mem.eql(u8, name, "vtableFor") or
         mem.eql(u8, name, "VTable") or
+        mem.eql(u8, name, "Const") or
         mem.eql(u8, name, "__zest_is_interface") or
         mem.eql(u8, name, "__zest_is_mut") or
         mem.startsWith(u8, name, "__zest_default_");

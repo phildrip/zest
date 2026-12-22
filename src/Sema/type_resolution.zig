@@ -1618,6 +1618,12 @@ fn resolveInterfaceFields(
 
         // Copy slices/indices before any further map lookups.
         const super_info = zcu.interface_types.get(embed_ty.toIntern()).?;
+        if (super_info.base_iface != .none) {
+            return sema.fail(block, iface_src, "cannot embed read-only interface projection '{f}'; embed '{f}' directly instead", .{
+                embed_ty.fmt(zcu),
+                Type.fromInterned(super_info.base_iface).fmt(zcu),
+            });
+        }
         const super_methods = super_info.methods;
         const super_embeds = super_info.embeds;
 
@@ -1672,6 +1678,120 @@ fn resolveInterfaceFields(
             try methods.append(gpa, sm);
         }
     }
+
+    // 1b. Determine aggregate mutability (`any_mut`) from embedded super-interfaces and
+    // direct methods' receiver parameter (`param 0`: `*Self` vs `*const Self`) BEFORE
+    // resolving full method signatures. This lets virtual method signatures and
+    // associated type aliases refer to `Self.Const` (e.g. `fn parent(self: *const Self) ?Self.Const;`)
+    // without triggering a circular layout dependency loop.
+    var any_mut = false;
+    for (methods.items) |m| {
+        if (m.is_mut) {
+            any_mut = true;
+            break;
+        }
+    }
+    if (!any_mut) {
+        const zir_tags = sema.code.instructions.items(.tag);
+        const zir_datas = sema.code.instructions.items(.data);
+        var pre_method_it = iface_decl.iterateMethods();
+        while (pre_method_it.next()) |method| {
+            if (method.body.len == 0) continue;
+            const b0 = method.body[0];
+            if (zir_tags[@backingInt(b0)] != .block_inline) continue;
+            const blk_extra = sema.code.extraData(std.zig.Zir.Inst.Block, zir_datas[@backingInt(b0)].pl_node.payload_index);
+            const blk_body = sema.code.bodySlice(blk_extra.end, blk_extra.data.body_len);
+            if (blk_body.len == 0) continue;
+            const p0_inst = blk_body[0];
+            if (zir_tags[@backingInt(p0_inst)] != .param and zir_tags[@backingInt(p0_inst)] != .param_comptime) continue;
+            const p0_extra = sema.code.extraData(std.zig.Zir.Inst.Param, zir_datas[@backingInt(p0_inst)].pl_tok.payload_index);
+            if (p0_extra.data.type.is_generic) continue;
+            const p0_body = sema.code.bodySlice(p0_extra.end, p0_extra.data.type.body_len);
+            block.comptime_reason = .{ .reason = .{
+                .src = iface_src,
+                .r = .{ .simple = .struct_field_types },
+            } };
+            const p0_ref = try sema.resolveInlineBody(block, p0_body, p0_inst);
+            const p0_ty = try sema.analyzeAsType(block, iface_src, .struct_field_types, p0_ref);
+            if (p0_ty.zigTypeTag(zcu) == .pointer and p0_ty.ptrSize(zcu) == .one and
+                p0_ty.childType(zcu).eql(struct_ty) and !p0_ty.ptrInfo(zcu).flags.is_const)
+            {
+                any_mut = true;
+                break;
+            }
+        }
+    }
+
+    // 1c. Pre-register provisional `I.Const` type identity while Step 2 resolves direct
+    // method signatures. Read-only interfaces map `Self.Const -> Self`; mutable interfaces
+    // pre-allocate their 2-field `{ ptr, vtable }` reified shell (whose `vtable` field type
+    // is finalized in Step 6 once `vtable_ty` has been constructed).
+    const base_ip = struct_ty.toIntern();
+    const prov_const_ty_ip: InternPool.Index = if (!any_mut) base_ip else cv_shell: {
+        const orig_zir_index = struct_obj.zir_index;
+        const orig_name = struct_obj.name;
+        const orig_fqn = struct_obj.fqn;
+        const orig_namespace = struct_obj.namespace;
+        const orig_file_scope = zcu.namespacePtr(orig_namespace).file_scope;
+
+        var cv_hasher = std.hash.Wyhash.init(0x5a657374_436f6e73);
+        std.hash.autoHash(&cv_hasher, base_ip);
+
+        break :cv_shell switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
+            .zir_index = orig_zir_index,
+            .type_hash = cv_hasher.final(),
+            .fields_len = 2,
+            .layout = .auto,
+            .any_comptime_fields = false,
+            .any_field_defaults = false,
+            .any_field_aligns = false,
+            .packed_backing_int_type = .none,
+        })) {
+            .existing => |ty| ty,
+            .wip => |wip| cv: {
+                errdefer wip.cancel(ip, pt.tid);
+                const cv_name = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.Const", .{orig_name.fmt(ip)}, .no_embedded_nulls);
+                const cv_fqn = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.Const", .{orig_fqn.fmt(ip)}, .no_embedded_nulls);
+                wip.setName(ip, cv_name, cv_fqn, .none);
+
+                const ptr_name = try ip.getOrPutString(gpa, io, pt.tid, "ptr", .no_embedded_nulls);
+                const vtable_name = try ip.getOrPutString(gpa, io, pt.tid, "vtable", .no_embedded_nulls);
+                const const_raw_ptr_ty = try pt.ptrType(.{
+                    .child = .anyopaque_type,
+                    .flags = .{
+                        .size = .one,
+                        .is_const = true,
+                    },
+                });
+                wip.field_names.get(ip)[0] = ptr_name;
+                wip.field_types.get(ip)[0] = const_raw_ptr_ty.toIntern();
+                wip.field_names.get(ip)[1] = vtable_name;
+                wip.field_types.get(ip)[1] = const_raw_ptr_ty.toIntern();
+
+                const new_ns = try pt.createNamespace(.{
+                    .parent = orig_namespace.toOptional(),
+                    .owner_type = wip.index,
+                    .file_scope = orig_file_scope,
+                    .generation = zcu.generation,
+                });
+                errdefer pt.destroyNamespace(new_ns);
+                if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
+                break :cv wip.finish(ip, new_ns);
+            },
+        };
+    };
+    const prov_entry: Zcu.ProvisionalConstView = .{
+        .const_ty = prov_const_ty_ip,
+        .base_ty = base_ip,
+    };
+    try zcu.interface_provisional_const_views.put(gpa, base_ip, prov_entry);
+    defer _ = zcu.interface_provisional_const_views.remove(base_ip);
+    if (prov_const_ty_ip != base_ip) {
+        try zcu.interface_provisional_const_views.put(gpa, prov_const_ty_ip, prov_entry);
+    }
+    defer if (prov_const_ty_ip != base_ip) {
+        _ = zcu.interface_provisional_const_views.remove(prov_const_ty_ip);
+    };
 
     // 2. Resolve direct method prototypes (`Self` is bound to `@This()` = `struct_ty`).
     var method_it = iface_decl.iterateMethods();
@@ -1826,14 +1946,15 @@ fn resolveInterfaceFields(
         }
     }
 
-    // 3. Determine aggregate interface mutability (`any(m.is_mut)` across direct + embedded methods).
-    var any_mut = false;
+    // 3. Re-verify aggregate interface mutability (`any_mut` matches Step 1b pre-scan).
+    var verified_any_mut = false;
     for (methods.items) |m| {
         if (m.is_mut) {
-            any_mut = true;
+            verified_any_mut = true;
             break;
         }
     }
+    assert(verified_any_mut == any_mut);
 
     // 4. Build reified `VTable` struct.
     // Field 0 is ALWAYS `_tag: u64` populated with `@backingInt(concrete_ty.toIntern())`
@@ -1927,7 +2048,7 @@ fn resolveInterfaceFields(
     struct_obj.field_types.get(ip)[0] = data_ptr_ty.toIntern();
     struct_obj.field_types.get(ip)[1] = vtable_ptr_ty.toIntern();
 
-    // 6. Store `InterfaceInfo` in `zcu.interface_types` side-table.
+    // 6. Store `InterfaceInfo` in `zcu.interface_types` side-table and finalize `I.Const`.
     const owned_methods = try methods.toOwnedSlice(gpa);
     errdefer gpa.free(owned_methods);
     const owned_embeds = try embeds_list.toOwnedSlice(gpa);
@@ -1936,12 +2057,22 @@ fn resolveInterfaceFields(
     const info: Zcu.InterfaceInfo = .{
         .vtable_ty = vtable_ty,
         .is_mut = any_mut,
+        .const_view = prov_const_ty_ip,
         .methods = owned_methods,
         .embeds = owned_embeds,
     };
-    if (try zcu.interface_types.fetchPut(gpa, struct_ty.toIntern(), info)) |prev| {
+    if (try zcu.interface_types.fetchPut(gpa, base_ip, info)) |prev| {
         gpa.free(prev.value.methods);
         gpa.free(prev.value.embeds);
+        if (prev.value.const_view != .none and
+            prev.value.const_view != base_ip and
+            prev.value.const_view != prov_const_ty_ip)
+        {
+            if (zcu.interface_types.fetchRemove(prev.value.const_view)) |cv_prev| {
+                gpa.free(cv_prev.value.methods);
+                gpa.free(cv_prev.value.embeds);
+            }
+        }
         // Purge any stale cached VTable UAVs for this re-resolved interface type
         // (and any sub-interfaces embedding it) so incremental rebuilds never reuse
         // a VTable with an outdated layout or method table.
@@ -1949,11 +2080,11 @@ fn resolveInterfaceFields(
         defer stale_keys.deinit(gpa);
         var vit = zcu.interface_vtables.keyIterator();
         while (vit.next()) |k| {
-            if (k.iface_ty == struct_ty.toIntern()) {
+            if (k.iface_ty == base_ip) {
                 try stale_keys.append(gpa, k.*);
             } else if (zcu.interface_types.get(k.iface_ty)) |sub_info| {
                 for (sub_info.embeds) |emb| {
-                    if (emb.super_ty == struct_ty.toIntern()) {
+                    if (emb.super_ty == base_ip) {
                         try stale_keys.append(gpa, k.*);
                         break;
                     }
@@ -1963,5 +2094,42 @@ fn resolveInterfaceFields(
         for (stale_keys.items) |k| {
             _ = zcu.interface_vtables.remove(k);
         }
+    }
+
+    if (any_mut) {
+        // Populate `I.Const`'s final `vtable: *const I.VTable` field type, register
+        // its `InterfaceInfo` entry with super-embeds mapped to each `Super.Const`,
+        // clear provisional entries, and resolve its struct layout.
+        const const_struct = ip.loadStructType(prov_const_ty_ip);
+        const_struct.field_types.get(ip)[1] = vtable_ptr_ty.toIntern();
+
+        const const_methods = try gpa.dupe(Zcu.InterfaceMethod, owned_methods);
+        errdefer gpa.free(const_methods);
+        const const_embeds = try gpa.alloc(Zcu.InterfaceEmbed, owned_embeds.len);
+        errdefer gpa.free(const_embeds);
+        for (owned_embeds, 0..) |emb, k| {
+            const super_const = zcu.interface_types.get(emb.super_ty).?.const_view;
+            assert(super_const != .none);
+            const_embeds[k] = .{
+                .super_ty = super_const,
+                .vtable_field_name = emb.vtable_field_name,
+                .vtable_field_index = emb.vtable_field_index,
+            };
+        }
+        const const_info: Zcu.InterfaceInfo = .{
+            .vtable_ty = vtable_ty,
+            .is_mut = false,
+            .base_iface = base_ip,
+            .const_view = prov_const_ty_ip,
+            .methods = const_methods,
+            .embeds = const_embeds,
+        };
+        if (try zcu.interface_types.fetchPut(gpa, prov_const_ty_ip, const_info)) |cv_prev| {
+            gpa.free(cv_prev.value.methods);
+            gpa.free(cv_prev.value.embeds);
+        }
+        _ = zcu.interface_provisional_const_views.remove(base_ip);
+        _ = zcu.interface_provisional_const_views.remove(prov_const_ty_ip);
+        try sema.ensureLayoutResolved(.fromInterned(prov_const_ty_ip), iface_src, .type_info);
     }
 }

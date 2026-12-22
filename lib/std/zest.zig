@@ -1564,6 +1564,13 @@ pub fn Box(comptime T: type) type {
                 return interface.make(T, p, self.vtable.iface_vtable);
             }
 
+            /// Borrows a read-only View-universe interface `T.Const` backed by this `Box`.
+            /// Always allowed through `*const Self`, even when `T` has mutable methods.
+            pub fn viewConst(self: *const Self) T.Const {
+                const p = self.ptr orelse @panic("std.zest.Box: use after deinit");
+                return interface.make(T.Const, p, self.vtable.iface_vtable);
+            }
+
             /// Zero-cost downcast convenience forwarding to `self.view().as(Concrete)`.
             pub fn as(self: ViewSelf, comptime Concrete: type) if (is_mut) ?*Concrete else ?*const Concrete {
                 return self.view().as(Concrete);
@@ -1868,7 +1875,7 @@ pub fn Rc(comptime T: type) type {
             }
 
             /// Borrows a read-only View-universe interface `T` backed by this `Rc`.
-            /// Compile-errors if `T` is a mutable interface (use `viewMut()` instead).
+            /// Compile-errors if `T` is a mutable interface (use `viewMut()` or `viewConst()` instead).
             pub fn view(self: *const Self) T {
                 comptime {
                     if (T.__zest_is_mut) {
@@ -1877,6 +1884,14 @@ pub fn Rc(comptime T: type) type {
                 }
                 const hdr = self.ctrl orelse @panic("std.zest.Rc: use after deinit");
                 return interface.make(T, hdr.data_ptr, self.iface_vtable);
+            }
+
+            /// Borrows a read-only View-universe interface `T.Const` backed by this `Rc`.
+            /// Always allowed through `*const Self` EVEN WHEN `strongCount() > 1`, because
+            /// `T.Const` exposes only `*const Self` methods and cannot mutate the payload.
+            pub fn viewConst(self: *const Self) T.Const {
+                const hdr = self.ctrl orelse @panic("std.zest.Rc: use after deinit");
+                return interface.make(T.Const, hdr.data_ptr, self.iface_vtable);
             }
 
             /// Borrows a mutable View-universe interface `T` ONLY when `strongCount() == 1`,

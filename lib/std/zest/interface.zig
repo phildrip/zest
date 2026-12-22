@@ -327,6 +327,21 @@ pub inline fn makeComptimeOpt(comptime I: type, opt_ptr: anytype, comptime vtabl
     return make(I, ptr, vtable);
 }
 
+/// Projects a mutable interface value `iface` (`I`) to its read-only projection
+/// `ConstIface` (`I.Const`) in O(1) with zero overhead, preserving `(ptr, vtable)`.
+pub inline fn toConst(comptime ConstIface: type, iface: anytype) ConstIface {
+    return .{
+        .ptr = @as(*const anyopaque, @ptrCast(iface.ptr)),
+        .vtable = iface.vtable,
+    };
+}
+
+/// Optional read-only projection `?I` -> `?I.Const` in O(1).
+pub inline fn toConstOpt(comptime ConstIface: type, opt_iface: anytype) ?ConstIface {
+    const iface = opt_iface orelse return null;
+    return toConst(ConstIface, iface);
+}
+
 /// Upcasts sub-interface `sub` to embedded super-interface `Super` in O(1),
 /// preserving `&VTable(Super, Concrete)` identity so `.as(Concrete)` remains exact.
 pub inline fn upcast(comptime Super: type, sub: anytype, comptime embed_field: []const u8) Super {
@@ -359,8 +374,11 @@ pub inline fn upcastVTable(
         if (!@hasDecl(Super, "__zest_is_interface")) {
             @compileError("std.zest.interface.upcastVTable: target type '" ++ @typeName(Super) ++ "' is not a Core .zest interface");
         }
+        if (!Sub.__zest_is_mut and Super.__zest_is_mut) {
+            @compileError("std.zest.interface.upcastVTable: cannot upcast read-only interface '" ++ @typeName(Sub) ++ "' to mutable interface '" ++ @typeName(Super) ++ "'");
+        }
     }
-    if (comptime Sub == Super) return sub_vt;
+    if (comptime Sub == Super or (!Super.__zest_is_mut and Sub.Const == Super)) return sub_vt;
     const embed_field = comptime blk: {
         const vt_info = @typeInfo(Sub.VTable).@"struct";
         var found: ?[]const u8 = null;

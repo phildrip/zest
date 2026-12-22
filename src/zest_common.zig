@@ -948,6 +948,33 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
             .@"struct" => {
                 if (zcu.isInterfaceType(cur)) continue;
                 if (isStdZestScope(cur, zcu) or isAnyTaskGroupType(cur, zcu) or isAnyFutureType(cur, zcu)) return true;
+                if (isStdZestBox(cur, zcu) or isStdZestRc(cur, zcu)) {
+                    const st_br = ip.loadStructType(cur_ip);
+                    // Both `Box(T)` and `Rc(T)` capture their element type `T` as a comptime
+                    // type capture, and interface `Box(I)` / `Rc(I)` statically reject any
+                    // Scope/TaskGroup/Future concrete payload in `init`/`fromBox`/`fromRc`.
+                    // Inspect `T` directly so internal `*anyopaque` fields never falsely mark
+                    // safe owners as Scope-containing.
+                    var found_child: ?InternPool.Index = null;
+                    for (st_br.captures.get(ip)) |cap| {
+                        switch (cap.unwrap()) {
+                            .@"comptime" => |ci| {
+                                if (ci != .none and ip.typeOf(ci) == .type_type) {
+                                    found_child = ci;
+                                    break;
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                    if (found_child) |child_ip| {
+                        const child_ty: Type = .fromInterned(child_ip);
+                        if (zcu.isInterfaceType(child_ty)) continue;
+                        walker.push(gpa, child_ip) catch return true;
+                        continue;
+                    }
+                    return true;
+                }
                 if (isMemAllocatorType(cur, zcu) or
                     isIoType(cur, zcu) or
                     isStdZestSimIo(cur, zcu) or

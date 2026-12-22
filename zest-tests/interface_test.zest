@@ -2160,3 +2160,405 @@ test "round 6A feature 2: sound same-parameter cursor traversal (interface GetRo
         try std.testing.expectEqual(@as(i32, 22), h.getNode().?.val);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 21. Round 7A: Built-In Read-Only Interface View Projection (`I.Const`)
+// ---------------------------------------------------------------------------
+
+const PdfFuncIface = interface {
+    pub const Kind = enum { linear, stitch };
+    pub const MAGIC: u32 = 0x5044_4646;
+
+    fn v_Init(self: *Self, bias: i32) void;
+    fn v_Call(self: *const Self, x: i32) i32;
+
+    fn v_CallPlusOne(self: *const Self, x: i32) i32 {
+        return self.v_Call(x) + 1;
+    }
+
+    pub fn call(self: Self.Const, x: i32) i32 {
+        return self.v_Call(x);
+    }
+
+    pub fn callViaPtr(self: *const Self.Const, x: i32) i32 {
+        return self.v_Call(x);
+    }
+
+    pub fn initAndCall(self: Self, bias: i32, x: i32) i32 {
+        self.v_Init(bias);
+        return self.call(x);
+    }
+};
+
+const LinearFunc = struct {
+    scale: i32,
+    bias: i32 = 0,
+
+    pub fn v_Init(self: *LinearFunc, bias: i32) void {
+        self.bias = bias;
+    }
+
+    pub fn v_Call(self: *const LinearFunc, x: i32) i32 {
+        return x * self.scale + self.bias;
+    }
+};
+
+const StitchFunc = struct {
+    funcs: std.ArrayListUnmanaged(?std.zest.Box(PdfFuncIface)),
+    bias: i32 = 0,
+
+    pub fn v_Init(self: *StitchFunc, bias: i32) void {
+        self.bias = bias;
+    }
+
+    pub fn v_Call(self: *const StitchFunc, x: i32) i32 {
+        var acc = x + self.bias;
+        for (self.funcs.items) |*slot| {
+            if (slot.*) |*box| {
+                acc = box.viewConst().call(acc);
+            }
+        }
+        return acc;
+    }
+
+    pub fn deinit(self: StitchFunc, alloc: std.mem.Allocator) void {
+        var s = self;
+        std.zest.deinitOwnedList(&s.funcs, alloc);
+    }
+};
+
+const MutBase7 = interface {
+    pub const BASE_TAG: u32 = 77;
+    fn get(self: *const Self) i32;
+    fn set(self: *Self, v: i32) void;
+
+    pub fn doubledConst(self: Self.Const) i32 {
+        return self.get() * 2;
+    }
+};
+
+const MutSub7 = interface {
+    MutBase7;
+    fn extra(self: *const Self) i32;
+    fn bumpExtra(self: *Self) void;
+};
+
+const Sub7Impl = struct {
+    v: i32,
+    e: i32,
+
+    pub fn get(self: *const Sub7Impl) i32 {
+        return self.v;
+    }
+
+    pub fn set(self: *Sub7Impl, v: i32) void {
+        self.v = v;
+    }
+
+    pub fn extra(self: *const Sub7Impl) i32 {
+        return self.e;
+    }
+
+    pub fn bumpExtra(self: *Sub7Impl) void {
+        self.e += 1;
+    }
+};
+
+fn takeConstBase7(b: MutBase7.Const) i32 {
+    return b.doubledConst();
+}
+
+fn takeOptConstBase7(b: ?MutBase7.Const) i32 {
+    if (b) |v| return v.get();
+    return -1;
+}
+
+test "round 7A: I.Const identity, Self.Const helpers, coercions, StitchFunc, Rc.viewConst, as, eq/hash" {
+    const alloc = std.testing.allocator;
+
+    // 1. Type identity, idempotence, @hasDecl, associated consts, layout size.
+    comptime {
+        std.debug.assert(Greeter.Const == Greeter);
+        std.debug.assert(Greeter.Const.Const == Greeter);
+        std.debug.assert(Any.Const == Any);
+        std.debug.assert(Counter.Const != Counter);
+        std.debug.assert(Counter.Const.Const == Counter.Const);
+        std.debug.assert(@hasDecl(Greeter, "Const"));
+        std.debug.assert(@hasDecl(Any, "Const"));
+        std.debug.assert(@hasDecl(Counter, "Const"));
+        std.debug.assert(@hasDecl(Counter.Const, "Const"));
+        std.debug.assert(@hasDecl(PdfFuncIface, "Const"));
+        std.debug.assert(@hasDecl(PdfFuncIface.Const, "Kind"));
+        std.debug.assert(@hasDecl(PdfFuncIface.Const, "MAGIC"));
+        std.debug.assert(@hasDecl(PdfFuncIface.Const, "call"));
+        std.debug.assert(@hasDecl(MutSub7.Const, "BASE_TAG"));
+        std.debug.assert(PdfFuncIface.Const.Kind == PdfFuncIface.Kind);
+        std.debug.assert(PdfFuncIface.Const.MAGIC == PdfFuncIface.MAGIC);
+        std.debug.assert(MutSub7.Const.BASE_TAG == MutBase7.BASE_TAG);
+        std.debug.assert(@sizeOf(Counter.Const) == 16);
+        Counter.Const.assertImpl(MemCounter);
+        PdfFuncIface.Const.assertImpl(LinearFunc);
+    }
+
+    // 2. &const_concrete -> I.Const, &mut_concrete -> I.Const, I.Const.from, ?*const -> ?I.Const.
+    {
+        const const_mc: MemCounter = .{ .value = 41 };
+        var mut_mc: MemCounter = .{ .value = 10 };
+
+        const c1: Counter.Const = &const_mc;
+        const c2: Counter.Const = Counter.Const.from(&const_mc);
+        const c3: Counter.Const = &mut_mc;
+        const c4: Counter.Const = Counter.Const.from(&mut_mc);
+        try std.testing.expectEqual(@as(i64, 41), c1.get());
+        try std.testing.expectEqual(@as(i64, 41), c2.get());
+        try std.testing.expectEqual(@as(i64, 10), c3.get());
+        try std.testing.expectEqual(@as(i64, 10), c4.get());
+
+        // Downcast on I.Const returns `?*const Concrete` (exact canonical VTable).
+        const hit = c1.as(MemCounter) orelse return error.TestUnexpectedResult;
+        comptime std.debug.assert(@TypeOf(c1.as(MemCounter)) == ?*const MemCounter);
+        try std.testing.expectEqual(@as(i64, 41), hit.value);
+        try std.testing.expect(c1.as(StepCounter) == null);
+
+        // Identity equality, hashing, identityOf.
+        try std.testing.expect(c1 == c2);
+        try std.testing.expect(c1 != c3);
+        try std.testing.expect(std.zest.interfaceEql(c1, c2));
+        try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(c1), std.zest.identityOf(&const_mc)));
+        var h1 = std.hash.Wyhash.init(0);
+        var h2 = std.hash.Wyhash.init(0);
+        std.zest.interfaceHash(&h1, c1);
+        std.zest.interfaceHash(&h2, c2);
+        try std.testing.expectEqual(h1.final(), h2.final());
+
+        // Optional coercions: ?*const Concrete -> ?I.Const, ?*Concrete -> ?I.Const.
+        const opt_cp: ?*const MemCounter = &const_mc;
+        const opt_mp: ?*MemCounter = &mut_mc;
+        const oc1: ?Counter.Const = opt_cp;
+        const oc2: ?Counter.Const = opt_mp;
+        const oc_null: ?Counter.Const = @as(?*const MemCounter, null);
+        try std.testing.expectEqual(@as(i64, 41), oc1.?.get());
+        try std.testing.expectEqual(@as(i64, 10), oc2.?.get());
+        try std.testing.expect(oc_null == null);
+        try std.testing.expect(oc1 == @as(?Counter.Const, c1));
+        try std.testing.expect(oc1 != oc_null);
+    }
+
+    // 3. I -> I.Const, ?I -> ?I.Const, peer resolution I == I.Const, Self.Const helpers on I & I.Const.
+    {
+        var lf: LinearFunc = .{ .scale = 3, .bias = 0 };
+        const lf_id = std.zest.identityOf(&lf);
+        const m: PdfFuncIface = &lf;
+        // Calling `pub fn initAndCall(self: Self, ...)` which calls `self.call(x)` (`Self.Const` helper!).
+        try std.testing.expectEqual(@as(i32, 17), m.initAndCall(2, 5));
+        // Calling `Self.Const` helpers directly on mutable `m` AND on `c: PdfFuncIface.Const`.
+        try std.testing.expectEqual(@as(i32, 17), m.call(5));
+        try std.testing.expectEqual(@as(i32, 17), m.callViaPtr(5));
+        {
+            const c: PdfFuncIface.Const = m;
+            try std.testing.expectEqual(@as(i32, 17), c.call(5));
+            try std.testing.expectEqual(@as(i32, 17), c.callViaPtr(5));
+            try std.testing.expectEqual(@as(i32, 18), c.v_CallPlusOne(5));
+            try std.testing.expect(m == c);
+            try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(m), std.zest.identityOf(c)));
+            try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(m), lf_id));
+            const opt_m: ?PdfFuncIface = m;
+            const opt_c: ?PdfFuncIface.Const = opt_m;
+            try std.testing.expectEqual(@as(i32, 17), opt_c.?.call(5));
+        }
+    }
+
+    // 4. Sub.Const -> Super.Const, Sub -> Super.Const, ?Sub.Const -> ?Super.Const, ?Sub -> ?Super.Const,
+    //    embedded Self.Const helpers on both Sub and Sub.Const, and .as(Concrete) after upcast.
+    {
+        var s_impl: Sub7Impl = .{ .v = 15, .e = 4 };
+        {
+            const sub: MutSub7 = &s_impl;
+            try std.testing.expectEqual(@as(i32, 30), sub.doubledConst());
+            try std.testing.expectEqual(@as(i32, 30), takeConstBase7(sub));
+            try std.testing.expectEqual(@as(i32, 15), takeOptConstBase7(sub));
+            const opt_sub: ?MutSub7 = sub;
+            try std.testing.expectEqual(@as(i32, 15), takeOptConstBase7(opt_sub));
+        }
+        const const_impl: Sub7Impl = .{ .v = 21, .e = 9 };
+        const sub_c: MutSub7.Const = &const_impl;
+        try std.testing.expectEqual(@as(i32, 9), sub_c.extra());
+        try std.testing.expectEqual(@as(i32, 42), sub_c.doubledConst());
+        try std.testing.expectEqual(@as(i32, 42), takeConstBase7(sub_c));
+        const opt_sub_c: ?MutSub7.Const = sub_c;
+        try std.testing.expectEqual(@as(i32, 21), takeOptConstBase7(opt_sub_c));
+        const base_c: MutBase7.Const = sub_c;
+        const down = base_c.as(Sub7Impl) orelse return error.TestUnexpectedResult;
+        comptime std.debug.assert(@TypeOf(base_c.as(Sub7Impl)) == ?*const Sub7Impl);
+        try std.testing.expectEqual(@as(i32, 21), down.v);
+    }
+
+    // 5. CPDF_StitchFunc-style end-to-end test: ArrayListUnmanaged(?Box(PdfFuncIface))
+    //    invoked through `box.viewConst().call(...)` inside `fn v_Call(self: *const StitchFunc)`!
+    {
+        var stitch: StitchFunc = blk: {
+            var funcs: std.ArrayListUnmanaged(?std.zest.Box(PdfFuncIface)) = .empty;
+            errdefer std.zest.deinitOwnedList(&funcs, alloc);
+
+            {
+                var b1 = try std.zest.Box(PdfFuncIface).init(alloc, LinearFunc{ .scale = 2, .bias = 3 });
+                errdefer b1.deinit(alloc);
+                try funcs.append(alloc, b1);
+            }
+            try funcs.append(alloc, null);
+            {
+                var b2 = try std.zest.Box(PdfFuncIface).init(alloc, LinearFunc{ .scale = 10, .bias = 1 });
+                errdefer b2.deinit(alloc);
+                try funcs.append(alloc, b2);
+            }
+            break :blk .{
+                .funcs = funcs,
+                .bias = 0,
+            };
+        };
+        defer stitch.deinit(alloc);
+
+        // Initialize mutably via `PdfFuncIface`, then evaluate read-only via `PdfFuncIface.Const` (concurrently!).
+        {
+            const mut_view: PdfFuncIface = &stitch;
+            mut_view.v_Init(1);
+        }
+        const ro1: PdfFuncIface.Const = &stitch;
+        const ro2: PdfFuncIface.Const = &stitch;
+        // x=4 -> +bias(1)=5 -> f1(5)=5*2+3=13 -> f2(13)=13*10+1=131.
+        try std.testing.expectEqual(@as(i32, 131), ro1.call(4));
+        try std.testing.expectEqual(@as(i32, 132), ro2.v_CallPlusOne(4));
+        try std.testing.expect(ro1.as(StitchFunc) != null);
+
+        // Also test Box(PdfFuncIface).viewConst() directly (concurrent read-only views of a boxed mutable interface!).
+        var boxed_lin = try std.zest.Box(PdfFuncIface).init(alloc, LinearFunc{ .scale = 4, .bias = 0 });
+        defer boxed_lin.deinit(alloc);
+        boxed_lin.view().v_Init(3);
+        const bv1 = boxed_lin.viewConst();
+        const bv2 = boxed_lin.viewConst();
+        try std.testing.expectEqual(@as(i32, 23), bv1.call(5));
+        try std.testing.expectEqual(@as(i32, 24), bv2.v_CallPlusOne(5));
+        try std.testing.expect(bv1.as(LinearFunc) != null);
+    }
+
+    // 6. Shared Rc(MutIface) with strongCount() == 2: concurrent rc1.viewConst() & rc2.viewConst(),
+    //    .as(Concrete) -> ?*const Concrete, exact identityOf, and Box(I.Const) / Rc(I.Const)!
+    {
+        var rc1 = try std.zest.Rc(Counter).init(alloc, MemCounter{ .value = 50 });
+        defer rc1.deinit(alloc);
+        rc1.viewMut().?.add(7);
+
+        var rc2 = rc1.clone();
+        defer rc2.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), rc1.strongCount());
+        try std.testing.expect(rc1.viewMut() == null);
+
+        const v1 = rc1.viewConst();
+        const v2 = rc2.viewConst();
+        try std.testing.expectEqual(@as(i64, 57), v1.get());
+        try std.testing.expectEqual(@as(i64, 57), v2.get());
+        try std.testing.expect(v1 == v2);
+        try std.testing.expect(std.zest.Identity.eql(rc1.identity(), std.zest.identityOf(v1)));
+        try std.testing.expect(std.zest.Identity.eql(rc2.identity(), std.zest.identityOf(v2)));
+
+        const hit = v1.as(MemCounter) orelse return error.TestUnexpectedResult;
+        comptime std.debug.assert(@TypeOf(v1.as(MemCounter)) == ?*const MemCounter);
+        try std.testing.expectEqual(@as(i64, 57), hit.value);
+        try std.testing.expect(v1.as(StepCounter) == null);
+
+        // Rc(I).upcast(I.Const) and Box(I.Const) work cleanly too!
+        var rc_const = rc1.clone().upcast(Counter.Const);
+        defer rc_const.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), rc_const.strongCount());
+        try std.testing.expectEqual(@as(i64, 57), rc_const.view().get());
+        try std.testing.expect(std.zest.Identity.eql(rc1.identity(), rc_const.identity()));
+
+        var box_const = try std.zest.Box(Counter.Const).init(alloc, MemCounter{ .value = 88 });
+        defer box_const.deinit(alloc);
+        try std.testing.expectEqual(@as(i64, 88), box_const.view().get());
+        try std.testing.expectEqual(@as(i64, 88), box_const.viewConst().get());
+    }
+
+    // 7. Round 7A Defect 4: `Self.Const` inside virtual method signatures (mutable & read-only
+    //    interfaces, plus `pub const MyConst = Self.Const;` referenced in virtual signatures).
+    {
+        const MutNode = interface {
+            pub const MyConst = Self.Const;
+            fn set(self: *Self, v: i32) void;
+            fn get(self: *const Self) i32;
+            fn parent(self: *const Self) ?Self.Const;
+            fn altParent(self: *const Self) ?MyConst;
+        };
+        const RoNode = interface {
+            fn get(self: *const Self) i32;
+            fn parent(self: *const Self) ?Self.Const;
+        };
+        const MutNodeImpl = struct {
+            val: i32,
+            up: ?std.zest.Box(@This()) = null,
+
+            pub fn set(self: *@This(), v: i32) void {
+                self.val = v;
+            }
+            pub fn get(self: *const @This()) i32 {
+                return self.val;
+            }
+            pub fn parent(self: *const @This()) ?MutNode.Const {
+                if (self.up) |*p| return p.get();
+                return null;
+            }
+            pub fn altParent(self: *const @This()) ?MutNode.MyConst {
+                return self.parent();
+            }
+        };
+        const RoNodeImpl = struct {
+            val: i32,
+            up: ?std.zest.Box(@This()) = null,
+
+            pub fn get(self: *const @This()) i32 {
+                return self.val;
+            }
+            pub fn parent(self: *const @This()) ?RoNode.Const {
+                if (self.up) |*p| return p.get();
+                return null;
+            }
+        };
+
+        comptime {
+            std.debug.assert(MutNode.Const != MutNode);
+            std.debug.assert(MutNode.Const.Const == MutNode.Const);
+            std.debug.assert(MutNode.MyConst == MutNode.Const);
+            std.debug.assert(RoNode.Const == RoNode);
+            MutNode.assertImpl(MutNodeImpl);
+            RoNode.assertImpl(RoNodeImpl);
+        }
+
+        const root = try std.zest.Box(MutNodeImpl).init(alloc, .{ .val = 100 });
+        var child = blk: {
+            var cv: MutNodeImpl = .{ .val = 200, .up = root };
+            errdefer std.zest.deinitOwned(MutNodeImpl, &cv, alloc);
+            break :blk try std.zest.Box(MutNodeImpl).init(alloc, cv);
+        };
+        defer child.deinit(alloc);
+
+        const m: MutNode = child.getMut();
+        m.set(250);
+        try std.testing.expectEqual(@as(i32, 250), m.get());
+        const p1 = m.parent() orelse return error.TestUnexpectedResult;
+        const p2 = m.altParent() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i32, 100), p1.get());
+        try std.testing.expectEqual(@as(i32, 100), p2.get());
+        try std.testing.expect(p1 == p2);
+        try std.testing.expect(p1.as(MutNodeImpl) != null);
+
+        const ro_root = try std.zest.Box(RoNodeImpl).init(alloc, .{ .val = 77 });
+        var ro_child = blk: {
+            var rv: RoNodeImpl = .{ .val = 88, .up = ro_root };
+            errdefer std.zest.deinitOwned(RoNodeImpl, &rv, alloc);
+            break :blk try std.zest.Box(RoNodeImpl).init(alloc, rv);
+        };
+        defer ro_child.deinit(alloc);
+        const r: RoNode = ro_child.get();
+        try std.testing.expectEqual(@as(i32, 77), r.parent().?.get());
+    }
+}

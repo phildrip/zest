@@ -187,6 +187,10 @@ interface_types: std.AutoHashMapUnmanaged(InternPool.Index, InterfaceInfo) = .em
 /// Canonical static `.rodata` UAV vtable pointer cache keyed by `(iface_ty, concrete_ty)`.
 /// Guarantees exact pointer equality for `iface.as(Concrete)` across modules and after upcasts.
 interface_vtables: std.AutoHashMapUnmanaged(InterfaceVtableKey, InternPool.Index) = .empty,
+/// Provisional `I.Const` projection entries populated while `resolveInterfaceFields`
+/// is resolving `I`'s virtual method prototypes, allowing signatures such as
+/// `fn parent(self: *const Self) ?Self.Const;` to resolve without a layout cycle.
+interface_provisional_const_views: std.AutoHashMapUnmanaged(InternPool.Index, ProvisionalConstView) = .empty,
 /// The ErrorMsg memory is owned by the `AnalUnit`, using Module's general purpose allocator.
 failed_analysis: std.array_hash_map.Auto(AnalUnit, *ErrorMsg) = .empty,
 /// This `AnalUnit` failed semantic analysis because it required analysis of another `AnalUnit` which itself failed.
@@ -2960,6 +2964,7 @@ pub fn deinit(zcu: *Zcu) void {
             }
             zcu.interface_types.deinit(gpa);
             zcu.interface_vtables.deinit(gpa);
+            zcu.interface_provisional_const_views.deinit(gpa);
         }
         zcu.failed_analysis.deinit(gpa);
         zcu.transitive_failed_analysis.deinit(gpa);
@@ -5656,11 +5661,17 @@ pub const InterfaceInfo = struct {
     vtable_ty: InternPool.Index,
     /// True iff any direct or embedded method takes `*Self` (exclusive mutable View).
     is_mut: bool,
+    /// When this entry is a compiler-synthesized read-only view projection `I.Const`,
+    /// holds the underlying mutable interface `I`; otherwise `.none`.
+    base_iface: InternPool.Index = .none,
+    /// Cached read-only projection `I.Const` (`I` itself when `!is_mut`, or the
+    /// synthesized const-view struct when `is_mut`; `.none` until materialized).
+    const_view: InternPool.Index = .none,
     /// Flattened methods (own + embedded, deduplicated across diamond embeds).
-    /// Method `i` lives at field index `i` of `vtable_ty`.
+    /// Method `i` lives at field index `1 + i` of `vtable_ty`.
     methods: []InterfaceMethod,
     /// Transitive embedded super-interfaces (deduplicated).
-    /// Embed `k` lives at field index `methods.len + k` of `vtable_ty`.
+    /// Embed `k` lives at field index `1 + methods.len + k` of `vtable_ty`.
     embeds: []InterfaceEmbed,
 };
 
@@ -5668,6 +5679,12 @@ pub const InterfaceInfo = struct {
 pub const InterfaceVtableKey = struct {
     iface_ty: InternPool.Index,
     concrete_ty: InternPool.Index,
+};
+
+/// Provisional `I.Const` identity mapping active only during `resolveInterfaceFields(I)`.
+pub const ProvisionalConstView = struct {
+    const_ty: InternPool.Index,
+    base_ty: InternPool.Index,
 };
 
 /// Returns true iff `name` is a compiler-reserved or synthetic interface member
@@ -5680,9 +5697,34 @@ pub fn isReservedInterfaceMemberName(name: []const u8) bool {
         std.mem.eql(u8, name, "assertImpl") or
         std.mem.eql(u8, name, "vtableFor") or
         std.mem.eql(u8, name, "VTable") or
+        std.mem.eql(u8, name, "Const") or
         std.mem.eql(u8, name, "__zest_is_interface") or
         std.mem.eql(u8, name, "__zest_is_mut") or
         std.mem.startsWith(u8, name, "__zest_default_");
+}
+
+/// Returns the namespace owning associated declarations (`pub const`, `pub fn`, etc.)
+/// for interface `iface_ty`. Synthesized read-only projections `I.Const` delegate to
+/// their underlying mutable interface `I`'s namespace.
+pub fn interfaceDeclNamespace(zcu: *Zcu, iface_ty: Type) ?InternPool.NamespaceIndex {
+    if (zcu.interface_types.get(iface_ty.toIntern())) |info| {
+        if (info.base_iface != .none) {
+            return Type.fromInterned(info.base_iface).getNamespace(zcu).unwrap();
+        }
+    }
+    if (zcu.interface_provisional_const_views.get(iface_ty.toIntern())) |prov| {
+        return Type.fromInterned(prov.base_ty).getNamespace(zcu).unwrap();
+    }
+    return iface_ty.getNamespace(zcu).unwrap();
+}
+
+/// Returns the canonical interface type used for static VTable caching and structural
+/// implementation checks: `I` for both `I` and its read-only projection `I.Const`.
+pub fn canonicalInterfaceType(zcu: *const Zcu, iface_ty: Type) Type {
+    if (zcu.interface_types.get(iface_ty.toIntern())) |info| {
+        if (info.base_iface != .none) return .fromInterned(info.base_iface);
+    }
+    return iface_ty;
 }
 
 /// Returns true iff resolved interface `sub_ty` transitively embeds `super_ty`.
@@ -5701,6 +5743,7 @@ pub fn interfaceEmbeds(zcu: *const Zcu, sub_ty: InternPool.Index, super_ty: Inte
 pub fn isInterfaceType(zcu: *const Zcu, ty: Type) bool {
     if (ty.toIntern() == .none) return false;
     if (zcu.interface_types.contains(ty.toIntern())) return true;
+    if (zcu.interface_provisional_const_views.contains(ty.toIntern())) return true;
     const ip = &zcu.intern_pool;
     switch (ip.indexToKey(ty.toIntern())) {
         .struct_type => {

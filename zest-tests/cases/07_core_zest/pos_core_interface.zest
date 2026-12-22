@@ -1,5 +1,5 @@
 // EXPECT-OK
-// CHECKS: 20
+// CHECKS: 25
 // CORE-ONLY
 // PASS: 0
 // DESC: Positive Core Zest tests for Go-style structural interfaces, Box(I), Identity, Rc(T)/Rc(I), safe *View cursors, embedded helper auto-forwarding, and Box(I).fromBox
@@ -778,6 +778,289 @@ const case_pos_iface_concurrent_const_owner_ptr = struct {
     }
 };
 
+const case_pos_interface_const_projection_and_stitch = struct {
+    const FuncIface = interface {
+        fn v_Init(self: *Self, bias: i32) void;
+        fn v_Call(self: *const Self, x: i32) i32;
+        pub fn call(self: Self.Const, x: i32) i32 {
+            return self.v_Call(x);
+        }
+        fn defaultCall(self: *const Self, x: i32) i32 {
+            return self.call(x);
+        }
+    };
+    const ScaleFunc = struct {
+        scale: i32,
+        bias: i32 = 0,
+        pub fn v_Init(self: *ScaleFunc, bias: i32) void {
+            self.bias = bias;
+        }
+        pub fn v_Call(self: *const ScaleFunc, x: i32) i32 {
+            return x * self.scale + self.bias;
+        }
+    };
+    const StitchFunc = struct {
+        funcs: std.ArrayListUnmanaged(?std.zest.Box(FuncIface)),
+        pub fn v_Init(self: *StitchFunc, bias: i32) void {
+            for (self.funcs.items) |*slot| {
+                if (slot.*) |*box| box.view().v_Init(bias);
+            }
+        }
+        pub fn v_Call(self: *const StitchFunc, x: i32) i32 {
+            var acc = x;
+            for (self.funcs.items) |*slot| {
+                if (slot.*) |*box| {
+                    acc = box.viewConst().call(acc);
+                }
+            }
+            return acc;
+        }
+        pub fn deinit(self: StitchFunc, alloc: std.mem.Allocator) void {
+            var s = self;
+            std.zest.deinitOwnedList(&s.funcs, alloc);
+        }
+    };
+    fn borrowBoxConst(b: *const std.zest.Box(Counter)) Counter.Const {
+        return b.viewConst();
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        // Concurrent shared I.Const views of a mutable var, then mutate after views end.
+        var mc: MemCounter = .{ .val = 10 };
+        {
+            const c1: Counter.Const = &mc;
+            const c2: Counter.Const = &mc;
+            std.mem.doNotOptimizeAway(c1.get() + c2.get());
+        }
+        mc.val = 20;
+
+        // Box(Counter).viewConst() concurrent borrows and return from param 0.
+        {
+            var b = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 7 }) catch return;
+            defer b.deinit(alloc);
+            const v1 = b.viewConst();
+            const v2 = borrowBoxConst(&b);
+            std.mem.doNotOptimizeAway(v1.get() + v2.get());
+        }
+
+        // Shared Rc(Counter) with strongCount() == 2: concurrent viewConst().
+        {
+            var rc1 = std.zest.Rc(Counter).init(alloc, MemCounter{ .val = 9 }) catch return;
+            defer rc1.deinit(alloc);
+            var rc2 = rc1.clone();
+            defer rc2.deinit(alloc);
+            const v1 = rc1.viewConst();
+            const v2 = rc2.viewConst();
+            std.mem.doNotOptimizeAway(v1.get() + v2.get());
+        }
+
+        // Struct holding concrete Rc(u32) can also be erased into an interface (typeCanContainScope fix).
+        {
+            const RcHolder = struct {
+                rc: std.zest.Rc(u32),
+                pub fn get(self: *const @This()) i64 {
+                    return @intCast(self.rc.get().*);
+                }
+                pub fn add(self: *@This(), delta: i64) void {
+                    if (self.rc.getMut()) |p| p.* = @intCast(@as(i64, @intCast(p.*)) + delta);
+                }
+            };
+            const rc = std.zest.Rc(u32).init(alloc, 42) catch return;
+            var rh: RcHolder = .{ .rc = rc };
+            defer rh.rc.deinit(alloc);
+            const c: Counter.Const = &rh;
+            std.mem.doNotOptimizeAway(c.get());
+        }
+
+        // CPDF_StitchFunc-style ArrayListUnmanaged(?Box(FuncIface)) in *const Self method.
+        {
+            var funcs: std.ArrayListUnmanaged(?std.zest.Box(FuncIface)) = .empty;
+            var f1: ?std.zest.Box(FuncIface) = std.zest.Box(FuncIface).init(alloc, ScaleFunc{ .scale = 3 }) catch {
+                std.zest.deinitOwnedList(&funcs, alloc);
+                return;
+            };
+            funcs.append(alloc, f1) catch {
+                if (f1) |*box| box.deinit(alloc);
+                std.zest.deinitOwnedList(&funcs, alloc);
+                return;
+            };
+            var sf: StitchFunc = .{ .funcs = funcs };
+            defer sf.deinit(alloc);
+            sf.v_Init(2);
+            const iface: FuncIface = &sf;
+            std.mem.doNotOptimizeAway(iface.defaultCall(5));
+        }
+    }
+};
+
+const case_pos_interface_const_sub_upcast = struct {
+    const Base = interface {
+        fn get(self: *const Self) i32;
+        fn set(self: *Self, v: i32) void;
+        pub fn doubled(self: Self.Const) i32 {
+            return self.get() * 2;
+        }
+    };
+    const Sub = interface {
+        Base;
+        fn bump(self: *Self) void;
+    };
+    const Impl = struct {
+        v: i32,
+        pub fn get(self: *const Impl) i32 {
+            return self.v;
+        }
+        pub fn set(self: *Impl, v: i32) void {
+            self.v = v;
+        }
+        pub fn bump(self: *Impl) void {
+            self.v += 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var impl: Impl = .{ .v = 6 };
+        {
+            const s: Sub = &impl;
+            const b1: Base.Const = s;
+            const b2: Base.Const = s;
+            std.mem.doNotOptimizeAway(b1.doubled() + b2.doubled());
+        }
+        {
+            const sc: Sub.Const = &impl;
+            const bc: Base.Const = sc;
+            std.mem.doNotOptimizeAway(sc.doubled() + bc.get());
+        }
+    }
+};
+
+const case_pos_opt_const_owner_param_recursion = struct {
+    const ListNode = struct {
+        val: i32,
+        next: ?std.zest.Box(ListNode) = null,
+    };
+    pub fn sumList(n: ?*const ListNode) i32 {
+        const node = n orelse return 0;
+        const next_ptr: ?*const ListNode = if (node.next) |*nxt| nxt.get() else null;
+        return node.val + sumList(next_ptr);
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const tail = std.zest.Box(ListNode).init(alloc, .{ .val = 30 }) catch return;
+        var head_val: ListNode = .{ .val = 12, .next = tail };
+        var head = std.zest.Box(ListNode).init(alloc, head_val) catch {
+            std.zest.deinitOwned(ListNode, &head_val, alloc);
+            return;
+        };
+        defer head.deinit(alloc);
+        std.mem.doNotOptimizeAway(sumList(head.get()));
+    }
+};
+
+const case_pos_const_map_iter_return = struct {
+    const Map = std.AutoArrayHashMapUnmanaged(i32, std.ArrayListUnmanaged(u8));
+    const IterFor = struct {
+        map: *const Map,
+        idx: usize,
+        pub fn hasMore(self: IterFor) bool {
+            return self.idx < self.map.count() and self.map.contains(1);
+        }
+    };
+    fn fromMapBegin(m: *const Map) IterFor {
+        return .{ .map = m, .idx = 0 };
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var m: Map = .empty;
+        defer std.zest.deinitOwnedMap(&m, alloc);
+        var v: std.ArrayListUnmanaged(u8) = .empty;
+        v.append(alloc, 7) catch {
+            v.deinit(alloc);
+            return;
+        };
+        m.putNoClobber(alloc, 1, v) catch {
+            v.deinit(alloc);
+            return;
+        };
+        const it = fromMapBegin(&m);
+        const it2 = fromMapBegin(&m);
+        std.mem.doNotOptimizeAway(it.hasMore() and it2.hasMore());
+    }
+};
+
+const case_pos_self_const_in_virtual_sig = struct {
+    const MutNode = interface {
+        pub const MyConst = Self.Const;
+        fn set(self: *Self, v: i32) void;
+        fn get(self: *const Self) i32;
+        fn parent(self: *const Self) ?Self.Const;
+        fn altParent(self: *const Self) ?MyConst;
+    };
+    const RoNode = interface {
+        fn get(self: *const Self) i32;
+        fn parent(self: *const Self) ?Self.Const;
+    };
+    const Impl = struct {
+        v: i32,
+        up: ?std.zest.Box(Impl) = null,
+        pub fn set(self: *Impl, v: i32) void {
+            self.v = v;
+        }
+        pub fn get(self: *const Impl) i32 {
+            return self.v;
+        }
+        pub fn parent(self: *const Impl) ?MutNode.Const {
+            if (self.up) |*p| return p.get();
+            return null;
+        }
+        pub fn altParent(self: *const Impl) ?MutNode.MyConst {
+            return self.parent();
+        }
+    };
+    const RoImpl = struct {
+        v: i32,
+        up: ?std.zest.Box(RoImpl) = null,
+        pub fn get(self: *const RoImpl) i32 {
+            return self.v;
+        }
+        pub fn parent(self: *const RoImpl) ?RoNode.Const {
+            if (self.up) |*p| return p.get();
+            return null;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        comptime {
+            std.debug.assert(MutNode.Const != MutNode);
+            std.debug.assert(MutNode.MyConst == MutNode.Const);
+            std.debug.assert(RoNode.Const == RoNode);
+        }
+        {
+            const root = std.zest.Box(Impl).init(alloc, .{ .v = 10 }) catch return;
+            var child_val: Impl = .{ .v = 20, .up = root };
+            var child = std.zest.Box(Impl).init(alloc, child_val) catch {
+                std.zest.deinitOwned(Impl, &child_val, alloc);
+                return;
+            };
+            defer child.deinit(alloc);
+            const m: MutNode = child.getMut();
+            m.set(25);
+            if (m.parent()) |p| std.mem.doNotOptimizeAway(p.get());
+            if (m.altParent()) |p| std.mem.doNotOptimizeAway(p.get());
+        }
+        {
+            const root = std.zest.Box(RoImpl).init(alloc, .{ .v = 7 }) catch return;
+            var child_val: RoImpl = .{ .v = 9, .up = root };
+            var child = std.zest.Box(RoImpl).init(alloc, child_val) catch {
+                std.zest.deinitOwned(RoImpl, &child_val, alloc);
+                return;
+            };
+            defer child.deinit(alloc);
+            const r: RoNode = child.get();
+            if (r.parent()) |p| std.mem.doNotOptimizeAway(p.get());
+        }
+    }
+};
+
 pub fn main() void {
     case_pos_interface_readonly_and_mut.zest_entry();
     case_pos_interface_downcast.zest_entry();
@@ -802,4 +1085,9 @@ pub fn main() void {
     case_pos_rc_from_rc_and_upcast.zest_entry();
     case_pos_same_param_cursor_traversal.zest_entry();
     case_pos_iface_concurrent_const_owner_ptr.zest_entry();
+    case_pos_interface_const_projection_and_stitch.zest_entry();
+    case_pos_interface_const_sub_upcast.zest_entry();
+    case_pos_opt_const_owner_param_recursion.zest_entry();
+    case_pos_const_map_iter_return.zest_entry();
+    case_pos_self_const_in_virtual_sig.zest_entry();
 }
