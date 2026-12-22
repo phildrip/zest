@@ -648,17 +648,22 @@ pub fn select(
             if (inst.op == .icmp and use_counts[iid.index()] > 1 and
                 cmp_fusible_uses[iid.index()] == use_counts[iid.index()])
             {
-                // Multi-use `icmp(reg, imm32)` consumed exclusively by `br_if`/`select`:
-                // rematerializing `cmp reg, imm32; jcc` at each branch eliminates `setcc`,
-                // `test`, and the long live range of the materialized `i1` flag (which GVN
-                // often CSEs across dozens of blocks, inflating callee-saved register pressure
-                // and spills), while strictly never increasing register pressure (`<= 0` net).
+                // Multi-use GP `icmp` consumed exclusively by `br_if`/`select`:
+                // rematerializing `cmp; jcc`/`cmovcc` at each use eliminates `setcc`, `test`,
+                // and the materialized `i1` live range.
+                // - `icmp(reg, imm32)` always has `<= 0` net GP register pressure.
+                // - `icmp(reg, reg)` is fused when at least one operand is already used
+                //   elsewhere (`use_counts > 1`, e.g. `pos < len` in loops) so we never
+                //   replace 1 `i1` flag with 2 otherwise-dead GP registers across blocks.
+                // Exclude `matchAsciiVreduceCmp` so `vpmovmskb` is never duplicated.
                 const lhs_ty = func.instConst(inst.data.icmp.a).ty;
-                if (scalarRegClass(lhs_ty) == .gp) {
+                if (scalarRegClass(lhs_ty) == .gp and matchAsciiVreduceCmp(func, inst, opts) == null) {
                     if (scalarByteSize(lhs_ty)) |bs| {
-                        if (constI32Func(func, inst.data.icmp.b, bs) != null or
-                            constI32Func(func, inst.data.icmp.a, bs) != null)
-                        {
+                        const has_imm = constI32Func(func, inst.data.icmp.b, bs) != null or
+                            constI32Func(func, inst.data.icmp.a, bs) != null;
+                        const shared_op = use_counts[inst.data.icmp.a.index()] > 1 or
+                            use_counts[inst.data.icmp.b.index()] > 1;
+                        if (has_imm or shared_op) {
                             fused_cmp[iid.index()] = true;
                         }
                     }
@@ -1220,6 +1225,21 @@ pub fn select(
         }
     }
 
+    // Compute exact cross-block SSA `live_out` bitsets so commutative 2-address `swap_tied`
+    // checks true machine-level operand liveness after the instruction instead of global `use_counts`.
+    const fusion: FusionInfo = .{
+        .fused_cmp = fused_cmp,
+        .fused_zext_load = fused_zext_load,
+        .fused_cmp_load = fused_cmp_load,
+        .fused_vbin_load = fused_vbin_load,
+        .fused_gp_alu_load = fused_gp_alu_load,
+        .vbin_fused_mem = vbin_fused_mem,
+        .gp_alu_fused_mem = gp_alu_fused_mem,
+        .opts = opts,
+    };
+    var liveness = try computeCrossBlockLiveness(gpa, func, cfg, needed, fusion);
+    defer liveness.deinit(gpa);
+
     // Lower each reachable block in RPO order.
     var ctx: Ctx = .{
         .gpa = gpa,
@@ -1233,6 +1253,8 @@ pub fn select(
         .gp_alu_fused_mem = gp_alu_fused_mem,
         .use_counts = use_counts,
         .fused_mul_partner = fused_mul_partner,
+        .fusion = fusion,
+        .liveness = &liveness,
         .opts = opts,
     };
 
@@ -1389,19 +1411,442 @@ fn matchBitmaskBranchOrdered(func: *const Func, range_id: InstId, bit_id: InstId
     };
 }
 
-/// Returns true iff `target` is used by any instruction in `blk` strictly after `after_idx`
-/// (including the block's terminator and its successor edge arguments).
-fn isUsedLaterInBlock(func: *const Func, blk: *const ir.Block, after_idx: usize, target: InstId) bool {
+/// Compact cross-block SSA liveness (`live_out` per block) for commutative 2-address
+/// `swap_tied` operand selection.
+///
+/// Why: Global `use_counts[a] > 1` misclassifies loop-carried accumulators used in sibling
+/// branches (e.g. `hash` in `scanJsonFnv1a` used in `bb_quote`/`bb_bs` yet completely dead
+/// after `hash ^ ch` in `bb_norm`), tying `dst` to `ch` and emitting 2 redundant `mov`s per
+/// iteration. Tracking only cross-block SSA values keeps the bitset tiny (typically 1-2 `u64`
+/// words per block) and resolves `live_out` cleanly in reverse-RPO fixed-point passes.
+const CrossBlockLiveness = struct {
+    /// Maps `InstId.index()` -> compact bit index in `[0, num_cross)`, or `NONE` if block-local.
+    inst_to_bit: []u32 = &.{},
+    /// Flat `num_blocks * words_per_block` bitset storing `live_out[bid]`.
+    live_out: []u64 = &.{},
+    words_per_block: usize = 0,
+    /// False only if a pathological mega-CFG exceeded `MAX_WORDS` and fell back.
+    valid: bool = false,
+
+    const NONE: u32 = std.math.maxInt(u32);
+    const MAX_WORDS: usize = 262_144;
+
+    fn deinit(self: *CrossBlockLiveness, gpa: Allocator) void {
+        if (self.inst_to_bit.len > 0) gpa.free(self.inst_to_bit);
+        if (self.live_out.len > 0) gpa.free(self.live_out);
+    }
+
+    inline fn isLiveOut(self: *const CrossBlockLiveness, bid: BlockId, id: InstId) bool {
+        if (!self.valid or self.words_per_block == 0) return false;
+        const bit = self.inst_to_bit[id.index()];
+        if (bit == NONE) return false;
+        const w = bid.index() * self.words_per_block + (bit >> 6);
+        return (self.live_out[w] & (@as(u64, 1) << @intCast(bit & 63))) != 0;
+    }
+};
+
+/// Read-only view of all isel fusion decisions, shared by `forEachEffectiveOperand`,
+/// `computeCrossBlockLiveness`, and `isUsedLaterInBlock` so liveness mirrors `DemandHelper` 1:1.
+const FusionInfo = struct {
+    fused_cmp: []const bool,
+    fused_zext_load: []const bool,
+    fused_cmp_load: []const bool,
+    fused_vbin_load: []const bool,
+    fused_gp_alu_load: []const bool,
+    vbin_fused_mem: []const InstId,
+    gp_alu_fused_mem: []const InstId,
+    opts: IselOptions,
+
+    inline fn isSkipped(self: FusionInfo, id: InstId) bool {
+        const i = id.index();
+        return self.fused_cmp[i] or self.fused_zext_load[i] or self.fused_cmp_load[i] or
+            self.fused_vbin_load[i] or self.fused_gp_alu_load[i];
+    }
+};
+
+fn visitMemAddr(
+    func: *const Func,
+    ptr_id: InstId,
+    base_off: i32,
+    ctx: anytype,
+    comptime visitFn: fn (@TypeOf(ctx), InstId) void,
+) void {
+    switch (matchMemAddr(func, ptr_id, base_off)) {
+        .stack => {},
+        .sib => |s| {
+            visitFn(ctx, s.base);
+            visitFn(ctx, s.index);
+        },
+        .reg_disp => |rd| visitFn(ctx, rd.base),
+        .reg => |r| visitFn(ctx, r),
+    }
+}
+
+/// Visits the exact machine-level SSA operands read when `iid` is lowered, mirroring
+/// `DemandHelper` across every folded tree (`matchMemAddr` SIB/`reg_disp`, `fused_cmp` with
+/// `constI32Func`/`fused_cmp_load`/`matchAsciiVreduceCmp`, `matchBitmaskBranch`,
+/// `fused_zext_load`, `gp_alu_fused_mem`, `vbin_fused_mem`, `matchBmi1Bls`, `matchAndn`,
+/// `matchSmallZeroMemset`, and immediate-folded ALU/shift/mul ops).
+fn forEachEffectiveOperand(
+    func: *const Func,
+    iid: InstId,
+    fusion: FusionInfo,
+    ctx: anytype,
+    comptime visitFn: fn (@TypeOf(ctx), InstId) void,
+) void {
+    const inst = func.instConst(iid);
+    switch (inst.op) {
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+        .load => visitMemAddr(func, inst.data.load.ptr, inst.data.load.off, ctx, visitFn),
+        .vload_ext => visitMemAddr(func, inst.data.vload_ext.ptr, inst.data.vload_ext.off, ctx, visitFn),
+        .store => {
+            visitMemAddr(func, inst.data.store.ptr, inst.data.store.off, ctx, visitFn);
+            visitFn(ctx, inst.data.store.val);
+        },
+        .memset => {
+            if (matchSmallZeroMemset(func, inst)) |m| {
+                if (m.len > 0) visitMemAddr(func, inst.data.mem_op.dst, 0, ctx, visitFn);
+            } else {
+                visitFn(ctx, inst.data.mem_op.dst);
+                visitFn(ctx, inst.data.mem_op.src_or_byte);
+                visitFn(ctx, inst.data.mem_op.len);
+            }
+        },
+        .zext => {
+            const src_id = inst.data.un.a;
+            if (fusion.fused_zext_load[src_id.index()]) {
+                const ld = func.instConst(src_id);
+                visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, ctx, visitFn);
+            } else {
+                visitFn(ctx, src_id);
+            }
+        },
+        .add, .ptr_add, .sub, .bit_and, .bit_or, .bit_xor => {
+            const fused_ld = fusion.gp_alu_fused_mem[iid.index()];
+            if (fused_ld != .none) {
+                const other = if (inst.data.bin.a == fused_ld) inst.data.bin.b else inst.data.bin.a;
+                visitFn(ctx, other);
+                const ld = func.instConst(fused_ld);
+                visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, ctx, visitFn);
+            } else if (matchBmi1Bls(func, inst, fusion.opts)) |bls| {
+                visitFn(ctx, bls.src);
+            } else if (matchAndn(func, inst, fusion.opts)) |an| {
+                visitFn(ctx, an.not_src);
+                visitFn(ctx, an.other);
+            } else {
+                visitFn(ctx, inst.data.bin.a);
+                const bs = scalarByteSize(inst.ty) orelse 8;
+                if (constI32Func(func, inst.data.bin.b, bs) == null) {
+                    visitFn(ctx, inst.data.bin.b);
+                }
+            }
+        },
+        .mul => {
+            visitFn(ctx, inst.data.bin.a);
+            const bs = scalarByteSize(inst.ty) orelse 8;
+            const can_fold_mul = (inst.ty == .i32 or inst.ty == .i64) and constI32Func(func, inst.data.bin.b, bs) != null;
+            if (!can_fold_mul) visitFn(ctx, inst.data.bin.b);
+        },
+        .shl, .shr_u, .shr_s, .rotl, .rotr => {
+            visitFn(ctx, inst.data.bin.a);
+            if (func.instConst(inst.data.bin.b).op != .iconst) {
+                visitFn(ctx, inst.data.bin.b);
+            }
+        },
+        .int_to_ptr => {
+            if (func.instConst(inst.data.un.a).op != .iconst) {
+                visitFn(ctx, inst.data.un.a);
+            }
+        },
+        .icmp => {
+            if (matchAsciiVreduceCmp(func, inst, fusion.opts)) |am| {
+                visitFn(ctx, am.vec_id);
+            } else {
+                const bs = scalarByteSize(func.instConst(inst.data.icmp.a).ty) orelse 8;
+                if (constI32Func(func, inst.data.icmp.b, bs) != null) {
+                    visitFn(ctx, inst.data.icmp.a);
+                } else if (constI32Func(func, inst.data.icmp.a, bs) != null) {
+                    visitFn(ctx, inst.data.icmp.b);
+                } else {
+                    visitFn(ctx, inst.data.icmp.a);
+                    visitFn(ctx, inst.data.icmp.b);
+                }
+            }
+        },
+        .select => {
+            const cond_id = inst.data.select.cond;
+            if (scalarRegClass(inst.ty) == .gp and fusion.fused_cmp[cond_id.index()]) {
+                const ci = func.instConst(cond_id);
+                if (matchAsciiVreduceCmp(func, ci, fusion.opts)) |am| {
+                    visitFn(ctx, am.vec_id);
+                } else {
+                    const bs = scalarByteSize(func.instConst(ci.data.icmp.a).ty) orelse 8;
+                    if (constI32Func(func, ci.data.icmp.b, bs) != null) {
+                        visitFn(ctx, ci.data.icmp.a);
+                    } else if (constI32Func(func, ci.data.icmp.a, bs) != null) {
+                        visitFn(ctx, ci.data.icmp.b);
+                    } else {
+                        visitFn(ctx, ci.data.icmp.a);
+                        visitFn(ctx, ci.data.icmp.b);
+                    }
+                }
+            } else {
+                visitFn(ctx, cond_id);
+            }
+            visitFn(ctx, inst.data.select.t);
+            visitFn(ctx, inst.data.select.f);
+        },
+        .br_if => {
+            const cond_id = inst.data.br_if.cond;
+            if (matchBitmaskBranch(func, cond_id)) |bt| {
+                visitFn(ctx, bt.diff);
+                visitFn(ctx, bt.mask);
+            } else if (fusion.fused_cmp[cond_id.index()]) {
+                const ci = func.instConst(cond_id);
+                if (ci.op == .icmp) {
+                    if (matchAsciiVreduceCmp(func, ci, fusion.opts)) |am| {
+                        visitFn(ctx, am.vec_id);
+                    } else {
+                        const bs = scalarByteSize(func.instConst(ci.data.icmp.a).ty) orelse 8;
+                        if (constI32Func(func, ci.data.icmp.b, bs) != null) {
+                            visitFn(ctx, ci.data.icmp.a);
+                        } else if (constI32Func(func, ci.data.icmp.a, bs) != null) {
+                            visitFn(ctx, ci.data.icmp.b);
+                        } else if (fusion.fused_cmp_load[ci.data.icmp.b.index()]) {
+                            visitFn(ctx, ci.data.icmp.a);
+                            const ld = func.instConst(ci.data.icmp.b);
+                            visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, ctx, visitFn);
+                        } else if (fusion.fused_cmp_load[ci.data.icmp.a.index()]) {
+                            visitFn(ctx, ci.data.icmp.b);
+                            const ld = func.instConst(ci.data.icmp.a);
+                            visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, ctx, visitFn);
+                        } else {
+                            visitFn(ctx, ci.data.icmp.a);
+                            visitFn(ctx, ci.data.icmp.b);
+                        }
+                    }
+                } else {
+                    visitFn(ctx, ci.data.fcmp.a);
+                    visitFn(ctx, ci.data.fcmp.b);
+                }
+            } else {
+                visitFn(ctx, cond_id);
+            }
+            const br = func.getBrIf(inst.data.br_if.payload);
+            for (func.extraInsts(br.then_args)) |a| visitFn(ctx, a);
+            for (func.extraInsts(br.else_args)) |a| visitFn(ctx, a);
+        },
+        .vbin => {
+            const fused_ld = fusion.vbin_fused_mem[iid.index()];
+            if (fused_ld != .none) {
+                const other = if (inst.data.vbin.a == fused_ld) inst.data.vbin.b else inst.data.vbin.a;
+                visitFn(ctx, other);
+                const ld = func.instConst(fused_ld);
+                visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, ctx, visitFn);
+            } else {
+                visitFn(ctx, inst.data.vbin.a);
+                visitFn(ctx, inst.data.vbin.b);
+            }
+        },
+        else => {
+            const Wrapper = struct {
+                inner: @TypeOf(ctx),
+                fn call(w: *@This(), ref: InstId) error{}!void {
+                    visitFn(w.inner, ref);
+                }
+            };
+            var w: Wrapper = .{ .inner = ctx };
+            func.forEachOperand(inst, &w, error{}, Wrapper.call) catch unreachable;
+        },
+    }
+}
+
+fn computeCrossBlockLiveness(
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const cfg_mod.Cfg,
+    needed: []const bool,
+    fusion: FusionInfo,
+) Allocator.Error!CrossBlockLiveness {
+    const num_insts = func.insts.items.len;
+    const num_blocks = func.blocks.items.len;
+
+    const inst_to_bit = try gpa.alloc(u32, num_insts);
+    errdefer gpa.free(inst_to_bit);
+    @memset(inst_to_bit, CrossBlockLiveness.NONE);
+
+    // 1. Identify only cross-block SSA values (used in a block != defining block).
+    var num_cross: u32 = 0;
+    const Indexer = struct {
+        func: *const Func,
+        cur_bid: BlockId,
+        inst_to_bit: []u32,
+        num_cross: *u32,
+        fn visit(s: *@This(), ref: InstId) void {
+            if (ref == .none) return;
+            if (s.func.instConst(ref).block == s.cur_bid) return;
+            if (s.inst_to_bit[ref.index()] == CrossBlockLiveness.NONE) {
+                s.inst_to_bit[ref.index()] = s.num_cross.*;
+                s.num_cross.* += 1;
+            }
+        }
+    };
+    for (cfg.rpo) |bid| {
+        var idx: Indexer = .{
+            .func = func,
+            .cur_bid = bid,
+            .inst_to_bit = inst_to_bit,
+            .num_cross = &num_cross,
+        };
+        for (func.blockConst(bid).insts.items) |iid| {
+            if (!needed[iid.index()] or fusion.isSkipped(iid)) continue;
+            forEachEffectiveOperand(func, iid, fusion, &idx, Indexer.visit);
+        }
+    }
+
+    if (num_cross == 0) {
+        gpa.free(inst_to_bit);
+        return .{ .valid = true };
+    }
+
+    const words: usize = (@as(usize, num_cross) + 63) >> 6;
+    const total_words = std.math.mul(usize, num_blocks, words) catch {
+        gpa.free(inst_to_bit);
+        return .{ .valid = false };
+    };
+    if (total_words > CrossBlockLiveness.MAX_WORDS) {
+        gpa.free(inst_to_bit);
+        return .{ .valid = false };
+    }
+
+    const live_out = try gpa.alloc(u64, total_words);
+    errdefer gpa.free(live_out);
+    @memset(live_out, 0);
+
+    const live_in = try gpa.alloc(u64, total_words);
+    defer gpa.free(live_in);
+    @memset(live_in, 0);
+
+    const use_set = try gpa.alloc(u64, total_words);
+    defer gpa.free(use_set);
+    @memset(use_set, 0);
+
+    const def_set = try gpa.alloc(u64, total_words);
+    defer gpa.free(def_set);
+    @memset(def_set, 0);
+
+    // 2. Populate per-block `use_set` (cross-block uses) and `def_set` (block params + insts).
+    const UseSetter = struct {
+        func: *const Func,
+        cur_bid: BlockId,
+        inst_to_bit: []const u32,
+        row: []u64,
+        fn visit(s: *@This(), ref: InstId) void {
+            if (ref == .none) return;
+            if (s.func.instConst(ref).block == s.cur_bid) return;
+            const bit = s.inst_to_bit[ref.index()];
+            if (bit != CrossBlockLiveness.NONE) {
+                s.row[bit >> 6] |= (@as(u64, 1) << @intCast(bit & 63));
+            }
+        }
+    };
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
+        const base = bid.index() * words;
+        const urow = use_set[base .. base + words];
+        const drow = def_set[base .. base + words];
+        for (blk.params.items) |pid| {
+            const bit = inst_to_bit[pid.index()];
+            if (bit != CrossBlockLiveness.NONE) {
+                drow[bit >> 6] |= (@as(u64, 1) << @intCast(bit & 63));
+            }
+        }
+        var us: UseSetter = .{
+            .func = func,
+            .cur_bid = bid,
+            .inst_to_bit = inst_to_bit,
+            .row = urow,
+        };
+        for (blk.insts.items) |iid| {
+            const bit = inst_to_bit[iid.index()];
+            if (bit != CrossBlockLiveness.NONE) {
+                drow[bit >> 6] |= (@as(u64, 1) << @intCast(bit & 63));
+            }
+            if (!needed[iid.index()] or fusion.isSkipped(iid)) continue;
+            forEachEffectiveOperand(func, iid, fusion, &us, UseSetter.visit);
+        }
+        // `use_set` only records values defined outside `bid`, so `use_set` and `def_set` are disjoint.
+        @memcpy(live_in[base .. base + words], urow);
+    }
+
+    // 3. Reverse-RPO backward fixed-point dataflow:
+    //      live_out[b] = union_{s in succs(b)} live_in[s]
+    //      live_in[b]  = use_set[b] | (live_out[b] & ~def_set[b])
+    const SuccUnion = struct {
+        live_in: []const u64,
+        out_row: []u64,
+        words: usize,
+        fn add(s: *@This(), target: BlockId, _: ir.ExtraRange) error{}!void {
+            const tbase = target.index() * s.words;
+            const trow = s.live_in[tbase .. tbase + s.words];
+            for (0..s.words) |w| {
+                s.out_row[w] |= trow[w];
+            }
+        }
+    };
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var ri: usize = cfg.rpo.len;
+        while (ri > 0) {
+            ri -= 1;
+            const bid = cfg.rpo[ri];
+            const tid = func.blockConst(bid).terminator() orelse continue;
+            const base = bid.index() * words;
+            const out_row = live_out[base .. base + words];
+            var su: SuccUnion = .{ .live_in = live_in, .out_row = out_row, .words = words };
+            func.forEachSuccEdge(func.instConst(tid), &su, error{}, SuccUnion.add) catch unreachable;
+            const urow = use_set[base .. base + words];
+            const drow = def_set[base .. base + words];
+            const in_row = live_in[base .. base + words];
+            for (0..words) |w| {
+                const new_in = urow[w] | (out_row[w] & ~drow[w]);
+                if (new_in != in_row[w]) {
+                    in_row[w] = new_in;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    return .{
+        .inst_to_bit = inst_to_bit,
+        .live_out = live_out,
+        .words_per_block = words,
+        .valid = true,
+    };
+}
+
+/// Returns true iff `target` is read by any emitted instruction in `blk` strictly after `after_idx`,
+/// looking through every folded operand tree (`forEachEffectiveOperand`) and terminator edge args.
+fn isUsedLaterInBlock(
+    func: *const Func,
+    blk: *const ir.Block,
+    after_idx: usize,
+    target: InstId,
+    fusion: FusionInfo,
+) bool {
     const Finder = struct {
         target: InstId,
         found: bool = false,
-        fn visit(s: *@This(), ref: InstId) error{}!void {
+        fn visit(s: *@This(), ref: InstId) void {
             if (ref == s.target) s.found = true;
         }
     };
     var finder: Finder = .{ .target = target };
     for (blk.insts.items[after_idx + 1 ..]) |later_id| {
-        func.forEachOperand(func.instConst(later_id), &finder, error{}, Finder.visit) catch unreachable;
+        if (fusion.isSkipped(later_id)) continue;
+        forEachEffectiveOperand(func, later_id, fusion, &finder, Finder.visit);
         if (finder.found) return true;
     }
     return false;
@@ -1662,7 +2107,32 @@ const Ctx = struct {
     gp_alu_fused_mem: []const InstId,
     use_counts: []const u32,
     fused_mul_partner: []const InstId,
+    fusion: FusionInfo,
+    liveness: *const CrossBlockLiveness,
     opts: IselOptions,
+
+    /// Decides whether a commutative 2-address op (`dst = op(a, b)`) should swap operands so
+    /// `dst` ties to `b` instead of `a`. Swaps ONLY when `a` is still live after this
+    /// instruction (later in `blk` or in `live_out[cur_bid]`) and `b` is dead.
+    fn shouldSwapTied(
+        self: *const Ctx,
+        cur_bid: BlockId,
+        blk: *const ir.Block,
+        inst_idx: usize,
+        a: InstId,
+        b: InstId,
+    ) bool {
+        const a_later = isUsedLaterInBlock(self.func, blk, inst_idx, a, self.fusion);
+        const b_later = isUsedLaterInBlock(self.func, blk, inst_idx, b, self.fusion);
+        if (self.liveness.valid) {
+            const a_live = a_later or self.liveness.isLiveOut(cur_bid, a);
+            const b_live = b_later or self.liveness.isLiveOut(cur_bid, b);
+            return a_live and !b_live;
+        }
+        return (a_later and !b_later) or
+            (!a_later and !b_later and
+                self.use_counts[a.index()] > 1 and self.use_counts[b.index()] == 1);
+    }
 
     fn vregOf(self: *const Ctx, id: InstId) VReg {
         const v = self.inst_vreg[id.index()];
@@ -2546,18 +3016,11 @@ const Ctx = struct {
                             .bit_xor => .bit_xor,
                             else => unreachable,
                         };
-                        // For commutative 2-address ops, tie `dst` to the operand that is dead at
-                        // this instruction (no later use in `blk`), avoiding a pre-op register copy
-                        // even when the dead operand had earlier uses (`use_counts > 1`).
+                        // For commutative 2-address ops, tie `dst` to the operand that is dead after
+                        // this instruction (neither used later in `blk` nor live-out of `cur_bid`),
+                        // avoiding a pre-op register copy without mis-swapping dead loop accumulators.
                         const is_comm = eff_op != .sub;
-                        const a_later = is_comm and isUsedLaterInBlock(self.func, blk, inst_idx, inst.data.bin.a);
-                        const b_later = is_comm and isUsedLaterInBlock(self.func, blk, inst_idx, inst.data.bin.b);
-                        const swap_tied = is_comm and ((a_later and !b_later) or
-                            (!a_later and !b_later and
-                                ((self.use_counts[inst.data.bin.a.index()] > 1 and self.use_counts[inst.data.bin.b.index()] == 1) or
-                                    (self.func.instConst(inst.data.bin.a).block != cur_bid and
-                                        self.func.instConst(inst.data.bin.b).block == cur_bid and
-                                        self.use_counts[inst.data.bin.a.index()] > 1))));
+                        const swap_tied = is_comm and self.shouldSwapTied(cur_bid, blk, inst_idx, inst.data.bin.a, inst.data.bin.b);
                         const lhs_v = if (swap_tied) b_v else a_v;
                         const rhs_v = if (swap_tied) a_v else b_v;
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
@@ -2595,8 +3058,7 @@ const Ctx = struct {
                     }
                 }
                 const b_v = self.vregOf(inst.data.bin.b);
-                const swap_tied = self.use_counts[inst.data.bin.a.index()] > 1 and
-                    self.use_counts[inst.data.bin.b.index()] == 1;
+                const swap_tied = self.shouldSwapTied(cur_bid, blk, inst_idx, inst.data.bin.a, inst.data.bin.b);
                 const lhs_v = if (swap_tied) b_v else a_v;
                 const rhs_v = if (swap_tied) a_v else b_v;
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.imul), &.{
@@ -4935,5 +5397,372 @@ test "isel: fuses icmp(vreduce.umax.i8 < 128) into vmovemask == 0 without horizo
         }
         try testing.expect(!saw_vmovemask);
         try testing.expect(saw_vreduce);
+    }
+}
+
+test "perf-hillclimb Rank 2: swap_tied uses CFG liveness so multi-branch hash^ch ties to dead hash" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const regalloc = @import("../../regalloc.zig");
+
+    // 1. Positive (models `scanJsonFnv1a` inner string loop):
+    //    `hash` is used in sibling arms `bb_quote` and `bb_bs`, so global `use_counts[hash] > 1`,
+    //    but in `bb_norm`, `hash` is DEAD after `t = hash ^ ch` (redefined on backedge to `bb_hdr`).
+    //    `bit_xor` MUST tie `dst` to `hash` (NOT swap to `ch`), avoiding extra register copies!
+    {
+        var f = Func.init("fnv1a_swap_tied_dead_hash", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_quote = try f.addBlock(gpa);
+        const bb_chk_bs = try f.addBlock(gpa);
+        const bb_bs = try f.addBlock(gpa);
+        const bb_norm = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const len = try f.addBlockParam(gpa, bb0, .i64);
+        const init_h = try f.addBlockParam(gpa, bb0, .i64);
+        const prime = try f.addIconst(gpa, bb0, .i64, 0x100000001b3);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c_quote = try f.addIconst(gpa, bb0, .i8, '"');
+        const c_bs = try f.addIconst(gpa, bb0, .i8, '\\');
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, init_h });
+
+        const pos = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const hash = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const p = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = pos } });
+        const ch = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const pos1 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = pos, .b = c1 } });
+        const is_q = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ch, .b = c_quote } });
+        _ = try f.addBrIf(gpa, bb_hdr, is_q, bb_quote, &.{}, bb_chk_bs, &.{});
+
+        // Sibling arm 1: uses `hash`
+        _ = try f.addJmp(gpa, bb_quote, bb_exit, &.{hash});
+
+        const is_bs = try f.appendInst(gpa, bb_chk_bs, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ch, .b = c_bs } });
+        _ = try f.addBrIf(gpa, bb_chk_bs, is_bs, bb_bs, &.{}, bb_norm, &.{});
+
+        // Sibling arm 2: uses `hash`
+        const bs_h = try f.appendInst(gpa, bb_bs, .add, .i64, .{ .bin = .{ .a = hash, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_bs, bb_exit, &.{bs_h});
+
+        // Hot arm: `hash` is DEAD after `xor`!
+        const ch64 = try f.appendInst(gpa, bb_norm, .zext, .i64, .{ .un = .{ .a = ch } });
+        const x = try f.appendInst(gpa, bb_norm, .bit_xor, .i64, .{ .bin = .{ .a = hash, .b = ch64 } });
+        const h2 = try f.appendInst(gpa, bb_norm, .mul, .i64, .{ .bin = .{ .a = x, .b = prime } });
+        const more = try f.appendInst(gpa, bb_norm, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = pos1, .b = len } });
+        _ = try f.addBrIf(gpa, bb_norm, more, bb_hdr, &.{ pos1, h2 }, bb_exit, &.{h2});
+
+        const ret_h = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{ret_h});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        const hdr_params = res.vfunc.blockConst(MBlockId.fromIndex(bb_hdr.index())).params.items;
+        const hash_vreg = hdr_params[1];
+        const norm_blk = res.vfunc.blockConst(MBlockId.fromIndex(bb_norm.index()));
+        var saw_xor = false;
+        var xor_tied_to_hash = false;
+        for (norm_blk.insts.items) |vid| {
+            const vi = res.vfunc.insts.items[vid.index()];
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .bit_xor) {
+                saw_xor = true;
+                const ops = res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                if (ops[1].vreg == hash_vreg) xor_tied_to_hash = true;
+            }
+        }
+        try testing.expect(saw_xor);
+        try testing.expect(xor_tied_to_hash);
+
+        // Verify regalloc coalesces `hash -> x -> h2` in `bb_norm` with ZERO pre/post edits on `xor`/`imul`!
+        _ = try mach.splitCriticalEdges(gpa, &res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &res.vfunc);
+        defer alloc.deinit(gpa);
+        for (res.vfunc.blockConst(MBlockId.fromIndex(bb_norm.index())).insts.items) |vid| {
+            const vi = res.vfunc.insts.items[vid.index()];
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .bit_xor or xop == .imul) {
+                try testing.expectEqual(@as(usize, 0), alloc.beforeInstEdits(vid).len);
+                try testing.expectEqual(@as(usize, 0), alloc.afterInstEdits(vid).len);
+            }
+        }
+    }
+
+    // 2. Negative (live-out safety): `hash` IS live-out of `bb_norm` (used directly in `bb_exit`)
+    //    while `ch64` is dead after `xor`. `swap_tied` MUST swap to tie `dst` to `ch64`!
+    {
+        var f = Func.init("swap_tied_live_out_hash", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_norm = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const hash = try f.addBlockParam(gpa, bb0, .i64);
+        const ch = try f.addBlockParam(gpa, bb0, .i8);
+        _ = try f.addJmp(gpa, bb0, bb_norm, &.{});
+
+        const ch64 = try f.appendInst(gpa, bb_norm, .zext, .i64, .{ .un = .{ .a = ch } });
+        const x = try f.appendInst(gpa, bb_norm, .bit_xor, .i64, .{ .bin = .{ .a = hash, .b = ch64 } });
+        _ = try f.addJmp(gpa, bb_norm, bb_exit, &.{x});
+
+        const xp = try f.addBlockParam(gpa, bb_exit, .i64);
+        // Direct use of `hash` in successor `bb_exit` makes `hash` live-out of `bb_norm`!
+        const out = try f.appendInst(gpa, bb_exit, .add, .i64, .{ .bin = .{ .a = xp, .b = hash } });
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        const entry_vi = res.vfunc.insts.items[0];
+        const entry_ops = res.vfunc.operands.items[entry_vi.operands.start .. entry_vi.operands.start + entry_vi.operands.len];
+        const hash_vreg = entry_ops[0].vreg;
+
+        const norm_blk = res.vfunc.blockConst(MBlockId.fromIndex(bb_norm.index()));
+        var saw_xor = false;
+        var xor_tied_to_hash = false;
+        for (norm_blk.insts.items) |vid| {
+            const vi = res.vfunc.insts.items[vid.index()];
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .bit_xor) {
+                saw_xor = true;
+                const ops = res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                if (ops[1].vreg == hash_vreg) xor_tied_to_hash = true;
+            }
+        }
+        try testing.expect(saw_xor);
+        try testing.expect(!xor_tied_to_hash);
+    }
+
+    // 3. Review Round 1 Finding 1a: cross-block SIB `matchMemAddr` (`off = shl(idx, 3); ptr = ptr_add(base, off); load(ptr)`).
+    //    `off` and `ptr` are folded (`!needed`), so `CrossBlockLiveness` MUST expand `matchMemAddr`
+    //    and mark `idx` live-out of `bb0`, making `bit_xor(idx, tmp)` swap to dead `tmp`!
+    {
+        var f = Func.init("swap_tied_cross_block_sib", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const tmp = try f.addBlockParam(gpa, bb0, .i64);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const x = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = idx, .b = tmp } });
+        _ = try f.addJmp(gpa, bb0, bb1, &.{});
+
+        const off = try f.appendInst(gpa, bb1, .shl, .i64, .{ .bin = .{ .a = idx, .b = c3 } });
+        const ptr = try f.appendInst(gpa, bb1, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+        const ld = try f.appendInst(gpa, bb1, .load, .i64, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const sum = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = x, .b = ld } });
+        _ = try f.addRet(gpa, bb1, &.{sum});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        const entry_vi = res.vfunc.insts.items[0];
+        const entry_ops = res.vfunc.operands.items[entry_vi.operands.start .. entry_vi.operands.start + entry_vi.operands.len];
+        const tmp_vreg = entry_ops[2].vreg;
+
+        const b0_blk = res.vfunc.blockConst(MBlockId.fromIndex(bb0.index()));
+        var xor_tied_to_tmp = false;
+        for (b0_blk.insts.items) |vid| {
+            const vi = res.vfunc.insts.items[vid.index()];
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .bit_xor) {
+                const ops = res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                if (ops[1].vreg == tmp_vreg) xor_tied_to_tmp = true;
+            }
+        }
+        try testing.expect(xor_tied_to_tmp);
+    }
+
+    // 4. Review Round 1 Finding 1b: same-block `gp_alu_fused_mem` (`ld = load(p)` fused into later `add(z, ld)`).
+    //    At `bit_xor(p_int, y)` between `ld` and `add`, `p_int` is still needed later by `gp_alu_mem`,
+    //    so `isUsedLaterInBlock` MUST look through `gp_alu_fused_mem` and tie `bit_xor` to dead `y`!
+    {
+        var f = Func.init("swap_tied_same_block_gp_alu_mem", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const y = try f.addBlockParam(gpa, bb0, .i64);
+        const z = try f.addBlockParam(gpa, bb0, .i64);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const off = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c3 } });
+        const ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+        const ld = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        // `idx` is still needed at `r = add(z, ld)` because `ld` fuses into `gp_alu_mem`!
+        const x = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = idx, .b = y } });
+        const r = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = z, .b = ld } });
+        const out = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = x, .b = r } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        const entry_vi = res.vfunc.insts.items[0];
+        const entry_ops = res.vfunc.operands.items[entry_vi.operands.start .. entry_vi.operands.start + entry_vi.operands.len];
+        const y_vreg = entry_ops[2].vreg;
+
+        const b0_blk = res.vfunc.blockConst(MBlockId.fromIndex(bb0.index()));
+        var xor_tied_to_y = false;
+        for (b0_blk.insts.items) |vid| {
+            const vi = res.vfunc.insts.items[vid.index()];
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .bit_xor) {
+                const ops = res.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                if (ops[1].vreg == y_vreg) xor_tied_to_y = true;
+            }
+        }
+        try testing.expect(xor_tied_to_y);
+    }
+}
+
+test "perf-hillclimb Rank 3: multi-use icmp(reg, reg) fuses into br_if_icmp with zero setcc/test" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Positive: `cond = icmp.ult(a, b)` consumed by two `br_if`s in different blocks
+    //    MUST fuse into two `br_if_icmp` ops with ZERO materialized `X86Op.icmp` or `X86Op.br_if`.
+    {
+        var f = Func.init("multi_use_icmp_reg_reg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const flag = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+
+        const fnz = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = flag, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb1, fnz, bb2, &.{}, bb3, &.{a});
+
+        // Second `br_if` using the exact same `cond` (`icmp.ult(a, b)`)!
+        _ = try f.addBrIf(gpa, bb2, cond, bb3, &.{b}, bb3, &.{c1});
+
+        const res_v = try f.addBlockParam(gpa, bb3, .i64);
+        _ = try f.addRet(gpa, bb3, &.{res_v});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var num_br_if_icmp: usize = 0;
+        var num_icmp: usize = 0;
+        var num_unfused_br_if: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            switch (xop) {
+                .br_if_icmp => num_br_if_icmp += 1,
+                .icmp => num_icmp += 1,
+                .br_if => num_unfused_br_if += 1,
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), num_br_if_icmp);
+        try testing.expectEqual(@as(usize, 0), num_icmp);
+        try testing.expectEqual(@as(usize, 0), num_unfused_br_if);
+    }
+
+    // 2. Negative: `cond = icmp.ult(a, b)` used by `br_if` AND returned MUST stay materialized.
+    {
+        var f = Func.init("multi_use_icmp_ret_no_fuse", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+        _ = try f.addRet(gpa, bb1, &.{cond});
+        _ = try f.addRet(gpa, bb2, &.{cond});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var num_icmp: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .icmp) num_icmp += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), num_icmp);
+    }
+
+    // 3. Review Round 1 Finding 2 (register-pressure guard): when BOTH operands of a multi-use
+    //    `icmp(reg, reg)` have `use_counts == 1` (dead immediately after `icmp`), rematerializing
+    //    would keep 2 GP registers live across blocks instead of 1 `i1` flag (+1 GP pressure), so
+    //    it stays materialized.
+    {
+        var f = Func.init("multi_use_icmp_both_dead_no_fuse", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const flag = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+
+        const fnz = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = flag, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb1, fnz, bb2, &.{}, bb3, &.{c0});
+
+        _ = try f.addBrIf(gpa, bb2, cond, bb3, &.{c1}, bb3, &.{c2});
+
+        const res_v = try f.addBlockParam(gpa, bb3, .i64);
+        _ = try f.addRet(gpa, bb3, &.{res_v});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var num_icmp: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .icmp) num_icmp += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), num_icmp);
     }
 }

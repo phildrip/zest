@@ -4865,6 +4865,27 @@ fn evalVecSsa(func: *const Func, mem: []u8, entry_args: []const u64) u64 {
                 .zext => {
                     vals[iid.index()] = .{ .scalar = vals[inst.data.un.a.index()].scalar };
                 },
+                .trunc => {
+                    const dst_mask: u64 = switch (inst.ty) {
+                        .i1 => 1,
+                        .i8 => 0xff,
+                        .i16 => 0xffff,
+                        .i32 => 0xffff_ffff,
+                        else => unreachable,
+                    };
+                    vals[iid.index()] = .{ .scalar = vals[inst.data.un.a.index()].scalar & dst_mask };
+                },
+                .ctz => {
+                    const v = vals[inst.data.un.a.index()].scalar;
+                    const res: u64 = switch (inst.ty) {
+                        .i8 => @ctz(@as(u8, @truncate(v))),
+                        .i16 => @ctz(@as(u16, @truncate(v))),
+                        .i32 => @ctz(@as(u32, @truncate(v))),
+                        .i64 => @ctz(v),
+                        else => unreachable,
+                    };
+                    vals[iid.index()] = .{ .scalar = res };
+                },
                 .sext => {
                     const src_ty = func.instConst(inst.data.un.a).ty;
                     const src_bits: u7 = @intCast(src_ty.bitSize(func.target));
@@ -24077,4 +24098,175 @@ test "Phase 68: bit-packed vector intCast preserves lane values" {
     try testing.expectEqual([2]u10{ 1, 0 }, H.u1ToU10(.{ 9, 1 }, .{ 5, 2 }));
     try testing.expectEqual([2]u10{ 19, 27 }, H.u5ToU10(19, 27));
     try testing.expectEqual([2]u16{ 701, 1021 }, H.u10ToU16(701, 1021));
+}
+
+test "perf-hillclimb Rank 1: vectorizeFastArmLoop emits vmovemask+ctz partial-skip and stays bit-exact" {
+    const gpa = testing.allocator;
+
+    const buildUtf8TopOrBottom = struct {
+        fn build(
+            alloc: std.mem.Allocator,
+            top_tested: bool,
+            pred_cond: ir.ICmpCond,
+            thresh: u8,
+            acc_ty: ir.ScalarType,
+            acc_step: u64,
+        ) !Func {
+            var f = Func.init("fast_arm_ctz_skip", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+
+            const bb0 = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_body = if (top_tested) try f.addBlock(alloc) else bb_hdr;
+            const bb_fast = try f.addBlock(alloc);
+            const bb_slow = try f.addBlock(alloc);
+
+            const base = try f.addBlockParam(alloc, bb0, .ptr);
+            const len = try f.addBlockParam(alloc, bb0, .i64);
+            f.param_slice_len[0] = 1;
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+            const acc0 = try f.addIconst(alloc, bb0, acc_ty, 0);
+            const c_step = try f.addIconst(alloc, bb0, acc_ty, acc_step);
+            const c_slow_step = try f.addIconst(alloc, bb0, acc_ty, 7);
+            const c_thresh = try f.addIconst(alloc, bb0, .i8, thresh);
+
+            if (top_tested) {
+                _ = try f.addJmp(alloc, bb0, bb_hdr, &.{ c0, acc0 });
+            } else {
+                const has_any = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = len, .b = c0 } });
+                _ = try f.addBrIf(alloc, bb0, has_any, bb_hdr, &.{ c0, acc0 }, bb_exit, &.{acc0});
+            }
+
+            const i = try f.addBlockParam(alloc, bb_hdr, .i64);
+            const acc = try f.addBlockParam(alloc, bb_hdr, acc_ty);
+            const res = try f.addBlockParam(alloc, bb_exit, acc_ty);
+            const ret_v = if (acc_ty == .i64) res else try f.appendInst(alloc, bb_exit, .zext, .i64, .{ .un = .{ .a = res } });
+            _ = try f.addRet(alloc, bb_exit, &.{ret_v});
+
+            if (top_tested) {
+                const more = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = len } });
+                _ = try f.addBrIf(alloc, bb_hdr, more, bb_body, &.{}, bb_exit, &.{acc});
+            }
+
+            const p = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = i } });
+            const b = try f.appendInst(alloc, bb_body, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(1) } });
+            const is_fast = try f.appendInst(alloc, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = pred_cond, .a = b, .b = c_thresh } });
+            _ = try f.addBrIf(alloc, bb_body, is_fast, bb_fast, &.{}, bb_slow, &.{});
+
+            const idx1 = try f.appendInst(alloc, bb_fast, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+            const a1 = try f.appendInst(alloc, bb_fast, .add, acc_ty, .{ .bin = .{ .a = acc, .b = c_step } });
+            if (top_tested) {
+                _ = try f.addJmp(alloc, bb_fast, bb_hdr, &.{ idx1, a1 });
+            } else {
+                const m1 = try f.appendInst(alloc, bb_fast, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = idx1, .b = len } });
+                _ = try f.addBrIf(alloc, bb_fast, m1, bb_hdr, &.{ idx1, a1 }, bb_exit, &.{a1});
+            }
+
+            // Slow arm advances by 2 bytes (clamped via loop check) and adds 7 so any skipped
+            // or double-counted fast/slow byte immediately causes a checksum mismatch.
+            const idx2 = try f.appendInst(alloc, bb_slow, .add, .i64, .{ .bin = .{ .a = i, .b = c2 } });
+            const a2 = try f.appendInst(alloc, bb_slow, .add, acc_ty, .{ .bin = .{ .a = acc, .b = c_slow_step } });
+            if (top_tested) {
+                _ = try f.addJmp(alloc, bb_slow, bb_hdr, &.{ idx2, a2 });
+            } else {
+                const m2 = try f.appendInst(alloc, bb_slow, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = idx2, .b = len } });
+                _ = try f.addBrIf(alloc, bb_slow, m2, bb_hdr, &.{ idx2, a2 }, bb_exit, &.{a2});
+            }
+
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    }.build;
+
+    const Case = struct {
+        top_tested: bool,
+        cond: ir.ICmpCond,
+        thresh: u8,
+        acc_ty: ir.ScalarType,
+        acc_step: u64,
+        expect_movemask_ctz: bool,
+        mismatch_byte: u8,
+    };
+    const cases = [_]Case{
+        // ASCII `< 128` (bottom-tested & top-tested, unit step)
+        .{ .top_tested = false, .cond = .ult, .thresh = 128, .acc_ty = .i64, .acc_step = 1, .expect_movemask_ctz = true, .mismatch_byte = 0xc3 },
+        .{ .top_tested = true, .cond = .ult, .thresh = 128, .acc_ty = .i64, .acc_step = 1, .expect_movemask_ctz = true, .mismatch_byte = 0x80 },
+        // ASCII `<= 127` with negative step (-1) and power-of-2 step (4)
+        .{ .top_tested = false, .cond = .ule, .thresh = 127, .acc_ty = .i64, .acc_step = @bitCast(@as(i64, -1)), .expect_movemask_ctz = true, .mismatch_byte = 0xff },
+        .{ .top_tested = true, .cond = .ule, .thresh = 127, .acc_ty = .i64, .acc_step = 4, .expect_movemask_ctz = true, .mismatch_byte = 0xe6 },
+        // Narrow `i8` accumulator with non-power-of-2 step (`step = 3`) and `.ne` delimiter scan
+        .{ .top_tested = false, .cond = .ne, .thresh = '\n', .acc_ty = .i8, .acc_step = 3, .expect_movemask_ctz = true, .mismatch_byte = '\n' },
+        // Negative: non-128 `< 100` MUST NOT emit `vmovemask`/`ctz` (uses `vreduce`).
+        .{ .top_tested = false, .cond = .ult, .thresh = 100, .acc_ty = .i64, .acc_step = 1, .expect_movemask_ctz = false, .mismatch_byte = 100 },
+    };
+
+    const widths = [_]u8{ 16, 32 };
+    for (cases) |c| {
+        for (widths) |vw| {
+            var orig = try buildUtf8TopOrBottom(gpa, c.top_tested, c.cond, c.thresh, c.acc_ty, c.acc_step);
+            defer orig.deinit(gpa);
+            var opt = try buildUtf8TopOrBottom(gpa, c.top_tested, c.cond, c.thresh, c.acc_ty, c.acc_step);
+            defer opt.deinit(gpa);
+
+            var cfg = try Cfg.compute(gpa, &opt);
+            defer cfg.deinit(gpa);
+            const st = try vec_loop.run(gpa, &opt, &cfg, .{
+                .vec_bytes = vw,
+                .unroll_factor = 4,
+                .has_int_minmax = true,
+                .has_vselect = true,
+            });
+            try testing.expectEqual(@as(u32, 1), st.fast_arms_vectorized);
+            try verify_mod.verify(gpa, &opt);
+
+            var saw_vmovemask = false;
+            var saw_ctz = false;
+            for (opt.insts.items) |inst| {
+                if (inst.op == .vmovemask) saw_vmovemask = true;
+                if (inst.op == .ctz) saw_ctz = true;
+            }
+            if (c.expect_movemask_ctz) {
+                try testing.expect(saw_vmovemask);
+                try testing.expect(saw_ctz);
+            } else {
+                try testing.expect(!saw_vmovemask);
+                try testing.expect(!saw_ctz);
+            }
+
+            // Test exact bit-equivalence across mismatch positions:
+            // lane 0 (idx 1 after scalar fast byte), lane 1 (idx 2), lane 15 (idx 16),
+            // lane 16 (idx 17), lane 31 (idx 32), exact multiples (16, 32, 64), and multi-mismatch.
+            const test_lens = [_]usize{ 0, 1, 2, 15, 16, 17, 31, 32, 33, 48, 64, 65, 97 };
+            const mismatch_offsets = [_]?usize{ null, 0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 63 };
+            var buf: [128]u8 = undefined;
+            for (test_lens) |tlen| {
+                for (mismatch_offsets) |moff| {
+                    @memset(&buf, 'A');
+                    if (moff) |pos| {
+                        if (pos < tlen) buf[pos] = c.mismatch_byte;
+                        // Also place a second mismatch 13 bytes later to exercise re-entry + skip!
+                        if (pos + 13 < tlen) buf[pos + 13] = c.mismatch_byte;
+                    }
+                    const r_orig = evalVecSsa(&orig, &buf, &.{ 0, tlen });
+                    const r_opt = evalVecSsa(&opt, &buf, &.{ 0, tlen });
+                    try testing.expectEqual(r_orig, r_opt);
+                }
+            }
+
+            // Ensure AArch64 v128 selection + regalloc also succeeds cleanly.
+            if (vw == 16) {
+                var cfg_post = try Cfg.compute(gpa, &opt);
+                defer cfg_post.deinit(gpa);
+                var a64_res = try a64_isel.select(gpa, &opt, &cfg_post, .{});
+                defer a64_res.deinit(gpa);
+                _ = try mach.splitCriticalEdges(gpa, &a64_res.vfunc);
+                var ra = try regalloc.allocate(gpa, &a64_res.vfunc);
+                defer ra.deinit(gpa);
+            }
+        }
+    }
 }

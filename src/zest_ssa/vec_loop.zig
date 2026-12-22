@@ -3222,8 +3222,17 @@ fn vectorizeFastArmLoop(
     const iv_upd_slot = param_to_upd[m.iv_param_idx];
     assert(iv_upd_slot != 0xff);
 
+    const is_ascii_movemask = (m.pred == .ult and m.thresh == 128) or (m.pred == .ule and m.thresh == 127);
+    const is_ne_movemask = m.pred == .ne;
+    // When the byte predicate maps 1:1 to a `vmovemask` bitmask (`bit k == 1` iff lane `k`
+    // mismatches), a SIMD mismatch can advance `vi` and all fast-arm accumulators by
+    // `skip = ctz(mask)` in `[0, W-1]` before returning to the scalar loop — landing directly
+    // on the mismatching byte instead of discarding `mask` and re-scanning `skip` matching bytes!
+    const use_movemask_skip = is_ascii_movemask or is_ne_movemask;
+
     const vec_guard = try func.addBlock(gpa);
     const vec_body = try func.addBlock(gpa);
+    const vec_mismatch: BlockId = if (use_movemask_skip) try func.addBlock(gpa) else .none;
     const vec_step = try func.addBlock(gpa);
     const vec_tail_check: BlockId = if (m.can_exit_directly) try func.addBlock(gpa) else .none;
 
@@ -3248,27 +3257,30 @@ fn vectorizeFastArmLoop(
         } else {
             _ = try func.addBrIf(gpa, m.fast_arm, old_loop_cond, live_exit_bb, old_exit_args[0..old_exit_args_len], vec_guard, &.{});
         }
-    } else {
+    } else if (m.can_exit_directly) {
         const has_more = try func.appendInst(gpa, m.fast_arm, .icmp, .i1, .{
             .icmp = .{ .cond = .ult, .a = iv1, .b = limit_val },
         });
-        if (m.can_exit_directly) {
-            var fast_exit_args: [MAX_FAST_ARM_EXIT_ARGS]InstId = undefined;
-            try materializeExitArgs(
-                gpa,
-                func,
-                m.fast_arm,
-                m.exit_args[0..m.num_exit_args],
-                m.params[0..num_params],
-                hdr_params[0..num_params],
-                old_back_args[0..num_params],
-                fast_exit_args[0..m.num_exit_args],
-                false,
-            );
-            _ = try func.addBrIf(gpa, m.fast_arm, has_more, vec_guard, &.{}, live_exit_bb, fast_exit_args[0..m.num_exit_args]);
-        } else {
-            _ = try func.addBrIf(gpa, m.fast_arm, has_more, vec_guard, &.{}, m.header, old_back_args[0..num_params]);
-        }
+        var fast_exit_args: [MAX_FAST_ARM_EXIT_ARGS]InstId = undefined;
+        try materializeExitArgs(
+            gpa,
+            func,
+            m.fast_arm,
+            m.exit_args[0..m.num_exit_args],
+            m.params[0..num_params],
+            hdr_params[0..num_params],
+            old_back_args[0..num_params],
+            fast_exit_args[0..m.num_exit_args],
+            false,
+        );
+        _ = try func.addBrIf(gpa, m.fast_arm, has_more, vec_guard, &.{}, live_exit_bb, fast_exit_args[0..m.num_exit_args]);
+    } else {
+        // Top-tested loop with indirect exit via `m.header`: we already proved `iv < limit_val`
+        // (unsigned) upon entering `branch_bb` and `iv1 = iv + 1`, so `iv1 <= limit_val` with
+        // zero overflow and `rem = limit_val - iv1` never underflows (`rem == 0 < W` when
+        // `iv1 == limit_val`). Jumping directly to `vec_guard` eliminates a redundant
+        // `iv1 < limit_val` branch before `vec_guard` and lets `simplify_cfg` merge the blocks!
+        _ = try func.addJmp(gpa, m.fast_arm, vec_guard, &.{});
     }
 
     // 2. `vec_guard`: verify `limit_val - iv1 >= W` and hoist predicate constants/splats.
@@ -3279,9 +3291,15 @@ fn vectorizeFastArmLoop(
     const enough = try func.appendInst(gpa, vec_guard, .icmp, .i1, .{
         .icmp = .{ .cond = .uge, .a = rem, .b = c_w },
     });
-    const c_thresh = try func.addIconst(gpa, vec_guard, .i8, m.thresh);
-    const c0_i8: InstId = if (m.pred == .ne) try func.addIconst(gpa, vec_guard, .i8, 0) else .none;
-    const sp_thresh: InstId = if (m.pred == .ne)
+    const c_thresh: InstId = if (!is_ascii_movemask)
+        try func.addIconst(gpa, vec_guard, .i8, m.thresh)
+    else
+        .none;
+    const c0_i32: InstId = if (use_movemask_skip)
+        try func.addIconst(gpa, vec_guard, .i32, 0)
+    else
+        .none;
+    const sp_thresh: InstId = if (is_ne_movemask)
         try func.appendInst(gpa, vec_guard, .vsplat, vec_ty, .{
             .vsplat = .{ .elem = .i8, .a = c_thresh },
         })
@@ -3306,7 +3324,7 @@ fn vectorizeFastArmLoop(
     _ = try func.addBrIf(gpa, vec_guard, enough, vec_body, init_vec_args[0..num_updated], m.header, old_back_args[0..num_params]);
 
     // 3. `vec_body`: unaligned `W`-byte load (proven in-bounds by `vi + W <= limit_val`) and
-    //    horizontal byte-predicate check; on mismatch, fall back to scalar `header(vi, vacc...)`.
+    //    horizontal byte-predicate check.
     const vi = vec_params[iv_upd_slot];
     const vptr = try func.appendInst(gpa, vec_body, .ptr_add, .ptr, .{
         .bin = .{ .a = m.base_ptr, .b = vi },
@@ -3314,43 +3332,107 @@ fn vectorizeFastArmLoop(
     const v = try func.appendInst(gpa, vec_body, .load, vec_ty, .{
         .load = .{ .ptr = vptr, .off = 0, .flags = MemFlags.fromAlign(1) },
     });
-    const all_ok: InstId = switch (m.pred) {
-        .ult, .ule => blk: {
-            const max_b = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
-                .vred = .{ .op = .umax, .elem = .i8, .a = v },
-            });
-            const cmp_cond: ICmpCond = if (m.pred == .ult) .ult else .ule;
-            break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
-                .icmp = .{ .cond = cmp_cond, .a = max_b, .b = c_thresh },
-            });
-        },
-        .ugt, .uge => blk: {
-            const min_b = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
-                .vred = .{ .op = .umin, .elem = .i8, .a = v },
-            });
-            const cmp_cond: ICmpCond = if (m.pred == .ugt) .ugt else .uge;
-            break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
-                .icmp = .{ .cond = cmp_cond, .a = min_b, .b = c_thresh },
-            });
-        },
-        .ne => blk: {
-            const eq = try func.appendInst(gpa, vec_body, .vcmp, vec_ty, .{
+    if (use_movemask_skip) {
+        const mask_vec: InstId = if (is_ascii_movemask)
+            v
+        else
+            try func.appendInst(gpa, vec_body, .vcmp, vec_ty, .{
                 .vcmp = .{ .elem = .i8, .is_float = false, .cond = @backingInt(ICmpCond.eq), .a = v, .b = sp_thresh },
             });
-            const any = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
-                .vred = .{ .op = .umax, .elem = .i8, .a = eq },
-            });
-            break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
-                .icmp = .{ .cond = .eq, .a = any, .b = c0_i8 },
-            });
-        },
-    };
-    var scalar_resume_args: [MAX_FAST_ARM_PARAMS]InstId = undefined;
-    for (0..num_params) |pi| {
-        const ui = param_to_upd[pi];
-        scalar_resume_args[pi] = if (ui != 0xff) vec_params[ui] else hdr_params[pi];
+        const mask = try func.appendInst(gpa, vec_body, .vmovemask, .i32, .{
+            .un = .{ .a = mask_vec },
+        });
+        const all_ok = try func.appendInst(gpa, vec_body, .icmp, .i1, .{
+            .icmp = .{ .cond = .eq, .a = mask, .b = c0_i32 },
+        });
+        _ = try func.addBrIf(gpa, vec_body, all_ok, vec_step, &.{}, vec_mismatch, &.{});
+
+        // 3b. `vec_mismatch`: `mask != 0` is guaranteed here, so `skip = ctz(mask)` is in
+        //     `[0, W-1]` and bytes `0..skip-1` all matched the fast-arm predicate. Advance
+        //     `vi` by `skip` and every updated accumulator by `skip *% step` in its exact width,
+        //     landing directly on the mismatching byte `vi + skip < limit_val`!
+        const skip32 = try func.appendInst(gpa, vec_mismatch, .ctz, .i32, .{
+            .un = .{ .a = mask },
+        });
+        var skip_i8: InstId = .none;
+        var skip_i16: InstId = .none;
+        var skip_i64: InstId = .none;
+        var partial_resume_args: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+        for (0..num_params) |pi| {
+            const ui = param_to_upd[pi];
+            if (ui == 0xff) {
+                partial_resume_args[pi] = hdr_params[pi];
+                continue;
+            }
+            const ty = hdr_param_tys[pi];
+            const skip_ty: InstId = switch (ty) {
+                .i32 => skip32,
+                .i64 => blk: {
+                    if (skip_i64 == .none) {
+                        skip_i64 = try func.appendInst(gpa, vec_mismatch, .zext, .i64, .{ .un = .{ .a = skip32 } });
+                    }
+                    break :blk skip_i64;
+                },
+                .i16 => blk: {
+                    if (skip_i16 == .none) {
+                        skip_i16 = try func.appendInst(gpa, vec_mismatch, .trunc, .i16, .{ .un = .{ .a = skip32 } });
+                    }
+                    break :blk skip_i16;
+                },
+                .i8 => blk: {
+                    if (skip_i8 == .none) {
+                        skip_i8 = try func.appendInst(gpa, vec_mismatch, .trunc, .i8, .{ .un = .{ .a = skip32 } });
+                    }
+                    break :blk skip_i8;
+                },
+                else => unreachable,
+            };
+            const step = m.params[pi].step;
+            const neg1 = maskIntToType(@bitCast(@as(i64, -1)), ty, func.target);
+            partial_resume_args[pi] = if (step == 1)
+                try func.appendInst(gpa, vec_mismatch, .add, ty, .{ .bin = .{ .a = vec_params[ui], .b = skip_ty } })
+            else if (step == neg1)
+                try func.appendInst(gpa, vec_mismatch, .sub, ty, .{ .bin = .{ .a = vec_params[ui], .b = skip_ty } })
+            else if (step > 1 and (step & (step - 1)) == 0) blk: {
+                const c_sh = try func.addIconst(gpa, vec_mismatch, ty, @ctz(step));
+                const delta = try func.appendInst(gpa, vec_mismatch, .shl, ty, .{ .bin = .{ .a = skip_ty, .b = c_sh } });
+                break :blk try func.appendInst(gpa, vec_mismatch, .add, ty, .{ .bin = .{ .a = vec_params[ui], .b = delta } });
+            } else blk: {
+                const c_step = try func.addIconst(gpa, vec_mismatch, ty, step);
+                const delta = try func.appendInst(gpa, vec_mismatch, .mul, ty, .{ .bin = .{ .a = skip_ty, .b = c_step } });
+                break :blk try func.appendInst(gpa, vec_mismatch, .add, ty, .{ .bin = .{ .a = vec_params[ui], .b = delta } });
+            };
+        }
+        _ = try func.addJmp(gpa, vec_mismatch, m.header, partial_resume_args[0..num_params]);
+    } else {
+        const all_ok: InstId = switch (m.pred) {
+            .ult, .ule => blk: {
+                const max_b = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
+                    .vred = .{ .op = .umax, .elem = .i8, .a = v },
+                });
+                const cmp_cond: ICmpCond = if (m.pred == .ult) .ult else .ule;
+                break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
+                    .icmp = .{ .cond = cmp_cond, .a = max_b, .b = c_thresh },
+                });
+            },
+            .ugt, .uge => blk: {
+                const min_b = try func.appendInst(gpa, vec_body, .vreduce, .i8, .{
+                    .vred = .{ .op = .umin, .elem = .i8, .a = v },
+                });
+                const cmp_cond: ICmpCond = if (m.pred == .ugt) .ugt else .uge;
+                break :blk try func.appendInst(gpa, vec_body, .icmp, .i1, .{
+                    .icmp = .{ .cond = cmp_cond, .a = min_b, .b = c_thresh },
+                });
+            },
+            .ne => unreachable,
+        };
+        var scalar_resume_args: [MAX_FAST_ARM_PARAMS]InstId = undefined;
+        for (0..num_params) |pi| {
+            const ui = param_to_upd[pi];
+            scalar_resume_args[pi] = if (ui != 0xff) vec_params[ui] else hdr_params[pi];
+        }
+        _ = try func.addBrIf(gpa, vec_body, all_ok, vec_step, &.{}, m.header, scalar_resume_args[0..num_params]);
     }
-    _ = try func.addBrIf(gpa, vec_body, all_ok, vec_step, &.{}, m.header, scalar_resume_args[0..num_params]);
 
     // 4. `vec_step`: advance cursor and updated accumulators by `W *% step` in their exact widths.
     var vacc_next: [MAX_FAST_ARM_PARAMS]InstId = undefined;
