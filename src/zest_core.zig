@@ -283,6 +283,9 @@ fn isSendSafeSpawnArgTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
         },
         .@"struct" => {
             if (zcu.isInterfaceType(u)) return false;
+            // `std.zest.Rc` uses a non-atomic reference count and is strictly single-threaded
+            // (non-Send): forbid passing or capturing it across concurrent tasks/scopes.
+            if (ZestCommon.isStdZestRc(u, zcu)) return false;
             if (ZestCommon.isIoType(u, zcu)) return true;
             if (isSendSafeMutSyncType(u, zcu)) return true;
             if (u.isTuple(zcu)) {
@@ -335,6 +338,7 @@ fn isDirectHeapOwnerType(ty: Type, zcu: *Zcu) bool {
         ZestCommon.isArrayListStruct(u, zcu) or
         ZestCommon.isMultiArrayListStruct(u, zcu) or
         ZestCommon.isStdZestBox(u, zcu) or
+        ZestCommon.isStdZestRc(u, zcu) or
         ZestCommon.isStdZestOwnedSlice(u, zcu) or
         ZestCommon.isStdZestSlotMap(u, zcu) or
         isStdZestScope(u, zcu) or
@@ -365,6 +369,49 @@ fn extractBoxChildType(u: Type, zcu: *Zcu) ?Type {
                     // `Box(I)` for an interface stores `ptr: ?*anyopaque`; fall through to
                     // comptime captures to recover the interface type `I`.
                     if (child.toIntern() != .anyopaque_type) return child;
+                }
+                break;
+            }
+        }
+    }
+    for (st.captures.get(ip)) |cap| {
+        switch (cap.unwrap()) {
+            .@"comptime" => |ci| {
+                if (ci != .none and ip.typeOf(ci) == .type_type) {
+                    return .fromInterned(ci);
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Extracts the payload type `T` (concrete or interface `I`) from `std.zest.Rc(T)`.
+///
+/// How: Inspects the `ctrl: ?*Block` field's inner `value` field when resolved, falling
+/// back to the struct's comptime type capture for interface `Rc(I)` (whose `ctrl` points
+/// to `RcIfaceHeader`) and recursive structs (`const Node = struct { next: ?Rc(Node) };`).
+fn extractRcChildType(u: Type, zcu: *Zcu) ?Type {
+    const ip = &zcu.intern_pool;
+    if (u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return null;
+    const st = ip.loadStructType(u.toIntern());
+    if (ZestCommon.structFieldsAreResolved(st, ip)) {
+        for (st.field_names.get(ip), st.field_types.get(ip)) |fname_ip, fty_ip| {
+            if (std.mem.eql(u8, fname_ip.toSlice(ip), "ctrl")) {
+                const ptr_ty = ZestCommon.unwrapOptAndErr(.fromInterned(fty_ip), zcu);
+                if (!ZestCommon.isPoisonOrNone(ptr_ty) and ptr_ty.zigTypeTag(zcu) == .pointer) {
+                    const blk_ty = ptr_ty.childType(zcu);
+                    if (!ZestCommon.isPoisonOrNone(blk_ty) and blk_ty.zigTypeTag(zcu) == .@"struct" and !blk_ty.isTuple(zcu)) {
+                        const blk_st = ip.loadStructType(blk_ty.toIntern());
+                        if (ZestCommon.structFieldsAreResolved(blk_st, ip)) {
+                            for (blk_st.field_names.get(ip), blk_st.field_types.get(ip)) |bfname_ip, bfty_ip| {
+                                if (std.mem.eql(u8, bfname_ip.toSlice(ip), "value")) {
+                                    return .fromInterned(bfty_ip);
+                                }
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -526,9 +573,10 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
             {
                 break :blk false;
             }
-            // Pure heap owners (Box, OwnedSlice, SlotMap, unmanaged ArrayList/HashMap/ArrayHashMap)
+            // Pure heap owners (Box, Rc, OwnedSlice, SlotMap, unmanaged ArrayList/HashMap/ArrayHashMap)
             // are trivially relocatable and uniformly destructible via `deinitOwned`.
             if (ZestCommon.isStdZestBox(u, zcu) or
+                ZestCommon.isStdZestRc(u, zcu) or
                 ZestCommon.isStdZestOwnedSlice(u, zcu) or
                 ZestCommon.isStdZestSlotMap(u, zcu) or
                 ZestCommon.isArrayListStruct(u, zcu) or
@@ -596,11 +644,13 @@ fn typeCanContainIoOrTaskRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
         .pointer => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .array, .vector => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .@"struct" => blk: {
-            // `SimIo`, `Uring`, `Arena`, `Allocator`, and interfaces are not borrowed `std.Io`/task handles.
+            // `SimIo`, `Uring`, `Arena`, `Allocator`, `Box`, `Rc`, and interfaces are not borrowed `std.Io`/task handles.
             if (zcu.isInterfaceType(u)) break :blk false;
             if (ZestCommon.isStdZestSimIo(u, zcu) or
                 ZestCommon.isStdZestUring(u, zcu) or
                 ZestCommon.isStdZestArena(u, zcu) or
+                ZestCommon.isStdZestBox(u, zcu) or
+                ZestCommon.isStdZestRc(u, zcu) or
                 ZestCommon.isMemAllocatorType(u, zcu))
             {
                 break :blk false;
@@ -1169,8 +1219,19 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
                 {
                     return .ref;
                 }
-                if (info.flags.size == .one and info.flags.is_const and !ZestCommon.typeCanContainMutablePtrOrSlice(child, zcu)) {
-                    return .ref;
+                if (info.flags.size == .one and !ZestCommon.typeCanContainMutablePtrOrSlice(child, zcu)) {
+                    if (info.flags.is_const) return .ref;
+                    // Mutable pointer `*V` to a read-only-borrowed View cursor struct
+                    // (e.g. `struct { span: []const u8, pos: usize }`) is safe because:
+                    // 1. `V`'s borrowed fields are read-only (cannot mutate backing memory).
+                    // 2. Non-local `.store` rejects storing any non-static/external ref/view
+                    //    into `*V` fields (allowing Value cursor updates and self-derived
+                    //    re-slices `self.span = self.span[n..]`).
+                    // 3. Call-site borrow checking keeps `V`'s backing borrows shared while
+                    //    enforcing exclusive mutable access on `V` itself.
+                    if (child.zigTypeTag(zcu) == .@"struct" and !zcu.isInterfaceType(child)) {
+                        return .ref;
+                    }
                 }
                 return .forbidden;
             }
@@ -1228,6 +1289,15 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
             if (ZestCommon.isStdZestBox(u, zcu)) {
                 stack[depth].is_owning_indirection = true;
                 const elem = extractBoxChildType(u, zcu) orelse return .forbidden;
+                if (zcu.isInterfaceType(elem)) return .owner;
+                const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
+                if (eu == .value) return .owner;
+                if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
+                return .forbidden;
+            }
+            if (ZestCommon.isStdZestRc(u, zcu)) {
+                stack[depth].is_owning_indirection = true;
+                const elem = extractRcChildType(u, zcu) orelse return .forbidden;
                 if (zcu.isInterfaceType(elem)) return .owner;
                 const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
                 if (eu == .value) return .owner;
@@ -1610,7 +1680,12 @@ fn explainForbiddenTypeRec(
                     return formatForbiddenReason(buf, p, "slice of View struct (only '*const View' is allowed; store index ranges or owned values instead)", .{});
                 }
                 if (!info.flags.is_const) {
-                    if (findViewTriggerField(child, zcu, stack, depth + 1, false)) |vf| {
+                    if (zcu.isInterfaceType(child)) {
+                        return formatForbiddenReason(buf, p, "mutable pointer to interface '{f}' (pass interface by value instead)", .{child.fmt(zcu)});
+                    }
+                    const trigger_field = findViewTriggerField(child, zcu, stack, depth + 1, true) orelse
+                        findViewTriggerField(child, zcu, stack, depth + 1, false);
+                    if (trigger_field) |vf| {
                         return formatForbiddenReason(
                             buf,
                             p,
@@ -1703,6 +1778,22 @@ fn explainForbiddenTypeRec(
                     if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'Box' requires Value or movable Owner payload (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                 }
                 return formatForbiddenReason(buf, p, "container 'Box' requires Value or movable Owner payload", .{});
+            }
+            if (ZestCommon.isStdZestRc(u, zcu)) {
+                stack[depth].is_owning_indirection = true;
+                if (extractRcChildType(u, zcu)) |elem| {
+                    if (zcu.isInterfaceType(elem)) {
+                        return formatForbiddenReason(buf, p, "interface Rc requires a valid interface type", .{});
+                    }
+                    var cstack = stack.*;
+                    const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
+                    if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
+                    if (eu == .owner and !isContainerSafeOwnerType(elem, zcu)) {
+                        return formatForbiddenReason(buf, p, "container 'Rc' cannot store non-movable lock/scope/allocator owner '{f}'", .{elem.fmt(zcu)});
+                    }
+                    if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'Rc' requires Value or movable Owner payload (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
+                }
+                return formatForbiddenReason(buf, p, "container 'Rc' requires Value or movable Owner payload", .{});
             }
             if (ZestCommon.isArrayListStruct(u, zcu)) {
                 stack[depth].is_owning_indirection = true;
@@ -2054,6 +2145,12 @@ const Place = struct {
     len: u8 = 0,
     is_mut: bool = false,
     readonly_view: bool = false,
+    /// True when this place is a transitive read-only backing borrow carried by a mutable
+    /// cursor or interface over a read-only-borrowed View (e.g. `backing` behind
+    /// `SpanReader { span: []const u8, pos: usize }` or `iface: Reader = &span_reader`).
+    /// Keeps `backing` immutable while live without falsely marking `backing` as mutated
+    /// when the cursor's own mutable methods are invoked.
+    transitive_ro_backing: bool = false,
     truncated: bool = false,
     holder: ?Air.Inst.Index = null,
 
@@ -2069,7 +2166,8 @@ const Place = struct {
             a.len != b.len or
             a.truncated != b.truncated or
             a.is_mut != b.is_mut or
-            a.readonly_view != b.readonly_view)
+            a.readonly_view != b.readonly_view or
+            a.transitive_ro_backing != b.transitive_ro_backing)
         {
             return false;
         }
@@ -4219,6 +4317,7 @@ const CoreChecker = struct {
             ZestCommon.fqnMatchesPrefix(fqn, "heap.ArenaAllocator.") or
             ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating.") or
             ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(") or
             ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(") or
             isSlotMapMethodFqn(fqn) or
             isStdZestArenaMethodFqn(fqn);
@@ -4295,6 +4394,14 @@ const CoreChecker = struct {
                 std.mem.eql(u8, name, "view") or
                 std.mem.eql(u8, name, "as");
         }
+        if (ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(")) {
+            return std.mem.eql(u8, name, "get") or
+                std.mem.eql(u8, name, "getMut") or
+                std.mem.eql(u8, name, "view") or
+                std.mem.eql(u8, name, "viewMut") or
+                std.mem.eql(u8, name, "as") or
+                std.mem.eql(u8, name, "asMut");
+        }
         if (ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(")) {
             return std.mem.eql(u8, name, "slice") or std.mem.eql(u8, name, "constSlice");
         }
@@ -4352,6 +4459,10 @@ const CoreChecker = struct {
         }
         if (ZestCommon.isStdZestBox(u, zcu)) {
             const child = extractBoxChildType(u, zcu) orelse return false;
+            return isHeapOwnerType(child, zcu);
+        }
+        if (ZestCommon.isStdZestRc(u, zcu)) {
+            const child = extractRcChildType(u, zcu) orelse return false;
             return isHeapOwnerType(child, zcu);
         }
         if (ZestCommon.isStdZestSlotMap(u, zcu)) {
@@ -4604,6 +4715,7 @@ const CoreChecker = struct {
                         ZestCommon.isStdZestGpuGlobalSlice(ty, self.zcu) or
                         ZestCommon.isAnyFutureType(ty, self.zcu) or
                         ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
+                        ZestCommon.isStdZestRc(ty, self.zcu) or
                         (ZestCommon.isStdZestArena(ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)))
                     {
                         return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
@@ -5101,6 +5213,8 @@ const CoreChecker = struct {
                 .heap_deref => {
                     if (ZestCommon.isStdZestBox(cur_ty, self.zcu)) {
                         cur_ty = extractBoxChildType(cur_ty, self.zcu) orelse return null;
+                    } else if (ZestCommon.isStdZestRc(cur_ty, self.zcu)) {
+                        cur_ty = extractRcChildType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isStdZestOwnedSlice(cur_ty, self.zcu)) {
                         cur_ty = extractOwnedSliceElemType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isStdZestSlotMap(cur_ty, self.zcu)) {
@@ -6765,11 +6879,86 @@ const CoreChecker = struct {
             if (same_path) {
                 bp.is_mut = prev.is_mut or bp.is_mut;
                 bp.readonly_view = prev.readonly_view or bp.readonly_view;
+                // Only preserve `transitive_ro_backing` when BOTH branches are transitive
+                // so a genuine `readonly_view` branch can never be silently downgraded.
+                bp.transitive_ro_backing = prev.transitive_ro_backing and bp.transitive_ro_backing;
             } else {
                 try self.addAltPlaceForInst(alloc_inst, prev);
             }
         }
         try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
+    }
+
+    /// Returns true when `ty` is a read-only-borrowed View cursor struct
+    /// (e.g. `SpanReader { span: []const u8, pos: usize }`), which permits `*V`
+    /// pointers whose backing borrows remain shared read-only.
+    fn isReadOnlyViewCursorType(self: *const CoreChecker, ty: Type) bool {
+        return classifyType(ty, self.zcu) == .view and
+            !self.zcu.isInterfaceType(ty) and
+            !ZestCommon.typeCanContainMutablePtrOrSlice(ty, self.zcu);
+    }
+
+    /// When `orig_alloc` is a local read-only-borrowed View cursor struct holding backing
+    /// places in `slot_places`/`alt_places`, attaches those backing places onto `dst_inst`
+    /// as transitive read-only backing borrows (`is_mut = false, readonly_view = true,
+    /// transitive_ro_backing = true`) and optionally records active borrows for them.
+    ///
+    /// Why: Keeping `Place(orig_alloc)` as the primary target prevents UAF returns and
+    /// cursor aliasing (`?*SpanReader`, `?*usize = &sr.pos`, `Holder{ .p = &sr }`), while
+    /// propagating `orig_alloc`'s backing borrows ensures the underlying slice/container
+    /// stays immutable and cannot be freed while any derived handle/wrapper is still live.
+    fn attachTransitiveRoCursorBackings(
+        self: *CoreChecker,
+        orig_alloc: Air.Inst.Index,
+        dst_inst: Air.Inst.Index,
+        record_borrows: bool,
+    ) !void {
+        const ip = &self.zcu.intern_pool;
+        const orig_ty = self.air.typeOfIndex(orig_alloc, ip).childType(self.zcu);
+        if (!self.isReadOnlyViewCursorType(orig_ty)) return;
+        if (self.unknown_origin_insts.contains(orig_alloc)) {
+            try self.unknown_origin_insts.put(self.zcu.gpa, dst_inst, {});
+        }
+        if (self.slot_places.get(orig_alloc)) |underlying| {
+            var trob = underlying;
+            trob.is_mut = false;
+            trob.readonly_view = true;
+            trob.transitive_ro_backing = true;
+            trob.holder = dst_inst;
+            try self.addAltPlaceForInst(dst_inst, trob);
+            if (record_borrows) try self.recordBorrow(dst_inst, trob);
+        }
+        if (self.alt_places.get(orig_alloc)) |orig_alts| {
+            const snapshot = try self.zcu.gpa.dupe(Place, orig_alts.items);
+            defer self.zcu.gpa.free(snapshot);
+            for (snapshot) |oa| {
+                var oa_trob = oa;
+                oa_trob.is_mut = false;
+                oa_trob.readonly_view = true;
+                oa_trob.transitive_ro_backing = true;
+                oa_trob.holder = dst_inst;
+                try self.addAltPlaceForInst(dst_inst, oa_trob);
+                if (record_borrows) try self.recordBorrow(dst_inst, oa_trob);
+            }
+        }
+    }
+
+    /// Scans any `alt_places` already attached to `src_inst` and propagates transitive
+    /// read-only cursor backings for every `.alloc` cursor root onto `dst_inst`.
+    fn attachTransitiveRoCursorBackingsFromAltPlaces(
+        self: *CoreChecker,
+        src_inst: Air.Inst.Index,
+        dst_inst: Air.Inst.Index,
+        record_borrows: bool,
+    ) !void {
+        const alts = self.alt_places.get(src_inst) orelse return;
+        const snapshot = try self.zcu.gpa.dupe(Place, alts.items);
+        defer self.zcu.gpa.free(snapshot);
+        for (snapshot) |ap| {
+            if (ap.root == .alloc and !ap.transitive_ro_backing) {
+                try self.attachTransitiveRoCursorBackings(ap.root.alloc, dst_inst, record_borrows);
+            }
+        }
     }
 
     fn addAltPlaceForInst(self: *CoreChecker, inst: Air.Inst.Index, p: Place) !void {
@@ -7294,10 +7483,12 @@ const CoreChecker = struct {
                             std.mem.eql(u8, callee_name, "dupeZ") or
                             std.mem.eql(u8, callee_name, "fromArrayList"))) or
                     (ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(") and
+                        (std.mem.eql(u8, callee_name, "init") or std.mem.eql(u8, callee_name, "clone"))) or
+                    (ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(") and
                         (std.mem.eql(u8, callee_name, "init") or std.mem.eql(u8, callee_name, "clone")));
 
                 // Enforce strict method allowlists on Owner-element OwnedSlice / ArrayList /
-                // HashMap / ArrayHashMap / Box constructors and methods (fail closed on any
+                // HashMap / ArrayHashMap / Box / Rc constructors and methods (fail closed on any
                 // unrecognized stdlib method so future/obscure helpers cannot bypass affinity).
                 const ret_unwrapped_for_policy = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
                 if (ZestCommon.isStdZestBox(ret_unwrapped_for_policy, self.zcu) and
@@ -7314,6 +7505,27 @@ const CoreChecker = struct {
                             if (!ok) {
                                 return self.fail("zest.core.type_wall: std.zest.Box({f}).init cannot box borrowed/non-movable type '{f}' ({s})", .{
                                     box_child.fmt(self.zcu),
+                                    val_ty.fmt(self.zcu),
+                                    universeDisplayName(vu),
+                                });
+                            }
+                        }
+                    }
+                }
+                if (ZestCommon.isStdZestRc(ret_unwrapped_for_policy, self.zcu) and
+                    ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(") and
+                    std.mem.eql(u8, callee_name, "init") and
+                    arg_refs.len >= 2)
+                {
+                    if (extractRcChildType(ret_unwrapped_for_policy, self.zcu)) |rc_child| {
+                        if (self.zcu.isInterfaceType(rc_child)) {
+                            const val_ty = self.air.typeOf(arg_refs[1], ip);
+                            const vu = classifyType(val_ty, self.zcu);
+                            const ok = (vu == .value or (vu == .owner and isBoxInterfaceSafeOwnerType(val_ty, self.zcu))) and
+                                !ZestCommon.typeCanContainScope(val_ty, self.zcu, 0);
+                            if (!ok) {
+                                return self.fail("zest.core.type_wall: std.zest.Rc({f}).init cannot wrap borrowed/non-movable type '{f}' ({s})", .{
+                                    rc_child.fmt(self.zcu),
                                     val_ty.fmt(self.zcu),
                                     universeDisplayName(vu),
                                 });
@@ -7395,6 +7607,20 @@ const CoreChecker = struct {
                             !std.mem.eql(u8, callee_name, "replace"))
                         {
                             return self.fail("zest.core.unsupported_op: Box.{s} is not allowed on Owner-payload Box '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
+                        }
+                    }
+                    if (ZestCommon.isStdZestRc(recv_base, self.zcu) and
+                        containerHasOwnerElements(recv_base, self.zcu) and
+                        ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc("))
+                    {
+                        if (!std.mem.eql(u8, callee_name, "deinit") and
+                            !std.mem.eql(u8, callee_name, "clone") and
+                            !std.mem.eql(u8, callee_name, "get") and
+                            !std.mem.eql(u8, callee_name, "getMut") and
+                            !std.mem.eql(u8, callee_name, "strongCount") and
+                            !std.mem.eql(u8, callee_name, "identity"))
+                        {
+                            return self.fail("zest.core.unsupported_op: Rc.{s} is not allowed on Owner-payload Rc '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
                         }
                     }
                     if (ZestCommon.isStdZestOwnedSlice(recv_base, self.zcu) and
@@ -8347,10 +8573,11 @@ const CoreChecker = struct {
                     );
                 }
             }
-            const is_ro_safe_iface_arg = is_std and (ZestCommon.fqnMatchesPrefix(fqn, "zest.interface.eql") or
+            const is_identity_of = is_std and ZestCommon.fqnMatchesPrefix(fqn, "zest.identityOf");
+            const is_ro_safe_iface_arg = is_identity_of or (is_std and (ZestCommon.fqnMatchesPrefix(fqn, "zest.interface.eql") or
                 ZestCommon.fqnMatchesPrefix(fqn, "zest.interface.neq") or
                 ZestCommon.fqnMatchesPrefix(fqn, "zest.interfaceEql") or
-                (ai == 1 and ZestCommon.fqnMatchesPrefix(fqn, "zest.interfaceHash")));
+                (ai == 1 and ZestCommon.fqnMatchesPrefix(fqn, "zest.interfaceHash"))));
             const is_ro_safe_std_recv = is_non_consuming_std_recv or
                 is_ro_safe_iface_arg or
                 (ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
@@ -8358,7 +8585,9 @@ const CoreChecker = struct {
                     (std.mem.eql(u8, callee_name, "get") or
                         std.mem.eql(u8, callee_name, "items") or
                         std.mem.eql(u8, callee_name, "subslice")));
-            const param_requires_mut = if (pty_opt) |pty| blk_pm: {
+            const param_requires_mut = if (is_identity_of)
+                false
+            else if (pty_opt) |pty| blk_pm: {
                 if (pty.zigTypeTag(self.zcu) == .pointer) {
                     break :blk_pm !pty.ptrInfo(self.zcu).flags.is_const;
                 }
@@ -8386,7 +8615,7 @@ const CoreChecker = struct {
             }
 
             for (arg_origins.items) |ap_raw| {
-                if (ap_raw.readonly_view and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
+                if (ap_raw.readonly_view and !ap_raw.transitive_ro_backing and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                     return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                 }
                 var ap = ap_raw;
@@ -8423,6 +8652,9 @@ const CoreChecker = struct {
                 {
                     ap.is_mut = true;
                 }
+                if (ap_raw.transitive_ro_backing) {
+                    ap.is_mut = false;
+                }
                 if (n_places < arg_places.len) {
                     for (arg_places[0..n_places]) |prev| {
                         if (prev.arg_idx == ai) continue;
@@ -8440,9 +8672,9 @@ const CoreChecker = struct {
             // struct-wrapped mutable pointers) to a local slot lets the callee
             // overwrite it with a non-static reference, so invalidate any
             // `slot_all_static` proof for every local `.alloc` origin.
-            if ((arg_ty.zigTypeTag(self.zcu) == .pointer and arg_ty.ptrIsMutable(self.zcu)) or param_requires_mut) {
+            if (!is_identity_of and ((arg_ty.zigTypeTag(self.zcu) == .pointer and arg_ty.ptrIsMutable(self.zcu)) or param_requires_mut)) {
                 for (arg_origins.items) |ap_raw| {
-                    if (ap_raw.root == .alloc) {
+                    if (ap_raw.root == .alloc and !ap_raw.transitive_ro_backing) {
                         try self.slot_all_static.put(self.zcu.gpa, ap_raw.root.alloc, false);
                     }
                 }
@@ -8474,10 +8706,21 @@ const CoreChecker = struct {
                         }
                         break :blk_sr true;
                     };
+                    // A mutable pointer `*V` to a read-only-borrowed View cursor struct
+                    // (e.g. `SpanReader { span: []const u8, pos: usize }`) can mutate only
+                    // `V`'s cursor state, never its read-only backing borrows. Keep `V`'s
+                    // own slot exclusively checked above while checking `V`'s backing places
+                    // as shared (`is_mut = false`).
+                    const is_ro_view_cursor_ptr = blk_rvc: {
+                        const child_ty = arg_ty.childType(self.zcu);
+                        break :blk_rvc classifyType(child_ty, self.zcu) == .view and
+                            !self.zcu.isInterfaceType(child_ty) and
+                            !ZestCommon.typeCanContainMutablePtrOrSlice(child_ty, self.zcu);
+                    };
                     const is_sync_channel_recv = ai == 0 and is_sync_std_call and
                         ZestCommon.isStdZestChannel(arg_ty.childType(self.zcu), self.zcu, .{ .unwrap_opt_err = false });
                     if (self.slot_places.get(arg_slot)) |sp| {
-                        if (sp.readonly_view and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
+                        if (sp.readonly_view and !sp.transitive_ro_backing and !is_ro_view_cursor_ptr and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                             return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                         }
                         var backing = sp;
@@ -8494,7 +8737,7 @@ const CoreChecker = struct {
                             (if (self.isBorrowDescendant(ai_inst, orig_holder)) ai_inst else orig_holder)
                         else
                             orig_holder;
-                        backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader)
+                        backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader or is_ro_view_cursor_ptr or is_identity_of or sp.transitive_ro_backing)
                             false
                         else
                             arg_ty.ptrIsMutable(self.zcu);
@@ -8509,7 +8752,7 @@ const CoreChecker = struct {
                     }
                     if (self.alt_places.get(arg_slot)) |alts| {
                         for (alts.items) |ap| {
-                            if (ap.readonly_view and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
+                            if (ap.readonly_view and !ap.transitive_ro_backing and !is_ro_view_cursor_ptr and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                                 return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                             }
                             var backing = ap;
@@ -8523,7 +8766,7 @@ const CoreChecker = struct {
                                 (if (self.isBorrowDescendant(ai_inst, orig_holder)) ai_inst else orig_holder)
                             else
                                 orig_holder;
-                            backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader)
+                            backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader or is_ro_view_cursor_ptr or is_identity_of or ap.transitive_ro_backing)
                                 false
                             else
                                 arg_ty.ptrIsMutable(self.zcu);
@@ -8900,7 +9143,21 @@ const CoreChecker = struct {
                 // When `borrow_arg` is `&view_var` (e.g. `var it = map.iterator(); it.next()`
                 // or a local view-holder cursor), unwrap any whole-slot `Place(.alloc)` entry
                 // through `slot_places[slot]` and `alt_places[slot]` so returned borrows anchor
-                // onto the underlying container (`map`) rather than the local cursor variable.
+                // onto the underlying container (`map`).
+                //
+                // Soundness for non-`std` functions and `zest.interface.*` coercions:
+                // Unlike audited `std` iterators/cursors (`it.next()`, `out.written()`), a
+                // user method taking `*View`/`*const View` or an interface fat pointer `&view_var`
+                // can point directly at `view_var`'s own stack slot (e.g. `&self.pos` or
+                // `const s: ByteStream = &reader`). Retain `raw_p0` alongside the unwrapped
+                // backing places (marking backing places `readonly_view = true` when `View`
+                // holds only read-only borrows so multiple cursors over the same slice can
+                // coexist while still blocking dangling returns and cursor aliasing).
+                const drop_cursor_slot_on_unwrap = is_std and !ZestCommon.fqnMatchesPrefix(fqn, "zest.interface.");
+                const borrow_arg_ty = ZestCommon.unwrapOptAndErr(self.air.typeOf(borrow_arg, ip), self.zcu);
+                const borrow_arg_ro_view_ptr = !ZestCommon.isPoisonOrNone(borrow_arg_ty) and
+                    borrow_arg_ty.zigTypeTag(self.zcu) == .pointer and
+                    !ZestCommon.typeCanContainMutablePtrOrSlice(borrow_arg_ty.childType(self.zcu), self.zcu);
                 var unwrapped_origins: std.ArrayListUnmanaged(Place) = .empty;
                 defer unwrapped_origins.deinit(self.zcu.gpa);
                 for (arg0_origins.items) |raw_p0| {
@@ -8910,13 +9167,22 @@ const CoreChecker = struct {
                             arg0_unknown = true;
                         }
                         if (self.slot_places.get(slot)) |sp| {
+                            if (!drop_cursor_slot_on_unwrap) {
+                                try self.appendUniquePlace(&unwrapped_origins, raw_p0);
+                            }
                             var up = sp;
-                            up.readonly_view = up.readonly_view or raw_p0.readonly_view;
+                            up.readonly_view = up.readonly_view or raw_p0.readonly_view or borrow_arg_ro_view_ptr;
+                            if (!drop_cursor_slot_on_unwrap and borrow_arg_ro_view_ptr) {
+                                up.transitive_ro_backing = true;
+                            }
                             try self.appendUniquePlace(&unwrapped_origins, up);
                             if (self.alt_places.get(slot)) |alts| {
                                 for (alts.items) |ap| {
                                     var uap = ap;
-                                    uap.readonly_view = uap.readonly_view or raw_p0.readonly_view;
+                                    uap.readonly_view = uap.readonly_view or raw_p0.readonly_view or borrow_arg_ro_view_ptr;
+                                    if (!drop_cursor_slot_on_unwrap and borrow_arg_ro_view_ptr) {
+                                        uap.transitive_ro_backing = true;
+                                    }
                                     try self.appendUniquePlace(&unwrapped_origins, uap);
                                 }
                             }
@@ -9155,7 +9421,7 @@ const CoreChecker = struct {
                 .call, .call_always_tail, .call_never_tail, .call_never_inline => {},
                 else => continue,
             }
-            const call_inst: Air.Inst.Index = @enumFromInt(idx);
+            const call_inst: Air.Inst.Index = @fromBackingInt(@intCast(idx));
             const call = self.air.unwrapCall(call_inst);
             if (call.args.len < 1) continue;
 
@@ -9263,7 +9529,7 @@ const CoreChecker = struct {
         try self.collectRefOriginPlaces(disp.iface_ptr, false, &recv_origins, &recv_has_unknown);
 
         for (recv_origins.items) |rp_raw| {
-            if (rp_raw.readonly_view and method.is_mut) {
+            if (rp_raw.readonly_view and !rp_raw.transitive_ro_backing and method.is_mut) {
                 return self.fail("zest.core.const_interior_mut: cannot call mutating interface method '{s}' on *const view", .{method_name});
             }
             if (rp_raw.root == .alloc and rp_raw.len == 0) {
@@ -9272,23 +9538,25 @@ const CoreChecker = struct {
                 var slot_has_backing = false;
                 if (self.slot_places.get(slot)) |sp| {
                     slot_has_backing = true;
-                    if ((sp.readonly_view or rp_raw.readonly_view) and method.is_mut) {
+                    const is_trob = sp.transitive_ro_backing or rp_raw.transitive_ro_backing;
+                    if ((sp.readonly_view or rp_raw.readonly_view) and !is_trob and method.is_mut) {
                         return self.fail("zest.core.const_interior_mut: cannot call mutating interface method '{s}' on *const view", .{method_name});
                     }
                     var backing = sp;
                     backing.readonly_view = backing.readonly_view or rp_raw.readonly_view;
+                    backing.transitive_ro_backing = is_trob;
                     const orig_holder = sp.holder orelse slot;
                     backing.holder = if (disp.iface_ptr.toIndex()) |ri|
                         (if (self.isBorrowDescendant(ri, orig_holder)) ri else orig_holder)
                     else
                         orig_holder;
-                    backing.is_mut = method.is_mut;
+                    backing.is_mut = method.is_mut and !is_trob;
                     try self.checkAccessAgainstAllBorrows(backing, pos, false);
                     if (n_places < arg_places.len) {
                         arg_places[n_places] = .{ .place = backing, .arg_idx = 0 };
                         n_places += 1;
                     }
-                    if (method.is_mut and backing.root == .alloc) {
+                    if (backing.is_mut and backing.root == .alloc) {
                         try self.slot_all_static.put(gpa, backing.root.alloc, false);
                     }
                     try self.appendUniquePlace(&ret_origins, backing);
@@ -9296,23 +9564,25 @@ const CoreChecker = struct {
                 if (self.alt_places.get(slot)) |alts| {
                     if (alts.items.len > 0) slot_has_backing = true;
                     for (alts.items) |ap| {
-                        if ((ap.readonly_view or rp_raw.readonly_view) and method.is_mut) {
+                        const is_trob = ap.transitive_ro_backing or rp_raw.transitive_ro_backing;
+                        if ((ap.readonly_view or rp_raw.readonly_view) and !is_trob and method.is_mut) {
                             return self.fail("zest.core.const_interior_mut: cannot call mutating interface method '{s}' on *const view", .{method_name});
                         }
                         var backing = ap;
                         backing.readonly_view = backing.readonly_view or rp_raw.readonly_view;
+                        backing.transitive_ro_backing = is_trob;
                         const orig_holder = ap.holder orelse slot;
                         backing.holder = if (disp.iface_ptr.toIndex()) |ri|
                             (if (self.isBorrowDescendant(ri, orig_holder)) ri else orig_holder)
                         else
                             orig_holder;
-                        backing.is_mut = method.is_mut;
+                        backing.is_mut = method.is_mut and !is_trob;
                         try self.checkAccessAgainstAllBorrows(backing, pos, false);
                         if (n_places < arg_places.len) {
                             arg_places[n_places] = .{ .place = backing, .arg_idx = 0 };
                             n_places += 1;
                         }
-                        if (method.is_mut and backing.root == .alloc) {
+                        if (backing.is_mut and backing.root == .alloc) {
                             try self.slot_all_static.put(gpa, backing.root.alloc, false);
                         }
                         try self.appendUniquePlace(&ret_origins, backing);
@@ -9327,13 +9597,13 @@ const CoreChecker = struct {
                 }
             }
             var rp = rp_raw;
-            rp.is_mut = method.is_mut;
+            rp.is_mut = method.is_mut and !rp.transitive_ro_backing;
             try self.checkAccessAgainstAllBorrows(rp, pos, false);
             if (n_places < arg_places.len) {
                 arg_places[n_places] = .{ .place = rp, .arg_idx = 0 };
                 n_places += 1;
             }
-            if (method.is_mut and rp.root == .alloc) {
+            if (rp.is_mut and rp.root == .alloc) {
                 try self.slot_all_static.put(gpa, rp.root.alloc, false);
             }
             try self.appendUniquePlace(&ret_origins, rp);
@@ -9459,7 +9729,7 @@ const CoreChecker = struct {
             }
 
             for (arg_origins.items) |ap_raw| {
-                if (ap_raw.readonly_view and param_requires_mut) {
+                if (ap_raw.readonly_view and !ap_raw.transitive_ro_backing and param_requires_mut) {
                     return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating interface call '{s}'", .{method_name});
                 }
                 var ap = ap_raw;
@@ -9470,6 +9740,9 @@ const CoreChecker = struct {
                 }
                 if (arg_ty.zigTypeTag(self.zcu) != .pointer and isHeapOwnerType(arg_ty, self.zcu)) {
                     ap.is_mut = true;
+                }
+                if (ap_raw.transitive_ro_backing) {
+                    ap.is_mut = false;
                 }
                 if (n_places.* < arg_places.len) {
                     for (arg_places[0..n_places.*]) |prev| {
@@ -9488,7 +9761,7 @@ const CoreChecker = struct {
             }
             if ((arg_ty.zigTypeTag(self.zcu) == .pointer and arg_ty.ptrIsMutable(self.zcu)) or param_requires_mut) {
                 for (arg_origins.items) |ap_raw| {
-                    if (ap_raw.root == .alloc) {
+                    if (ap_raw.root == .alloc and !ap_raw.transitive_ro_backing) {
                         try self.slot_all_static.put(gpa, ap_raw.root.alloc, false);
                     }
                 }
@@ -9586,6 +9859,9 @@ const CoreChecker = struct {
                                             try self.addAltPlaceForInst(op_inst, bp);
                                         }
                                         try self.recordBorrow(op_inst, bp);
+                                        if (rp.root == .alloc and !rp.transitive_ro_backing) {
+                                            try self.attachTransitiveRoCursorBackings(rp.root.alloc, op_inst, true);
+                                        }
                                     }
                                 }
                             }
@@ -9646,7 +9922,40 @@ const CoreChecker = struct {
                             }
                             var write_p = dp;
                             write_p.is_mut = true;
-                            try self.checkAccessAgainstAllBorrows(write_p, pos, false);
+                            // For a self-derived `*View` cursor field update (`self.span = self.span[n..]`),
+                            // the temporary shared borrow created while evaluating the RHS dies at this
+                            // exact `.store` (`b.expires_at == pos`, `!b.place.is_mut`, unnamed, ancestor
+                            // of `rhs`). Check scope borrows and all other active borrows normally.
+                            const rhs_self_reslice_inst: ?Air.Inst.Index = blk_sr: {
+                                if (dp.root != .param or dp.len == 0 or dp.truncated) break :blk_sr null;
+                                const rhs_ty = self.air.typeOf(data.bin_op.rhs, ip);
+                                if (ZestCommon.typeCanContainMutablePtrOrSlice(rhs_ty, self.zcu)) break :blk_sr null;
+                                const ru = classifyType(rhs_ty, self.zcu);
+                                if (ru != .ref and !self.zcu.isInterfaceType(ZestCommon.unwrapOptAndErr(rhs_ty, self.zcu))) break :blk_sr null;
+                                break :blk_sr data.bin_op.rhs.toIndex();
+                            };
+                            if (rhs_self_reslice_inst) |_| {
+                                try self.checkAccessAgainstScopeBorrows(write_p, false);
+                                for (self.active_borrows.items) |b| {
+                                    if (pos > b.expires_at) continue;
+                                    // An unnamed shared borrow whose last use IS this exact `.store`
+                                    // (`expires_at == pos`) can only belong to this `.store`'s own
+                                    // LHS/RHS evaluation and has zero uses after the write completes.
+                                    if (b.named_borrow == null and !b.place.is_mut and b.expires_at == pos) {
+                                        continue;
+                                    }
+                                    if (b.named_borrow == null) {
+                                        if (write_p.holder) |ah| {
+                                            if (ah == b.holder or self.isBorrowDescendant(ah, b.holder)) continue;
+                                        }
+                                    }
+                                    if (Place.overlaps(write_p, b.place)) {
+                                        return self.reportAliasConflict(b, true);
+                                    }
+                                }
+                            } else {
+                                try self.checkAccessAgainstAllBorrows(write_p, pos, false);
+                            }
                         }
 
                         if (self.resolveAllocRoot(dst_ptr)) |alloc_inst| {
@@ -9686,6 +9995,7 @@ const CoreChecker = struct {
                                 if (data.bin_op.rhs.toIndex()) |ri| {
                                     try self.copyAltPlacesToInst(ri, alloc_inst);
                                     try self.copyAggElemPlaces(ri, alloc_inst);
+                                    try self.attachTransitiveRoCursorBackingsFromAltPlaces(ri, alloc_inst, false);
                                 }
                                 if (self.resolvePlace(data.bin_op.rhs)) |src_p| {
                                     var bp = src_p;
@@ -9693,17 +10003,29 @@ const CoreChecker = struct {
                                     if (bp.root == .alloc) {
                                         const orig_alloc = bp.root.alloc;
                                         if (self.slot_places.get(orig_alloc)) |underlying| {
-                                            // Unwrapping through `slot_places[orig_alloc]` replaces
-                                            // `Place(orig_alloc)` with its first backing place; also
-                                            // propagate `alt_places` and `unknown_origin_insts` from
-                                            // `orig_alloc` so conditional backing buffers (e.g. a
-                                            // conditional `Channel` stored inside a wrapper struct)
-                                            // are never dropped.
-                                            unwrapped_orig_alloc = orig_alloc;
-                                            const was_ro = bp.readonly_view;
-                                            bp = underlying;
-                                            bp.readonly_view = bp.readonly_view or was_ro;
-                                            try self.copyAltPlacesToInst(orig_alloc, alloc_inst);
+                                            const orig_ty = self.air.typeOfIndex(orig_alloc, ip).childType(self.zcu);
+                                            if (self.isReadOnlyViewCursorType(orig_ty)) {
+                                                // Whenever `bp` targets a local read-only-borrowed View cursor
+                                                // (`?*SpanReader`, `?*usize = &sr.pos`, `Holder{ .r = &sr }`,
+                                                // `[1]Reader`, `const iface: Reader = &sr`, unions, etc.), ALWAYS
+                                                // keep `Place(orig_alloc)` as primary so UAF returns and cursor
+                                                // aliasing are caught, while attaching `orig_alloc`'s backing
+                                                // places as transitive read-only backings so the underlying
+                                                // slice/container stays immutable and cannot be freed.
+                                                try self.attachTransitiveRoCursorBackings(orig_alloc, alloc_inst, false);
+                                            } else {
+                                                // Unwrapping through `slot_places[orig_alloc]` replaces
+                                                // `Place(orig_alloc)` with its first backing place; also
+                                                // propagate `alt_places` and `unknown_origin_insts` from
+                                                // `orig_alloc` so conditional backing buffers (e.g. a
+                                                // conditional `Channel` stored inside a wrapper struct)
+                                                // are never dropped.
+                                                unwrapped_orig_alloc = orig_alloc;
+                                                const was_ro = bp.readonly_view;
+                                                bp = underlying;
+                                                bp.readonly_view = bp.readonly_view or was_ro;
+                                                try self.copyAltPlacesToInst(orig_alloc, alloc_inst);
+                                            }
                                         }
                                     }
                                     if (self.isConstPtrToViewOrOwner(alloc_elem)) {
@@ -9936,6 +10258,7 @@ const CoreChecker = struct {
                                             }
                                         }
                                         try self.copyAltPlacesToInst(ri, alloc_inst);
+                                        try self.attachTransitiveRoCursorBackingsFromAltPlaces(ri, alloc_inst, true);
                                     }
                                     if (!self.isUndefRef(data.bin_op.rhs)) {
                                         if (!has_dyn_or_trunc) {
@@ -9969,6 +10292,9 @@ const CoreChecker = struct {
                                             try self.addAltPlaceForInst(alloc_inst, bp);
                                         }
                                         try self.recordBorrow(alloc_inst, bp);
+                                        if (src_p.root == .alloc and !src_p.transitive_ro_backing) {
+                                            try self.attachTransitiveRoCursorBackings(src_p.root.alloc, alloc_inst, true);
+                                        }
                                     } else if (!self.isUndefRef(data.bin_op.rhs) and !self.isStaticRefValue(data.bin_op.rhs, 0)) {
                                         try self.unknown_origin_insts.put(self.zcu.gpa, alloc_inst, {});
                                     }
@@ -10085,7 +10411,38 @@ const CoreChecker = struct {
                                     return self.fail("zest.core.dangling_return: cannot store Future '{f}' holding active spawned borrows into non-local memory", .{val_ty.fmt(self.zcu)});
                                 }
                                 if (vu == .ref or vu == .view) {
-                                    return self.fail("zest.core.stored_ref: cannot store borrowed ref/view '{f}' into non-local memory", .{val_ty.fmt(self.zcu)});
+                                    // Safe `*View` cursor field update: storing into a read-only
+                                    // ref/interface field of a `*View` parameter (`self.span = ...`)
+                                    // is sound ONLY when:
+                                    // 1. `val_ty` carries no mutable pointers/slices, AND
+                                    // 2. `rhs` is either a `'static` ref (`""`, `null`, `&comptime_const`),
+                                    //    OR a self-derived re-slice/projection of the EXACT same ref/interface
+                                    //    field (`self.span = self.span[n..]`, preventing both local-stack
+                                    //    escapes, cross-parameter lifetime escapes, and self-referential
+                                    //    `self.p = &self.x` pointers).
+                                    const safe_param_view_store = blk_pvs: {
+                                        if (ZestCommon.typeCanContainMutablePtrOrSlice(val_ty, self.zcu)) break :blk_pvs false;
+                                        const dp = self.resolvePlace(dst_ptr) orelse break :blk_pvs false;
+                                        if (dp.root != .param or dp.truncated) break :blk_pvs false;
+                                        if (self.isStaticRefValue(data.bin_op.rhs, 0)) break :blk_pvs true;
+                                        const val_u = ZestCommon.unwrapOptAndErr(val_ty, self.zcu);
+                                        if (dp.len == 0 or (vu != .ref and !self.zcu.isInterfaceType(val_u))) break :blk_pvs false;
+                                        var rhs_origins: std.ArrayListUnmanaged(Place) = .empty;
+                                        defer rhs_origins.deinit(self.zcu.gpa);
+                                        var rhs_unk = false;
+                                        try self.collectRefOriginPlaces(data.bin_op.rhs, false, &rhs_origins, &rhs_unk);
+                                        if (rhs_unk or rhs_origins.items.len == 0) break :blk_pvs false;
+                                        for (rhs_origins.items) |rp| {
+                                            if (!PlaceRoot.eql(rp.root, dp.root) or rp.len < dp.len) break :blk_pvs false;
+                                            for (dp.steps[0..dp.len], rp.steps[0..dp.len]) |ds, rs| {
+                                                if (!std.meta.eql(ds, rs)) break :blk_pvs false;
+                                            }
+                                        }
+                                        break :blk_pvs true;
+                                    };
+                                    if (!safe_param_view_store) {
+                                        return self.fail("zest.core.stored_ref: cannot store borrowed ref/view '{f}' into non-local memory", .{val_ty.fmt(self.zcu)});
+                                    }
                                 }
                                 if (typeCanContainIoOrTask(val_ty, self.zcu) or
                                     ZestCommon.isMemAllocatorType(ZestCommon.unwrapOptAndErr(val_ty, self.zcu), self.zcu))
@@ -10600,6 +10957,9 @@ const CoreChecker = struct {
                                     }
                                 }
                                 if (!dup) try self.recordBorrow(inst, sp);
+                                if (sp.root == .alloc and !sp.transitive_ro_backing) {
+                                    try self.attachTransitiveRoCursorBackings(sp.root.alloc, inst, true);
+                                }
                             }
                         }
                     }
@@ -11436,6 +11796,7 @@ const CoreChecker = struct {
                             ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
                             ZestCommon.isStdZestGpuGlobalSlice(ty, self.zcu) or
                             ZestCommon.isAnyFutureType(ty, self.zcu) or
+                            ZestCommon.isStdZestRc(ty, self.zcu) or
                             self.zcu.isInterfaceType(ty) or
                             ((ZestCommon.isStdZestSlotMap(ty, self.zcu) or
                                 ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
@@ -11480,6 +11841,7 @@ const CoreChecker = struct {
                                     if (!is_ptr_to_sync_channel) {
                                         if (el.toIndex()) |eli| {
                                             try self.copyAltPlacesToInst(eli, inst);
+                                            try self.attachTransitiveRoCursorBackingsFromAltPlaces(eli, inst, true);
                                         }
                                     }
                                     if (self.resolvePlace(el)) |ep| {
@@ -11502,6 +11864,9 @@ const CoreChecker = struct {
                                             try self.addAltPlaceForInst(inst, vp);
                                         }
                                         try self.recordBorrow(inst, vp);
+                                        if (ep.root == .alloc and !ep.transitive_ro_backing) {
+                                            try self.attachTransitiveRoCursorBackings(ep.root.alloc, inst, true);
+                                        }
                                     } else {
                                         try self.unknown_origin_insts.put(self.zcu.gpa, inst, {});
                                     }
@@ -11544,12 +11909,16 @@ const CoreChecker = struct {
                             if (ui.init.toIndex()) |ui_inst| {
                                 _ = self.transferBorrowsToSlot(ui_inst, inst);
                                 try self.copyAltPlacesToInst(ui_inst, inst);
+                                try self.attachTransitiveRoCursorBackingsFromAltPlaces(ui_inst, inst, true);
                             }
                             if (self.resolvePlace(ui.init)) |ep| {
                                 var vp = ep;
                                 vp.holder = inst;
                                 try self.ssa_places.put(self.zcu.gpa, inst, vp);
                                 try self.recordBorrow(inst, vp);
+                                if (ep.root == .alloc and !ep.transitive_ro_backing) {
+                                    try self.attachTransitiveRoCursorBackings(ep.root.alloc, inst, true);
+                                }
                             } else if (!self.isStaticRefValue(ui.init, 0)) {
                                 try self.unknown_origin_insts.put(self.zcu.gpa, inst, {});
                             }
@@ -11583,12 +11952,16 @@ const CoreChecker = struct {
                             }
                             if (op.toIndex()) |oi| {
                                 try self.copyAltPlacesToInst(oi, inst);
+                                try self.attachTransitiveRoCursorBackingsFromAltPlaces(oi, inst, true);
                             }
                             if (self.resolvePlace(op)) |ep| {
                                 var vp = ep;
                                 vp.holder = inst;
                                 try self.ssa_places.put(self.zcu.gpa, inst, vp);
                                 try self.recordBorrow(inst, vp);
+                                if (ep.root == .alloc and !ep.transitive_ro_backing) {
+                                    try self.attachTransitiveRoCursorBackings(ep.root.alloc, inst, true);
+                                }
                             }
                         }
                     }
@@ -11770,6 +12143,9 @@ const CoreChecker = struct {
                             }
                             if (ZestCommon.isStdZestBox(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (ZestCommon.isStdZestRc(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/get/getMut/view/viewMut/as/asMut/strongCount/deinit)", .{struct_ty.fmt(self.zcu)});
                             }
                             if (self.zcu.isInterfaceType(struct_ty) and !self.iface_dispatch_insts.contains(inst)) {
                                 return self.fail("zest.core.type_wall: direct field access on interface '{f}' is forbidden in Core Zest", .{struct_ty.fmt(self.zcu)});
@@ -11984,6 +12360,9 @@ const CoreChecker = struct {
                         }
                         if (ZestCommon.isStdZestBox(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
+                        }
+                        if (ZestCommon.isStdZestRc(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/get/getMut/view/viewMut/as/asMut/strongCount/deinit)", .{struct_ty.fmt(self.zcu)});
                         }
                         if (self.zcu.isInterfaceType(struct_ty)) {
                             return self.fail("zest.core.type_wall: direct field access on interface '{f}' is forbidden in Core Zest", .{struct_ty.fmt(self.zcu)});

@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 14
+// CHECKS: 18
 // CORE-ONLY
 // PASS: 0
-// DESC: Positive Core Zest tests for Go-style structural interfaces and owned std.zest.Box(I)
+// DESC: Positive Core Zest tests for Go-style structural interfaces, Box(I), Identity, Rc(T)/Rc(I), and safe *View cursors
 
 const std = @import("std");
 
@@ -314,6 +314,170 @@ const case_pos_interface_external_zest_default_name = struct {
     }
 };
 
+const case_pos_identity_of_and_visited_map = struct {
+    const Node = interface {
+        fn val(self: *const Self) u32;
+        fn bump(self: *Self) void;
+        fn id(self: *const Self) std.zest.Identity {
+            return std.zest.identityOf(self);
+        }
+    };
+    const Leaf = struct {
+        v: u32,
+        pub fn val(self: *const Leaf) u32 {
+            return self.v;
+        }
+        pub fn bump(self: *Leaf) void {
+            self.v += 1;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var leaf: Leaf = .{ .v = 5 };
+        var visited: std.AutoHashMapUnmanaged(std.zest.Identity, void) = .empty;
+        defer visited.deinit(alloc);
+
+        const id_ptr = std.zest.identityOf(&leaf);
+        const opt_p: ?*const Leaf = &leaf;
+        const id_opt = std.zest.identityOf(opt_p);
+        {
+            const n: Node = &leaf;
+            const id_iface = n.id();
+            const opt_n: ?Node = n;
+            const id_opt_n = std.zest.identityOf(opt_n);
+            visited.put(alloc, id_iface, {}) catch return;
+            std.mem.doNotOptimizeAway(std.zest.Identity.eql(id_ptr, id_opt) and std.zest.Identity.eql(id_iface, id_opt_n));
+        }
+        std.mem.doNotOptimizeAway(visited.contains(id_ptr));
+    }
+};
+
+const case_pos_rc_concrete_and_interface = struct {
+    const OwnedGreeter = struct {
+        id: u32,
+        pub fn greet(self: *const OwnedGreeter) []const u8 {
+            return if (self.id == 0) "zero" else "rc";
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var r1 = std.zest.Rc(u64).init(alloc, 10) catch return;
+        defer r1.deinit(alloc);
+        if (r1.getMut()) |p| p.* += 5;
+        {
+            var r2 = r1.clone();
+            defer r2.deinit(alloc);
+            std.mem.doNotOptimizeAway(r1.get().* + r2.get().* + r1.strongCount());
+        }
+
+        var rg = std.zest.Rc(Greeter).init(alloc, OwnedGreeter{ .id = 1 }) catch return;
+        defer rg.deinit(alloc);
+        var rg2 = rg.clone();
+        defer rg2.deinit(alloc);
+        std.mem.doNotOptimizeAway(rg.view().greet().len + rg2.view().greet().len);
+
+        var list: std.ArrayList(std.zest.Rc(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        const rc_c = std.zest.Rc(Counter).init(alloc, MemCounter{ .val = 3 }) catch return;
+        list.append(alloc, rc_c) catch {
+            var rc_err = rc_c;
+            rc_err.deinit(alloc);
+            return;
+        };
+        for (list.items) |*item| {
+            if (item.viewMut()) |v| {
+                v.add(4);
+                std.mem.doNotOptimizeAway(v.get());
+            }
+        }
+    }
+};
+
+const case_pos_ro_view_cursor_and_interface = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn readByte(self: *SpanReader) ?u8 {
+            if (self.pos >= self.span.len) return null;
+            const b = self.span[self.pos];
+            self.pos += 1;
+            return b;
+        }
+        pub fn skip(self: *SpanReader, n: usize) void {
+            const clamped = @min(n, self.span.len);
+            self.span = self.span[clamped..];
+        }
+        pub fn clear(self: *SpanReader) void {
+            self.span = "";
+            self.pos = 0;
+        }
+    };
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        {
+            var r1: SpanReader = .{ .span = &buf };
+            var r2: SpanReader = .{ .span = &buf };
+            std.mem.doNotOptimizeAway(r1.readByte());
+            r2.skip(1);
+            const iface1: Reader = &r1;
+            const iface2: Reader = &r2;
+            std.mem.doNotOptimizeAway(iface1.readByte());
+            std.mem.doNotOptimizeAway(iface2.readByte());
+        }
+        buf[0] = 9;
+        std.mem.doNotOptimizeAway(buf[0]);
+    }
+};
+
+// Review #3 regression: passing Reader over SpanReader to helper functions, readTwo over same buf,
+// downcasting `.as(SpanReader)` + `p.readByte()`, and `SubReader -> Reader` upcast.
+const case_pos_ro_view_cursor_iface_helpers_and_upcast = struct {
+    const SubReader = interface {
+        Reader;
+        fn remaining(self: *const Self) usize;
+    };
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn readByte(self: *SpanReader) ?u8 {
+            if (self.pos >= self.span.len) return null;
+            const b = self.span[self.pos];
+            self.pos += 1;
+            return b;
+        }
+        pub fn remaining(self: *const SpanReader) usize {
+            return self.span.len - self.pos;
+        }
+    };
+    fn consume(r: Reader) ?u8 {
+        return r.readByte();
+    }
+    fn readTwo(a: Reader, b: Reader) u16 {
+        const x: u16 = a.readByte() orelse 0;
+        const y: u16 = b.readByte() orelse 0;
+        return x + y;
+    }
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 10, 20, 30 };
+        {
+            var r1: SpanReader = .{ .span = &buf };
+            var r2: SpanReader = .{ .span = &buf };
+            const iface1: Reader = &r1;
+            const iface2: Reader = &r2;
+            std.mem.doNotOptimizeAway(readTwo(iface1, iface2));
+            if (iface1.as(SpanReader)) |p| {
+                std.mem.doNotOptimizeAway(p.readByte());
+            }
+            var r3: SpanReader = .{ .span = &buf };
+            const sub: SubReader = &r3;
+            const base: Reader = sub;
+            std.mem.doNotOptimizeAway(consume(base));
+        }
+        buf[0] = 99;
+        std.mem.doNotOptimizeAway(buf[0]);
+    }
+};
+
 pub fn main() void {
     case_pos_interface_readonly_and_mut.zest_entry();
     case_pos_interface_downcast.zest_entry();
@@ -329,4 +493,8 @@ pub fn main() void {
     case_pos_interface_optional_coercion.zest_entry();
     case_pos_interface_eq_and_hash.zest_entry();
     case_pos_interface_external_zest_default_name.zest_entry();
+    case_pos_identity_of_and_visited_map.zest_entry();
+    case_pos_rc_concrete_and_interface.zest_entry();
+    case_pos_ro_view_cursor_and_interface.zest_entry();
+    case_pos_ro_view_cursor_iface_helpers_and_upcast.zest_entry();
 }

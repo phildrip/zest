@@ -993,3 +993,371 @@ test "round 3A adversarial regressions: private helper ignored for default (#3),
     const up: BaseDriver = cbe;
     try std.testing.expectEqual(@as(u32, 20), up.getClipWidth());
 }
+
+// ---------------------------------------------------------------------------
+// 14. Round 4A Feature 1: `std.zest.Identity` & `std.zest.identityOf`
+// ---------------------------------------------------------------------------
+
+const Identifiable = interface {
+    fn tag(self: *const Self) u32;
+    fn mutate(self: *Self) void;
+
+    // Default `*const Self` method calling `identityOf(self)` on a mutable interface.
+    fn cacheKey(self: *const Self) std.zest.Identity {
+        return std.zest.identityOf(self);
+    }
+};
+
+const CacheNode = struct {
+    t: u32,
+    pub fn tag(self: *const CacheNode) u32 {
+        return self.t;
+    }
+    pub fn mutate(self: *CacheNode) void {
+        self.t += 1;
+    }
+};
+
+test "round 4A feature 1: std.zest.Identity & identityOf on pointers, optionals, interfaces, and visited HashMap" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(std.zest.Identity));
+
+    var n1: CacheNode = .{ .t = 1 };
+    var n2: CacheNode = .{ .t = 2 };
+
+    // Single pointers (`*T`, `*const T`) and optional pointers (`?*T`, `?*const T`).
+    const id_mut1 = std.zest.identityOf(&n1);
+    const id_const1 = std.zest.identityOf(@as(*const CacheNode, &n1));
+    const id_mut2 = std.zest.identityOf(&n2);
+    try std.testing.expect(std.zest.Identity.eql(id_mut1, id_const1));
+    try std.testing.expectEqual(id_mut1.hash(), id_const1.hash());
+    try std.testing.expect(!std.zest.Identity.eql(id_mut1, id_mut2));
+
+    var rt_true = true;
+    var rt_false = false;
+    _ = .{ &rt_true, &rt_false };
+    const opt_some: ?*const CacheNode = if (rt_true) &n1 else null;
+    const opt_null: ?*const CacheNode = if (rt_false) &n1 else null;
+    try std.testing.expect(std.zest.Identity.eql(id_const1, std.zest.identityOf(opt_some)));
+    try std.testing.expectEqual(@as(u64, 0), std.zest.identityOf(opt_null).raw);
+
+    // Interface (`I` and `?I`) and calling `identityOf(self)` inside `*const Self` default method.
+    {
+        const iface_n1: Identifiable = &n1;
+        const id_i1 = std.zest.identityOf(iface_n1);
+        const id_default = iface_n1.cacheKey();
+        try std.testing.expect(std.zest.Identity.eql(id_const1, id_i1));
+        try std.testing.expect(std.zest.Identity.eql(id_const1, id_default));
+        iface_n1.mutate();
+        {
+            const oi1: ?Identifiable = if (rt_true) iface_n1 else null;
+            try std.testing.expect(std.zest.Identity.eql(id_const1, std.zest.identityOf(oi1)));
+        }
+    }
+    {
+        const oi_null: ?Identifiable = if (rt_false) &n1 else null;
+        try std.testing.expectEqual(@as(u64, 0), std.zest.identityOf(oi_null).raw);
+    }
+    try std.testing.expectEqual(@as(u32, 2), n1.t);
+
+    // Upcast `SubDriver -> BaseDriver` preserves object identity.
+    const min: MinimalDriver = .{ .kind = 3, .h = 4 };
+    const sub: SubDriver = &min;
+    const base: BaseDriver = sub;
+    try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(&min), std.zest.identityOf(sub)));
+    try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(sub), std.zest.identityOf(base)));
+
+    // Visited-node cycle-detection set using `AutoHashMapUnmanaged(std.zest.Identity, void)` (zero raw ptrs!).
+    var visited: std.AutoHashMapUnmanaged(std.zest.Identity, void) = .empty;
+    defer visited.deinit(alloc);
+    try visited.put(alloc, std.zest.identityOf(&n1), {});
+    try visited.put(alloc, std.zest.identityOf(&n2), {});
+    try std.testing.expect(visited.contains(std.zest.identityOf(@as(*const CacheNode, &n1))));
+    try std.testing.expect(visited.contains(std.zest.identityOf(@as(*const CacheNode, &n2))));
+    try std.testing.expectEqual(@as(u32, 2), visited.count());
+}
+
+// ---------------------------------------------------------------------------
+// 15. Round 4A Feature 2: `std.zest.Rc(T)` & `std.zest.Rc(I)`
+// ---------------------------------------------------------------------------
+
+const RcNode = struct {
+    val: u32,
+    next: ?std.zest.Rc(RcNode),
+};
+
+const RcService = struct {
+    counter: std.zest.Rc(Counter),
+
+    pub fn deinit(self: RcService, alloc: std.mem.Allocator) void {
+        var s = self;
+        s.counter.deinit(alloc);
+    }
+};
+
+test "round 4A feature 2: std.zest.Rc(T) and std.zest.Rc(I) shared ownership, getMut/viewMut, as/asMut, and containers" {
+    const alloc = std.testing.allocator;
+
+    // Layout sizes: 8 bytes for concrete Rc(T), 16 bytes for interface Rc(I).
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(std.zest.Rc(u64)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(Counter)));
+
+    // 1. Concrete `Rc(u64)`: init, clone, strongCount, get, getMut, identity.
+    {
+        var r1 = try std.zest.Rc(u64).init(alloc, 42);
+        defer r1.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), r1.strongCount());
+        try std.testing.expectEqual(@as(u64, 42), r1.get().*);
+        try std.testing.expect(std.zest.Identity.eql(r1.identity(), std.zest.identityOf(r1.get())));
+
+        // Exclusive mutation succeeds when strongCount == 1.
+        const pm1 = r1.getMut() orelse return error.TestUnexpectedResult;
+        pm1.* = 100;
+        try std.testing.expectEqual(@as(u64, 100), r1.get().*);
+
+        {
+            var r2 = r1.clone();
+            defer r2.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 2), r1.strongCount());
+            try std.testing.expectEqual(@as(usize, 2), r2.strongCount());
+            try std.testing.expect(std.zest.Identity.eql(r1.identity(), r2.identity()));
+            // Shared reads work; getMut returns null while strong > 1!
+            try std.testing.expectEqual(@as(u64, 100), r2.get().*);
+            try std.testing.expect(r1.getMut() == null);
+            try std.testing.expect(r2.getMut() == null);
+        }
+        // Back to strong == 1 -> getMut succeeds again!
+        try std.testing.expectEqual(@as(usize, 1), r1.strongCount());
+        const pm2 = r1.getMut() orelse return error.TestUnexpectedResult;
+        pm2.* = 200;
+        try std.testing.expectEqual(@as(u64, 200), r1.get().*);
+    }
+
+    // 2. Recursive `Rc(RcNode)` + `Rc(Box(u32))` recursive teardown via `deinitOwned` (0 leaks!).
+    {
+        var head = blk: {
+            const tail = try std.zest.Rc(RcNode).init(alloc, .{ .val = 2, .next = null });
+            var node: RcNode = .{ .val = 1, .next = tail };
+            errdefer std.zest.deinitOwned(RcNode, &node, alloc);
+            break :blk try std.zest.Rc(RcNode).init(alloc, node);
+        };
+        defer head.deinit(alloc);
+        var head_clone = head.clone();
+        defer head_clone.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 1), head.get().val);
+        try std.testing.expectEqual(@as(u32, 2), head_clone.get().next.?.get().val);
+    }
+
+    // 3. Read-only interface `Rc(Greeter)` (including zero-sized `SpanishGreeter`): view() works while strong > 1!
+    {
+        const ValueGreeter = struct {
+            code: u32,
+            pub fn greet(self: *const @This()) []const u8 {
+                return if (self.code == 1) "rc-hello" else "cached";
+            }
+        };
+        var rg1 = try std.zest.Rc(Greeter).init(alloc, ValueGreeter{ .code = 1 });
+        defer rg1.deinit(alloc);
+        var rg2 = rg1.clone();
+        defer rg2.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), rg1.strongCount());
+        try std.testing.expectEqualStrings("rc-hello", rg1.view().greet());
+        try std.testing.expectEqualStrings("rc-hello", rg2.view().greet());
+        try std.testing.expect(std.zest.Identity.eql(rg1.identity(), std.zest.identityOf(rg1.view())));
+        try std.testing.expect(rg1.as(ValueGreeter) != null);
+        try std.testing.expect(rg1.as(SpanishGreeter) == null);
+        try std.testing.expect(rg1.asMut(ValueGreeter) == null);
+
+        // Zero-sized concrete type in `Rc(Greeter)` allocates distinct control blocks.
+        var zs1 = try std.zest.Rc(Greeter).init(alloc, SpanishGreeter{});
+        defer zs1.deinit(alloc);
+        var zs2 = try std.zest.Rc(Greeter).init(alloc, SpanishGreeter{});
+        defer zs2.deinit(alloc);
+        try std.testing.expectEqualStrings("hola", zs1.view().greet());
+        try std.testing.expect(!std.zest.Identity.eql(zs1.identity(), zs2.identity()));
+    }
+
+    // 4. Mutable interface `Rc(Counter)`: `deinit` hook fires ONLY on final drop; `viewMut` / `asMut` require strong == 1!
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            var rc1 = try std.zest.Rc(Counter).init(alloc, TrackedCounter{ .value = 10 });
+            defer rc1.deinit(alloc);
+
+            // strong == 1: viewMut and asMut succeed!
+            if (rc1.viewMut()) |v| {
+                v.add(5);
+                try std.testing.expectEqual(@as(i64, 15), v.get());
+            } else return error.TestUnexpectedResult;
+
+            {
+                var rc2 = rc1.clone();
+                defer rc2.deinit(alloc);
+                try std.testing.expectEqual(@as(usize, 2), rc1.strongCount());
+                // strong > 1: viewMut/asMut return null, while shared `as` and `identity` still work!
+                try std.testing.expect(rc1.viewMut() == null);
+                try std.testing.expect(rc2.viewMut() == null);
+                try std.testing.expect(rc1.asMut(TrackedCounter) == null);
+                const ro_ptr = rc2.as(TrackedCounter) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(i64, 15), ro_ptr.value);
+                try std.testing.expect(std.zest.Identity.eql(rc1.identity(), std.zest.identityOf(ro_ptr)));
+            }
+            // rc2 dropped -> destructor MUST NOT have fired yet!
+            try std.testing.expectEqual(before, g_ptr_deinit_count.load(.monotonic));
+            try std.testing.expectEqual(@as(usize, 1), rc1.strongCount());
+            const mut_ptr = rc1.asMut(TrackedCounter) orelse return error.TestUnexpectedResult;
+            mut_ptr.value = 30;
+        }
+        // Final drop -> destructor fired exactly once!
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 5. `Rc(Counter)` wrapping owned `Resource` (consuming `fn deinit(Self) void` with Arena).
+    {
+        var r = blk: {
+            var res: Resource = .{ .id = 9, .arena = std.zest.Arena.init(alloc) };
+            errdefer res.deinit();
+            _ = try res.arena.dupe(u8, "rc-owned-arena");
+            break :blk try std.zest.Rc(Counter).init(alloc, res);
+        };
+        defer r.deinit(alloc);
+        var r2 = r.clone();
+        defer r2.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 9), r2.as(Resource).?.id);
+    }
+
+    // 6. Struct field + `ArrayList(Rc(Counter))` + `AutoHashMapUnmanaged(Identity, Rc(Greeter))`.
+    {
+        var svc: RcService = .{
+            .counter = try std.zest.Rc(Counter).init(alloc, MemCounter{ .value = 7 }),
+        };
+        defer svc.deinit(alloc);
+
+        var list: std.ArrayList(std.zest.Rc(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        {
+            var c_clone = svc.counter.clone();
+            errdefer c_clone.deinit(alloc);
+            try list.append(alloc, c_clone);
+        }
+        {
+            var fresh = try std.zest.Rc(Counter).init(alloc, StepCounter{ .value = 2, .step = 5 });
+            errdefer fresh.deinit(alloc);
+            try list.append(alloc, fresh);
+        }
+        try std.testing.expectEqual(@as(usize, 2), svc.counter.strongCount());
+        try std.testing.expect(list.items[0].viewMut() == null);
+        if (list.items[1].viewMut()) |v| {
+            v.add(3);
+            try std.testing.expectEqual(@as(i64, 17), v.get());
+        } else return error.TestUnexpectedResult;
+
+        var cache: std.AutoHashMapUnmanaged(std.zest.Identity, std.zest.Rc(Greeter)) = .empty;
+        defer std.zest.deinitOwnedMap(&cache, alloc);
+        {
+            const CachedGreeter = struct {
+                pub fn greet(self: *const @This()) []const u8 {
+                    _ = self;
+                    return "cached";
+                }
+            };
+            const key = blk: {
+                var g = try std.zest.Rc(Greeter).init(alloc, CachedGreeter{});
+                errdefer g.deinit(alloc);
+                const k = g.identity();
+                try cache.putNoClobber(alloc, k, g);
+                break :blk k;
+            };
+            try std.testing.expectEqualStrings("cached", cache.getPtr(key).?.view().greet());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Round 4A Feature 3: Safe `*View` for Read-Only-Borrowed Cursor Structs
+// ---------------------------------------------------------------------------
+
+const SpanReader = struct {
+    span: []const u8,
+    pos: usize = 0,
+
+    pub fn readByte(self: *SpanReader) ?u8 {
+        if (self.pos >= self.span.len) return null;
+        const b = self.span[self.pos];
+        self.pos += 1;
+        return b;
+    }
+
+    pub fn skip(self: *SpanReader, n: usize) void {
+        const clamped = @min(n, self.span.len);
+        self.span = self.span[clamped..];
+    }
+
+    pub fn clear(self: *SpanReader) void {
+        self.span = "";
+        self.pos = 0;
+    }
+
+    pub fn remaining(self: *const SpanReader) usize {
+        return self.span.len - self.pos;
+    }
+};
+
+test "round 4A feature 3: safe *View read-only cursor structs, re-slicing, and mutable interface impl" {
+    comptime Reader.assertImpl(SpanReader);
+
+    var backing = [_]u8{ 'Z', 'E', 'S', 'T' };
+    {
+        // Two independent SpanReaders over the same backing slice can coexist and mutate their own cursors!
+        var r1: SpanReader = .{ .span = &backing };
+        var r2: SpanReader = .{ .span = &backing };
+
+        try std.testing.expectEqual(@as(?u8, 'Z'), r1.readByte());
+        try std.testing.expectEqual(@as(?u8, 'Z'), r2.readByte());
+        try std.testing.expectEqual(@as(usize, 3), r1.remaining());
+
+        // Self-derived re-slice `self.span = self.span[n..]` and static literal `self.span = ""`.
+        r2.skip(2);
+        try std.testing.expectEqual(@as(?u8, 'T'), r2.readByte());
+        r2.clear();
+        try std.testing.expectEqual(@as(?u8, null), r2.readByte());
+
+        // Both cursors can simultaneously implement a mutable `Reader` interface!
+        const iface1: Reader = &r1;
+        const iface2: Reader = &r2;
+        try std.testing.expectEqual(@as(?u8, 'E'), iface1.readByte());
+        try std.testing.expectEqual(@as(?u8, null), iface2.readByte());
+
+        // Round 4A Review #3 regressions: passing `Reader` over `SpanReader` to helpers,
+        // simultaneous `readTwo(iface1, iface2)` over shared `backing`, downcasting `.as(SpanReader)`
+        // and calling `p.readByte()`, and upcasting `SubReader -> Reader`!
+        const Helpers = struct {
+            const SubReader = interface {
+                Reader;
+                fn remaining(self: *const Self) usize;
+            };
+            fn consume(r: Reader) ?u8 {
+                return r.readByte();
+            }
+            fn readTwo(a: Reader, b: Reader) [2]?u8 {
+                return .{ a.readByte(), b.readByte() };
+            }
+        };
+        const pair = Helpers.readTwo(iface1, iface2);
+        try std.testing.expectEqual(@as(?u8, 'S'), pair[0]);
+        try std.testing.expectEqual(@as(?u8, null), pair[1]);
+        if (iface1.as(SpanReader)) |p| {
+            try std.testing.expectEqual(@as(?u8, 'T'), p.readByte());
+            try std.testing.expectEqual(@as(?u8, null), p.readByte());
+        } else return error.TestUnexpectedResult;
+
+        var r3: SpanReader = .{ .span = &backing };
+        const sub: Helpers.SubReader = &r3;
+        try std.testing.expectEqual(@as(usize, 4), sub.remaining());
+        const up: Reader = sub;
+        try std.testing.expectEqual(@as(?u8, 'Z'), Helpers.consume(up));
+    }
+    // After cursors go out of scope, `backing` is mutable again.
+    backing[0] = 'X';
+    try std.testing.expectEqual(@as(u8, 'X'), backing[0]);
+}

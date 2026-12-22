@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Negative Core Zest safety tests for Go-style structural interfaces and std.zest.Box(I) (21 cases)
+// DESC: Negative Core Zest safety tests for Go-style structural interfaces, Box(I), Rc(T)/Rc(I), and safe *View cursors (46 cases)
 
 const std = @import("std");
 
@@ -387,6 +387,440 @@ const case_neg_interface_opt_erase_taskgroup = struct {
     }
 };
 
+// 21. Leaking Rc(T) without deinit is rejected (leak).
+const case_neg_rc_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(u64).init(alloc, 7) catch return;
+        std.mem.doNotOptimizeAway(rc.get().*); //~ ERROR: zest.core.leak
+    }
+};
+
+// 22. Leaking cloned Rc(I) without deinit is rejected (leak).
+const case_neg_rc_clone_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(Greeter).init(alloc, StaticGreeter{ .id = 1 }) catch return;
+        const rc2 = rc.clone();
+        std.mem.doNotOptimizeAway(rc2.view().greet());
+        rc.deinit(alloc); //~ ERROR: zest.core.leak
+    }
+};
+
+// 23. Double-freeing Rc(T) is rejected (double_free).
+const case_neg_rc_double_free = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(u64).init(alloc, 9) catch return;
+        rc.deinit(alloc);
+        rc.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 24. Calling Rc(I).deinit while Rc(I).view() is still live is rejected (alias_conflict).
+const case_neg_rc_deinit_while_view_live = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(Greeter).init(alloc, StaticGreeter{ .id = 3 }) catch return;
+        const v = rc.view();
+        rc.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(v.greet());
+    }
+};
+
+// 25. Calling Rc(T).clone() while Rc(T).getMut() is still live is rejected (alias_conflict).
+const case_neg_rc_clone_while_getmut_live = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(u64).init(alloc, 3) catch return;
+        defer rc.deinit(alloc);
+        if (rc.getMut()) |p| {
+            var rc2 = rc.clone(); //~ ERROR: zest.core.alias_conflict
+            defer rc2.deinit(alloc);
+            p.* = 99;
+        }
+    }
+};
+
+// 26. Destroying owned field reached via Rc(I).asMut(Concrete) is rejected (double_free).
+const case_neg_rc_asmut_double_free = struct {
+    const ArenaCounter = struct {
+        id: i64,
+        arena: std.zest.Arena,
+        pub fn get(self: *const ArenaCounter) i64 {
+            return self.id;
+        }
+        pub fn add(self: *ArenaCounter, delta: i64) void {
+            self.id += delta;
+        }
+        pub fn deinit(self: ArenaCounter) void {
+            var ac = self;
+            ac.arena.deinit();
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = blk: {
+            var ac: ArenaCounter = .{ .id = 1, .arena = std.zest.Arena.init(alloc) };
+            break :blk std.zest.Rc(Counter).init(alloc, ac) catch {
+                ac.deinit();
+                return;
+            };
+        };
+        defer rc.deinit(alloc);
+        const ptr = rc.asMut(ArenaCounter) orelse return;
+        ptr.arena.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 27. Capturing Rc(T) across Scope.spawn is rejected (non-Send: spawn_unsync).
+const case_neg_rc_non_send_spawn = struct {
+    fn worker(r: *const std.zest.Rc(u64)) void {
+        std.mem.doNotOptimizeAway(r.get().*);
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(u64).init(alloc, 5) catch return;
+        defer rc.deinit(alloc);
+        var scope = std.zest.Scope.init();
+        defer scope.deinit();
+        scope.spawn(worker, .{&rc}) catch return; //~ ERROR: zest.core.spawn_unsync
+    }
+};
+
+// 28. Wrapping a borrowed View or Scope-containing type in Rc(I).init is rejected (type_wall).
+const case_neg_rc_iface_borrowed_concrete = struct {
+    const BorrowedGreeter = struct {
+        slice: []const u8,
+        pub fn greet(self: *const BorrowedGreeter) u32 {
+            return @intCast(self.slice.len);
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var buf: [4]u8 = .{ 1, 2, 3, 4 };
+        var rc = std.zest.Rc(Greeter).init(alloc, BorrowedGreeter{ .slice = &buf }) catch return; //~ ERROR: zest.core.type_wall
+        defer rc.deinit(alloc);
+    }
+};
+
+// 29. Direct field access on Rc(T) is forbidden (type_wall).
+const case_neg_rc_direct_field = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(u64).init(alloc, 1) catch return;
+        defer rc.deinit(alloc);
+        const c = rc.ctrl; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(c != null);
+    }
+};
+
+// 29b. Wrapping a Scope/TaskGroup-containing concrete type in Rc(I).init is rejected (type_wall).
+const case_neg_rc_iface_taskgroup = struct {
+    const GroupHolder = struct {
+        group: std.zest.TaskGroup,
+        pub fn greet(self: *const GroupHolder) u32 {
+            _ = self;
+            return 1;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var rc = std.zest.Rc(Greeter).init(alloc, GroupHolder{ .group = std.zest.TaskGroup.init() }) catch return; //~ ERROR: zest.core.type_wall
+        defer rc.deinit(alloc);
+    }
+};
+
+// 30. Safe *View negative: escaping local stack slice into `*View` parameter field is rejected (stored_ref).
+const case_neg_view_cursor_escape_local = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn sneakLocal(self: *SpanReader) void {
+            var local = [_]u8{ 1, 2, 3 };
+            self.span = &local; //~ ERROR: zest.core.stored_ref
+        }
+    };
+    pub fn zest_entry() void {
+        var r: SpanReader = .{ .span = "abc" };
+        r.sneakLocal();
+    }
+};
+
+// 31. Safe *View negative: storing another parameter's slice into `*View` parameter field is rejected (stored_ref).
+const case_neg_view_cursor_escape_other_param = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn sneakParam(self: *SpanReader, other: []const u8) void {
+            self.span = other; //~ ERROR: zest.core.stored_ref
+        }
+    };
+    pub fn zest_entry() void {
+        var r: SpanReader = .{ .span = "abc" };
+        r.sneakParam("def");
+    }
+};
+
+// 32. Safe *View negative: storing self-referential `&self.x` into `*View` field is rejected (stored_ref).
+const case_neg_view_cursor_self_ref = struct {
+    const SelfRefView = struct {
+        x: u32,
+        p: *const u32,
+        pub fn sneakSelf(self: *SelfRefView) void {
+            self.p = &self.x; //~ ERROR: zest.core.stored_ref
+        }
+    };
+    pub fn zest_entry() void {
+        const v: u32 = 1;
+        var r: SelfRefView = .{ .x = 2, .p = &v };
+        r.sneakSelf();
+    }
+};
+
+// 33. Safe *View negative: returning pointer to local cursor's field even when backing slice is a param is rejected (dangling_return).
+const case_neg_view_cursor_dangling_field_return = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn posPtr(self: *SpanReader) *usize {
+            return &self.pos;
+        }
+    };
+    fn makeDangling(buf: []const u8) *usize {
+        var r: SpanReader = .{ .span = buf };
+        return r.posPtr(); //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry() void {
+        const p = makeDangling("abc");
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+// 34. Safe *View negative: double mutable interface alias of the same cursor is rejected (alias_conflict).
+const case_neg_view_cursor_double_iface_alias = struct {
+    const Reader = interface {
+        fn readByte(self: *Self) ?u8;
+    };
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn readByte(self: *SpanReader) ?u8 {
+            if (self.pos >= self.span.len) return null;
+            const b = self.span[self.pos];
+            self.pos += 1;
+            return b;
+        }
+    };
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3 };
+        var r: SpanReader = .{ .span = &buf };
+        const a: Reader = &r;
+        const b: Reader = &r; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(a.readByte());
+        std.mem.doNotOptimizeAway(b.readByte());
+    }
+};
+
+// 35. Safe *View negative: mutating backing buffer while SpanReader cursor is live is rejected (alias_conflict).
+const case_neg_view_cursor_mut_backing = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn readByte(self: *SpanReader) ?u8 {
+            if (self.pos >= self.span.len) return null;
+            const b = self.span[self.pos];
+            self.pos += 1;
+            return b;
+        }
+    };
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3 };
+        var r: SpanReader = .{ .span = &buf };
+        buf[0] = 9; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(r.readByte());
+    }
+};
+
+// 36. Mutable-interior `*MutView` (`struct { buf: []u8 }`) is STILL rejected (type_wall).
+const case_neg_mut_interior_view_ptr = struct {
+    const MutView = struct {
+        buf: []u8,
+        pos: usize = 0,
+        pub fn bump(self: *MutView) void { //~ ERROR: zest.core.type_wall
+            self.pos += 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2 };
+        var v: MutView = .{ .buf = &buf };
+        v.bump();
+    }
+};
+
+// 37. Mutable pointer to interface `*Greeter` is STILL rejected (type_wall).
+const case_neg_mut_ptr_to_interface = struct {
+    fn bad(g: *Greeter) u32 { //~ ERROR: zest.core.type_wall
+        return g.greet();
+    }
+    pub fn zest_entry() void {
+        const s: StaticGreeter = .{ .id = 1 };
+        var g: Greeter = &s;
+        std.mem.doNotOptimizeAway(bad(&g));
+    }
+};
+
+// 38. Review #1 regression: returning `?*SpanReader` pointing to local cursor (backing is param) is rejected (dangling_return).
+const case_neg_view_cursor_opt_ptr_dangling_return = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+    };
+    fn makeDangling(buf: []const u8) ?*SpanReader {
+        var sr: SpanReader = .{ .span = buf };
+        const p: ?*SpanReader = &sr;
+        return p; //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry() void {
+        if (makeDangling("abc")) |p| std.mem.doNotOptimizeAway(p.pos);
+    }
+};
+
+// 39. Review #1 regression: returning `?*usize = &sr.pos` pointing to local cursor field is rejected (dangling_return).
+const case_neg_view_cursor_opt_field_ptr_dangling_return = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+    };
+    fn makeDangling(buf: []const u8) ?*usize {
+        var sr: SpanReader = .{ .span = buf };
+        const p: ?*usize = &sr.pos;
+        return p; //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry() void {
+        if (makeDangling("abc")) |p| std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+// 40. Review #1 regression: returning `Holder{ .r = &sr }` (struct wrapping cursor interface) is rejected (dangling_return).
+const case_neg_view_cursor_holder_iface_dangling_return = struct {
+    const Reader = interface {
+        fn readByte(self: *Self) ?u8;
+    };
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn readByte(self: *SpanReader) ?u8 {
+            if (self.pos >= self.span.len) return null;
+            const b = self.span[self.pos];
+            self.pos += 1;
+            return b;
+        }
+    };
+    const Holder = struct {
+        r: Reader,
+    };
+    fn makeDangling(buf: []const u8) Holder {
+        var sr: SpanReader = .{ .span = buf };
+        const h: Holder = .{ .r = &sr };
+        return h; //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry() void {
+        const h = makeDangling("abc");
+        std.mem.doNotOptimizeAway(h.r.readByte());
+    }
+};
+
+// 41. Review #1 regression: returning `Holder{ .p = &sr }` (struct wrapping `*SpanReader`) is rejected (dangling_return).
+const case_neg_view_cursor_holder_ptr_dangling_return = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+    };
+    const Holder = struct {
+        p: *SpanReader,
+    };
+    fn makeDangling(buf: []const u8) Holder {
+        var sr: SpanReader = .{ .span = buf };
+        const h: Holder = .{ .p = &sr };
+        return h; //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry() void {
+        const h = makeDangling("abc");
+        std.mem.doNotOptimizeAway(h.p.pos);
+    }
+};
+
+// 42. Review #1 regression: aliasing `?*SpanReader` with `*SpanReader` to the same cursor is rejected (alias_conflict).
+const case_neg_view_cursor_opt_ptr_alias = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+    };
+    pub fn zest_entry() void {
+        var sr: SpanReader = .{ .span = "abc" };
+        const opt_p: ?*SpanReader = &sr;
+        const raw_p: *SpanReader = &sr; //~ ERROR: zest.core.alias_conflict
+        if (opt_p) |p| p.pos += 1;
+        raw_p.pos += 1;
+    }
+};
+
+// 43. Review #2 regression: freeing backing `ArrayList` while `Wrapper{ .p = &sr, .tag = 1 }` is live is rejected (alias_conflict).
+const case_neg_view_cursor_wrapper_free_backing_list = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn readByte(self: *SpanReader) ?u8 {
+            if (self.pos >= self.span.len) return null;
+            const b = self.span[self.pos];
+            self.pos += 1;
+            return b;
+        }
+    };
+    const Wrapper = struct {
+        p: *SpanReader,
+        tag: u32,
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u8) = .empty;
+        list.appendSlice(alloc, "hello") catch {
+            list.deinit(alloc);
+            return;
+        };
+        var sr: SpanReader = .{ .span = list.items };
+        var w: Wrapper = .{ .p = &sr, .tag = 1 };
+        list.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(w.p.readByte());
+    }
+};
+
+// 44. Review #2 regression: mutating backing buffer while `Wrapper{ .p = &sr, .tag = 1 }` is live is rejected (alias_conflict).
+const case_neg_view_cursor_wrapper_mut_backing_buf = struct {
+    const SpanReader = struct {
+        span: []const u8,
+        pos: usize = 0,
+        pub fn readByte(self: *SpanReader) ?u8 {
+            if (self.pos >= self.span.len) return null;
+            const b = self.span[self.pos];
+            self.pos += 1;
+            return b;
+        }
+    };
+    const Wrapper = struct {
+        p: *SpanReader,
+        tag: u32,
+    };
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3 };
+        var sr: SpanReader = .{ .span = &buf };
+        var w: Wrapper = .{ .p = &sr, .tag = 1 };
+        buf[0] = 9; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(w.p.readByte());
+    }
+};
+
 pub fn main() void {
     case_neg_interface_return_local.zest_entry();
     case_neg_interface_dangling_local.zest_entry();
@@ -409,4 +843,29 @@ pub fn main() void {
     case_neg_interface_opt_return_local.zest_entry();
     case_neg_interface_erase_taskgroup.zest_entry();
     case_neg_interface_opt_erase_taskgroup.zest_entry();
+    case_neg_rc_leak.zest_entry();
+    case_neg_rc_clone_leak.zest_entry();
+    case_neg_rc_double_free.zest_entry();
+    case_neg_rc_deinit_while_view_live.zest_entry();
+    case_neg_rc_clone_while_getmut_live.zest_entry();
+    case_neg_rc_asmut_double_free.zest_entry();
+    case_neg_rc_non_send_spawn.zest_entry();
+    case_neg_rc_iface_borrowed_concrete.zest_entry();
+    case_neg_rc_direct_field.zest_entry();
+    case_neg_rc_iface_taskgroup.zest_entry();
+    case_neg_view_cursor_escape_local.zest_entry();
+    case_neg_view_cursor_escape_other_param.zest_entry();
+    case_neg_view_cursor_self_ref.zest_entry();
+    case_neg_view_cursor_dangling_field_return.zest_entry();
+    case_neg_view_cursor_double_iface_alias.zest_entry();
+    case_neg_view_cursor_mut_backing.zest_entry();
+    case_neg_mut_interior_view_ptr.zest_entry();
+    case_neg_mut_ptr_to_interface.zest_entry();
+    case_neg_view_cursor_opt_ptr_dangling_return.zest_entry();
+    case_neg_view_cursor_opt_field_ptr_dangling_return.zest_entry();
+    case_neg_view_cursor_holder_iface_dangling_return.zest_entry();
+    case_neg_view_cursor_holder_ptr_dangling_return.zest_entry();
+    case_neg_view_cursor_opt_ptr_alias.zest_entry();
+    case_neg_view_cursor_wrapper_free_backing_list.zest_entry();
+    case_neg_view_cursor_wrapper_mut_backing_buf.zest_entry();
 }

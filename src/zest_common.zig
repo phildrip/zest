@@ -805,6 +805,17 @@ pub fn isStdZestBox(ty: Type, zcu: *Zcu) bool {
     return std.mem.endsWith(u8, fqn, ")");
 }
 
+/// Returns true if `ty` is `std.zest.Rc(...)`.
+/// Uses trailing `)` check so unrelated nested helper structs (e.g. `Block`, `RcIfaceHeader`)
+/// cannot match.
+pub fn isStdZestRc(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.Rc(", .{ .unwrap_opt_err = false })) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
 /// Returns true if `ty` is `std.zest.OwnedSlice(...)`.
 /// Uses trailing `)` check so unrelated nested helper structs cannot match.
 pub fn isStdZestOwnedSlice(ty: Type, zcu: *Zcu) bool {
@@ -1043,6 +1054,7 @@ pub fn isDeeplyInteriorImmutable(zcu: *Zcu, ty: Type, depth: u8) bool {
             if (isStdZestMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
             if (isStdZestAsyncMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
             if (isStdZestChannel(ty, zcu, .{ .unwrap_opt_err = false })) return false;
+            if (isStdZestRc(ty, zcu)) return false;
             if (zcu.interface_types.get(ty.toIntern())) |iface_info| return !iface_info.is_mut;
             if (zcu.isInterfaceType(ty)) return false;
             if (ty.isTuple(zcu)) {
