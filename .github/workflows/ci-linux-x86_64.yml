@@ -203,6 +203,10 @@ jobs:
             timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/gpu_simgpu" --zig-lib-dir lib lib/std/zest/gpu_test.zig --test-filter "SimGpu"
           run_task package_release_unit \
             timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/package_release_unit" scripts/package_release.zig
+          run_task zest_lsp_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_lsp_unit" src/zest_lsp.zig
+          run_task zest_diag_catalog_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_diag_catalog_unit" src/zest_diag_catalog.zig
 
           while (( ACTIVE > 0 )); do
             wait_one

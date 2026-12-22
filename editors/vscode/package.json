@@ -1,0 +1,83 @@
+{
+  "name": "zest-lang",
+  "displayName": "Zest",
+  "description": "Syntax highlighting, Core Zest snippets, and built-in Language Server (zest lsp) support for .zest files.",
+  "version": "0.2.0",
+  "publisher": "zest-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:zest",
+    "onCommand:zest.restartLsp",
+    "onCommand:zest.explainCode"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "zest",
+        "aliases": [
+          "Zest",
+          "zest"
+        ],
+        "extensions": [
+          ".zest"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zest",
+        "scopeName": "source.zest",
+        "path": "./syntaxes/zest.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "zest",
+        "path": "./snippets/zest.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "zest.restartLsp",
+        "title": "Zest: Restart Language Server"
+      },
+      {
+        "command": "zest.explainCode",
+        "title": "Zest: Explain Diagnostic Code"
+      }
+    ],
+    "configuration": {
+      "title": "Zest",
+      "properties": {
+        "zest.path": {
+          "type": "string",
+          "default": "zest",
+          "description": "Path to the `zest` compiler executable."
+        },
+        "zest.lsp.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in Zest Language Server (`zest lsp`)."
+        },
+        "zest.formatOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Format `.zest` documents automatically before saving."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}
