@@ -70,6 +70,7 @@ fn typeContainsScopeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth
     switch (u.zigTypeTag(zcu)) {
         .array => return typeContainsScopeRec(u.childType(zcu), zcu, stack, depth + 1),
         .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
             if (isStdZestScope(u, zcu) or ZestCommon.isAnyTaskGroupType(u, zcu) or ZestCommon.isAnyFutureType(u, zcu)) return true;
             if (u.isTuple(zcu)) {
                 for (ip.indexToKey(key_ip).tuple_type.types.get(ip)) |fty_ip| {
@@ -131,6 +132,7 @@ fn typeContainsUringRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth
         },
         .array => return typeContainsUringRec(u.childType(zcu), zcu, stack, depth + 1, traverse_ptrs),
         .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
             if (ZestCommon.isStdZestUring(u, zcu)) return true;
             if (traverse_ptrs and (ZestCommon.isAnyFutureType(u, zcu) or
                 ZestCommon.isStdZestProvidedPacket(u, zcu) or
@@ -179,6 +181,7 @@ fn typeContainsMutexRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth
     switch (u.zigTypeTag(zcu)) {
         .array => return typeContainsMutexRec(u.childType(zcu), zcu, stack, depth + 1),
         .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
             if (ZestCommon.isStdZestMutex(u, zcu, .{ .unwrap_opt_err = false }) or
                 ZestCommon.isStdZestAsyncMutex(u, zcu, .{ .unwrap_opt_err = false }) or
                 ZestCommon.isStdZestChannel(u, zcu, .{ .unwrap_opt_err = false }))
@@ -279,6 +282,7 @@ fn isSendSafeSpawnArgTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
             return isSendSafeMutSyncType(child, zcu);
         },
         .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
             if (ZestCommon.isIoType(u, zcu)) return true;
             if (isSendSafeMutSyncType(u, zcu)) return true;
             if (u.isTuple(zcu)) {
@@ -357,7 +361,10 @@ fn extractBoxChildType(u: Type, zcu: *Zcu) ?Type {
             if (std.mem.eql(u8, fname_ip.toSlice(ip), "ptr")) {
                 const ptr_ty = ZestCommon.unwrapOptAndErr(.fromInterned(fty_ip), zcu);
                 if (!ZestCommon.isPoisonOrNone(ptr_ty) and ptr_ty.zigTypeTag(zcu) == .pointer) {
-                    return ptr_ty.childType(zcu);
+                    const child = ptr_ty.childType(zcu);
+                    // `Box(I)` for an interface stores `ptr: ?*anyopaque`; fall through to
+                    // comptime captures to recover the interface type `I`.
+                    if (child.toIntern() != .anyopaque_type) return child;
                 }
                 break;
             }
@@ -471,10 +478,21 @@ fn isManagedStdContainer(u: Type, zcu: *Zcu) bool {
 /// whose own element types are validated when classified.
 fn isContainerSafeOwnerType(ty: Type, zcu: *Zcu) bool {
     var stack: [32]InternPool.Index = undefined;
-    return isContainerSafeOwnerTypeRec(ty, zcu, &stack, 0);
+    return isContainerSafeOwnerTypeRec(ty, zcu, &stack, 0, false);
 }
 
-fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth: usize) bool {
+/// Returns true iff `ty` is safe to box inside `std.zest.Box(I)`.
+/// Permits `std.zest.Arena` (self-contained movable bump arena with 1-arg `deinit`)
+/// and user structs wrapping it, while recursively rejecting capability handles
+/// (`Allocator`, `std.Io`), async/sync primitives (`SimIo`, `Uring`, `ProvidedPacket`,
+/// `Scope`, `TaskGroup`, `Future`, `Mutex`, `AsyncMutex`, `Channel`), and non-movable
+/// allocator owners (`ArenaAllocator`, `FixedBufferAllocator`, `Io.Writer.Allocating`).
+fn isBoxInterfaceSafeOwnerType(ty: Type, zcu: *Zcu) bool {
+    var stack: [32]InternPool.Index = undefined;
+    return isContainerSafeOwnerTypeRec(ty, zcu, &stack, 0, true);
+}
+
+fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth: usize, allow_zest_arena: bool) bool {
     const u = ZestCommon.unwrapOptAndErr(ty, zcu);
     if (ZestCommon.isPoisonOrNone(u)) return false;
     if (depth >= 32) return false;
@@ -484,8 +502,11 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
     stack[depth] = key_ip;
     return switch (u.zigTypeTag(zcu)) {
         .void, .noreturn, .bool, .int, .float, .comptime_int, .comptime_float, .@"enum", .error_set, .type, .undefined, .null, .enum_literal, .vector => true,
-        .array => isContainerSafeOwnerTypeRec(u.childType(zcu), zcu, stack, depth + 1),
+        .array => isContainerSafeOwnerTypeRec(u.childType(zcu), zcu, stack, depth + 1, allow_zest_arena),
         .@"struct" => blk: {
+            if (allow_zest_arena and ZestCommon.isStdZestArena(u, zcu)) {
+                break :blk true;
+            }
             if (ZestCommon.isMemAllocatorType(u, zcu) or
                 ZestCommon.isIoType(u, zcu) or
                 ZestCommon.isStdZestSimIo(u, zcu) or
@@ -493,6 +514,7 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
                 ZestCommon.isStdZestProvidedPacket(u, zcu) or
                 ZestCommon.isStdZestArena(u, zcu) or
                 ZestCommon.isArenaAllocatorType(u, zcu) or
+                ZestCommon.isFixedBufferAllocatorType(u, zcu) or
                 ZestCommon.isIoWriterAllocatingType(u, zcu) or
                 isStdZestScope(u, zcu) or
                 ZestCommon.isAnyTaskGroupType(u, zcu) or
@@ -520,7 +542,7 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
                 for (tuple.types.get(ip), 0..) |fty_ip, fi| {
                     const fty: Type = .fromInterned(fty_ip);
                     if (fi < vals.len and vals[fi] != .none and fty.zigTypeTag(zcu) == .@"fn") continue;
-                    if (!isContainerSafeOwnerTypeRec(fty, zcu, stack, depth + 1)) break :blk false;
+                    if (!isContainerSafeOwnerTypeRec(fty, zcu, stack, depth + 1, allow_zest_arena)) break :blk false;
                 }
                 break :blk true;
             }
@@ -530,7 +552,7 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
             for (st.field_types.get(ip), 0..) |fty_ip, fi| {
                 const fty: Type = .fromInterned(fty_ip);
                 if (st.field_is_comptime_bits.get(ip, fi) and fty.zigTypeTag(zcu) == .@"fn") continue;
-                if (!isContainerSafeOwnerTypeRec(fty, zcu, stack, depth + 1)) break :blk false;
+                if (!isContainerSafeOwnerTypeRec(fty, zcu, stack, depth + 1, allow_zest_arena)) break :blk false;
             }
             break :blk true;
         },
@@ -539,7 +561,7 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
             if (un.layout == .@"packed") break :blk true;
             if (!ZestCommon.unionFieldsAreResolved(un, ip) or un.tag_usage != .tagged) break :blk false;
             for (un.field_types.get(ip)) |fty_ip| {
-                if (!isContainerSafeOwnerTypeRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) break :blk false;
+                if (!isContainerSafeOwnerTypeRec(.fromInterned(fty_ip), zcu, stack, depth + 1, allow_zest_arena)) break :blk false;
             }
             break :blk true;
         },
@@ -574,10 +596,11 @@ fn typeCanContainIoOrTaskRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
         .pointer => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .array, .vector => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .@"struct" => blk: {
-            // `SimIo`, `Uring`, and `Allocator` are owning/capability roots, not borrowed
-            // `std.Io`/task handles — do not walk their private runtime fields.
+            // `SimIo`, `Uring`, `Arena`, `Allocator`, and interfaces are not borrowed `std.Io`/task handles.
+            if (zcu.isInterfaceType(u)) break :blk false;
             if (ZestCommon.isStdZestSimIo(u, zcu) or
                 ZestCommon.isStdZestUring(u, zcu) or
+                ZestCommon.isStdZestArena(u, zcu) or
                 ZestCommon.isMemAllocatorType(u, zcu))
             {
                 break :blk false;
@@ -1165,6 +1188,10 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
             if (ZestCommon.isMemAllocatorType(u, zcu) or ZestCommon.isIoType(u, zcu)) return .owner;
             if (ZestCommon.isIoWriterAllocatingType(u, zcu)) return .owner;
             if (ZestCommon.isIoWriterType(u, zcu) or ZestCommon.isIoReaderType(u, zcu)) return .view;
+            // Core `.zest` Go-style structural interfaces are strictly View-universe fat pointers
+            // (borrowed: pass down into functions, never stored in non-View structs or returned
+            // from locals). Checked before walking fields so internal `*anyopaque` is not `.forbidden`.
+            if (zcu.isInterfaceType(u)) return .view;
             if (isStdAtomicValue(u, zcu)) {
                 const st = ip.loadStructType(key_ip);
                 if (!ZestCommon.structFieldsAreResolved(st, ip)) return .forbidden;
@@ -1201,6 +1228,7 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
             if (ZestCommon.isStdZestBox(u, zcu)) {
                 stack[depth].is_owning_indirection = true;
                 const elem = extractBoxChildType(u, zcu) orelse return .forbidden;
+                if (zcu.isInterfaceType(elem)) return .owner;
                 const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
                 if (eu == .value) return .owner;
                 if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
@@ -1663,6 +1691,9 @@ fn explainForbiddenTypeRec(
             if (ZestCommon.isStdZestBox(u, zcu)) {
                 stack[depth].is_owning_indirection = true;
                 if (extractBoxChildType(u, zcu)) |elem| {
+                    if (zcu.isInterfaceType(elem)) {
+                        return formatForbiddenReason(buf, p, "interface Box requires a valid interface type", .{});
+                    }
                     var cstack = stack.*;
                     const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                     if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
@@ -2349,6 +2380,13 @@ const ErrRestoredOwner = struct {
     }
 };
 
+/// Verified compiler-synthesized interface vtable method call (`iface.method(args...)`).
+const InterfaceDispatchInfo = struct {
+    iface_ptr: Air.Inst.Ref,
+    iface_ty: Type,
+    method_idx: u32,
+};
+
 const CoreChecker = struct {
     pt: Zcu.PerThread,
     zcu: *Zcu,
@@ -2393,6 +2431,15 @@ const CoreChecker = struct {
     /// preventing mutations or mutable-pointer escapes of container header fields.
     ptr_non_read_use: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     container_header_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, Type) = .empty,
+    /// Exact direct operand use count per AIR instruction recorded during `prescanBody`
+    /// (excluding transitive liveness walks), used to verify interface dispatch chains.
+    direct_use_counts: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// Compiler-synthesized interface vtable dispatch calls (`iface.method(args...)`)
+    /// verified by `prescanInterfaceDispatches`.
+    iface_dispatch_calls: std.AutoHashMapUnmanaged(Air.Inst.Index, InterfaceDispatchInfo) = .empty,
+    /// Intermediate AIR instructions belonging exclusively to a verified interface vtable
+    /// dispatch chain (`struct_field_ptr` on `ptr`/`vtable`, loads, optional const ptr_cast).
+    iface_dispatch_insts: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
     // Local exclusivity & second-class ref tracking.
     alloc_writes: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
@@ -2469,6 +2516,9 @@ const CoreChecker = struct {
         self.owner_load_other_use.deinit(gpa);
         self.ptr_non_read_use.deinit(gpa);
         self.container_header_ptrs.deinit(gpa);
+        self.direct_use_counts.deinit(gpa);
+        self.iface_dispatch_calls.deinit(gpa);
+        self.iface_dispatch_insts.deinit(gpa);
         self.alloc_writes.deinit(gpa);
         self.field_writes.deinit(gpa);
         self.field_places.deinit(gpa);
@@ -2741,6 +2791,8 @@ const CoreChecker = struct {
             },
         }
         try self.recordUseAt(inst, pos);
+        const dup_gop = try self.direct_use_counts.getOrPutValue(self.zcu.gpa, inst, 0);
+        dup_gop.value_ptr.* +|= 1;
         // Propagate liveness through projections/unwraps/loads/casts back to holding alloc/source so borrows live until last use.
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
@@ -4232,7 +4284,10 @@ const CoreChecker = struct {
     fn isHeapDerefBorrowCall(is_std: bool, fqn: []const u8, name: []const u8) bool {
         if (!is_std) return false;
         if (ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(")) {
-            return std.mem.eql(u8, name, "get") or std.mem.eql(u8, name, "getMut");
+            return std.mem.eql(u8, name, "get") or
+                std.mem.eql(u8, name, "getMut") or
+                std.mem.eql(u8, name, "view") or
+                std.mem.eql(u8, name, "as");
         }
         if (ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(")) {
             return std.mem.eql(u8, name, "slice") or std.mem.eql(u8, name, "constSlice");
@@ -7239,6 +7294,26 @@ const CoreChecker = struct {
                 // HashMap / ArrayHashMap / Box constructors and methods (fail closed on any
                 // unrecognized stdlib method so future/obscure helpers cannot bypass affinity).
                 const ret_unwrapped_for_policy = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
+                if (ZestCommon.isStdZestBox(ret_unwrapped_for_policy, self.zcu) and
+                    ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(") and
+                    std.mem.eql(u8, callee_name, "init") and
+                    arg_refs.len >= 2)
+                {
+                    if (extractBoxChildType(ret_unwrapped_for_policy, self.zcu)) |box_child| {
+                        if (self.zcu.isInterfaceType(box_child)) {
+                            const val_ty = self.air.typeOf(arg_refs[1], ip);
+                            const vu = classifyType(val_ty, self.zcu);
+                            const ok = vu == .value or (vu == .owner and isBoxInterfaceSafeOwnerType(val_ty, self.zcu));
+                            if (!ok) {
+                                return self.fail("zest.core.type_wall: std.zest.Box({f}).init cannot box borrowed/non-movable type '{f}' ({s})", .{
+                                    box_child.fmt(self.zcu),
+                                    val_ty.fmt(self.zcu),
+                                    universeDisplayName(vu),
+                                });
+                            }
+                        }
+                    }
+                }
                 if (ZestCommon.isStdZestOwnedSlice(ret_unwrapped_for_policy, self.zcu) and
                     containerHasOwnerElements(ret_unwrapped_for_policy, self.zcu) and
                     ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice("))
@@ -9031,6 +9106,412 @@ const CoreChecker = struct {
 
     // --- Main checker walk (returns true iff path terminates without falling through) ---
 
+    fn unwrapStructFieldPtrInst(self: *const CoreChecker, inst: Air.Inst.Index) ?struct { base: Air.Inst.Ref, field_idx: u32 } {
+        const idx = @backingInt(inst);
+        const tag = self.air.instructions.items(.tag)[idx];
+        const data = self.air.instructions.items(.data)[idx];
+        return switch (tag) {
+            .struct_field_ptr => blk: {
+                const sf = self.air.extraData(Air.StructField, data.ty_pl.payload).data;
+                break :blk .{ .base = sf.struct_operand, .field_idx = sf.field_index };
+            },
+            .struct_field_ptr_index_0 => .{ .base = data.ty_op.operand, .field_idx = 0 },
+            .struct_field_ptr_index_1 => .{ .base = data.ty_op.operand, .field_idx = 1 },
+            .struct_field_ptr_index_2 => .{ .base = data.ty_op.operand, .field_idx = 2 },
+            .struct_field_ptr_index_3 => .{ .base = data.ty_op.operand, .field_idx = 3 },
+            else => null,
+        };
+    }
+
+    /// Scans AIR after `prescanBody` to identify exact compiler-synthesized interface
+    /// vtable dispatch chains (`iface.method(args...)`). Each intermediate instruction
+    /// (`struct_field_ptr` on `ptr`/`vtable`, loads, optional const-widening `ptr_cast`)
+    /// must have use-count == 1 so raw `*anyopaque` / `*const fn` values can never escape
+    /// outside the single verified `.call` site.
+    fn prescanInterfaceDispatches(self: *CoreChecker) !void {
+        if (self.zcu.interface_types.count() == 0) return;
+        const gpa = self.zcu.gpa;
+        const ip = &self.zcu.intern_pool;
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        const inst_len = self.air.instructions.len;
+
+        for (0..inst_len) |idx| {
+            switch (tags[idx]) {
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => {},
+                else => continue,
+            }
+            const call_inst: Air.Inst.Index = @enumFromInt(idx);
+            const call = self.air.unwrapCall(call_inst);
+            if (call.args.len < 1) continue;
+
+            // Match callee chain: load(struct_field_ptr(load(struct_field_ptr_index_1(iface_ptr)), method_idx))
+            const fn_ptr_load = call.callee.toIndex() orelse continue;
+            if (tags[@backingInt(fn_ptr_load)] != .load or (self.direct_use_counts.get(fn_ptr_load) orelse 0) != 1) continue;
+
+            const fn_ptr_ptr = datas[@backingInt(fn_ptr_load)].ty_op.operand.toIndex() orelse continue;
+            if ((self.direct_use_counts.get(fn_ptr_ptr) orelse 0) != 1) continue;
+            const fn_sf = self.unwrapStructFieldPtrInst(fn_ptr_ptr) orelse continue;
+
+            const vtable_load = fn_sf.base.toIndex() orelse continue;
+            if (tags[@backingInt(vtable_load)] != .load or (self.direct_use_counts.get(vtable_load) orelse 0) != 1) continue;
+
+            const vtable_field_ptr = datas[@backingInt(vtable_load)].ty_op.operand.toIndex() orelse continue;
+            if ((self.direct_use_counts.get(vtable_field_ptr) orelse 0) != 1) continue;
+            const vt_sf = self.unwrapStructFieldPtrInst(vtable_field_ptr) orelse continue;
+            if (vt_sf.field_idx != 1) continue;
+
+            const iface_ptr = vt_sf.base;
+            const iface_ptr_ty = self.air.typeOf(iface_ptr, ip);
+            if (iface_ptr_ty.zigTypeTag(self.zcu) != .pointer or iface_ptr_ty.ptrSize(self.zcu) != .one) continue;
+            const iface_ty = iface_ptr_ty.childType(self.zcu);
+            const iface_info = self.zcu.interface_types.get(iface_ty.toIntern()) orelse continue;
+            // Field 0 of `I.VTable` is always `_tag: u64`; method thunks live at `1 .. 1 + methods.len`.
+            if (fn_sf.field_idx == 0 or fn_sf.field_idx - 1 >= iface_info.methods.len) continue;
+
+            const vtable_ty = self.air.typeOfIndex(vtable_load, ip);
+            if (vtable_ty.zigTypeTag(self.zcu) != .pointer or vtable_ty.childType(self.zcu).toIntern() != iface_info.vtable_ty) continue;
+
+            // Match arg0 chain: [ptr_cast(*anyopaque -> *const anyopaque)] load(struct_field_ptr_index_0(iface_ptr))
+            var opt_ptr_cast: ?Air.Inst.Index = null;
+            var raw_ptr_ref = call.args[0];
+            if (raw_ptr_ref.toIndex()) |r0i| {
+                if (tags[@backingInt(r0i)] == .ptr_cast) {
+                    if ((self.direct_use_counts.get(r0i) orelse 0) != 1) continue;
+                    const src_ty = self.air.typeOf(datas[@backingInt(r0i)].ty_op.operand, ip);
+                    const dst_ty = self.air.typeOfIndex(r0i, ip);
+                    if (src_ty.zigTypeTag(self.zcu) != .pointer or dst_ty.zigTypeTag(self.zcu) != .pointer) continue;
+                    if (src_ty.childType(self.zcu).toIntern() != .anyopaque_type or dst_ty.childType(self.zcu).toIntern() != .anyopaque_type) continue;
+                    if (!dst_ty.ptrInfo(self.zcu).flags.is_const) continue;
+                    opt_ptr_cast = r0i;
+                    raw_ptr_ref = datas[@backingInt(r0i)].ty_op.operand;
+                }
+            }
+            const raw_ptr_load = raw_ptr_ref.toIndex() orelse continue;
+            if (tags[@backingInt(raw_ptr_load)] != .load or (self.direct_use_counts.get(raw_ptr_load) orelse 0) != 1) continue;
+
+            const raw_ptr_field_ptr = datas[@backingInt(raw_ptr_load)].ty_op.operand.toIndex() orelse continue;
+            if ((self.direct_use_counts.get(raw_ptr_field_ptr) orelse 0) != 1) continue;
+            const raw_sf = self.unwrapStructFieldPtrInst(raw_ptr_field_ptr) orelse continue;
+            if (raw_sf.field_idx != 0 or raw_sf.base != iface_ptr) continue;
+
+            try self.iface_dispatch_calls.put(gpa, call_inst, .{
+                .iface_ptr = iface_ptr,
+                .iface_ty = iface_ty,
+                .method_idx = fn_sf.field_idx - 1,
+            });
+            try self.iface_dispatch_insts.put(gpa, fn_ptr_load, {});
+            try self.iface_dispatch_insts.put(gpa, fn_ptr_ptr, {});
+            try self.iface_dispatch_insts.put(gpa, vtable_load, {});
+            try self.iface_dispatch_insts.put(gpa, vtable_field_ptr, {});
+            try self.iface_dispatch_insts.put(gpa, raw_ptr_load, {});
+            try self.iface_dispatch_insts.put(gpa, raw_ptr_field_ptr, {});
+            if (opt_ptr_cast) |ci| try self.iface_dispatch_insts.put(gpa, ci, {});
+        }
+    }
+
+    /// Enforces Core Zest borrow, exclusivity, constness, Owner-move, and return-borrow
+    /// rules for a verified interface vtable method call (`iface.method(user_args...)`).
+    fn processInterfaceMethodCall(
+        self: *CoreChecker,
+        inst: Air.Inst.Index,
+        pos: u32,
+        disp: InterfaceDispatchInfo,
+        user_args: []const Air.Inst.Ref,
+        ret_ty: Type,
+        callee_param_types: []const InternPool.Index,
+    ) Zcu.SemaError!void {
+        const ip = &self.zcu.intern_pool;
+        const gpa = self.zcu.gpa;
+
+        const iface_info = self.zcu.interface_types.get(disp.iface_ty.toIntern()).?;
+        const method = iface_info.methods[disp.method_idx];
+        const method_name = method.name.toSlice(ip);
+
+        _ = try self.checkTypeAllowed(ret_ty, "interface call return value");
+        try self.checkGlobalAccess(disp.iface_ptr);
+
+        const ArgPlace = struct { place: Place, arg_idx: usize };
+        var arg_places: [32]ArgPlace = undefined;
+        var n_places: usize = 0;
+
+        var ret_origins: std.ArrayListUnmanaged(Place) = .empty;
+        defer ret_origins.deinit(gpa);
+        var ret_has_unknown = false;
+
+        // 1. Check receiver (`disp.iface_ptr`) and every backing concrete place across
+        // all candidate origins (including conditional rvalue branches like
+        // `(if (cond) I.from(&a) else I.from(&b)).method()` where each branch spills
+        // its own fat-pointer `.alloc` slot).
+        var recv_origins: std.ArrayListUnmanaged(Place) = .empty;
+        defer recv_origins.deinit(gpa);
+        var recv_has_unknown = false;
+        try self.collectRefOriginPlaces(disp.iface_ptr, false, &recv_origins, &recv_has_unknown);
+
+        for (recv_origins.items) |rp_raw| {
+            if (rp_raw.readonly_view and method.is_mut) {
+                return self.fail("zest.core.const_interior_mut: cannot call mutating interface method '{s}' on *const view", .{method_name});
+            }
+            if (rp_raw.root == .alloc and rp_raw.len == 0) {
+                const slot = rp_raw.root.alloc;
+                if (self.unknown_origin_insts.contains(slot)) recv_has_unknown = true;
+                var slot_has_backing = false;
+                if (self.slot_places.get(slot)) |sp| {
+                    slot_has_backing = true;
+                    if ((sp.readonly_view or rp_raw.readonly_view) and method.is_mut) {
+                        return self.fail("zest.core.const_interior_mut: cannot call mutating interface method '{s}' on *const view", .{method_name});
+                    }
+                    var backing = sp;
+                    backing.readonly_view = backing.readonly_view or rp_raw.readonly_view;
+                    const orig_holder = sp.holder orelse slot;
+                    backing.holder = if (disp.iface_ptr.toIndex()) |ri|
+                        (if (self.isBorrowDescendant(ri, orig_holder)) ri else orig_holder)
+                    else
+                        orig_holder;
+                    backing.is_mut = method.is_mut;
+                    try self.checkAccessAgainstAllBorrows(backing, pos, false);
+                    if (n_places < arg_places.len) {
+                        arg_places[n_places] = .{ .place = backing, .arg_idx = 0 };
+                        n_places += 1;
+                    }
+                    if (method.is_mut and backing.root == .alloc) {
+                        try self.slot_all_static.put(gpa, backing.root.alloc, false);
+                    }
+                    try self.appendUniquePlace(&ret_origins, backing);
+                }
+                if (self.alt_places.get(slot)) |alts| {
+                    if (alts.items.len > 0) slot_has_backing = true;
+                    for (alts.items) |ap| {
+                        if ((ap.readonly_view or rp_raw.readonly_view) and method.is_mut) {
+                            return self.fail("zest.core.const_interior_mut: cannot call mutating interface method '{s}' on *const view", .{method_name});
+                        }
+                        var backing = ap;
+                        backing.readonly_view = backing.readonly_view or rp_raw.readonly_view;
+                        const orig_holder = ap.holder orelse slot;
+                        backing.holder = if (disp.iface_ptr.toIndex()) |ri|
+                            (if (self.isBorrowDescendant(ri, orig_holder)) ri else orig_holder)
+                        else
+                            orig_holder;
+                        backing.is_mut = method.is_mut;
+                        try self.checkAccessAgainstAllBorrows(backing, pos, false);
+                        if (n_places < arg_places.len) {
+                            arg_places[n_places] = .{ .place = backing, .arg_idx = 0 };
+                            n_places += 1;
+                        }
+                        if (method.is_mut and backing.root == .alloc) {
+                            try self.slot_all_static.put(gpa, backing.root.alloc, false);
+                        }
+                        try self.appendUniquePlace(&ret_origins, backing);
+                    }
+                }
+                if (slot_has_backing) {
+                    // Dispatching only reads the `{ ptr, vtable }` header slot itself.
+                    var header_rp = rp_raw;
+                    header_rp.is_mut = false;
+                    try self.checkAccessAgainstAllBorrows(header_rp, pos, false);
+                    continue;
+                }
+            }
+            var rp = rp_raw;
+            rp.is_mut = method.is_mut;
+            try self.checkAccessAgainstAllBorrows(rp, pos, false);
+            if (n_places < arg_places.len) {
+                arg_places[n_places] = .{ .place = rp, .arg_idx = 0 };
+                n_places += 1;
+            }
+            if (method.is_mut and rp.root == .alloc) {
+                try self.slot_all_static.put(gpa, rp.root.alloc, false);
+            }
+            try self.appendUniquePlace(&ret_origins, rp);
+        }
+        if (recv_has_unknown) ret_has_unknown = true;
+
+        // 2. Check user arguments (`user_args[0..]`, corresponding to `callee_param_types[1..]`).
+        try self.processInterfaceCallUserArgs(
+            inst,
+            pos,
+            method_name,
+            user_args,
+            ret_ty,
+            callee_param_types,
+            &arg_places,
+            &n_places,
+            &ret_origins,
+            &ret_has_unknown,
+            false,
+        );
+    }
+
+    /// Enforces Core Zest rules for a devirtualized comptime-known interface method call
+    /// (e.g. `const h: Hello = ...; const g: Greeter = &h; g.greet();`), where Sema folded
+    /// the vtable lookup to a direct call to `std.zest.interface.makeThunk(...).thunk`
+    /// with an interned `*const anyopaque` UAV receiver.
+    fn processDevirtualizedInterfaceThunkCall(
+        self: *CoreChecker,
+        inst: Air.Inst.Index,
+        pos: u32,
+        recv_arg: Air.Inst.Ref,
+        user_args: []const Air.Inst.Ref,
+        ret_ty: Type,
+        callee_param_types: []const InternPool.Index,
+    ) Zcu.SemaError!void {
+        const ip = &self.zcu.intern_pool;
+        const gpa = self.zcu.gpa;
+
+        const recv_ty = self.air.typeOf(recv_arg, ip);
+        if (!recv_ty.ptrInfo(self.zcu).flags.is_const) {
+            return self.fail("zest.core.global_mut: mutable global or non-const comptime receiver in devirtualized interface call is forbidden", .{});
+        }
+        try self.checkGlobalAccess(recv_arg);
+        _ = try self.checkTypeAllowed(ret_ty, "interface call return value");
+
+        const ArgPlace = struct { place: Place, arg_idx: usize };
+        var arg_places: [32]ArgPlace = undefined;
+        var n_places: usize = 0;
+
+        var ret_origins: std.ArrayListUnmanaged(Place) = .empty;
+        defer ret_origins.deinit(gpa);
+        var ret_has_unknown = false;
+
+        try self.processInterfaceCallUserArgs(
+            inst,
+            pos,
+            "thunk",
+            user_args,
+            ret_ty,
+            callee_param_types,
+            &arg_places,
+            &n_places,
+            &ret_origins,
+            &ret_has_unknown,
+            true,
+        );
+    }
+
+    fn processInterfaceCallUserArgs(
+        self: *CoreChecker,
+        inst: Air.Inst.Index,
+        pos: u32,
+        method_name: []const u8,
+        user_args: []const Air.Inst.Ref,
+        ret_ty: Type,
+        callee_param_types: []const InternPool.Index,
+        arg_places: anytype,
+        n_places: *usize,
+        ret_origins: *std.ArrayListUnmanaged(Place),
+        ret_has_unknown: *bool,
+        recv_is_static_const: bool,
+    ) Zcu.SemaError!void {
+        const ip = &self.zcu.intern_pool;
+        const gpa = self.zcu.gpa;
+
+        for (user_args, 0..) |arg, ui| {
+            const ai = ui + 1;
+            try self.checkGlobalAccess(arg);
+            try self.checkNoForgedHandleConstRef(arg);
+            try self.consumeSsaOwner(arg);
+
+            const arg_ty = self.air.typeOf(arg, ip);
+            _ = try self.checkTypeAllowed(arg_ty, "interface call argument");
+            if (isHeapOwnerType(arg_ty, self.zcu)) {
+                const src_place_opt: ?Place = if (self.unwrapOwnerLoadOperand(arg)) |src_ptr|
+                    self.resolvePlace(src_ptr)
+                else
+                    self.resolvePlace(arg);
+                if (src_place_opt) |src_p| {
+                    try self.markOwnerMovedByPlace(src_p, arg_ty, "zest.core.use_after_move: moving already moved owner '{f}' into interface call");
+                }
+            }
+
+            const pty_opt: ?Type = if (ai < callee_param_types.len) blk_pt: {
+                const pty: Type = .fromInterned(callee_param_types[ai]);
+                break :blk_pt if (!ZestCommon.isPoisonOrNone(pty)) pty else null;
+            } else null;
+            const param_requires_mut = if (pty_opt) |pty| blk_pm: {
+                if (pty.zigTypeTag(self.zcu) == .pointer) break :blk_pm !pty.ptrInfo(self.zcu).flags.is_const;
+                if (isHeapOwnerType(pty, self.zcu)) break :blk_pm false;
+                break :blk_pm ZestCommon.typeCanContainMutablePtrOrSlice(pty, self.zcu);
+            } else false;
+
+            var arg_origins: std.ArrayListUnmanaged(Place) = .empty;
+            defer arg_origins.deinit(gpa);
+            var arg_has_unknown = false;
+            const arg_u = classifyType(arg_ty, self.zcu);
+            if (arg_ty.zigTypeTag(self.zcu) == .pointer or arg_u == .ref or arg_u == .view) {
+                try self.collectRefOriginPlaces(arg, false, &arg_origins, &arg_has_unknown);
+                if (arg_has_unknown) ret_has_unknown.* = true;
+            } else if (self.resolvePlace(arg)) |ap_raw| {
+                try arg_origins.append(gpa, ap_raw);
+            }
+
+            for (arg_origins.items) |ap_raw| {
+                if (ap_raw.readonly_view and param_requires_mut) {
+                    return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating interface call '{s}'", .{method_name});
+                }
+                var ap = ap_raw;
+                if (pty_opt) |pty| {
+                    if (pty.zigTypeTag(self.zcu) == .pointer and pty.ptrInfo(self.zcu).flags.is_const) {
+                        ap.is_mut = false;
+                    }
+                }
+                if (arg_ty.zigTypeTag(self.zcu) != .pointer and isHeapOwnerType(arg_ty, self.zcu)) {
+                    ap.is_mut = true;
+                }
+                if (n_places.* < arg_places.len) {
+                    for (arg_places[0..n_places.*]) |prev| {
+                        if (prev.arg_idx == ai) continue;
+                        if ((ap.is_mut or prev.place.is_mut) and Place.overlaps(ap, prev.place)) {
+                            return self.fail("zest.core.alias_conflict: interface call passes overlapping places (mutable aliasing)", .{});
+                        }
+                    }
+                    arg_places[n_places.*] = .{ .place = ap, .arg_idx = ai };
+                    n_places.* += 1;
+                }
+                try self.checkAccessAgainstAllBorrows(ap, pos, false);
+                if (arg_u == .ref or arg_u == .view) {
+                    try self.appendUniquePlace(ret_origins, ap);
+                }
+            }
+            if ((arg_ty.zigTypeTag(self.zcu) == .pointer and arg_ty.ptrIsMutable(self.zcu)) or param_requires_mut) {
+                for (arg_origins.items) |ap_raw| {
+                    if (ap_raw.root == .alloc) {
+                        try self.slot_all_static.put(gpa, ap_raw.root.alloc, false);
+                    }
+                }
+            }
+        }
+
+        // 3. Propagate borrow origins to returned ref/view, and track returned heap Owners.
+        const ret_u = classifyType(ret_ty, self.zcu);
+        if (ret_u == .ref or ret_u == .view) {
+            if (ret_has_unknown.* or (!recv_is_static_const and ret_origins.items.len == 0)) {
+                try self.unknown_origin_insts.put(gpa, inst, {});
+            }
+            const ret_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu);
+            for (ret_origins.items, 0..) |p0, oi| {
+                var rp = p0;
+                const ph_opt = p0.holder orelse (if (p0.root == .alloc) p0.root.alloc else null);
+                if (ph_opt) |ph| {
+                    if (ph != inst and !self.borrow_parent.contains(inst)) {
+                        try self.borrow_parent.put(gpa, inst, ph);
+                    }
+                }
+                rp.holder = inst;
+                rp.is_mut = ret_is_mut_capable and !rp.readonly_view;
+                if (oi == 0 and !self.ssa_places.contains(inst)) {
+                    try self.ssa_places.put(gpa, inst, rp);
+                } else {
+                    try self.addAltPlaceForInst(inst, rp);
+                }
+                try self.recordBorrow(inst, rp);
+            }
+            try self.ensureActiveBorrowsForAltPlaces(inst);
+        }
+        if (isHeapOwnerType(ret_ty, self.zcu)) {
+            try self.addSsaOwner(inst);
+        }
+    }
+
     fn checkBody(self: *CoreChecker, body: []const Air.Inst.Index) Zcu.SemaError!bool {
         const ip = &self.zcu.intern_pool;
         const tags = self.air.instructions.items(.tag);
@@ -9607,7 +10088,7 @@ const CoreChecker = struct {
                     }
                 },
                 .load => {
-                    if (self.cur_is_core) {
+                    if (self.cur_is_core and !self.iface_dispatch_insts.contains(inst)) {
                         if (self.resolveGlobalNav(data.ty_op.operand)) |gnav| {
                             const nav_obj = ip.getNav(gnav);
                             if (nav_obj.resolved) |r| {
@@ -9943,31 +10424,73 @@ const CoreChecker = struct {
                 .call, .call_always_tail, .call_never_tail, .call_never_inline => {
                     if (self.cur_is_core) {
                         const call = self.air.unwrapCall(inst);
-                        const callee_nav = ZestCommon.resolveOrigCalleeNav(self.zcu, call.callee) orelse {
-                            return self.fail("zest.core.indirect_call: indirect function-pointer call is forbidden in Core Zest", .{});
-                        };
-                        const mal_col = self.extractMalItemsCol(call.callee, call.args);
-                        const ret_ty = self.air.typeOfIndex(inst, ip);
-                        const callee_ty = self.air.typeOf(call.callee, ip);
-                        const callee_fn_ty: ?InternPool.Index = blk_ft: {
-                            const ft = if (callee_ty.zigTypeTag(self.zcu) == .pointer) callee_ty.childType(self.zcu) else callee_ty;
-                            const fi = ft.toIntern();
-                            if (fi != .none and ip.indexToKey(fi) == .func_type) break :blk_ft fi;
-                            break :blk_ft null;
-                        };
-                        const callee_param_types: []const InternPool.Index = if (callee_fn_ty) |fi|
-                            ip.indexToKey(fi).func_type.param_types.get(ip)
-                        else
-                            &.{};
-                        try self.processCallArgsAndReturn(
-                            inst,
-                            pos,
-                            callee_nav,
-                            call.args,
-                            ret_ty,
-                            callee_param_types,
-                            mal_col,
-                        );
+                        if (self.iface_dispatch_calls.get(inst)) |disp| {
+                            const ret_ty = self.air.typeOfIndex(inst, ip);
+                            const callee_ty = self.air.typeOf(call.callee, ip);
+                            const callee_fn_ty: ?InternPool.Index = blk_ift: {
+                                const ft = if (callee_ty.zigTypeTag(self.zcu) == .pointer) callee_ty.childType(self.zcu) else callee_ty;
+                                const fi = ft.toIntern();
+                                if (fi != .none and ip.indexToKey(fi) == .func_type) break :blk_ift fi;
+                                break :blk_ift null;
+                            };
+                            const callee_param_types: []const InternPool.Index = if (callee_fn_ty) |fi|
+                                ip.indexToKey(fi).func_type.param_types.get(ip)
+                            else
+                                &.{};
+                            try self.processInterfaceMethodCall(inst, pos, disp, call.args[1..], ret_ty, callee_param_types);
+                        } else {
+                            const callee_nav = ZestCommon.resolveOrigCalleeNav(self.zcu, call.callee) orelse {
+                                return self.fail("zest.core.indirect_call: indirect function-pointer call is forbidden in Core Zest", .{});
+                            };
+                            const ret_ty = self.air.typeOfIndex(inst, ip);
+                            const callee_ty = self.air.typeOf(call.callee, ip);
+                            const callee_fn_ty: ?InternPool.Index = blk_ft: {
+                                const ft = if (callee_ty.zigTypeTag(self.zcu) == .pointer) callee_ty.childType(self.zcu) else callee_ty;
+                                const fi = ft.toIntern();
+                                if (fi != .none and ip.indexToKey(fi) == .func_type) break :blk_ft fi;
+                                break :blk_ft null;
+                            };
+                            const callee_param_types: []const InternPool.Index = if (callee_fn_ty) |fi|
+                                ip.indexToKey(fi).func_type.param_types.get(ip)
+                            else
+                                &.{};
+                            const nav_obj = ip.getNav(callee_nav);
+                            const callee_file = self.zcu.fileByIndex(self.zcu.navFileScopeIndex(callee_nav));
+                            const callee_fqn = nav_obj.fqn.toSlice(ip);
+                            const is_devirt_iface_thunk = callee_file.mod == self.zcu.std_mod and
+                                std.mem.eql(u8, nav_obj.name.toSlice(ip), "thunk") and
+                                ZestCommon.fqnMatchesPrefix(callee_fqn, "zest.interface.makeThunk(") and
+                                call.args.len >= 1 and
+                                call.args[0].toInterned() != null and blk_dt: {
+                                const a0_ip = call.args[0].toInterned().?;
+                                if (Value.fromInterned(a0_ip).isUndef(self.zcu)) break :blk_dt false;
+                                const a0_ty = self.air.typeOf(call.args[0], ip);
+                                break :blk_dt a0_ty.zigTypeTag(self.zcu) == .pointer and
+                                    a0_ty.ptrSize(self.zcu) == .one and
+                                    a0_ty.childType(self.zcu).toIntern() == .anyopaque_type;
+                            };
+                            if (is_devirt_iface_thunk) {
+                                try self.processDevirtualizedInterfaceThunkCall(
+                                    inst,
+                                    pos,
+                                    call.args[0],
+                                    call.args[1..],
+                                    ret_ty,
+                                    callee_param_types,
+                                );
+                            } else {
+                                const mal_col = self.extractMalItemsCol(call.callee, call.args);
+                                try self.processCallArgsAndReturn(
+                                    inst,
+                                    pos,
+                                    callee_nav,
+                                    call.args,
+                                    ret_ty,
+                                    callee_param_types,
+                                    mal_col,
+                                );
+                            }
+                        }
                     }
                 },
                 .block => {
@@ -9979,7 +10502,15 @@ const CoreChecker = struct {
                             sp.holder = inst;
                             if (self.cur_is_core) {
                                 const transferred = if (bp.holder) |bh| self.transferBorrowsToSlot(bh, inst) else false;
-                                if (!transferred) {
+                                if (transferred) {
+                                    if (bp.holder) |bh| {
+                                        if (self.borrow_parent.get(bh)) |bh_parent| {
+                                            if (bh_parent != inst and !self.borrow_parent.contains(inst)) {
+                                                try self.borrow_parent.put(self.zcu.gpa, inst, bh_parent);
+                                            }
+                                        }
+                                    }
+                                } else {
                                     if (bp.holder) |bh| {
                                         if (bh != inst and !self.borrow_parent.contains(inst)) {
                                             try self.borrow_parent.put(self.zcu.gpa, inst, bh);
@@ -10272,19 +10803,69 @@ const CoreChecker = struct {
                     const orig_inline_nav = ZestCommon.resolveFuncOrigNav(self.zcu, dbg_blk.func);
                     const inline_file = self.zcu.fileByIndex(self.zcu.navFileScopeIndex(orig_inline_nav));
                     if (self.cur_is_core and inline_file.mod == self.zcu.std_mod) {
+                        const inline_fqn = ip.getNav(orig_inline_nav).fqn.toSlice(ip);
+                        const is_zest_iface_helper = ZestCommon.fqnMatchesPrefix(inline_fqn, "zest.interface.");
+                        const inline_ret_ty = self.air.typeOfIndex(inst, ip);
+                        const is_ro_iface_ret = is_zest_iface_helper and blk_ro: {
+                            if (self.zcu.interface_types.get(inline_ret_ty.toIntern())) |ii| {
+                                break :blk_ro !ii.is_mut;
+                            }
+                            break :blk_ro false;
+                        };
                         var inline_args_buf: [16]Air.Inst.Ref = undefined;
+                        var inline_param_types_buf: [16]InternPool.Index = undefined;
                         var n_inline_args: usize = 0;
                         for (dbg_blk.body) |binst| {
                             const bidx = @backingInt(binst);
                             if (tags[bidx] != .dbg_arg_inline) continue;
+                            const arg_ref = datas[bidx].pl_op.operand;
+                            // For `std.zest.interface.{makeComptime,upcast,downcast}`, `dbg_arg_inline`
+                            // includes comptime params (`I: type`, `Concrete: type`,
+                            // `embed_field: []const u8`, `vtable: *const I.VTable`). Strip defined
+                            // comptime params (rejecting `undefined` so a forged vtable can never
+                            // sneak through) AND build a matching runtime `inline_param_types` slice
+                            // so `processCallArgsAndReturn` sees exact 1-to-1 alignment with the
+                            // runtime `ptr`/`sub`/`iface` argument. For read-only interface results
+                            // (`!iface_info.is_mut`), present a mutable `*Child` input as `*const Child`
+                            // so multiple shared views of a `var` coexist without false `alias_conflict`.
+                            if (is_zest_iface_helper) {
+                                if (arg_ref.toInterned()) |arg_ip| {
+                                    if (Value.fromInterned(arg_ip).isUndef(self.zcu)) {
+                                        return self.fail("zest.core.type_wall: undefined argument to internal interface helper is forbidden", .{});
+                                    }
+                                    const aty = self.air.typeOf(arg_ref, ip);
+                                    if (aty.zigTypeTag(self.zcu) == .type) continue;
+                                    if (aty.isSlice(self.zcu) and aty.childType(self.zcu).toIntern() == .u8_type and aty.ptrInfo(self.zcu).flags.is_const) continue;
+                                    if (aty.zigTypeTag(self.zcu) == .pointer and aty.ptrSize(self.zcu) == .one and aty.ptrInfo(self.zcu).flags.is_const) {
+                                        const child_ip = aty.childType(self.zcu).toIntern();
+                                        var vit = self.zcu.interface_types.valueIterator();
+                                        var is_iface_vtable = false;
+                                        while (vit.next()) |ii| {
+                                            if (ii.vtable_ty == child_ip) {
+                                                is_iface_vtable = true;
+                                                break;
+                                            }
+                                        }
+                                        if (is_iface_vtable) continue;
+                                    }
+                                }
+                            }
                             if (n_inline_args < inline_args_buf.len) {
-                                inline_args_buf[n_inline_args] = datas[bidx].pl_op.operand;
+                                inline_args_buf[n_inline_args] = arg_ref;
+                                const aty = self.air.typeOf(arg_ref, ip);
+                                var param_ty_ip = aty.toIntern();
+                                if (is_ro_iface_ret and aty.zigTypeTag(self.zcu) == .pointer and aty.ptrSize(self.zcu) == .one and !aty.ptrInfo(self.zcu).flags.is_const) {
+                                    const const_ptr_ty = try self.pt.singleConstPtrType(aty.childType(self.zcu));
+                                    param_ty_ip = const_ptr_ty.toIntern();
+                                }
+                                inline_param_types_buf[n_inline_args] = param_ty_ip;
                                 n_inline_args += 1;
                             }
                         }
-                        const inline_ret_ty = self.air.typeOfIndex(inst, ip);
                         const fn_ty = self.zcu.funcInfo(dbg_blk.func).ty;
-                        const inline_param_types: []const InternPool.Index = if (fn_ty != .none and ip.indexToKey(fn_ty) == .func_type)
+                        const inline_param_types: []const InternPool.Index = if (is_zest_iface_helper)
+                            inline_param_types_buf[0..n_inline_args]
+                        else if (fn_ty != .none and ip.indexToKey(fn_ty) == .func_type)
                             ip.indexToKey(fn_ty).func_type.param_types.get(ip)
                         else
                             &.{};
@@ -10805,6 +11386,7 @@ const CoreChecker = struct {
                             ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
                             ZestCommon.isStdZestGpuGlobalSlice(ty, self.zcu) or
                             ZestCommon.isAnyFutureType(ty, self.zcu) or
+                            self.zcu.isInterfaceType(ty) or
                             ((ZestCommon.isStdZestSlotMap(ty, self.zcu) or
                                 ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
                                 ZestCommon.isStdZestArena(ty, self.zcu)) and
@@ -10962,7 +11544,7 @@ const CoreChecker = struct {
                     }
                 },
                 .ptr_cast => {
-                    if (self.cur_is_core) {
+                    if (self.cur_is_core and !self.iface_dispatch_insts.contains(inst)) {
                         const src_ty = self.air.typeOf(data.ty_op.operand, ip);
                         const dst_ty = self.air.typeOfIndex(inst, ip);
                         const dst_unwrapped = if (dst_ty.zigTypeTag(self.zcu) == .optional) dst_ty.childType(self.zcu) else dst_ty;
@@ -11091,7 +11673,7 @@ const CoreChecker = struct {
                     }
                 },
                 .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
-                    if (self.cur_is_core) {
+                    if (self.cur_is_core and !self.iface_dispatch_insts.contains(inst)) {
                         const struct_ptr: Air.Inst.Ref = if (tag == .struct_field_ptr)
                             self.air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand
                         else
@@ -11129,6 +11711,9 @@ const CoreChecker = struct {
                             }
                             if (ZestCommon.isStdZestBox(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (self.zcu.isInterfaceType(struct_ty) and !self.iface_dispatch_insts.contains(inst)) {
+                                return self.fail("zest.core.type_wall: direct field access on interface '{f}' is forbidden in Core Zest", .{struct_ty.fmt(self.zcu)});
                             }
                             if (ZestCommon.isStdZestSlotMap(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use insert/remove/get/getMut/getTwoMut/contains/count/nextHandle)", .{struct_ty.fmt(self.zcu)});
@@ -11340,6 +11925,9 @@ const CoreChecker = struct {
                         }
                         if (ZestCommon.isStdZestBox(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
+                        }
+                        if (self.zcu.isInterfaceType(struct_ty)) {
+                            return self.fail("zest.core.type_wall: direct field access on interface '{f}' is forbidden in Core Zest", .{struct_ty.fmt(self.zcu)});
                         }
                         if (ZestCommon.isStdZestSlotMap(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use insert/remove/get/getMut/getTwoMut/contains/count/nextHandle)", .{struct_ty.fmt(self.zcu)});
@@ -11690,6 +12278,7 @@ pub fn checkFunc(
     defer checker.deinit();
     const main_body = air.getMainBody();
     try checker.prescanBody(main_body);
+    try checker.prescanInterfaceDispatches();
     checker.cur_pos = 0;
     const term = try checker.checkBody(main_body);
     if (!term) try checker.checkNoLiveOwners("function exit");

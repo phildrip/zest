@@ -433,6 +433,7 @@ pub fn typeCanContainPtrOrSlice(ty: Type, zcu: *const Zcu, depth: u8, opts: PtrC
         },
         .array, .vector => return typeCanContainPtrOrSlice(u.childType(zcu), zcu, depth + 1, opts),
         .@"struct" => {
+            if (zcu.isInterfaceType(u)) return true;
             if (u.isTuple(zcu)) {
                 const tuple = ip.indexToKey(u.toIntern()).tuple_type;
                 for (tuple.types.get(ip)) |fty_ip| {
@@ -615,6 +616,11 @@ pub fn typeCanContainMutablePtrOrSlice(ty: Type, zcu: *const Zcu) bool {
             },
             .@"struct" => {
                 if (isIoType(u, zcu)) continue;
+                if (zcu.interface_types.get(u.toIntern())) |iface_info| {
+                    if (iface_info.is_mut) return true;
+                    continue;
+                }
+                if (zcu.isInterfaceType(u)) return true;
                 if (u.isTuple(zcu)) {
                     const tuple = ip.indexToKey(u.toIntern()).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {
@@ -1036,6 +1042,8 @@ pub fn isDeeplyInteriorImmutable(zcu: *Zcu, ty: Type, depth: u8) bool {
             if (isStdZestMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
             if (isStdZestAsyncMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
             if (isStdZestChannel(ty, zcu, .{ .unwrap_opt_err = false })) return false;
+            if (zcu.interface_types.get(ty.toIntern())) |iface_info| return !iface_info.is_mut;
+            if (zcu.isInterfaceType(ty)) return false;
             if (ty.isTuple(zcu)) {
                 const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
                 for (tuple.types.get(ip)) |fty_ip| {

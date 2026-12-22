@@ -1,0 +1,225 @@
+// EXPECT-OK
+// CHECKS: 9
+// CORE-ONLY
+// PASS: 0
+// DESC: Positive Core Zest tests for Go-style structural interfaces and owned std.zest.Box(I)
+
+const std = @import("std");
+
+const Greeter = interface {
+    fn greet(self: *const Self) []const u8;
+};
+
+const Counter = interface {
+    fn get(self: *const Self) i64;
+    fn add(self: *Self, delta: i64) void;
+};
+
+const Closer = interface {
+    fn close(self: *Self) void;
+};
+
+const Reader = interface {
+    fn readByte(self: *Self) ?u8;
+};
+
+const ReadCloser = interface {
+    Reader;
+    Closer;
+};
+
+const Any = interface {};
+
+fn Iterator(comptime T: type) type {
+    return interface {
+        fn next(self: *Self) ?T;
+    };
+}
+
+const MemCounter = struct {
+    val: i64,
+    pub fn get(self: *const MemCounter) i64 {
+        return self.val;
+    }
+    pub fn add(self: *MemCounter, delta: i64) void {
+        self.val += delta;
+    }
+};
+
+const Hello = struct {
+    msg: []const u8,
+    pub fn greet(self: *const Hello) []const u8 {
+        return self.msg;
+    }
+};
+
+const Pipe = struct {
+    b: u8,
+    done: bool = false,
+    closed: bool = false,
+    pub fn readByte(self: *Pipe) ?u8 {
+        if (self.done) return null;
+        self.done = true;
+        return self.b;
+    }
+    pub fn close(self: *Pipe) void {
+        self.closed = true;
+    }
+};
+
+const OneIter = struct {
+    v: ?u32,
+    pub fn next(self: *OneIter) ?u32 {
+        const out = self.v;
+        self.v = null;
+        return out;
+    }
+};
+
+const case_pos_interface_readonly_and_mut = struct {
+    fn useGreeter(g: Greeter) usize {
+        return g.greet().len;
+    }
+    fn bump(c: Counter, d: i64) i64 {
+        c.add(d);
+        return c.get();
+    }
+    pub fn zest_entry() void {
+        const interface = 123;
+        std.mem.doNotOptimizeAway(interface);
+
+        const h: Hello = .{ .msg = "zest" };
+        // Two shared read-only Views of the same concrete variable may coexist.
+        const g1: Greeter = &h;
+        const g2: Greeter = Greeter.from(&h);
+        std.mem.doNotOptimizeAway(useGreeter(g1) + useGreeter(g2));
+
+        var mc: MemCounter = .{ .val = 10 };
+        std.mem.doNotOptimizeAway(bump(&mc, 5));
+    }
+};
+
+const case_pos_interface_downcast = struct {
+    pub fn zest_entry() void {
+        var mc: MemCounter = .{ .val = 7 };
+        const c: Counter = &mc;
+        if (c.as(MemCounter)) |ptr| {
+            ptr.val += 1;
+        }
+        std.mem.doNotOptimizeAway(mc.val);
+    }
+};
+
+const case_pos_interface_embed_and_upcast = struct {
+    fn takeCloser(c: Closer) bool {
+        c.close();
+        return c.as(Pipe) != null;
+    }
+    pub fn zest_entry() void {
+        var p: Pipe = .{ .b = 42 };
+        {
+            const rc: ReadCloser = &p;
+            _ = rc.readByte();
+            std.mem.doNotOptimizeAway(takeCloser(rc));
+        }
+        std.mem.doNotOptimizeAway(p.closed);
+    }
+};
+
+const case_pos_interface_generic = struct {
+    fn consume(it: Iterator(u32)) u32 {
+        return it.next() orelse 0;
+    }
+    pub fn zest_entry() void {
+        var it: OneIter = .{ .v = 9 };
+        std.mem.doNotOptimizeAway(consume(&it));
+    }
+};
+
+const case_pos_interface_marker = struct {
+    const A = struct { x: u32 };
+    const B = struct { y: u32 };
+    pub fn zest_entry() void {
+        const a: A = .{ .x = 1 };
+        const any: Any = &a;
+        std.mem.doNotOptimizeAway(any.as(A) != null and any.as(B) == null);
+    }
+};
+
+const case_pos_interface_box_owner = struct {
+    const Service = struct {
+        counter: std.zest.Box(Counter),
+        pub fn inc(self: *Service, d: i64) i64 {
+            const v = self.counter.view();
+            v.add(d);
+            return v.get();
+        }
+        pub fn deinit(self: Service, alloc: std.mem.Allocator) void {
+            var s = self;
+            s.counter.deinit(alloc);
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var svc: Service = .{
+            .counter = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 1 }) catch return,
+        };
+        defer svc.deinit(alloc);
+        std.mem.doNotOptimizeAway(svc.inc(4));
+    }
+};
+
+const case_pos_interface_box_arraylist = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        const b = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 3 }) catch return;
+        list.append(alloc, b) catch {
+            var b_err = b;
+            b_err.deinit(alloc);
+            return;
+        };
+        for (list.items) |*item| {
+            const v = item.view();
+            v.add(2);
+            std.mem.doNotOptimizeAway(v.get());
+        }
+    }
+};
+
+const case_pos_interface_devirt_const_dispatch = struct {
+    pub fn zest_entry() void {
+        const h: Hello = .{ .msg = "devirt" };
+        const g: Greeter = &h;
+        std.mem.doNotOptimizeAway(g.greet().len);
+    }
+};
+
+const case_pos_interface_shared_var_views = struct {
+    const ReadOnlyCounter = interface {
+        fn get(self: *const Self) i64;
+    };
+    pub fn zest_entry() void {
+        var mc: MemCounter = .{ .val = 10 };
+        {
+            const v1: ReadOnlyCounter = &mc;
+            const v2: ReadOnlyCounter = &mc;
+            std.mem.doNotOptimizeAway(v1.get() + v2.get());
+        }
+        mc.val = 20;
+        std.mem.doNotOptimizeAway(mc.val);
+    }
+};
+
+pub fn main() void {
+    case_pos_interface_readonly_and_mut.zest_entry();
+    case_pos_interface_downcast.zest_entry();
+    case_pos_interface_embed_and_upcast.zest_entry();
+    case_pos_interface_generic.zest_entry();
+    case_pos_interface_marker.zest_entry();
+    case_pos_interface_box_owner.zest_entry();
+    case_pos_interface_box_arraylist.zest_entry();
+    case_pos_interface_devirt_const_dispatch.zest_entry();
+    case_pos_interface_shared_var_views.zest_entry();
+}

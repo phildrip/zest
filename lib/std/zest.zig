@@ -39,6 +39,9 @@ pub const pprof = @import("zest/pprof.zig");
 /// Layer 0 ("No Graphics API") GPU runtime with live Vulkan 1.2+ and deterministic `SimGpu` backends.
 pub const gpu = @import("zest/gpu.zig");
 
+/// Thin unsafe substrate for Core `.zest` Go-style structural interfaces (sealed to `std_mod`).
+const interface = @import("zest/interface.zig");
+
 /// A generational handle referencing a slot inside `Pool(T, capacity)`.
 ///
 /// Parameterizing by both `T` and `capacity` isolates handle types across pools
@@ -1307,6 +1310,123 @@ pub fn clearOwnedMap(map: anytype, alloc: std.mem.Allocator) void {
 /// double-freeing, and lazily inspects `T` inside methods so recursive structs never hit
 /// comptime dependency loops.
 pub fn Box(comptime T: type) type {
+    if (@hasDecl(T, "__zest_is_interface")) {
+        return struct {
+            const Self = @This();
+            const is_mut = T.__zest_is_mut;
+            const ViewSelf = if (is_mut) *Self else *const Self;
+
+            /// Interface type owned on the heap by this `Box`.
+            pub const Child = T;
+
+            const BoxVTable = struct {
+                iface_vtable: *const T.VTable,
+                destroy: *const fn (*anyopaque, std.mem.Allocator) void,
+            };
+
+            ptr: ?*anyopaque,
+            vtable: *const BoxVTable,
+
+            /// Allocates heap storage for concrete `value` implementing `T` using `alloc`
+            /// and packs an owned 16-byte `{ ptr, vtable }` interface box.
+            ///
+            /// Boxed concrete types that own heap resources (`typeRequiresOwnedDeinit(Concrete)`)
+            /// MUST be container types providing a consuming 1-arg `fn deinit(self: Concrete) void`
+            /// (except `std.zest.Arena` whose stdlib `deinit` takes `*Arena`) so Core `.zest`
+            /// statically proves every owned field is destroyed without leaking. Plain `Value`
+            /// types may omit `deinit` or provide a 1-arg `fn (*Self) void` / `fn (Self) void`.
+            /// Allocator-taking `deinit(self, alloc)` is always rejected at compile time.
+            pub fn init(alloc: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!Self {
+                const Concrete = @TypeOf(value);
+                comptime {
+                    T.assertImpl(Concrete);
+                    const cinfo = @typeInfo(Concrete);
+                    const is_container = cinfo == .@"struct" or cinfo == .@"union" or cinfo == .@"enum" or cinfo == .@"opaque";
+                    const needs_deinit = typeRequiresOwnedDeinit(Concrete);
+                    if (needs_deinit) {
+                        if (!is_container) {
+                            @compileError("std.zest.Box(" ++ @typeName(T) ++ "): non-container type '" ++ @typeName(Concrete) ++ "' owns heap resources and cannot define a 1-arg 'deinit' method");
+                        }
+                        if (!@hasDecl(Concrete, "deinit")) {
+                            @compileError("std.zest.Box(" ++ @typeName(T) ++ "): concrete type '" ++ @typeName(Concrete) ++ "' owns heap resources but has no 1-arg consuming 'fn deinit(Self) void'");
+                        }
+                        const deinit_info = @typeInfo(@TypeOf(@field(Concrete, "deinit")));
+                        if (deinit_info != .@"fn") {
+                            @compileError("std.zest.Box(" ++ @typeName(T) ++ "): concrete type '" ++ @typeName(Concrete) ++ "' decl 'deinit' must be 'fn (Self) void'");
+                        }
+                        const fn_info = deinit_info.@"fn";
+                        const allow_ptr_deinit = Concrete == Arena;
+                        const valid_param = fn_info.param_types.len == 1 and
+                            (fn_info.param_types[0] == Concrete or (allow_ptr_deinit and fn_info.param_types[0] == *Concrete));
+                        if (!valid_param or fn_info.return_type != void) {
+                            @compileError("std.zest.Box(" ++ @typeName(T) ++ "): concrete type '" ++ @typeName(Concrete) ++ "' owns heap resources and must define a consuming 1-arg 'fn deinit(Self) void' (pointer-taking 'fn (*Self) void' and allocator-taking 'deinit' are rejected)");
+                        }
+                    } else if (is_container and @hasDecl(Concrete, "deinit")) {
+                        const deinit_info = @typeInfo(@TypeOf(@field(Concrete, "deinit")));
+                        if (deinit_info != .@"fn") {
+                            @compileError("std.zest.Box(" ++ @typeName(T) ++ "): concrete type '" ++ @typeName(Concrete) ++ "' decl 'deinit' must be 'fn (*Self) void' or 'fn (Self) void'");
+                        }
+                        const fn_info = deinit_info.@"fn";
+                        if (fn_info.param_types.len != 1 or
+                            (fn_info.param_types[0] != *Concrete and fn_info.param_types[0] != Concrete) or
+                            fn_info.return_type != void)
+                        {
+                            @compileError("std.zest.Box(" ++ @typeName(T) ++ "): concrete type '" ++ @typeName(Concrete) ++ "' has unsupported 'deinit' signature; boxed interface types must have either no 'deinit' or a 1-arg 'fn (*Self) void' / 'fn (Self) void' (allocator-taking 'deinit' cannot be boxed)");
+                        }
+                    }
+                }
+
+                const Holder = struct {
+                    fn destroy(raw: *anyopaque, box_alloc: std.mem.Allocator) void {
+                        const typed: *Concrete = @ptrCast(@alignCast(raw));
+                        const cinfo = @typeInfo(Concrete);
+                        if (comptime (cinfo == .@"struct" or cinfo == .@"union" or cinfo == .@"enum" or cinfo == .@"opaque") and @hasDecl(Concrete, "deinit")) {
+                            const fn_info = @typeInfo(@TypeOf(@field(Concrete, "deinit"))).@"fn";
+                            if (comptime fn_info.param_types[0] == Concrete) {
+                                Concrete.deinit(typed.*);
+                            } else {
+                                typed.deinit();
+                            }
+                        }
+                        box_alloc.destroy(typed);
+                    }
+
+                    const vtable: BoxVTable = .{
+                        .iface_vtable = T.vtableFor(Concrete),
+                        .destroy = &destroy,
+                    };
+                };
+
+                const p = try alloc.create(Concrete);
+                p.* = value;
+                return .{
+                    .ptr = @ptrCast(p),
+                    .vtable = &Holder.vtable,
+                };
+            }
+
+            /// Invokes `Concrete.deinit(self)` (if defined) and frees the boxed concrete
+            /// allocation using `alloc`. Panics on double-free.
+            pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+                const p = self.ptr orelse @panic("std.zest.Box: double-free");
+                self.ptr = null;
+                self.vtable.destroy(p, alloc);
+            }
+
+            /// Borrows a View-universe interface `T` backed by this box's heap object
+            /// and canonical static VTable.
+            pub fn view(self: ViewSelf) T {
+                const p = self.ptr orelse @panic("std.zest.Box: use after deinit");
+                return interface.make(T, p, self.vtable.iface_vtable);
+            }
+
+            /// Zero-cost downcast convenience forwarding to `self.view().as(Concrete)`.
+            pub fn as(self: ViewSelf, comptime Concrete: type) if (is_mut) ?*Concrete else ?*const Concrete {
+                return self.view().as(Concrete);
+            }
+        };
+    }
+
     return struct {
         const Self = @This();
 

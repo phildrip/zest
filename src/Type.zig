@@ -2695,6 +2695,7 @@ pub fn typeDeclSrcLine(ty: Type, zcu: *Zcu) ?u32 {
             .union_decl => zir.getUnionDecl(info.inst).src_line,
             .enum_decl => zir.getEnumDecl(info.inst).src_line,
             .opaque_decl => zir.getOpaqueDecl(info.inst).src_line,
+            .interface_decl => zir.getInterfaceDecl(info.inst).src_line,
             .reify_enum => zir.extraData(Zir.Inst.ReifyEnum, inst.data.extended.operand).data.src_line,
             .reify_struct => zir.extraData(Zir.Inst.ReifyStruct, inst.data.extended.operand).data.src_line,
             .reify_union => zir.extraData(Zir.Inst.ReifyUnion, inst.data.extended.operand).data.src_line,

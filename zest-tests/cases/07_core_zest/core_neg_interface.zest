@@ -1,0 +1,254 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 0
+// DESC: Negative Core Zest safety tests for Go-style structural interfaces and std.zest.Box(I) (13 cases)
+
+const std = @import("std");
+
+const Greeter = interface {
+    fn greet(self: *const Self) u32;
+};
+
+const Counter = interface {
+    fn get(self: *const Self) i64;
+    fn add(self: *Self, delta: i64) void;
+};
+
+const MemCounter = struct {
+    val: i64,
+    pub fn get(self: *const MemCounter) i64 {
+        return self.val;
+    }
+    pub fn add(self: *MemCounter, delta: i64) void {
+        self.val += delta;
+    }
+};
+
+const StaticGreeter = struct {
+    id: u32,
+    pub fn greet(self: *const StaticGreeter) u32 {
+        return self.id;
+    }
+};
+
+// 1. Returning View interface of a local stack variable (no borrowed param) is rejected (return_borrow).
+const case_neg_interface_return_local = struct {
+    fn makeDangling() Counter {
+        var mc: MemCounter = .{ .val = 1 };
+        const c: Counter = &mc;
+        return c; //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry() void {
+        const c = makeDangling();
+        std.mem.doNotOptimizeAway(c.get());
+    }
+};
+
+// 1b. Returning View interface of a local stack variable even with a Ref param is rejected (dangling_return).
+const case_neg_interface_dangling_local = struct {
+    fn makeDanglingWithParam(other: *MemCounter) Counter {
+        _ = other;
+        var local: MemCounter = .{ .val = 1 };
+        const c: Counter = &local;
+        return c; //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry() void {
+        var m: MemCounter = .{ .val = 2 };
+        const c = makeDanglingWithParam(&m);
+        std.mem.doNotOptimizeAway(c.get());
+    }
+};
+
+// 2. Storing View interface directly in an ArrayList (non-View container) is rejected by Type Wall.
+const case_neg_interface_in_arraylist = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(Counter) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+    }
+};
+
+// 3. Storing View interface inside an Owner struct is rejected by Type Wall.
+const case_neg_interface_in_owner_struct = struct {
+    const BadOwner = struct {
+        b: std.zest.Box(u32),
+        c: Counter,
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var mc: MemCounter = .{ .val = 1 };
+        var bo: BadOwner = .{ //~ ERROR: zest.core.type_wall
+            .b = std.zest.Box(u32).init(alloc, 1) catch return,
+            .c = &mc,
+        };
+        defer bo.b.deinit(alloc);
+    }
+};
+
+// 4. Aliasing two mutable Views of the same concrete variable is rejected (alias_conflict).
+const case_neg_interface_double_mut_alias = struct {
+    pub fn zest_entry() void {
+        var mc: MemCounter = .{ .val = 0 };
+        const c1: Counter = &mc;
+        const c2: Counter = &mc; //~ ERROR: zest.core.alias_conflict
+        c1.add(1);
+        c2.add(2);
+    }
+};
+
+// 5. Mutating concrete variable while a shared read-only View is still live is rejected (alias_conflict).
+const case_neg_interface_mut_during_shared_view = struct {
+    pub fn zest_entry() void {
+        var g: StaticGreeter = .{ .id = 1 };
+        const view: Greeter = &g;
+        g.id = 2; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(view.greet());
+    }
+};
+
+// 6. Calling Box(I).deinit while Box(I).view() is still live is rejected (alias_conflict).
+const case_neg_box_deinit_while_view_live = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 5 }) catch return;
+        const v = b.view();
+        b.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(v.get());
+    }
+};
+
+// 7. Leaking Box(I) without deinit is rejected (leak).
+const case_neg_box_interface_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(Counter).init(alloc, MemCounter{ .val = 5 }) catch return;
+        const v = b.view();
+        std.mem.doNotOptimizeAway(v.get()); //~ ERROR: zest.core.leak
+    }
+};
+
+// 8. Boxing a borrowed View concrete struct into Box(I).init is rejected (type_wall).
+const case_neg_box_interface_borrowed_concrete = struct {
+    const BorrowedGreeter = struct {
+        slice: []const u8,
+        pub fn greet(self: *const BorrowedGreeter) u32 {
+            return @intCast(self.slice.len);
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var buf: [4]u8 = .{ 1, 2, 3, 4 };
+        var b = std.zest.Box(Greeter).init(alloc, BorrowedGreeter{ .slice = &buf }) catch return; //~ ERROR: zest.core.type_wall
+        defer b.deinit(alloc);
+    }
+};
+
+// 9. Destroying an owned field reached via Box(I).as(Concrete) is rejected (double_free).
+const case_neg_box_as_double_free = struct {
+    const ArenaCounter = struct {
+        id: i64,
+        arena: std.zest.Arena,
+        pub fn get(self: *const ArenaCounter) i64 {
+            return self.id;
+        }
+        pub fn add(self: *ArenaCounter, delta: i64) void {
+            self.id += delta;
+        }
+        pub fn deinit(self: ArenaCounter) void {
+            var ac = self;
+            ac.arena.deinit();
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = blk: {
+            var ac: ArenaCounter = .{ .id = 1, .arena = std.zest.Arena.init(alloc) };
+            break :blk std.zest.Box(Counter).init(alloc, ac) catch {
+                ac.deinit();
+                return;
+            };
+        };
+        defer b.deinit(alloc);
+        const ptr = b.as(ArenaCounter) orelse return;
+        ptr.arena.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 10. Boxing a struct wrapping a capability handle (`std.mem.Allocator`) is rejected recursively (#3c).
+const case_neg_box_wrapping_allocator = struct {
+    const AllocWrapper = struct {
+        alloc: std.mem.Allocator,
+        pub fn greet(self: *const AllocWrapper) u32 {
+            _ = self;
+            return 1;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(Greeter).init(alloc, AllocWrapper{ .alloc = alloc }) catch return; //~ ERROR: zest.core.type_wall
+        defer b.deinit(alloc);
+    }
+};
+
+// 11. Multi-origin conditional interface returning a borrowed slice tracks ALL candidate origins (#6a).
+const case_neg_interface_multi_origin_return_borrow = struct {
+    const Slicer = interface {
+        fn slice(self: *const Self) []const u8;
+    };
+    const Buf = struct {
+        data: [4]u8,
+        pub fn slice(self: *const Buf) []const u8 {
+            return &self.data;
+        }
+    };
+    fn check(cond: bool) void {
+        var a: Buf = .{ .data = .{ 1, 2, 3, 4 } };
+        var b: Buf = .{ .data = .{ 5, 6, 7, 8 } };
+        const s = (if (cond) Slicer.from(&a) else Slicer.from(&b)).slice();
+        b.data[0] = 99; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+    pub fn zest_entry() void {
+        check(true);
+    }
+};
+
+// 12. Passing a heap Owner by value alongside an overlapping borrow to an interface method is rejected (#6b).
+const case_neg_interface_owner_arg_alias_conflict = struct {
+    const Sink = interface {
+        fn consume(self: *Self, b: std.zest.Box(u32), view: *const u32) u32;
+    };
+    const DevNull = struct {
+        alloc: std.mem.Allocator,
+        pub fn consume(self: *DevNull, b: std.zest.Box(u32), view: *const u32) u32 {
+            var owned = b;
+            defer owned.deinit(self.alloc);
+            return view.*;
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var sink_impl: DevNull = .{ .alloc = alloc };
+        const sink: Sink = &sink_impl;
+        var box = std.zest.Box(u32).init(alloc, 7) catch return;
+        const ptr = box.get();
+        const res = sink.consume(box, ptr); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(res);
+    }
+};
+
+pub fn main() void {
+    case_neg_interface_return_local.zest_entry();
+    case_neg_interface_dangling_local.zest_entry();
+    case_neg_interface_in_arraylist.zest_entry();
+    case_neg_interface_in_owner_struct.zest_entry();
+    case_neg_interface_double_mut_alias.zest_entry();
+    case_neg_interface_mut_during_shared_view.zest_entry();
+    case_neg_box_deinit_while_view_live.zest_entry();
+    case_neg_box_interface_leak.zest_entry();
+    case_neg_box_interface_borrowed_concrete.zest_entry();
+    case_neg_box_as_double_free.zest_entry();
+    case_neg_box_wrapping_allocator.zest_entry();
+    case_neg_interface_multi_origin_return_borrow.zest_entry();
+    case_neg_interface_owner_arg_alias_conflict.zest_entry();
+}

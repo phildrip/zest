@@ -553,6 +553,7 @@ const Writer = struct {
             .union_decl => try self.writeUnionDecl(stream, inst),
             .enum_decl => try self.writeEnumDecl(stream, inst),
             .opaque_decl => try self.writeOpaqueDecl(stream, inst),
+            .interface_decl => try self.writeInterfaceDecl(stream, inst),
 
             .tuple_decl => try self.writeTupleDecl(stream, extended),
 
@@ -1650,6 +1651,46 @@ const Writer = struct {
         try stream.writeAll(", ");
         try self.writeBracedDecl(stream, opaque_decl.decls);
         try stream.writeAll(") ");
+        try self.writeSrcNode(stream, .zero);
+    }
+
+    fn writeInterfaceDecl(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+        const iface_decl = self.code.getInterfaceDecl(inst);
+
+        const prev_parent_decl_node = self.parent_decl_node;
+        self.parent_decl_node = iface_decl.src_node;
+        defer self.parent_decl_node = prev_parent_decl_node;
+
+        try stream.print(":{d}:{d} ", .{ iface_decl.src_line + 1, iface_decl.src_column + 1 });
+
+        const fields_hash = self.code.getAssociatedSrcHash(inst).?;
+        try stream.print("hash({x}) ", .{&fields_hash});
+
+        try stream.print("{s}, ", .{@tagName(iface_decl.name_strategy)});
+        try self.writeCaptures(stream, iface_decl.captures, iface_decl.capture_names);
+        try stream.writeAll(", {\n");
+        self.indent += 2;
+
+        var embed_it = iface_decl.iterateEmbeds();
+        while (embed_it.next()) |embed| {
+            try stream.splatByteAll(' ', self.indent);
+            try stream.writeAll("embed ");
+            try self.writeBracedDecl(stream, embed.body);
+            try stream.writeAll(",\n");
+        }
+
+        var method_it = iface_decl.iterateMethods();
+        while (method_it.next()) |method| {
+            try stream.splatByteAll(' ', self.indent);
+            const method_name = self.code.nullTerminatedString(method.name);
+            try stream.print("fn {f} = ", .{std.zig.fmtIdP(method_name)});
+            try self.writeBracedDecl(stream, method.body);
+            try stream.writeAll(",\n");
+        }
+
+        self.indent -= 2;
+        try stream.splatByteAll(' ', self.indent);
+        try stream.writeAll("}) ");
         try self.writeSrcNode(stream, .zero);
     }
 

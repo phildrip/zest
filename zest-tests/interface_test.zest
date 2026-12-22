@@ -1,0 +1,563 @@
+const std = @import("std");
+
+// ---------------------------------------------------------------------------
+// 1. Read-only & mutable interfaces, implicit coercion, from/@as/assertImpl/?I
+// ---------------------------------------------------------------------------
+
+const Greeter = interface {
+    fn greet(self: *const Self) []const u8;
+};
+
+const Counter = interface {
+    fn get(self: *const Self) i64;
+    pub fn add(self: *Self, delta: i64) void;
+};
+
+const EnglishGreeter = struct {
+    prefix: []const u8,
+
+    pub fn greet(self: *const EnglishGreeter) []const u8 {
+        return self.prefix;
+    }
+};
+
+const SpanishGreeter = struct {
+    pub fn greet(self: *const SpanishGreeter) []const u8 {
+        _ = self;
+        return "hola";
+    }
+};
+
+const MemCounter = struct {
+    value: i64,
+
+    pub fn get(self: *const MemCounter) i64 {
+        return self.value;
+    }
+
+    pub fn add(self: *MemCounter, delta: i64) void {
+        self.value += delta;
+    }
+};
+
+const StepCounter = struct {
+    value: i64,
+    step: i64,
+
+    pub fn get(self: *const StepCounter) i64 {
+        return self.value;
+    }
+
+    pub fn add(self: *StepCounter, delta: i64) void {
+        self.value += delta * self.step;
+    }
+};
+
+comptime {
+    Greeter.assertImpl(EnglishGreeter);
+    Greeter.assertImpl(SpanishGreeter);
+    Counter.assertImpl(MemCounter);
+    Counter.assertImpl(StepCounter);
+}
+
+fn callGreet(g: Greeter) []const u8 {
+    return g.greet();
+}
+
+fn bumpCounter(c: Counter, amount: i64) i64 {
+    c.add(amount);
+    return c.get();
+}
+
+fn maybeGreet(opt: ?Greeter) []const u8 {
+    if (opt) |g| return g.greet();
+    return "none";
+}
+
+test "read-only and mutable interfaces: coercion, from, @as, ?I, and contextual keyword" {
+    // Contextual keyword hygiene: `interface` remains a valid identifier/field in `.zest`.
+    const interface = 42;
+    try std.testing.expectEqual(@as(i32, 42), interface);
+
+    const Holder = struct {
+        const Inner = struct {
+            v: u32,
+            pub fn read(self: *const Inner) u32 {
+                return self.v;
+            }
+        };
+        interface: Inner,
+    };
+    const h: Holder = .{ .interface = .{ .v = 99 } };
+    try std.testing.expectEqual(@as(u32, 99), h.interface.read());
+
+    // Read-only interface accepts both `*const T` and `*T`.
+    const eg: EnglishGreeter = .{ .prefix = "hello" };
+    var sg: SpanishGreeter = .{};
+    try std.testing.expectEqualStrings("hello", callGreet(&eg));
+    try std.testing.expectEqualStrings("hola", callGreet(&sg));
+
+    const g1 = Greeter.from(&eg);
+    const g2 = @as(Greeter, &sg);
+    try std.testing.expectEqualStrings("hello", g1.greet());
+    try std.testing.expectEqualStrings("hola", g2.greet());
+
+    // Optional coercion `&concrete -> ?I` and `null -> ?I`.
+    try std.testing.expectEqualStrings("hello", maybeGreet(&eg));
+    try std.testing.expectEqualStrings("none", maybeGreet(null));
+
+    // Mutable interface dispatch.
+    var mc: MemCounter = .{ .value = 10 };
+    var sc: StepCounter = .{ .value = 5, .step = 3 };
+    try std.testing.expectEqual(@as(i64, 17), bumpCounter(&mc, 7));
+    try std.testing.expectEqual(@as(i64, 17), mc.value);
+    try std.testing.expectEqual(@as(i64, 17), bumpCounter(&sc, 4));
+    try std.testing.expectEqual(@as(i64, 17), sc.value);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Safe zero-cost downcasting (.as(Concrete))
+// ---------------------------------------------------------------------------
+
+test "safe zero-cost downcasting: hit and miss on mutable and read-only interfaces" {
+    var mc: MemCounter = .{ .value = 100 };
+    const c: Counter = &mc;
+
+    try std.testing.expect(c.as(StepCounter) == null);
+    const hit = c.as(MemCounter) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 100), hit.value);
+    hit.value = 250;
+    try std.testing.expectEqual(@as(i64, 250), mc.value);
+
+    const eg: EnglishGreeter = .{ .prefix = "hi" };
+    const g: Greeter = &eg;
+    try std.testing.expect(g.as(SpanishGreeter) == null);
+    const g_hit = g.as(EnglishGreeter) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("hi", g_hit.prefix);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Interface embedding, diamond embedding, flattened dispatch, upcast + .as
+// ---------------------------------------------------------------------------
+
+const Closer = interface {
+    fn close(self: *Self) void;
+};
+
+const Reader = interface {
+    fn readByte(self: *Self) ?u8;
+};
+
+const Writer = interface {
+    fn writeByte(self: *Self, b: u8) void;
+};
+
+const ReadCloser = interface {
+    Reader;
+    Closer;
+};
+
+const WriteCloser = interface {
+    Writer;
+    Closer;
+};
+
+const ReadWriteCloser = interface {
+    ReadCloser;
+    WriteCloser;
+    fn len(self: *const Self) usize;
+};
+
+const Pipe = struct {
+    buf: [8]u8 = @splat(0),
+    rpos: usize = 0,
+    wpos: usize = 0,
+    closed: bool = false,
+
+    pub fn readByte(self: *Pipe) ?u8 {
+        if (self.rpos >= self.wpos) return null;
+        const b = self.buf[self.rpos];
+        self.rpos += 1;
+        return b;
+    }
+
+    pub fn writeByte(self: *Pipe, b: u8) void {
+        if (self.wpos < self.buf.len) {
+            self.buf[self.wpos] = b;
+            self.wpos += 1;
+        }
+    }
+
+    pub fn close(self: *Pipe) void {
+        self.closed = true;
+    }
+
+    pub fn len(self: *const Pipe) usize {
+        return self.wpos - self.rpos;
+    }
+};
+
+fn takeReader(r: Reader) ?u8 {
+    return r.readByte();
+}
+
+fn takeCloserAndCheckPipe(c: Closer) bool {
+    c.close();
+    return c.as(Pipe) != null;
+}
+
+fn takeOptReader(r: ?Reader) ?u8 {
+    if (r) |rd| return rd.readByte();
+    return null;
+}
+
+test "embedding, diamond deduplication, flattened dispatch, and upcast identity" {
+    comptime ReadWriteCloser.assertImpl(Pipe);
+
+    var pipe: Pipe = .{};
+    {
+        const rwc: ReadWriteCloser = &pipe;
+        rwc.writeByte('A');
+        rwc.writeByte('B');
+        try std.testing.expectEqual(@as(usize, 2), rwc.len());
+
+        // Implicit upcast ReadWriteCloser -> Reader (transitive through ReadCloser).
+        try std.testing.expectEqual(@as(?u8, 'A'), takeReader(rwc));
+        // Optional upcast ReadWriteCloser -> ?Reader.
+        try std.testing.expectEqual(@as(?u8, 'B'), takeOptReader(rwc));
+        try std.testing.expectEqual(@as(?u8, null), rwc.readByte());
+
+        // Implicit upcast ReadWriteCloser -> Closer preserves exact &VTable(Closer, Pipe) for .as(Pipe)!
+        try std.testing.expect(takeCloserAndCheckPipe(rwc));
+    }
+    try std.testing.expect(pipe.closed);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Explicit error sets with subset widening (infallible + SubErr -> SuperErr/anyerror)
+// ---------------------------------------------------------------------------
+
+const SubErr = error{NotFound};
+const SuperErr = error{ NotFound, IoFailed };
+
+const Store = interface {
+    fn get(self: *const Self, key: u32) SuperErr!?u32;
+    fn put(self: *Self, key: u32, val: u32) anyerror!void;
+};
+
+const InfallibleStore = struct {
+    last_key: u32 = 0,
+    last_val: u32 = 0,
+    has_val: bool = false,
+
+    // Infallible return widens cleanly to `SuperErr!?u32`.
+    pub fn get(self: *const InfallibleStore, key: u32) ?u32 {
+        if (self.has_val and self.last_key == key) return self.last_val;
+        return null;
+    }
+
+    // Infallible return widens cleanly to `anyerror!void`.
+    pub fn put(self: *InfallibleStore, key: u32, val: u32) void {
+        self.last_key = key;
+        self.last_val = val;
+        self.has_val = true;
+    }
+};
+
+const NarrowErrStore = struct {
+    stored_key: u32 = 0,
+    stored_val: u32 = 0,
+
+    // Narrow `SubErr!?u32` widens cleanly to `SuperErr!?u32`.
+    pub fn get(self: *const NarrowErrStore, key: u32) SubErr!?u32 {
+        if (key == 0) return error.NotFound;
+        if (key == self.stored_key) return self.stored_val;
+        return null;
+    }
+
+    // Narrow `SubErr!void` widens cleanly to `anyerror!void`.
+    pub fn put(self: *NarrowErrStore, key: u32, val: u32) SubErr!void {
+        if (key == 0) return error.NotFound;
+        self.stored_key = key;
+        self.stored_val = val;
+    }
+};
+
+test "explicit error-set subset widening" {
+    var inf: InfallibleStore = .{};
+    {
+        const s: Store = &inf;
+        try s.put(7, 77);
+        try std.testing.expectEqual(@as(?u32, 77), try s.get(7));
+        try std.testing.expectEqual(@as(?u32, null), try s.get(8));
+    }
+
+    var narrow: NarrowErrStore = .{};
+    {
+        const s: Store = &narrow;
+        try std.testing.expectError(error.NotFound, s.put(0, 1));
+        try s.put(3, 33);
+        try std.testing.expectEqual(@as(?u32, 33), try s.get(3));
+        try std.testing.expectError(error.NotFound, s.get(0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Generic interfaces
+// ---------------------------------------------------------------------------
+
+fn Iterator(comptime T: type) type {
+    return interface {
+        fn next(self: *Self) ?T;
+    };
+}
+
+const RangeIter = struct {
+    cur: u32,
+    end: u32,
+
+    pub fn next(self: *RangeIter) ?u32 {
+        if (self.cur >= self.end) return null;
+        const v = self.cur;
+        self.cur += 1;
+        return v;
+    }
+};
+
+fn sumIter(it: Iterator(u32)) u32 {
+    var total: u32 = 0;
+    while (it.next()) |v| total += v;
+    return total;
+}
+
+test "generic interface Iterator(T)" {
+    var r: RangeIter = .{ .cur = 1, .end = 5 };
+    try std.testing.expectEqual(@as(u32, 10), sumIter(&r));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Empty marker interface
+// ---------------------------------------------------------------------------
+
+const Any = interface {};
+
+const Alpha = struct { x: u32 };
+const Beta = struct { y: u32 };
+
+test "empty marker interface distinguishes concrete types via .as" {
+    const a: Alpha = .{ .x = 11 };
+    const b: Beta = .{ .y = 22 };
+
+    const any_a: Any = &a;
+    const any_b: Any = &b;
+
+    try std.testing.expect(any_a.as(Beta) == null);
+    try std.testing.expect(any_b.as(Alpha) == null);
+    const pa = any_a.as(Alpha) orelse return error.TestUnexpectedResult;
+    const pb = any_b.as(Beta) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 11), pa.x);
+    try std.testing.expectEqual(@as(u32, 22), pb.y);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Owned std.zest.Box(I): deinit hook, struct field, ArrayList(Box(I))
+// ---------------------------------------------------------------------------
+
+const Resource = struct {
+    id: u32,
+    arena: std.zest.Arena,
+
+    pub fn get(self: *const Resource) i64 {
+        return @intCast(self.id);
+    }
+
+    pub fn add(self: *Resource, delta: i64) void {
+        self.id = @intCast(@as(i64, @intCast(self.id)) + delta);
+    }
+
+    pub fn deinit(self: Resource) void {
+        var r = self;
+        r.arena.deinit();
+    }
+};
+
+var g_ptr_deinit_count: std.atomic.Value(u32) = .init(0);
+
+const TrackedCounter = struct {
+    value: i64,
+
+    pub fn get(self: *const TrackedCounter) i64 {
+        return self.value;
+    }
+
+    pub fn add(self: *TrackedCounter, delta: i64) void {
+        self.value += delta;
+    }
+
+    pub fn deinit(self: *TrackedCounter) void {
+        _ = self;
+        _ = g_ptr_deinit_count.fetchAdd(1, .monotonic);
+    }
+};
+
+const Service = struct {
+    counter: std.zest.Box(Counter),
+
+    pub fn inc(self: *Service, delta: i64) i64 {
+        const v = self.counter.view();
+        v.add(delta);
+        return v.get();
+    }
+
+    pub fn deinit(self: Service, alloc: std.mem.Allocator) void {
+        var s = self;
+        s.counter.deinit(alloc);
+    }
+};
+
+test "std.zest.Box(I): heap ownership, T.deinit hook, struct field, and ArrayList(Box(I))" {
+    const alloc = std.testing.allocator;
+
+    // Box(I) size is 16 bytes (2 pointers, no stored allocator).
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Box(Counter)));
+
+    // 1a. Direct Box(Counter) with 1-arg `fn (*Self) void` deinit hook.
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            var b = try std.zest.Box(Counter).init(alloc, TrackedCounter{ .value = 10 });
+            defer b.deinit(alloc);
+            const v = b.view();
+            v.add(5);
+            try std.testing.expectEqual(@as(i64, 15), v.get());
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 1b. Direct Box(Counter) with Core `.zest` consuming `fn (Self) void` deinit owning an Arena.
+    {
+        var b = blk: {
+            var res: Resource = .{ .id = 5, .arena = std.zest.Arena.init(alloc) };
+            errdefer res.deinit();
+            _ = try res.arena.dupe(u8, "owned-by-boxed-concrete");
+            break :blk try std.zest.Box(Counter).init(alloc, res);
+        };
+        defer b.deinit(alloc);
+
+        {
+            const v = b.view();
+            v.add(3);
+            try std.testing.expectEqual(@as(i64, 8), v.get());
+        }
+        const ptr = b.as(Resource) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 8), ptr.id);
+        try std.testing.expect(b.as(MemCounter) == null);
+    }
+
+    // 2. Struct storing `Box(Counter)` as a field (dependency inversion!).
+    {
+        var svc: Service = .{
+            .counter = try std.zest.Box(Counter).init(alloc, StepCounter{ .value = 1, .step = 5 }),
+        };
+        defer svc.deinit(alloc);
+        try std.testing.expectEqual(@as(i64, 16), svc.inc(3));
+    }
+
+    // 3. Heterogeneous `ArrayList(Box(Counter))` cleaned up via `deinitOwnedList`.
+    {
+        var list: std.ArrayList(std.zest.Box(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+
+        {
+            var item = try std.zest.Box(Counter).init(alloc, MemCounter{ .value = 10 });
+            errdefer item.deinit(alloc);
+            try list.append(alloc, item);
+        }
+        {
+            var item = try std.zest.Box(Counter).init(alloc, StepCounter{ .value = 2, .step = 4 });
+            errdefer item.deinit(alloc);
+            try list.append(alloc, item);
+        }
+
+        var sum: i64 = 0;
+        for (list.items) |*item| {
+            const v = item.view();
+            v.add(3);
+            sum += v.get();
+        }
+        // MemCounter: 10 + 3 = 13; StepCounter: 2 + 3*4 = 14; total = 27.
+        try std.testing.expectEqual(@as(i64, 27), sum);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Round 2 regressions: non-empty VTable `_tag` uniqueness (#2),
+//    &rvalue / &.{} / &.{...} coercion (#8), devirtualized comptime dispatch (#9a),
+//    and simultaneous read-only views of a mutable `var` (#9b)
+// ---------------------------------------------------------------------------
+
+const IdenticalA = struct {
+    x: i64,
+    pub fn get(self: *const IdenticalA) i64 {
+        return self.x;
+    }
+    pub fn add(self: *IdenticalA, delta: i64) void {
+        self.x += delta;
+    }
+};
+
+const IdenticalB = struct {
+    x: i64,
+    pub fn get(self: *const IdenticalB) i64 {
+        return self.x;
+    }
+    pub fn add(self: *IdenticalB, delta: i64) void {
+        self.x += delta;
+    }
+};
+
+test "round 2 regressions: unique VTable tag, &rvalue/&.{} coercion, devirt const dispatch, shared var views" {
+    // #2: Structurally identical concrete types must never share a VTable under ICF/unnamed_addr.
+    var a: IdenticalA = .{ .x = 11 };
+    var b: IdenticalB = .{ .x = 22 };
+    const ca: Counter = &a;
+    const cb: Counter = &b;
+    try std.testing.expect(ca.as(IdenticalA) != null);
+    try std.testing.expect(ca.as(IdenticalB) == null);
+    try std.testing.expect(cb.as(IdenticalB) != null);
+    try std.testing.expect(cb.as(IdenticalA) == null);
+
+    // #8: &rvalue, &.{} and &.{ ... } coercions to interfaces must not assert in Sema.
+    const rv_greeter: Greeter = &EnglishGreeter{ .prefix = "rvalue" };
+    try std.testing.expectEqualStrings("rvalue", rv_greeter.greet());
+    const empty_any: Any = &.{};
+    try std.testing.expect(empty_any.as(IdenticalA) == null);
+    const arr_any: Any = &.{ @as(u32, 1), @as(u32, 2) };
+    try std.testing.expect(arr_any.as(IdenticalA) == null);
+
+    // #9a: Devirtualized comptime-known const receiver passes Core `.zest`.
+    const const_eg: EnglishGreeter = .{ .prefix = "devirt-ok" };
+    const devirt_g: Greeter = &const_eg;
+    try std.testing.expectEqualStrings("devirt-ok", devirt_g.greet());
+
+    // #9b: Multiple simultaneous read-only interface views of a mutable `var` coexist
+    // (both View concrete types and Value concrete types mutated after views end).
+    var mut_eg: EnglishGreeter = .{ .prefix = "shared-var" };
+    {
+        const v1: Greeter = &mut_eg;
+        const v2: Greeter = &mut_eg;
+        try std.testing.expectEqualStrings("shared-var", v1.greet());
+        try std.testing.expectEqualStrings("shared-var", v2.greet());
+    }
+    const ReadOnlyCounter = interface {
+        fn get(self: *const Self) i64;
+    };
+    var mut_mc: MemCounter = .{ .value = 40 };
+    {
+        const r1: ReadOnlyCounter = &mut_mc;
+        const r2: ReadOnlyCounter = &mut_mc;
+        try std.testing.expectEqual(@as(i64, 80), r1.get() + r2.get());
+    }
+    mut_mc.value = 99;
+    try std.testing.expectEqual(@as(i64, 99), mut_mc.value);
+}

@@ -122,6 +122,11 @@ fn containerDecl(
                 _ = try astrl.expr(member_node, block, ResultInfo.none);
             }
         },
+        .identifier => {
+            for (full.ast.members) |member_node| {
+                _ = try astrl.expr(member_node, block, ResultInfo.none);
+            }
+        },
         else => unreachable,
     }
 }

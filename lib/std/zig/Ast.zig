@@ -21,6 +21,7 @@ tokens: TokenList.Slice,
 nodes: NodeList.Slice,
 extra_data: []u32,
 mode: Mode = .zig,
+is_zest: bool = false,
 
 errors: []const Error,
 
@@ -142,6 +143,7 @@ pub const Mode = enum { zig, zon };
 pub const ParseOptions = struct {
     recover: bool = true,
     mode: Mode = .zig,
+    is_zest: bool = false,
 };
 
 /// Result should be freed with tree.deinit() when there are
@@ -185,6 +187,7 @@ pub fn parseTokens(
         .scratch = .empty,
         .tok_i = 0,
         .recover = options.recover,
+        .is_zest = options.is_zest,
     };
     defer parser.errors.deinit(gpa);
     defer parser.nodes.deinit(gpa);
@@ -208,6 +211,7 @@ pub fn parseTokens(
     return .{
         .source = source,
         .mode = options.mode,
+        .is_zest = options.is_zest,
         .tokens = tokens,
         .nodes = parser.nodes.toOwnedSlice(),
         .extra_data = parser.extra_data.toOwnedSliceAssert(),

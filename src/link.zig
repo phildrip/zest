@@ -887,6 +887,7 @@ pub const File = struct {
                     .union_decl,
                     .enum_decl,
                     .opaque_decl,
+                    .interface_decl,
                     .reify_enum,
                     .reify_struct,
                     .reify_union,
