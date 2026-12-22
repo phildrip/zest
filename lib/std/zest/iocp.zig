@@ -370,9 +370,13 @@ pub const Iocp = struct {
     }
 
     /// Returns a snapshot of reactor telemetry counters.
+    ///
+    /// Uses `.acquire` on `posted_events_atomic` to pair with `.release` in `post()`,
+    /// ensuring any consumer observing a completion drained via `poll()` sees
+    /// `posted_events` already incremented.
     pub fn stats(self: *const Iocp) Stats {
         var s = self.metrics;
-        s.posted_events = self.posted_events_atomic.load(.monotonic);
+        s.posted_events = self.posted_events_atomic.load(.acquire);
         return s;
     }
 
@@ -391,13 +395,21 @@ pub const Iocp = struct {
 
     /// Posts a custom completion event `(key, user_data, bytes_transferred)` to the
     /// reactor. Safe to call from any thread on Windows via `PostQueuedCompletionStatus`.
+    ///
+    /// Happens-before invariant: on Windows, `posted_events_atomic` is incremented
+    /// with `.release` *before* calling `PostQueuedCompletionStatus` (and rolled back
+    /// on failure). Because enqueuing to and dequeuing from the IOCP kernel queue
+    /// synchronizes producer and consumer threads, any consumer that drains a posted
+    /// completion via `GetQueuedCompletionStatusEx` and then reads `stats()` (`.acquire`)
+    /// is guaranteed to observe `posted_events` already incremented for that packet.
     pub fn post(self: *Iocp, key: CompletionKey, user_data: UserData, bytes_transferred: u32) !void {
         if (builtin.os.tag == .windows) {
             const ov_tag: usize = @truncate(user_data);
+            _ = self.posted_events_atomic.fetchAdd(1, .release);
             if (win32.PostQueuedCompletionStatus(self.port, bytes_transferred, key, ov_tag) == .FALSE) {
+                _ = self.posted_events_atomic.fetchSub(1, .monotonic);
                 return error.PostFailed;
             }
-            _ = self.posted_events_atomic.fetchAdd(1, .monotonic);
         } else {
             try self.sim_queue.append(self.gpa, .{
                 .key = key,
@@ -406,7 +418,7 @@ pub const Iocp = struct {
                 .kind = .posted,
                 .status = 0,
             });
-            _ = self.posted_events_atomic.fetchAdd(1, .monotonic);
+            _ = self.posted_events_atomic.fetchAdd(1, .release);
         }
     }
 
