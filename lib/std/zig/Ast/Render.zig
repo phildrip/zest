@@ -300,7 +300,7 @@ fn renderMember(
         .container_field,
         => return renderContainerField(r, container, tree.fullContainerField(decl).?, space),
 
-        .@"comptime" => if (container == .interface) {
+        .@"comptime" => if (container == .interface and tree.tokenTag(tree.lastToken(decl) + 1) == .semicolon) {
             try renderExpression(r, decl, .none);
             return renderToken(r, tree.lastToken(decl) + 1, space); // semicolon
         } else return renderExpression(r, decl, space),

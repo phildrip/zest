@@ -935,6 +935,7 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
             .error_union => walker.push(gpa, cur.errorUnionPayload(zcu).toIntern()) catch return true,
             .array, .vector => walker.push(gpa, cur.childType(zcu).toIntern()) catch return true,
             .@"struct" => {
+                if (zcu.isInterfaceType(cur)) continue;
                 if (isStdZestScope(cur, zcu) or isAnyTaskGroupType(cur, zcu) or isAnyFutureType(cur, zcu)) return true;
                 if (isMemAllocatorType(cur, zcu) or
                     isIoType(cur, zcu) or

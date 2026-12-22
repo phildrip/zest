@@ -3217,9 +3217,14 @@ fn expectInterfaceDecl(p: *Parse) Error!Node.Index {
     }
 }
 
-/// Parses semicolon-terminated members of an `interface { ... }` block:
-/// method prototypes (`[pub] fn name(self: *Self, ...) Ret;`) and embedded
-/// interface type expressions (`Reader;`, `mod.Writer;`, `Iterator(u8);`).
+/// Parses members of a `.zest`-only `interface { ... }` block:
+/// - Required pure virtual method prototypes (`[pub] fn name(self: *Self, ...) Ret;`)
+/// - Default virtual methods (`fn name(self: *Self / *const Self, ...) Ret { ... }`)
+/// - Associated declarations (`pub const`, `const`, `pub fn ... { ... }`, `comptime { ... }`)
+/// - Embedded super-interface type expressions (`Reader;`, `mod.Writer;`, `Iterator(u8);`)
+///
+/// Non-const `var` declarations are parsed here so AstGen can report a clear
+/// semantic error forbidding mutable fields/vars inside interfaces.
 fn parseInterfaceMembers(p: *Parse) Error!Members {
     const scratch_top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(scratch_top);
@@ -3240,24 +3245,31 @@ fn parseInterfaceMembers(p: *Parse) Error!Members {
                 }
                 break;
             },
-            .keyword_pub, .keyword_fn => {
-                const saw_pub = p.eatToken(.keyword_pub) != null;
-                if (saw_pub and p.tokenTag(p.tok_i) != .keyword_fn) {
-                    try p.warn(.expected_fn);
-                    if (p.tok_i == start_tok) _ = p.nextToken();
-                    p.findNextContainerMember();
-                    continue;
-                }
-                const fn_proto = (try p.parseFnProto()) orelse {
-                    try p.warn(.expected_fn);
-                    if (p.tok_i == start_tok) _ = p.nextToken();
-                    p.findNextContainerMember();
-                    continue;
-                };
-                if (p.tokenTag(p.tok_i) == .l_brace) {
-                    // Interface methods cannot have bodies; report expected ';' and skip body.
-                    try p.warnExpected(.semicolon);
-                    _ = p.parseBlock() catch |err| switch (err) {
+            .keyword_comptime => {
+                if (p.tokenTag(p.tok_i + 1) == .l_brace) {
+                    if (doc_comment) |some| {
+                        try p.warnMsg(.{ .tag = .comptime_doc_comment, .token = some });
+                    }
+                    const comptime_token = p.nextToken();
+                    const opt_block = p.parseBlock() catch |err| switch (err) {
+                        error.OutOfMemory => |e| return e,
+                        error.ParseError => blk: {
+                            if (p.tok_i == start_tok) _ = p.nextToken();
+                            p.findNextContainerMember();
+                            break :blk null;
+                        },
+                    };
+                    if (opt_block) |block| {
+                        const comptime_node = try p.addNode(.{
+                            .tag = .@"comptime",
+                            .main_token = comptime_token,
+                            .data = .{ .node = block },
+                        });
+                        try p.scratch.append(p.gpa, comptime_node);
+                    }
+                    trailing = false;
+                } else {
+                    const embed_expr = p.expectTypeExpr() catch |err| switch (err) {
                         error.OutOfMemory => |e| return e,
                         error.ParseError => {
                             if (p.tok_i == start_tok) _ = p.nextToken();
@@ -3265,12 +3277,30 @@ fn parseInterfaceMembers(p: *Parse) Error!Members {
                             continue;
                         },
                     };
-                    trailing = false;
-                } else {
                     try p.expectSemicolon(.expected_semi_after_decl, true);
                     trailing = p.tokenTag(p.tok_i - 1) == .semicolon;
+                    try p.scratch.append(p.gpa, embed_expr);
                 }
-                try p.scratch.append(p.gpa, fn_proto);
+            },
+            .keyword_pub,
+            .keyword_const,
+            .keyword_var,
+            .keyword_threadlocal,
+            .keyword_export,
+            .keyword_extern,
+            .keyword_inline,
+            .keyword_noinline,
+            .keyword_fn,
+            => |t| {
+                p.tok_i += @intFromBool(t == .keyword_pub);
+                const opt_top_level_decl = try p.expectTopLevelDeclRecoverable();
+                if (opt_top_level_decl) |top_level_decl| {
+                    try p.scratch.append(p.gpa, top_level_decl);
+                    trailing = p.tokenTag(p.tok_i - 1) == .semicolon;
+                } else {
+                    if (p.tok_i == start_tok) _ = p.nextToken();
+                    trailing = false;
+                }
             },
             else => {
                 const embed_expr = p.expectTypeExpr() catch |err| switch (err) {

@@ -42,6 +42,35 @@ pub const gpu = @import("zest/gpu.zig");
 /// Thin unsafe substrate for Core `.zest` Go-style structural interfaces (sealed to `std_mod`).
 const interface = @import("zest/interface.zig");
 
+fn assertInterfaceOrOptionalInterface(comptime T: type, comptime fn_name: []const u8) void {
+    comptime {
+        var Cur = T;
+        while (@typeInfo(Cur) == .optional) {
+            Cur = @typeInfo(Cur).optional.child;
+        }
+        if (!@hasDecl(Cur, "__zest_is_interface")) {
+            @compileError(fn_name ++ ": expected a Core '.zest' interface (or optional interface), found '" ++ @typeName(T) ++ "'");
+        }
+    }
+}
+
+/// Safe identity equality for Core `.zest` structural interfaces (and optionals
+/// thereof): returns `true` iff both values share the same concrete pointer and
+/// canonical static VTable (or both are `null`), with zero raw pointer casts.
+pub fn interfaceEql(a: anytype, b: @TypeOf(a)) bool {
+    comptime assertInterfaceOrOptionalInterface(@TypeOf(a), "std.zest.interfaceEql");
+    return interface.eql(a, b);
+}
+
+/// Safe identity hash for Core `.zest` structural interfaces (and optionals
+/// thereof): hashes `(@intFromPtr(val.ptr), @intFromPtr(val.vtable))` inside
+/// `std_mod` so `HashMap` / `AutoHashMap` and generic hashers work in Core `.zest`
+/// with zero `zest.raw.ptr_cast` escape hatches.
+pub fn interfaceHash(hasher: anytype, val: anytype) void {
+    comptime assertInterfaceOrOptionalInterface(@TypeOf(val), "std.zest.interfaceHash");
+    interface.hash(hasher, val);
+}
+
 /// A generational handle referencing a slot inside `Pool(T, capacity)`.
 ///
 /// Parameterizing by both `T` and `capacity` isolates handle types across pools

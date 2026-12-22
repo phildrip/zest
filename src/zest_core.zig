@@ -2447,6 +2447,10 @@ const CoreChecker = struct {
     field_places: std.ArrayListUnmanaged(FieldPlaceEntry) = .empty,
     param_insts: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     param_is_mut: std.AutoHashMapUnmanaged(u32, bool) = .empty,
+    /// True when checking a synthetic `__zest_default_<name>` body whose interface
+    /// method was declared `self: *const Self`: treats param 0 (`self: Self`) as a
+    /// `readonly_view` so mutating calls, mutable escapes, and mutable downcasts fail.
+    param0_is_ro_iface_default: bool = false,
     named_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     alloc_names: std.AutoHashMapUnmanaged(Air.Inst.Index, []const u8) = .empty,
     spilled_ssas: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
@@ -3397,7 +3401,9 @@ const CoreChecker = struct {
                 },
                 .arg => {
                     const pid = self.param_insts.get(cur) orelse return null;
-                    if (self.isConstPtrToViewOrOwner(self.air.typeOfIndex(cur, ip))) {
+                    if (self.isConstPtrToViewOrOwner(self.air.typeOfIndex(cur, ip)) or
+                        (pid == 0 and self.param0_is_ro_iface_default))
+                    {
                         readonly_view = true;
                     }
                     found = .{ .root = .{ .param = pid } };
@@ -7303,7 +7309,8 @@ const CoreChecker = struct {
                         if (self.zcu.isInterfaceType(box_child)) {
                             const val_ty = self.air.typeOf(arg_refs[1], ip);
                             const vu = classifyType(val_ty, self.zcu);
-                            const ok = vu == .value or (vu == .owner and isBoxInterfaceSafeOwnerType(val_ty, self.zcu));
+                            const ok = (vu == .value or (vu == .owner and isBoxInterfaceSafeOwnerType(val_ty, self.zcu))) and
+                                !ZestCommon.typeCanContainScope(val_ty, self.zcu, 0);
                             if (!ok) {
                                 return self.fail("zest.core.type_wall: std.zest.Box({f}).init cannot box borrowed/non-movable type '{f}' ({s})", .{
                                     box_child.fmt(self.zcu),
@@ -8340,7 +8347,12 @@ const CoreChecker = struct {
                     );
                 }
             }
+            const is_ro_safe_iface_arg = is_std and (ZestCommon.fqnMatchesPrefix(fqn, "zest.interface.eql") or
+                ZestCommon.fqnMatchesPrefix(fqn, "zest.interface.neq") or
+                ZestCommon.fqnMatchesPrefix(fqn, "zest.interfaceEql") or
+                (ai == 1 and ZestCommon.fqnMatchesPrefix(fqn, "zest.interfaceHash")));
             const is_ro_safe_std_recv = is_non_consuming_std_recv or
+                is_ro_safe_iface_arg or
                 (ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
                     is_std and ZestCommon.isMultiArrayListSliceStruct(arg_ty, self.zcu) and
                     (std.mem.eql(u8, callee_name, "get") or
@@ -8396,6 +8408,8 @@ const CoreChecker = struct {
                     if (ret_ty.zigTypeTag(self.zcu) == .pointer and !ret_ty.ptrInfo(self.zcu).flags.is_const and !param_readonly) {
                         ap.is_mut = true;
                     }
+                } else if (is_ro_safe_iface_arg) {
+                    ap.is_mut = false;
                 } else if (ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
                     (isReadOnlyStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name) or
                         (is_std and ZestCommon.isMultiArrayListSliceStruct(arg_ty, self.zcu) and std.mem.eql(u8, callee_name, "get"))))
@@ -9587,6 +9601,12 @@ const CoreChecker = struct {
                         self.param_idx,
                         arg_ty.zigTypeTag(self.zcu) == .pointer and !arg_ty.ptrInfo(self.zcu).flags.is_const,
                     );
+                    if (self.param_idx == 0 and self.param0_is_ro_iface_default) {
+                        try self.ssa_places.put(self.zcu.gpa, inst, .{
+                            .root = .{ .param = 0 },
+                            .readonly_view = true,
+                        });
+                    }
                     if (self.cur_is_core) {
                         const u = try self.checkTypeAllowed(arg_ty, "parameter");
                         if (self.borrow_src_param == null and (u == .ref or u == .view or u == .owner)) {
@@ -10805,9 +10825,12 @@ const CoreChecker = struct {
                     if (self.cur_is_core and inline_file.mod == self.zcu.std_mod) {
                         const inline_fqn = ip.getNav(orig_inline_nav).fqn.toSlice(ip);
                         const is_zest_iface_helper = ZestCommon.fqnMatchesPrefix(inline_fqn, "zest.interface.");
+                        const is_zest_iface_make = is_zest_iface_helper and
+                            ZestCommon.fqnMatchesPrefix(inline_fqn, "zest.interface.make");
                         const inline_ret_ty = self.air.typeOfIndex(inst, ip);
+                        const unwrapped_ret_ty = ZestCommon.unwrapOptAndErr(inline_ret_ty, self.zcu);
                         const is_ro_iface_ret = is_zest_iface_helper and blk_ro: {
-                            if (self.zcu.interface_types.get(inline_ret_ty.toIntern())) |ii| {
+                            if (self.zcu.interface_types.get(unwrapped_ret_ty.toIntern())) |ii| {
                                 break :blk_ro !ii.is_mut;
                             }
                             break :blk_ro false;
@@ -10853,10 +10876,37 @@ const CoreChecker = struct {
                             if (n_inline_args < inline_args_buf.len) {
                                 inline_args_buf[n_inline_args] = arg_ref;
                                 const aty = self.air.typeOf(arg_ref, ip);
+                                // Enforce the `typeCanContainScope` soundness invariant for interfaces:
+                                // since `typeCanContainScope(I)` returns false, concrete types containing
+                                // a `Scope`, `TaskGroup`, `Io.Group`, or `Future` must never be erased
+                                // into an interface View (neither directly nor via optional coercion).
+                                if (is_zest_iface_make) {
+                                    const maybe_ptr_ty = if (aty.zigTypeTag(self.zcu) == .optional) aty.optionalChild(self.zcu) else aty;
+                                    if (maybe_ptr_ty.zigTypeTag(self.zcu) == .pointer) {
+                                        const concrete_ty = maybe_ptr_ty.childType(self.zcu);
+                                        if (ZestCommon.typeCanContainScope(concrete_ty, self.zcu, 0)) {
+                                            return self.fail("zest.core.type_wall: cannot erase Scope/TaskGroup/Future-containing type '{f}' into interface '{f}'", .{
+                                                concrete_ty.fmt(self.zcu),
+                                                unwrapped_ret_ty.fmt(self.zcu),
+                                            });
+                                        }
+                                    }
+                                }
                                 var param_ty_ip = aty.toIntern();
-                                if (is_ro_iface_ret and aty.zigTypeTag(self.zcu) == .pointer and aty.ptrSize(self.zcu) == .one and !aty.ptrInfo(self.zcu).flags.is_const) {
-                                    const const_ptr_ty = try self.pt.singleConstPtrType(aty.childType(self.zcu));
-                                    param_ty_ip = const_ptr_ty.toIntern();
+                                if (is_ro_iface_ret) {
+                                    if (aty.zigTypeTag(self.zcu) == .pointer and aty.ptrSize(self.zcu) == .one and !aty.ptrInfo(self.zcu).flags.is_const) {
+                                        param_ty_ip = (try self.pt.singleConstPtrType(aty.childType(self.zcu))).toIntern();
+                                    } else if (aty.zigTypeTag(self.zcu) == .optional) {
+                                        const opt_child = aty.optionalChild(self.zcu);
+                                        if (opt_child.zigTypeTag(self.zcu) == .pointer and opt_child.ptrSize(self.zcu) == .one and !opt_child.ptrInfo(self.zcu).flags.is_const) {
+                                            const cptr = try self.pt.singleConstPtrType(opt_child.childType(self.zcu));
+                                            param_ty_ip = (try self.pt.optionalType(cptr.toIntern())).toIntern();
+                                        } else if (self.zcu.isInterfaceType(opt_child)) {
+                                            param_ty_ip = inline_ret_ty.toIntern();
+                                        }
+                                    } else if (self.zcu.isInterfaceType(aty)) {
+                                        param_ty_ip = inline_ret_ty.toIntern();
+                                    }
                                 }
                                 inline_param_types_buf[n_inline_args] = param_ty_ip;
                                 n_inline_args += 1;
@@ -11547,12 +11597,21 @@ const CoreChecker = struct {
                     if (self.cur_is_core and !self.iface_dispatch_insts.contains(inst)) {
                         const src_ty = self.air.typeOf(data.ty_op.operand, ip);
                         const dst_ty = self.air.typeOfIndex(inst, ip);
-                        const dst_unwrapped = if (dst_ty.zigTypeTag(self.zcu) == .optional) dst_ty.childType(self.zcu) else dst_ty;
-                        if (src_ty.zigTypeTag(self.zcu) != .pointer or dst_unwrapped.zigTypeTag(self.zcu) != .pointer) {
+                        const src_is_opt = src_ty.zigTypeTag(self.zcu) == .optional;
+                        const dst_is_opt = dst_ty.zigTypeTag(self.zcu) == .optional;
+                        if (src_is_opt and !dst_is_opt) {
                             return self.fail("zest.core.unsafe_cast: invalid ptr_cast '{f}' -> '{f}'", .{ src_ty.fmt(self.zcu), dst_ty.fmt(self.zcu) });
                         }
-                        const si = src_ty.ptrInfo(self.zcu);
+                        const src_unwrapped = if (src_is_opt) src_ty.optionalChild(self.zcu) else src_ty;
+                        const dst_unwrapped = if (dst_is_opt) dst_ty.optionalChild(self.zcu) else dst_ty;
+                        if (src_unwrapped.zigTypeTag(self.zcu) != .pointer or dst_unwrapped.zigTypeTag(self.zcu) != .pointer) {
+                            return self.fail("zest.core.unsafe_cast: invalid ptr_cast '{f}' -> '{f}'", .{ src_ty.fmt(self.zcu), dst_ty.fmt(self.zcu) });
+                        }
+                        const si = src_unwrapped.ptrInfo(self.zcu);
                         const di = dst_unwrapped.ptrInfo(self.zcu);
+                        if (si.flags.is_const and !di.flags.is_const) {
+                            return self.fail("zest.core.unsafe_cast: ptr_cast discards const qualifier '{f}' -> '{f}'", .{ src_ty.fmt(self.zcu), dst_ty.fmt(self.zcu) });
+                        }
                         if (si.flags.is_allowzero or di.flags.is_allowzero or si.flags.size == .c or di.flags.size == .c) {
                             return self.fail("zest.core.unsafe_cast: unsafe pointer cast '{f}' -> '{f}'", .{ src_ty.fmt(self.zcu), dst_ty.fmt(self.zcu) });
                         }
@@ -12267,6 +12326,29 @@ pub fn checkFunc(
     const owner_nav = zcu.funcInfo(func_index).owner_nav;
     if (!zcu.fileByIndex(zcu.navFileScopeIndex(owner_nav)).isZest()) return;
 
+    const ip = &zcu.intern_pool;
+    const nav_name = ip.getNav(owner_nav).name.toSlice(ip);
+    const param0_is_ro_iface_default = blk_ro_def: {
+        const prefix = "__zest_default_";
+        if (!std.mem.startsWith(u8, nav_name, prefix)) break :blk_ro_def false;
+        const method_name = nav_name[prefix.len..];
+        const func_ty = zcu.funcInfo(func_index).ty;
+        if (func_ty == .none or ip.indexToKey(func_ty) != .func_type) break :blk_ro_def false;
+        const params = ip.indexToKey(func_ty).func_type.param_types.get(ip);
+        if (params.len == 0) break :blk_ro_def false;
+        const iface_ty: Type = .fromInterned(params[0]);
+        const iface_info = zcu.interface_types.get(params[0]) orelse break :blk_ro_def false;
+        const iface_ns = zcu.namespacePtr(iface_ty.getNamespaceIndex(zcu));
+        const matched_nav = iface_ns.priv_decls.getKeyAdapted(ip.getNav(owner_nav).name, Zcu.Namespace.NameAdapter{ .zcu = zcu });
+        if (matched_nav != owner_nav) break :blk_ro_def false;
+        for (iface_info.methods) |m| {
+            if (std.mem.eql(u8, m.name.toSlice(ip), method_name)) {
+                break :blk_ro_def !m.is_mut;
+            }
+        }
+        break :blk_ro_def false;
+    };
+
     var checker: CoreChecker = .{
         .pt = pt,
         .zcu = zcu,
@@ -12274,6 +12356,7 @@ pub fn checkFunc(
         .anal_unit = anal_unit,
         .owner_nav = owner_nav,
         .cur_nav = owner_nav,
+        .param0_is_ro_iface_default = param0_is_ro_iface_default,
     };
     defer checker.deinit();
     const main_body = air.getMainBody();

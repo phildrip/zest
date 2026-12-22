@@ -1670,6 +1670,11 @@ const Writer = struct {
         try self.writeCaptures(stream, iface_decl.captures, iface_decl.capture_names);
         try stream.writeAll(", {\n");
         self.indent += 2;
+        try self.writeBody(stream, iface_decl.decls);
+        self.indent -= 2;
+        try stream.splatByteAll(' ', self.indent);
+        try stream.writeAll("}, {\n");
+        self.indent += 2;
 
         var embed_it = iface_decl.iterateEmbeds();
         while (embed_it.next()) |embed| {
@@ -1683,6 +1688,7 @@ const Writer = struct {
         while (method_it.next()) |method| {
             try stream.splatByteAll(' ', self.indent);
             const method_name = self.code.nullTerminatedString(method.name);
+            if (method.has_default) try stream.writeAll("default ");
             try stream.print("fn {f} = ", .{std.zig.fmtIdP(method_name)});
             try self.writeBracedDecl(stream, method.body);
             try stream.writeAll(",\n");

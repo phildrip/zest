@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Negative Core Zest safety tests for Go-style structural interfaces and std.zest.Box(I) (13 cases)
+// DESC: Negative Core Zest safety tests for Go-style structural interfaces and std.zest.Box(I) (21 cases)
 
 const std = @import("std");
 
@@ -237,6 +237,156 @@ const case_neg_interface_owner_arg_alias_conflict = struct {
     }
 };
 
+// 13. Read-only default virtual method (`*const Self`) on a mutable interface calling `*Self` method is rejected.
+const case_neg_interface_const_default_mut_call = struct {
+    const BadDriver = interface {
+        fn get(self: *const Self) u32;
+        fn mutate(self: *Self) void;
+        fn sneakMut(self: *const Self) u32 {
+            self.mutate(); //~ ERROR: zest.core.const_interior_mut
+            return self.get();
+        }
+    };
+    const Impl = struct {
+        v: u32,
+        pub fn get(self: *const Impl) u32 {
+            return self.v;
+        }
+        pub fn mutate(self: *Impl) void {
+            self.v += 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var x: Impl = .{ .v = 1 };
+        const d: BadDriver = &x;
+        std.mem.doNotOptimizeAway(d.sneakMut());
+    }
+};
+
+// 14. Read-only default virtual method (`*const Self`) escaping `self` to a mutating helper is rejected.
+const case_neg_interface_const_default_escape_mut = struct {
+    const BadDriver2 = interface {
+        fn get(self: *const Self) u32;
+        fn mutate(self: *Self) void;
+        fn sneakEscape(self: *const Self) u32 {
+            callMut(self); //~ ERROR: zest.core.const_interior_mut
+            return self.get();
+        }
+    };
+    fn callMut(d: BadDriver2) void {
+        d.mutate();
+    }
+    const Impl = struct {
+        v: u32,
+        pub fn get(self: *const Impl) u32 {
+            return self.v;
+        }
+        pub fn mutate(self: *Impl) void {
+            self.v += 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var x: Impl = .{ .v = 1 };
+        const d: BadDriver2 = &x;
+        std.mem.doNotOptimizeAway(d.sneakEscape());
+    }
+};
+
+// 15. Read-only default virtual method (`*const Self`) downcasting mutable interface to `?*Concrete` is rejected.
+const case_neg_interface_const_default_downcast = struct {
+    const BadDriver3 = interface {
+        fn get(self: *const Self) u32;
+        fn mutate(self: *Self) void;
+        fn sneakDowncast(self: *const Self) u32 {
+            if (self.as(Impl)) |p| p.v += 1; //~ ERROR: zest.core.const_interior_mut
+            return self.get();
+        }
+    };
+    const Impl = struct {
+        v: u32,
+        pub fn get(self: *const Impl) u32 {
+            return self.v;
+        }
+        pub fn mutate(self: *Impl) void {
+            self.v += 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var x: Impl = .{ .v = 1 };
+        const d: BadDriver3 = &x;
+        std.mem.doNotOptimizeAway(d.sneakDowncast());
+    }
+};
+
+// 16. Aliasing two mutable optional interfaces coerced from `?*Concrete` is rejected (alias_conflict).
+const case_neg_interface_opt_double_mut_alias = struct {
+    pub fn zest_entry() void {
+        var mc: MemCounter = .{ .val = 0 };
+        const opt_p: ?*MemCounter = &mc;
+        const c1: ?Counter = opt_p;
+        const c2: ?Counter = opt_p; //~ ERROR: zest.core.alias_conflict
+        if (c1) |v| v.add(1);
+        if (c2) |v| v.add(2);
+    }
+};
+
+// 17. Mutating concrete variable while optional read-only interface coerced from `?*Concrete` is live is rejected.
+const case_neg_interface_opt_mut_during_shared_view = struct {
+    pub fn zest_entry() void {
+        var g: StaticGreeter = .{ .id = 1 };
+        const opt_p: ?*StaticGreeter = &g;
+        const view: ?Greeter = opt_p;
+        g.id = 2; //~ ERROR: zest.core.alias_conflict
+        if (view) |v| std.mem.doNotOptimizeAway(v.greet());
+    }
+};
+
+// 18. Returning optional interface coerced from local `?*Concrete` is rejected (return_borrow).
+const case_neg_interface_opt_return_local = struct {
+    fn makeDanglingOpt() ?Greeter {
+        var g: StaticGreeter = .{ .id = 5 };
+        const opt_p: ?*StaticGreeter = &g;
+        const view: ?Greeter = opt_p;
+        return view; //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry() void {
+        if (makeDanglingOpt()) |v| std.mem.doNotOptimizeAway(v.greet());
+    }
+};
+
+// 19. Erasing a Scope/TaskGroup-containing concrete type into an interface is rejected (#1).
+const case_neg_interface_erase_taskgroup = struct {
+    const GroupHolder = struct {
+        group: std.zest.TaskGroup,
+        pub fn greet(self: *const GroupHolder) u32 {
+            _ = self;
+            return 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var h: GroupHolder = .{ .group = std.zest.TaskGroup.init() };
+        const g: Greeter = &h; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(g.greet());
+    }
+};
+
+// 20. Erasing a Scope/TaskGroup-containing concrete type via optional coercion `?*T -> ?I` is rejected (#1).
+const case_neg_interface_opt_erase_taskgroup = struct {
+    const GroupHolder = struct {
+        group: std.zest.TaskGroup,
+        pub fn greet(self: *const GroupHolder) u32 {
+            _ = self;
+            return 1;
+        }
+    };
+    pub fn zest_entry() void {
+        var h: GroupHolder = .{ .group = std.zest.TaskGroup.init() };
+        const opt_p: ?*GroupHolder = &h;
+        const g: ?Greeter = opt_p; //~ ERROR: zest.core.type_wall
+        if (g) |v| std.mem.doNotOptimizeAway(v.greet());
+    }
+};
+
 pub fn main() void {
     case_neg_interface_return_local.zest_entry();
     case_neg_interface_dangling_local.zest_entry();
@@ -251,4 +401,12 @@ pub fn main() void {
     case_neg_box_wrapping_allocator.zest_entry();
     case_neg_interface_multi_origin_return_borrow.zest_entry();
     case_neg_interface_owner_arg_alias_conflict.zest_entry();
+    case_neg_interface_const_default_mut_call.zest_entry();
+    case_neg_interface_const_default_escape_mut.zest_entry();
+    case_neg_interface_const_default_downcast.zest_entry();
+    case_neg_interface_opt_double_mut_alias.zest_entry();
+    case_neg_interface_opt_mut_during_shared_view.zest_entry();
+    case_neg_interface_opt_return_local.zest_entry();
+    case_neg_interface_erase_taskgroup.zest_entry();
+    case_neg_interface_opt_erase_taskgroup.zest_entry();
 }

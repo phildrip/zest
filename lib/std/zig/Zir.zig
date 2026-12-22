@@ -3808,10 +3808,12 @@ pub const Inst = struct {
 
         pub const Small = packed struct(u16) {
             has_captures_len: bool,
+            has_decls_len: bool,
             has_embeds_len: bool,
             has_methods_len: bool,
+            any_default_methods: bool,
             name_strategy: NameStrategy,
-            _: u11 = 0,
+            _: u9 = 0,
         };
     };
 
@@ -5323,7 +5325,7 @@ pub fn typeDecls(zir: Zir, type_decl: Inst.Index) []const Zir.Inst.Index {
         .union_decl => zir.getUnionDecl(type_decl).decls,
         .enum_decl => zir.getEnumDecl(type_decl).decls,
         .opaque_decl => zir.getOpaqueDecl(type_decl).decls,
-        .interface_decl => &.{},
+        .interface_decl => zir.getInterfaceDecl(type_decl).decls,
         else => unreachable,
     };
 }
@@ -5828,6 +5830,11 @@ pub fn getInterfaceDecl(zir: *const Zir, interface_decl: Inst.Index) UnwrappedIn
         extra_index += 1;
         break :blk v;
     } else 0;
+    const decls_len: u32 = if (small.has_decls_len) blk: {
+        const v = zir.extra[extra_index];
+        extra_index += 1;
+        break :blk v;
+    } else 0;
     const embeds_len: u32 = if (small.has_embeds_len) blk: {
         const v = zir.extra[extra_index];
         extra_index += 1;
@@ -5842,12 +5849,20 @@ pub fn getInterfaceDecl(zir: *const Zir, interface_decl: Inst.Index) UnwrappedIn
     extra_index += captures_len;
     const capture_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
+    const decls: []const Inst.Index = @ptrCast(zir.extra[extra_index..][0..decls_len]);
+    extra_index += decls_len;
     const embed_body_lens: []const u32 = zir.extra[extra_index..][0..embeds_len];
     extra_index += embeds_len;
     const method_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..methods_len]);
     extra_index += methods_len;
     const method_body_lens: []const u32 = zir.extra[extra_index..][0..methods_len];
     extra_index += methods_len;
+    const method_has_default_bits: ?[]const u32 = if (small.any_default_methods) blk: {
+        const bit_words = (methods_len + 31) / 32;
+        const bits = zir.extra[extra_index..][0..bit_words];
+        extra_index += bit_words;
+        break :blk bits;
+    } else null;
     const bodies_start = extra_index;
     return .{
         .src_line = extra.data.src_line,
@@ -5856,9 +5871,11 @@ pub fn getInterfaceDecl(zir: *const Zir, interface_decl: Inst.Index) UnwrappedIn
         .name_strategy = small.name_strategy,
         .captures = captures,
         .capture_names = capture_names,
+        .decls = decls,
         .embed_body_lens = embed_body_lens,
         .method_names = method_names,
         .method_body_lens = method_body_lens,
+        .method_has_default_bits = method_has_default_bits,
         .bodies_overlong = @ptrCast(zir.extra[bodies_start..]),
     };
 }
@@ -5870,9 +5887,11 @@ pub const UnwrappedInterfaceDecl = struct {
     name_strategy: Inst.NameStrategy,
     captures: []const Inst.Capture,
     capture_names: []const NullTerminatedString,
+    decls: []const Inst.Index,
     embed_body_lens: []const u32,
     method_names: []const NullTerminatedString,
     method_body_lens: []const u32,
+    method_has_default_bits: ?[]const u32,
     /// Flat slice starting at the first embed body followed by all method bodies.
     bodies_overlong: []const Inst.Index,
 
@@ -5907,6 +5926,7 @@ pub const UnwrappedInterfaceDecl = struct {
     pub const MethodIterator = struct {
         names: []const NullTerminatedString,
         body_lens: []const u32,
+        has_default_bits: ?[]const u32,
         bodies_overlong: []const Inst.Index,
         idx: u32 = 0,
         body_offset: usize,
@@ -5915,6 +5935,7 @@ pub const UnwrappedInterfaceDecl = struct {
             idx: u32,
             name: NullTerminatedString,
             body: []const Inst.Index,
+            has_default: bool,
         };
 
         pub fn next(it: *MethodIterator) ?Method {
@@ -5924,7 +5945,16 @@ pub const UnwrappedInterfaceDecl = struct {
             const body = it.bodies_overlong[it.body_offset..][0..len];
             it.body_offset += len;
             it.idx += 1;
-            return .{ .idx = i, .name = it.names[i], .body = body };
+            const has_default = if (it.has_default_bits) |bits|
+                (bits[i / 32] & (@as(u32, 1) << @intCast(i % 32))) != 0
+            else
+                false;
+            return .{
+                .idx = i,
+                .name = it.names[i],
+                .body = body,
+                .has_default = has_default,
+            };
         }
     };
 
@@ -5939,6 +5969,7 @@ pub const UnwrappedInterfaceDecl = struct {
         return .{
             .names = self.method_names,
             .body_lens = self.method_body_lens,
+            .has_default_bits = self.method_has_default_bits,
             .bodies_overlong = self.bodies_overlong,
             .body_offset = self.embedBodiesOffset(),
         };

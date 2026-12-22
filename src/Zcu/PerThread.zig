@@ -4478,10 +4478,7 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     const zir = &file.zir.?;
 
     const decls = switch (container) {
-        .@"struct" => zir.getStructDecl(inst_info.inst).decls,
-        .@"union" => zir.getUnionDecl(inst_info.inst).decls,
-        .@"enum" => zir.getEnumDecl(inst_info.inst).decls,
-        .@"opaque" => zir.getOpaqueDecl(inst_info.inst).decls,
+        .@"struct", .@"union", .@"enum", .@"opaque" => zir.typeDecls(inst_info.inst),
     };
 
     try pt.scanNamespace(namespace_index, decls);

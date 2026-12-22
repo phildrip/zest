@@ -1,5 +1,5 @@
 // EXPECT-OK
-// CHECKS: 9
+// CHECKS: 14
 // CORE-ONLY
 // PASS: 0
 // DESC: Positive Core Zest tests for Go-style structural interfaces and owned std.zest.Box(I)
@@ -212,6 +212,108 @@ const case_pos_interface_shared_var_views = struct {
     }
 };
 
+const case_pos_interface_associated_decls = struct {
+    const Writer = interface {
+        pub const Kind = enum { fast, safe };
+        pub const DEFAULT_TAG: u32 = 9;
+        fn writeLen(self: *Self, n: usize) usize;
+        pub fn makeTag(k: Kind) u32 {
+            return if (k == .fast) DEFAULT_TAG else DEFAULT_TAG + 1;
+        }
+        pub fn writePair(self: Self, a: usize, b: usize) usize {
+            return self.writeLen(a) + self.writeLen(b);
+        }
+    };
+    const Acc = struct {
+        sum: usize = 0,
+        pub fn writeLen(self: *Acc, n: usize) usize {
+            self.sum += n;
+            return self.sum;
+        }
+    };
+    pub fn zest_entry() void {
+        var acc: Acc = .{};
+        const w: Writer = &acc;
+        std.mem.doNotOptimizeAway(Writer.makeTag(.safe) + @as(u32, @intCast(w.writePair(2, 3))));
+    }
+};
+
+const case_pos_interface_default_virtual = struct {
+    const Driver = interface {
+        fn getKind(self: *const Self) u32;
+        fn setKind(self: *Self, k: u32) void;
+        fn getWidth(self: *const Self) u32 {
+            return self.getKind() * 4;
+        }
+        fn bumpKind(self: *Self) u32 {
+            self.setKind(self.getKind() + 1);
+            return self.getWidth();
+        }
+    };
+    const Impl = struct {
+        k: u32,
+        pub fn getKind(self: *const Impl) u32 {
+            return self.k;
+        }
+        pub fn setKind(self: *Impl, k: u32) void {
+            self.k = k;
+        }
+    };
+    pub fn zest_entry() void {
+        var impl: Impl = .{ .k = 3 };
+        const d: Driver = &impl;
+        std.mem.doNotOptimizeAway(d.getWidth() + d.bumpKind());
+    }
+};
+
+const case_pos_interface_optional_coercion = struct {
+    pub fn zest_entry() void {
+        var h: Hello = .{ .msg = "opt" };
+        const opt_ptr: ?*Hello = &h;
+        {
+            const g1: ?Greeter = opt_ptr;
+            const g2: ?Greeter = opt_ptr;
+            if (g1) |v1| std.mem.doNotOptimizeAway(v1.greet().len);
+            if (g2) |v2| std.mem.doNotOptimizeAway(v2.greet().len);
+        }
+        var p: Pipe = .{ .b = 7 };
+        const opt_rc: ?ReadCloser = &p;
+        const opt_cl: ?Closer = opt_rc;
+        if (opt_cl) |cl| cl.close();
+        std.mem.doNotOptimizeAway(p.closed);
+    }
+};
+
+const case_pos_interface_eq_and_hash = struct {
+    pub fn zest_entry() void {
+        const h1: Hello = .{ .msg = "a" };
+        const h2: Hello = .{ .msg = "b" };
+        const g1: Greeter = &h1;
+        const g2: Greeter = &h2;
+        const og1: ?Greeter = g1;
+        const og_null: ?Greeter = null;
+        var hasher = std.hash.Wyhash.init(0);
+        std.zest.interfaceHash(&hasher, g1);
+        std.zest.interfaceHash(&hasher, og1);
+        std.mem.doNotOptimizeAway((g1 == g1) and (g1 != g2) and (og1 != og_null) and std.zest.interfaceEql(g1, g1));
+        std.mem.doNotOptimizeAway(hasher.final());
+    }
+};
+
+// #5: External function named `__zest_default_get` taking a mutable interface is NOT
+// falsely marked read-only (only the interface's own private synthetic decl is).
+const case_pos_interface_external_zest_default_name = struct {
+    fn __zest_default_get(c: Counter) i64 {
+        c.add(5);
+        return c.get();
+    }
+    pub fn zest_entry() void {
+        var mc: MemCounter = .{ .val = 10 };
+        const c: Counter = &mc;
+        std.mem.doNotOptimizeAway(__zest_default_get(c));
+    }
+};
+
 pub fn main() void {
     case_pos_interface_readonly_and_mut.zest_entry();
     case_pos_interface_downcast.zest_entry();
@@ -222,4 +324,9 @@ pub fn main() void {
     case_pos_interface_box_arraylist.zest_entry();
     case_pos_interface_devirt_const_dispatch.zest_entry();
     case_pos_interface_shared_var_views.zest_entry();
+    case_pos_interface_associated_decls.zest_entry();
+    case_pos_interface_default_virtual.zest_entry();
+    case_pos_interface_optional_coercion.zest_entry();
+    case_pos_interface_eq_and_hash.zest_entry();
+    case_pos_interface_external_zest_default_name.zest_entry();
 }

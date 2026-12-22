@@ -5628,8 +5628,13 @@ pub const InterfaceMethod = struct {
     vtable_fn_ptr_ty: InternPool.Index,
     /// True iff param 0 was `*Self` (false iff `*const Self`).
     is_mut: bool,
+    /// True iff the interface declares a default virtual method body (`__zest_default_<name>`).
+    has_default: bool = false,
+    /// Interned private synthetic decl name on `declaring_iface` (`"__zest_default_<name>"`)
+    /// when `has_default` is true; `.empty` otherwise.
+    default_decl_name: InternPool.NullTerminatedString = .empty,
     /// Originating interface type that declared this method (used for diamond embed
-    /// deduplication and conflict diagnostics).
+    /// deduplication, conflict diagnostics, and looking up `default_decl_name`).
     declaring_iface: InternPool.Index,
 };
 

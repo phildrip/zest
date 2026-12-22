@@ -561,3 +561,435 @@ test "round 2 regressions: unique VTable tag, &rvalue/&.{} coercion, devirt cons
     mut_mc.value = 99;
     try std.testing.expectEqual(@as(i64, 99), mut_mc.value);
 }
+
+// ---------------------------------------------------------------------------
+// 9. Round 3A Feature 1: Associated declarations (`pub const`, `const`, `pub fn`)
+// ---------------------------------------------------------------------------
+
+const Stream = interface {
+    pub const Mode = enum { text, binary };
+    pub const State = struct {
+        mode: Mode,
+        written: usize,
+    };
+    pub const MAGIC: u32 = 0x5A45_5354;
+    const internal_bonus: usize = 1;
+
+    fn writeBlock(self: *Self, bytes: []const u8) usize;
+    fn getCount(self: *const Self) usize;
+
+    pub fn makeInitialState(mode: Mode) State {
+        return .{ .mode = mode, .written = 0 };
+    }
+
+    pub fn writeString(self: Self, s: []const u8) usize {
+        return self.writeBlock(s) + internal_bonus;
+    }
+
+    pub fn isNonEmpty(self: Self) bool {
+        return self.getCount() > 0;
+    }
+};
+
+const MemStream = struct {
+    total: usize = 0,
+
+    pub fn writeBlock(self: *MemStream, bytes: []const u8) usize {
+        self.total += bytes.len;
+        return bytes.len;
+    }
+
+    pub fn getCount(self: *const MemStream) usize {
+        return self.total;
+    }
+};
+
+fn GenericBoxed(comptime T: type) type {
+    return interface {
+        pub const Elem = T;
+        pub const DEFAULT_TAG: u32 = 7;
+
+        fn get(self: *const Self) T;
+
+        pub fn getTwice(self: Self) [2]T {
+            const v = self.get();
+            return .{ v, v };
+        }
+
+        pub fn peekPtr(self: *const Self) T {
+            return self.get();
+        }
+    };
+}
+
+const U32Holder = struct {
+    val: u32,
+    pub fn get(self: *const U32Holder) u32 {
+        return self.val;
+    }
+};
+
+test "round 3A feature 1: associated pub const/const and pub fn helpers inside interface" {
+    try std.testing.expectEqual(@as(u32, 0x5A45_5354), Stream.MAGIC);
+    const st = Stream.makeInitialState(.binary);
+    try std.testing.expectEqual(Stream.Mode.binary, st.mode);
+    try std.testing.expectEqual(@as(usize, 0), st.written);
+    try std.testing.expect(@hasDecl(Stream, "Mode"));
+    try std.testing.expect(@hasDecl(Stream, "writeString"));
+
+    var ms: MemStream = .{};
+    const s: Stream = &ms;
+    try std.testing.expect(!s.isNonEmpty());
+    // Non-virtual `pub fn writeString(self: Self, ...)` dispatches polymorphically via `self.writeBlock(...)`.
+    try std.testing.expectEqual(@as(usize, 6), s.writeString("hello"));
+    try std.testing.expect(s.isNonEmpty());
+    try std.testing.expectEqual(@as(usize, 5), s.getCount());
+
+    // Generic interface with associated const + helper method.
+    const G = GenericBoxed(u32);
+    try std.testing.expect(G.Elem == u32);
+    try std.testing.expectEqual(@as(u32, 7), G.DEFAULT_TAG);
+    const h: U32Holder = .{ .val = 19 };
+    const gi: G = &h;
+    const pair = gi.getTwice();
+    try std.testing.expectEqual(@as(u32, 19), pair[0]);
+    try std.testing.expectEqual(@as(u32, 19), pair[1]);
+    try std.testing.expectEqual(@as(u32, 19), gi.peekPtr());
+}
+
+// ---------------------------------------------------------------------------
+// 10. Round 3A Feature 2: Default virtual methods (direct, mutual, embedded, Box)
+// ---------------------------------------------------------------------------
+
+const BaseDriver = interface {
+    fn getType(self: *const Self) u32;
+
+    fn getScale(self: *const Self) u32 {
+        return self.getType() * 2;
+    }
+
+    fn getClipWidth(self: *const Self) u32 {
+        return self.getScale() + 10;
+    }
+};
+
+const SubDriver = interface {
+    BaseDriver;
+    fn getHeight(self: *const Self) u32;
+
+    fn getArea(self: *const Self) u32 {
+        return self.getClipWidth() * self.getHeight();
+    }
+};
+
+const MutDriver = interface {
+    fn getVal(self: *const Self) i32;
+    fn setVal(self: *Self, v: i32) void;
+
+    fn readPlusOne(self: *const Self) i32 {
+        return self.getVal() + 1;
+    }
+
+    fn resetAndAdd(self: *Self, delta: i32) i32 {
+        self.setVal(0);
+        self.setVal(delta);
+        return self.readPlusOne();
+    }
+};
+
+const MinimalDriver = struct {
+    kind: u32,
+    h: u32,
+
+    pub fn getType(self: *const MinimalDriver) u32 {
+        return self.kind;
+    }
+
+    pub fn getHeight(self: *const MinimalDriver) u32 {
+        return self.h;
+    }
+};
+
+const CustomScaleDriver = struct {
+    kind: u32,
+    h: u32,
+
+    pub fn getType(self: *const CustomScaleDriver) u32 {
+        return self.kind;
+    }
+
+    pub fn getScale(self: *const CustomScaleDriver) u32 {
+        return self.kind * 10;
+    }
+
+    pub fn getHeight(self: *const CustomScaleDriver) u32 {
+        return self.h;
+    }
+};
+
+const SimpleMutDriver = struct {
+    val: i32,
+
+    pub fn getVal(self: *const SimpleMutDriver) i32 {
+        return self.val;
+    }
+
+    pub fn setVal(self: *SimpleMutDriver, v: i32) void {
+        self.val = v;
+    }
+};
+
+test "round 3A feature 2: default virtual methods, overrides, mutual calls, embedding, and Box" {
+    comptime BaseDriver.assertImpl(MinimalDriver);
+    comptime SubDriver.assertImpl(MinimalDriver);
+    comptime SubDriver.assertImpl(CustomScaleDriver);
+    comptime MutDriver.assertImpl(SimpleMutDriver);
+
+    // MinimalDriver omits getScale, getClipWidth, getArea -> all dispatch to defaults.
+    const min: MinimalDriver = .{ .kind = 4, .h = 5 };
+    const sub_min: SubDriver = &min;
+    try std.testing.expectEqual(@as(u32, 8), sub_min.getScale());
+    try std.testing.expectEqual(@as(u32, 18), sub_min.getClipWidth());
+    try std.testing.expectEqual(@as(u32, 90), sub_min.getArea());
+    // Upcast SubDriver -> BaseDriver also uses BaseDriver's defaults cleanly.
+    const base_min: BaseDriver = sub_min;
+    try std.testing.expectEqual(@as(u32, 18), base_min.getClipWidth());
+
+    // CustomScaleDriver overrides getScale; default getClipWidth dispatches polymorphically to override!
+    const cust: CustomScaleDriver = .{ .kind = 4, .h = 3 };
+    const sub_cust: SubDriver = &cust;
+    try std.testing.expectEqual(@as(u32, 40), sub_cust.getScale());
+    try std.testing.expectEqual(@as(u32, 50), sub_cust.getClipWidth());
+    try std.testing.expectEqual(@as(u32, 150), sub_cust.getArea());
+    const base_cust: BaseDriver = sub_cust;
+    try std.testing.expectEqual(@as(u32, 50), base_cust.getClipWidth());
+
+    // Mutable interface with both `*const Self` and `*Self` default virtual methods.
+    var smd: SimpleMutDriver = .{ .val = 99 };
+    const md: MutDriver = &smd;
+    try std.testing.expectEqual(@as(i32, 100), md.readPlusOne());
+    try std.testing.expectEqual(@as(i32, 43), md.resetAndAdd(42));
+    try std.testing.expectEqual(@as(i32, 42), smd.val);
+
+    // Box(I) works seamlessly with concrete types relying on default virtual methods.
+    const alloc = std.testing.allocator;
+    var boxed = try std.zest.Box(SubDriver).init(alloc, MinimalDriver{ .kind = 3, .h = 2 });
+    defer boxed.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 32), boxed.view().getArea());
+}
+
+// ---------------------------------------------------------------------------
+// 11. Round 3A Feature 3: Optional interface coercions (`?*Concrete -> ?I`, `?Sub -> ?Super`)
+// ---------------------------------------------------------------------------
+
+fn acceptOptGreeter(g: ?Greeter) []const u8 {
+    if (g) |v| return v.greet();
+    return "null";
+}
+
+fn acceptOptCounter(c: ?Counter, delta: i64) ?i64 {
+    if (c) |v| {
+        v.add(delta);
+        return v.get();
+    }
+    return null;
+}
+
+fn acceptOptCloser(c: ?Closer) bool {
+    if (c) |cl| {
+        cl.close();
+        return cl.as(Pipe) != null;
+    }
+    return false;
+}
+
+test "round 3A feature 3: optional coercions ?*Concrete -> ?I and ?Sub -> ?Super" {
+    const eg: EnglishGreeter = .{ .prefix = "opt-hi" };
+    const p_const: ?*const EnglishGreeter = &eg;
+    const p_const_null: ?*const EnglishGreeter = null;
+    try std.testing.expectEqualStrings("opt-hi", acceptOptGreeter(p_const));
+    try std.testing.expectEqualStrings("null", acceptOptGreeter(p_const_null));
+
+    var mc: MemCounter = .{ .value = 20 };
+    const p_mut: ?*MemCounter = &mc;
+    const p_mut_null: ?*MemCounter = null;
+    try std.testing.expectEqual(@as(?i64, 25), acceptOptCounter(p_mut, 5));
+    try std.testing.expectEqual(@as(i64, 25), mc.value);
+    try std.testing.expectEqual(@as(?i64, null), acceptOptCounter(p_mut_null, 5));
+
+    // Runtime (non-comptime) optional coercions: `?*Concrete -> ?I` and `?Sub -> ?Super`.
+    var rt_true = true;
+    var rt_false = false;
+    _ = .{ &rt_true, &rt_false };
+    const rt_p_some: ?*const EnglishGreeter = if (rt_true) &eg else null;
+    const rt_p_none: ?*const EnglishGreeter = if (rt_false) &eg else null;
+    try std.testing.expectEqualStrings("opt-hi", acceptOptGreeter(rt_p_some));
+    try std.testing.expectEqualStrings("null", acceptOptGreeter(rt_p_none));
+
+    // `?SubIface -> ?SuperIface` preserves VTable identity for `.as(Concrete)` and handles null.
+    var pipe: Pipe = .{};
+    {
+        const opt_rwc: ?ReadWriteCloser = if (rt_true) &pipe else null;
+        try std.testing.expect(acceptOptCloser(opt_rwc));
+    }
+    const opt_rwc_null: ?ReadWriteCloser = if (rt_false) &pipe else null;
+    try std.testing.expect(!acceptOptCloser(opt_rwc_null));
+    try std.testing.expect(pipe.closed);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Round 3A Feature 4: Safe interface equality (`==`/`!=`) & `interfaceEql`/`interfaceHash`
+// ---------------------------------------------------------------------------
+
+const OuterWithInner = struct {
+    inner: Alpha,
+    extra: u32,
+};
+
+test "round 3A feature 4: safe interface == / !=, ?I == ?I, interfaceEql, and interfaceHash" {
+    var eg1: EnglishGreeter = .{ .prefix = "same" };
+    var eg2: EnglishGreeter = .{ .prefix = "same" };
+    const g1a: Greeter = &eg1;
+    const g1b: Greeter = &eg1;
+    const g2: Greeter = &eg2;
+
+    // Same address + same vtable => equal; different instances => not equal.
+    try std.testing.expect(g1a == g1b);
+    try std.testing.expect(!(g1a != g1b));
+    try std.testing.expect(g1a != g2);
+    try std.testing.expect(!(g1a == g2));
+    try std.testing.expect(std.zest.interfaceEql(g1a, g1b));
+    try std.testing.expect(!std.zest.interfaceEql(g1a, g2));
+
+    // Same address (offset 0 field) but different concrete type (different vtable) => NOT equal!
+    const owi: OuterWithInner = .{ .inner = .{ .x = 1 }, .extra = 2 };
+    const any_outer: Any = &owi;
+    const any_inner: Any = &owi.inner;
+    try std.testing.expect(any_outer != any_inner);
+    try std.testing.expect(!std.zest.interfaceEql(any_outer, any_inner));
+
+    // Mutable interface self-equality (`c == c`) and distinct instances.
+    var mc1: MemCounter = .{ .value = 1 };
+    var mc2: MemCounter = .{ .value = 1 };
+    const c1: Counter = &mc1;
+    const c2: Counter = &mc2;
+    try std.testing.expect(c1 == c1);
+    try std.testing.expect(c1 != c2);
+
+    // Runtime (non-comptime) optional equality: `?I == ?I`, `?I != ?I`, `?I == null`, `?I == I`.
+    var rt_t = true;
+    var rt_f = false;
+    _ = .{ &rt_t, &rt_f };
+    const og1: ?Greeter = if (rt_t) g1a else null;
+    const og1b: ?Greeter = if (rt_t) g1b else null;
+    const og2: ?Greeter = if (rt_t) g2 else null;
+    const og_null: ?Greeter = if (rt_f) g1a else null;
+    try std.testing.expect(og1 == og1b);
+    try std.testing.expect(og1 == g1a);
+    try std.testing.expect(og1 != og_null);
+    try std.testing.expect(og_null == null);
+    try std.testing.expect(std.zest.interfaceEql(og1, og1b));
+    try std.testing.expect(!std.zest.interfaceEql(og1, og_null));
+    try std.testing.expect(og1 != og2);
+    const og_null2: ?Greeter = if (rt_f) g2 else null;
+    try std.testing.expect(og_null2 == og_null);
+
+    // Upcast `Sub -> Super` preserves exact VTable identity so `@as(BaseDriver, sub) == base`.
+    const min: MinimalDriver = .{ .kind = 4, .h = 5 };
+    const sub: SubDriver = &min;
+    const base: BaseDriver = sub;
+    try std.testing.expect(@as(BaseDriver, sub) == base);
+    try std.testing.expect(std.zest.interfaceEql(@as(BaseDriver, sub), base));
+
+    // Safe hashing via `std.zest.interfaceHash` (no raw ptr casts in Core `.zest`).
+    var h1 = std.hash.Wyhash.init(0);
+    var h2 = std.hash.Wyhash.init(0);
+    var h3 = std.hash.Wyhash.init(0);
+    std.zest.interfaceHash(&h1, g1a);
+    std.zest.interfaceHash(&h2, g1b);
+    std.zest.interfaceHash(&h3, g2);
+    try std.testing.expectEqual(h1.final(), h2.final());
+    try std.testing.expect(h1.final() != h3.final());
+
+    // Optional hashing: null vs non-null produce distinct hashes.
+    var ho1 = std.hash.Wyhash.init(0);
+    var ho2 = std.hash.Wyhash.init(0);
+    const opt_some: ?Greeter = g1a;
+    const opt_none: ?Greeter = null;
+    std.zest.interfaceHash(&ho1, opt_some);
+    std.zest.interfaceHash(&ho2, opt_none);
+    try std.testing.expect(ho1.final() != ho2.final());
+}
+
+// ---------------------------------------------------------------------------
+// 13. Round 3A Adversarial Review Regressions (#3, #5, #6)
+// ---------------------------------------------------------------------------
+
+// #3: Private (non-`pub`) helper on `Concrete` matching a default virtual method name
+// must be ignored file-independently so the interface default thunk is used.
+const PrivateHelperDriver = struct {
+    kind: u32,
+
+    pub fn getType(self: *const PrivateHelperDriver) u32 {
+        return self.kind;
+    }
+
+    // Intentionally private (not `pub`): must NOT override `BaseDriver.getScale`!
+    fn getScale(self: *const PrivateHelperDriver) u32 {
+        return self.kind * 999;
+    }
+};
+
+// #5: Top-level function named `__zest_default_<ro_method>` taking a mutable interface
+// must NOT be misclassified as an interface's private read-only default method.
+fn __zest_default_getVal(d: MutDriver) i32 {
+    d.setVal(77);
+    return d.getVal();
+}
+
+// #6: `comptime { ... }` is an associated comptime decl, while a labeled block
+// `blk: { break :blk Super; };` is an embedded super-interface expression.
+const ComptimeBlockEmbed = interface {
+    comptime {
+        if (@sizeOf(u32) != 4) unreachable;
+    }
+    blk: {
+        break :blk BaseDriver;
+    };
+    fn getExtra(self: *const Self) u32;
+};
+
+const ExtraDriver = struct {
+    kind: u32,
+    extra: u32,
+
+    pub fn getType(self: *const ExtraDriver) u32 {
+        return self.kind;
+    }
+
+    pub fn getExtra(self: *const ExtraDriver) u32 {
+        return self.extra;
+    }
+};
+
+test "round 3A adversarial regressions: private helper ignored for default (#3), top-level __zest_default_ (#5), comptime blk embed (#6)" {
+    // #3: Private `getScale` on `PrivateHelperDriver` is ignored; default `getType() * 2` runs.
+    const ph: PrivateHelperDriver = .{ .kind = 6 };
+    const bd: BaseDriver = &ph;
+    try std.testing.expectEqual(@as(u32, 12), bd.getScale());
+    try std.testing.expectEqual(@as(u32, 22), bd.getClipWidth());
+
+    // #5: Top-level `fn __zest_default_getVal(d: MutDriver)` can mutate `d` normally.
+    var smd: SimpleMutDriver = .{ .val = 1 };
+    const md: MutDriver = &smd;
+    try std.testing.expectEqual(@as(i32, 77), __zest_default_getVal(md));
+    try std.testing.expectEqual(@as(i32, 77), smd.val);
+
+    // #6: `comptime blk: { break :blk BaseDriver; };` embeds `BaseDriver` cleanly.
+    const ed: ExtraDriver = .{ .kind = 5, .extra = 9 };
+    const cbe: ComptimeBlockEmbed = &ed;
+    try std.testing.expectEqual(@as(u32, 20), cbe.getClipWidth());
+    try std.testing.expectEqual(@as(u32, 9), cbe.getExtra());
+    const up: BaseDriver = cbe;
+    try std.testing.expectEqual(@as(u32, 20), up.getClipWidth());
+}

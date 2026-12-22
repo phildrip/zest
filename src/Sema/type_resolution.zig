@@ -1576,7 +1576,8 @@ fn isReservedInterfaceMethodName(name: []const u8) bool {
         std.mem.eql(u8, name, "vtableFor") or
         std.mem.eql(u8, name, "VTable") or
         std.mem.eql(u8, name, "__zest_is_interface") or
-        std.mem.eql(u8, name, "__zest_is_mut");
+        std.mem.eql(u8, name, "__zest_is_mut") or
+        std.mem.startsWith(u8, name, "__zest_default_");
 }
 
 /// Resolves embedded super-interfaces and direct method prototypes for a `.zest`-only
@@ -1657,6 +1658,24 @@ fn resolveInterfaceFields(
             if (found_existing) |em| {
                 if (em.vtable_fn_ty != sm.vtable_fn_ty or em.is_mut != sm.is_mut) {
                     return sema.fail(block, iface_src, "conflicting embedded method '{f}' in interface '{f}'", .{
+                        sm.name.fmt(ip),
+                        struct_ty.fmt(zcu),
+                    });
+                }
+                if (em.has_default and sm.has_default and em.declaring_iface != sm.declaring_iface) {
+                    return sema.fail(block, iface_src, "ambiguous default implementation for embedded method '{f}' in interface '{f}'", .{
+                        sm.name.fmt(ip),
+                        struct_ty.fmt(zcu),
+                    });
+                }
+                if (!em.has_default and sm.has_default) {
+                    return sema.fail(block, iface_src, "conflicting embedded method '{f}' in interface '{f}' (one super-interface has a default body and another requires an implementation)", .{
+                        sm.name.fmt(ip),
+                        struct_ty.fmt(zcu),
+                    });
+                }
+                if (em.has_default and !sm.has_default) {
+                    return sema.fail(block, iface_src, "conflicting embedded method '{f}' in interface '{f}' (one super-interface has a default body and another requires an implementation)", .{
                         sm.name.fmt(ip),
                         struct_ty.fmt(zcu),
                     });
@@ -1766,16 +1785,58 @@ fn resolveInterfaceFields(
             if (em.vtable_fn_ty != vtable_fn_ty.toIntern() or em.is_mut != is_mut) {
                 return sema.fail(block, iface_src, "interface method '{s}' conflicts with embedded interface method", .{name_slice});
             }
+            if (method.has_default) {
+                return sema.fail(block, iface_src, "interface method '{s}' cannot override embedded interface method with a new default body", .{name_slice});
+            }
             continue;
         }
+
+        const default_decl_name: InternPool.NullTerminatedString = if (method.has_default)
+            try ip.getOrPutStringFmt(gpa, io, pt.tid, "__zest_default_{s}", .{name_slice}, .no_embedded_nulls)
+        else
+            .empty;
 
         try methods.append(gpa, .{
             .name = method_name,
             .vtable_fn_ty = vtable_fn_ty.toIntern(),
             .vtable_fn_ptr_ty = vtable_fn_ptr_ty.toIntern(),
             .is_mut = is_mut,
+            .has_default = method.has_default,
+            .default_decl_name = default_decl_name,
             .declaring_iface = struct_ty.toIntern(),
         });
+    }
+
+    // 2b. Validate associated namespace declarations against reserved interface member
+    // names and flattened virtual method names (excluding synthetic `__zest_default_*`
+    // helpers emitted by AstGen for default virtual methods).
+    {
+        const ns = zcu.namespacePtr(struct_obj.namespace);
+        const decl_sets = [_][]const InternPool.Nav.Index{
+            ns.pub_decls.keys(),
+            ns.priv_decls.keys(),
+        };
+        for (decl_sets, 0..) |navs, set_idx| {
+            const is_priv = set_idx == 1;
+            for (navs) |nav_idx| {
+                const nav_name = ip.getNav(nav_idx).name;
+                const nav_slice = nav_name.toSlice(ip);
+                if (is_priv and std.mem.startsWith(u8, nav_slice, "__zest_default_")) {
+                    continue;
+                }
+                if (isReservedInterfaceMethodName(nav_slice)) {
+                    return sema.fail(block, iface_src, "interface declaration name '{s}' is reserved", .{nav_slice});
+                }
+                for (methods.items) |m| {
+                    if (m.name == nav_name) {
+                        return sema.fail(block, iface_src, "interface declaration '{s}' conflicts with virtual method '{s}'", .{
+                            nav_slice,
+                            nav_slice,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // 3. Determine aggregate interface mutability (`any(m.is_mut)` across direct + embedded methods).

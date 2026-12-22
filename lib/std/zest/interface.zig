@@ -1,9 +1,10 @@
 //! Thin unsafe substrate for Core `.zest` Go-style structural interfaces.
 //!
-//! Why: Keeps all type-erased `*anyopaque` / `@ptrCast` / `@alignCast` operations
-//! isolated inside `std_mod` so Core `.zest` user code never touches raw pointers
-//! while achieving zero-allocation fat-pointer dynamic dispatch, O(1) upcasting,
-//! and zero-cost pointer-equality downcasting.
+//! Why: Keeps all type-erased `*anyopaque` / `@ptrCast` / `@alignCast` / `@constCast`
+//! operations isolated inside `std_mod` so Core `.zest` user code never touches raw
+//! pointers while achieving zero-allocation fat-pointer dynamic dispatch, default
+//! virtual methods, O(1) upcasting, zero-cost pointer-equality downcasting, and safe
+//! identity equality/hashing.
 //!
 //! How:
 //! - `makeThunk`: comptime arity-dispatched (0..16 extra params) thunk generator
@@ -11,8 +12,15 @@
 //!   `*const anyopaque` receiver) and delegates directly to `@field(Concrete, method_name)`.
 //!   Zig Sema automatically verifies parameter compatibility, `*const Concrete`
 //!   satisfying `*Self`, and error-set subset widening (`T` / `SubErr!T` -> `SuperErr!T`).
-//! - `make`, `upcast`, `downcast`: `inline fn`s invoked by Sema-generated coercions,
-//!   upcasts, downcasts, and `std.zest.Box(I).view()`.
+//! - `makeDefaultThunk`: comptime arity-dispatched thunk for default virtual methods
+//!   when `Concrete` omits an override. Reconstructs the `Iface` View lazily inside
+//!   the thunk body using `Iface.vtableFor(Concrete)` (zero comptime cycle with VTable
+//!   construction!) and invokes the interface's private `__zest_default_<name>` helper.
+//! - `make`, `makeComptime`, `makeComptimeOpt`, `upcast`, `upcastOpt`, `downcast`,
+//!   `eql`, `neq`, `hash`: `inline fn`s invoked by Sema-generated coercions, upcasts,
+//!   downcasts, equality operators, `std.zest.interfaceHash`, and `std.zest.Box(I)`.
+
+const std = @import("../std.zig");
 
 /// Generates a type-erased static thunk function pointer matching `FnPtr` that
 /// casts param 0 (`*anyopaque` or `*const anyopaque`) back to `*Concrete` or
@@ -171,6 +179,132 @@ pub fn makeThunk(
     };
 }
 
+/// Generates a type-erased static thunk function pointer matching `FnPtr` for a
+/// default virtual method declared on `Iface` when `Concrete` omits an override.
+///
+/// Why zero comptime cycle: taking `&thunk` only needs `thunk`'s signature while
+/// `Iface.vtableFor(Concrete)` inside `thunk`'s body is analyzed lazily AFTER
+/// `getOrCreateInterfaceVtable` has registered `(Iface, Concrete)` in the cache.
+///
+/// Constness safety: if `Iface` is mutable (`Iface.__zest_is_mut`) and this default
+/// method takes `*const Self` (`SelfRawPtr == *const anyopaque`), `@constCast` is
+/// used strictly to pack the `Iface` View header; Core `.zest` statically marks
+/// param 0 of `__zest_default_<name>` as `readonly_view = true`, forbidding any
+/// mutating call, mutable escape, or mutable downcast inside `default_fn`.
+pub fn makeDefaultThunk(
+    comptime Iface: type,
+    comptime Concrete: type,
+    comptime default_fn: anytype,
+    comptime FnPtr: type,
+) FnPtr {
+    const fn_info = @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn";
+    const param_types = fn_info.param_types;
+    const SelfRawPtr = param_types[0].?;
+    const raw_is_const = @typeInfo(SelfRawPtr).pointer.attrs.@"const";
+    const IfaceRawPtr = if (Iface.__zest_is_mut) *anyopaque else *const anyopaque;
+    const Ret = fn_info.return_type.?;
+
+    const Helper = struct {
+        inline fn packSelf(raw: SelfRawPtr) Iface {
+            const p: IfaceRawPtr = if (Iface.__zest_is_mut and raw_is_const) @constCast(raw) else raw;
+            return .{
+                .ptr = p,
+                .vtable = Iface.vtableFor(Concrete),
+            };
+        }
+    };
+
+    const extra_arity = param_types.len - 1;
+    return switch (extra_arity) {
+        0 => &struct {
+            fn thunk(raw: SelfRawPtr) Ret {
+                return default_fn(Helper.packSelf(raw));
+            }
+        }.thunk,
+        1 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0);
+            }
+        }.thunk,
+        2 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1);
+            }
+        }.thunk,
+        3 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2);
+            }
+        }.thunk,
+        4 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3);
+            }
+        }.thunk,
+        5 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4);
+            }
+        }.thunk,
+        6 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5);
+            }
+        }.thunk,
+        7 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6);
+            }
+        }.thunk,
+        8 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7);
+            }
+        }.thunk,
+        9 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8);
+            }
+        }.thunk,
+        10 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?, a9: param_types[10].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+            }
+        }.thunk,
+        11 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?, a9: param_types[10].?, a10: param_types[11].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
+            }
+        }.thunk,
+        12 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?, a9: param_types[10].?, a10: param_types[11].?, a11: param_types[12].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+            }
+        }.thunk,
+        13 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?, a9: param_types[10].?, a10: param_types[11].?, a11: param_types[12].?, a12: param_types[13].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+            }
+        }.thunk,
+        14 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?, a9: param_types[10].?, a10: param_types[11].?, a11: param_types[12].?, a12: param_types[13].?, a13: param_types[14].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
+            }
+        }.thunk,
+        15 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?, a9: param_types[10].?, a10: param_types[11].?, a11: param_types[12].?, a12: param_types[13].?, a13: param_types[14].?, a14: param_types[15].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+            }
+        }.thunk,
+        16 => &struct {
+            fn thunk(raw: SelfRawPtr, a0: param_types[1].?, a1: param_types[2].?, a2: param_types[3].?, a3: param_types[4].?, a4: param_types[5].?, a5: param_types[6].?, a6: param_types[7].?, a7: param_types[8].?, a8: param_types[9].?, a9: param_types[10].?, a10: param_types[11].?, a11: param_types[12].?, a12: param_types[13].?, a13: param_types[14].?, a14: param_types[15].?, a15: param_types[16].?) Ret {
+                return default_fn(Helper.packSelf(raw), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+            }
+        }.thunk,
+        else => @compileError("interface methods support at most 16 parameters beyond 'self'"),
+    };
+}
+
 /// Packs a concrete pointer and canonical static VTable pointer into interface `I`.
 pub inline fn make(comptime I: type, ptr: anytype, vtable: *const I.VTable) I {
     const RawPtr = if (I.__zest_is_mut) *anyopaque else *const anyopaque;
@@ -187,6 +321,12 @@ pub inline fn makeComptime(comptime I: type, ptr: anytype, comptime vtable: *con
     return make(I, ptr, vtable);
 }
 
+/// Optional pointer coercion `?*Concrete` / `?*const Concrete` -> `?I`.
+pub inline fn makeComptimeOpt(comptime I: type, opt_ptr: anytype, comptime vtable: *const I.VTable) ?I {
+    const ptr = opt_ptr orelse return null;
+    return make(I, ptr, vtable);
+}
+
 /// Upcasts sub-interface `sub` to embedded super-interface `Super` in O(1),
 /// preserving `&VTable(Super, Concrete)` identity so `.as(Concrete)` remains exact.
 pub inline fn upcast(comptime Super: type, sub: anytype, comptime embed_field: []const u8) Super {
@@ -195,6 +335,12 @@ pub inline fn upcast(comptime Super: type, sub: anytype, comptime embed_field: [
         .ptr = @as(RawPtr, @ptrCast(sub.ptr)),
         .vtable = @field(sub.vtable.*, embed_field),
     };
+}
+
+/// Optional sub-interface upcast `?Sub` -> `?Super` in O(1).
+pub inline fn upcastOpt(comptime Super: type, opt_sub: anytype, comptime embed_field: []const u8) ?Super {
+    const sub = opt_sub orelse return null;
+    return upcast(Super, sub, embed_field);
 }
 
 /// Zero-cost downcast of interface `iface` to `?*Concrete` (mutable `I`) or
@@ -208,4 +354,78 @@ pub inline fn downcast(
     if (iface.vtable != expected_vtable) return null;
     const TargetPtr = if (I.__zest_is_mut) *Concrete else *const Concrete;
     return @as(TargetPtr, @ptrCast(@alignCast(iface.ptr)));
+}
+
+fn eqlNested(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    if (@typeInfo(T) == .optional) {
+        const av = a orelse return b == null;
+        const bv = b orelse return false;
+        return eqlNested(av, bv);
+    }
+    return a.ptr == b.ptr and a.vtable == b.vtable;
+}
+
+/// Identity equality for structural interfaces (and arbitrarily nested optionals
+/// thereof): equal iff both values share `(ptr, vtable)` (or both are `null`).
+pub inline fn eql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    if (@typeInfo(T) == .optional) {
+        const Child = @typeInfo(T).optional.child;
+        if (@typeInfo(Child) == .optional) {
+            return eqlNested(a, b);
+        }
+        const av = a orelse return b == null;
+        const bv = b orelse return false;
+        return av.ptr == bv.ptr and av.vtable == bv.vtable;
+    }
+    return a.ptr == b.ptr and a.vtable == b.vtable;
+}
+
+/// Identity inequality for structural interfaces (and optionals thereof).
+pub inline fn neq(a: anytype, b: @TypeOf(a)) bool {
+    return !eql(a, b);
+}
+
+fn hashNested(hasher: anytype, val: anytype) void {
+    const T = @TypeOf(val);
+    if (@typeInfo(T) == .optional) {
+        if (val) |inner| {
+            const tag: u8 = 1;
+            hasher.update(&.{tag});
+            hashNested(hasher, inner);
+        } else {
+            const tag: u8 = 0;
+            hasher.update(&.{tag});
+        }
+        return;
+    }
+    const pair: [2]usize = .{ @intFromPtr(val.ptr), @intFromPtr(val.vtable) };
+    hasher.update(std.mem.asBytes(&pair));
+}
+
+/// Identity hash for structural interfaces (and optionals thereof), feeding a
+/// presence tag (for optionals) and `(@intFromPtr(val.ptr), @intFromPtr(val.vtable))`
+/// into `hasher` without exposing raw pointer casts to Core `.zest`.
+pub inline fn hash(hasher: anytype, val: anytype) void {
+    const T = @TypeOf(val);
+    if (@typeInfo(T) == .optional) {
+        const Child = @typeInfo(T).optional.child;
+        if (@typeInfo(Child) == .optional) {
+            hashNested(hasher, val);
+            return;
+        }
+        if (val) |inner| {
+            const tag: u8 = 1;
+            hasher.update(&.{tag});
+            const pair: [2]usize = .{ @intFromPtr(inner.ptr), @intFromPtr(inner.vtable) };
+            hasher.update(std.mem.asBytes(&pair));
+        } else {
+            const tag: u8 = 0;
+            hasher.update(&.{tag});
+        }
+        return;
+    }
+    const pair: [2]usize = .{ @intFromPtr(val.ptr), @intFromPtr(val.vtable) };
+    hasher.update(std.mem.asBytes(&pair));
 }
