@@ -2975,7 +2975,19 @@ fn assignSpillSlots(
             try v_segs.append(gpa, .{ .start = seg_s, .end = seg_e });
 
             const bi = sp.bid.index();
-            if (sp.is_block_first) {
+            // Only reserve incoming/outgoing edge-copy points when this VReg actually crosses
+            // the block boundary (`sp.start == block_start[bi]` for `live_in`/block-params, and
+            // `sp.end >= block_end[bi] - 2` for `live_out`/outgoing edge args).
+            //
+            // Why: Every single-span block-local spill has `is_block_first == true` AND
+            // `is_block_last == true`. Unconditionally adding `block_start[bi]` / `block_end[bi] - 2`
+            // made all short-lived local spills in the same block mutually interfere at the block
+            // boundaries, preventing stack-slot reuse (e.g. 16 separate slots in ChaCha20!).
+            // How: `runSegmentedGreedyAlloc` touches `block_start[bi]` iff `vi` is `live_in[bi]` or
+            // a block param of `bi`, and touches `>= block_end[bi] - 2` iff `vi` is `live_out[bi]`
+            // or an outgoing edge arg; all block-interior instruction uses/defs stay strictly inside
+            // `[block_start[bi] + 2, block_end[bi] - 3]`.
+            if (sp.is_block_first and sp.start == block_start[bi]) {
                 const pr = pred_ranges[bi];
                 for (all_preds[pr.start .. pr.start + pr.len]) |pred_bid| {
                     const pt: u32 = if (AllocResult.edgePlacement(vfunc, pred_bid) == .before_terminator)
@@ -2985,7 +2997,7 @@ fn assignSpillSlots(
                     try v_segs.append(gpa, .{ .start = pt, .end = pt });
                 }
             }
-            if (sp.is_block_last) {
+            if (sp.is_block_last and sp.end >= block_end[bi] - 2) {
                 const blk = vfunc.blockConst(sp.bid);
                 const sp_placement = AllocResult.edgePlacement(vfunc, sp.bid);
                 for (blk.succs.items) |edge| {
@@ -3050,12 +3062,76 @@ fn blockWeight(vfunc: *const VFunc, bid: MBlockId) u64 {
     return loopWeight(blk.loop_depth);
 }
 
+/// Intra-block spill-edit cleanup combining:
+/// 1. Forward spill-slot value cache (`runForwardSpillCachePass`): eliminates redundant
+///    `load_spill`s, converts cross-register reloads to `move_reg`, and deletes redundant
+///    `store_spill(r, s)` when `r` already holds the exact unmodified value of slot `s`
+///    (eliminating `after_inst: load_spill(r, save)` -> `before_inst: store_spill(r, save)`).
+/// 2. Backward dead spill-load elimination (`eliminateDeadBlockSpillLoads`): deletes any
+///    `load_spill` / `move_reg` / `remat` whose destination register is unconditionally
+///    overwritten at full width before any possible read, call, terminator, or block exit.
+/// 3. If pass 2 deleted any dead edits, a second forward pass collapses newly adjacent
+///    `store_spill(r, s)` -> `load_spill(r, s)` pairs exposed by removing the dead restore.
+fn optimizeBlockSpillReloads(
+    gpa: Allocator,
+    vfunc: *const VFunc,
+    rpo_blocks: []const MBlockId,
+    split_state: *const SplitState,
+    operand_regs: []const PhysReg,
+    before_inst: []ExtraRange,
+    after_inst: []ExtraRange,
+    edge_edits: []ExtraRange,
+    block_edge_base: []const u32,
+    edits: *std.ArrayListUnmanaged(Edit),
+) Allocator.Error!void {
+    if (edits.items.len == 0) return;
+
+    try runForwardSpillCachePass(
+        gpa,
+        vfunc,
+        rpo_blocks,
+        split_state,
+        operand_regs,
+        before_inst,
+        after_inst,
+        edge_edits,
+        block_edge_base,
+        edits,
+    );
+    const dead_removed = try eliminateDeadBlockSpillLoads(
+        gpa,
+        vfunc,
+        rpo_blocks,
+        split_state,
+        operand_regs,
+        before_inst,
+        after_inst,
+        edge_edits,
+        block_edge_base,
+        edits,
+    );
+    if (dead_removed > 0) {
+        try runForwardSpillCachePass(
+            gpa,
+            vfunc,
+            rpo_blocks,
+            split_state,
+            operand_regs,
+            before_inst,
+            after_inst,
+            edge_edits,
+            block_edge_base,
+            edits,
+        );
+    }
+}
+
 /// Forward intra-block pass over `before_inst` / `after_inst` edits that tracks which
 /// physical registers currently hold an exact clean copy of a `SpillSlot` (same class
-/// and exact `byte_size`). Eliminates redundant `load_spill`s into the same register,
-/// and replaces `load_spill`s with a 0-latency `move_reg` when another register already
-/// holds the exact spill slot value.
-fn optimizeBlockSpillReloads(
+/// and exact `byte_size`). Eliminates redundant `load_spill`s and redundant `store_spill`s
+/// into/from the same register+slot, and replaces `load_spill`s with a 0-latency `move_reg`
+/// when another register already holds the exact spill slot value.
+fn runForwardSpillCachePass(
     gpa: Allocator,
     vfunc: *const VFunc,
     rpo_blocks: []const MBlockId,
@@ -3215,9 +3291,19 @@ fn optimizeBlockSpillReloads(
                         }
                     },
                     .store_spill => |s| {
+                        const ci = @backingInt(s.class);
+                        if (canCache(target, s.class, s.src, s.byte_size) and
+                            self.slot[ci][s.src.index()] == s.slot and
+                            self.size[ci][s.src.index()] == s.byte_size)
+                        {
+                            // Slot `s.slot` ALREADY holds the exact value in `s.src` (e.g.
+                            // `after_inst: load_spill(r, save)` -> `before_inst: store_spill(r, save)`):
+                            // drop the redundant store without altering the cache!
+                            self.markOriginUnfoldable(ci, s.src, out);
+                            continue;
+                        }
                         try out.append(alloc, ed);
                         self.invalidateSlot(s.slot);
-                        const ci = @backingInt(s.class);
                         if (canCache(target, s.class, s.src, s.byte_size)) {
                             self.slot[ci][s.src.index()] = s.slot;
                             self.size[ci][s.src.index()] = s.byte_size;
@@ -3315,6 +3401,234 @@ fn optimizeBlockSpillReloads(
 
     edits.deinit(gpa);
     edits.* = new_edits;
+}
+
+/// Backward intra-block pass that deletes dead `load_spill`, `move_reg`, and `remat` edits
+/// whose destination register is guaranteed to be overwritten at full width before any read,
+/// call, terminator, or block exit.
+///
+/// Why: Under high register pressure (e.g. ChaCha20), `legalizeInst` emits `after_inst[i]:
+/// load_spill(r, save)` followed by `before_inst[i+1]: store_spill(r, save)` (removed by the
+/// forward cache pass) and immediately overwrites `r` with another reload or def. Deleting the
+/// dead restore removes both the redundant memory load and unlocks follow-up reload coalescing.
+///
+/// How: Tracks `dead_width[rc][reg]` backwards per block (`0` = potentially live).
+/// - All registers start live (`0`) at block exit and before calls/returns/terminators/edge-edits.
+/// - GP `load_spill` / `move_reg` / `remat` and `>= 4`-byte GP `VInst` defs unconditionally
+///   overwrite all 64 bits (zero-extending on x86_64 and AArch64), so `kill_width = 8`; 1B/2B
+///   GP `VInst` defs are partial-reg writes (`kill_width = 0`, never kill an earlier load).
+/// - FP writes only kill widths `<= byte_size` so a 16B XMM load never kills a 32B YMM load.
+/// - A `foldable` `before_inst` `load_spill` may be elided by target memory-operand folding,
+///   so it only marks `dst` dead if `dst` is ALSO guaranteed overwritten by or after the
+///   following `VInst` (`dead_after_inst[ci][dst] >= kill_width`).
+fn eliminateDeadBlockSpillLoads(
+    gpa: Allocator,
+    vfunc: *const VFunc,
+    rpo_blocks: []const MBlockId,
+    split_state: *const SplitState,
+    operand_regs: []const PhysReg,
+    before_inst: []ExtraRange,
+    after_inst: []ExtraRange,
+    edge_edits: []ExtraRange,
+    block_edge_base: []const u32,
+    edits: *std.ArrayListUnmanaged(Edit),
+) Allocator.Error!u32 {
+    const old_edits = edits.items;
+    if (old_edits.len == 0) return 0;
+
+    const keep = try gpa.alloc(bool, old_edits.len);
+    defer gpa.free(keep);
+    @memset(keep, true);
+
+    const target = vfunc.target;
+    var deleted: u32 = 0;
+
+    const processReverse = struct {
+        fn run(
+            tgt: TargetDesc,
+            all_edits: []const Edit,
+            range: ExtraRange,
+            keep_mask: []bool,
+            dead_w: *[2][64]u8,
+            dead_after: *const [2][64]u8,
+            del_count: *u32,
+        ) void {
+            if (range.len == 0) return;
+            var ei: usize = range.len;
+            while (ei > 0) {
+                ei -= 1;
+                const abs_idx = range.start + ei;
+                const ed = all_edits[abs_idx];
+                switch (ed) {
+                    .load_spill => |l| {
+                        const ci = @backingInt(l.class);
+                        const di = l.dst.index();
+                        const req_w: u8 = if (l.class == .gp) 8 else l.byte_size;
+                        const kill_w: u8 = if (l.class == .gp) 8 else l.byte_size;
+                        if (l.dst != tgt.scratchReg(l.class) and dead_w[ci][di] >= req_w) {
+                            keep_mask[abs_idx] = false;
+                            del_count.* += 1;
+                        } else if (!l.foldable or dead_after[ci][di] >= kill_w) {
+                            dead_w[ci][di] = @max(dead_w[ci][di], kill_w);
+                        }
+                    },
+                    .store_spill => |s| {
+                        dead_w[@backingInt(s.class)][s.src.index()] = 0;
+                    },
+                    .move_reg => |m| {
+                        const ci = @backingInt(m.class);
+                        const di = m.dst.index();
+                        const si = m.src.index();
+                        const req_w: u8 = if (m.class == .gp) 8 else m.byte_size;
+                        const kill_w: u8 = if (m.class == .gp) 8 else m.byte_size;
+                        if (m.dst != tgt.scratchReg(m.class) and dead_w[ci][di] >= req_w) {
+                            keep_mask[abs_idx] = false;
+                            del_count.* += 1;
+                        } else {
+                            dead_w[ci][di] = @max(dead_w[ci][di], kill_w);
+                            dead_w[ci][si] = 0;
+                        }
+                    },
+                    .remat => |r| {
+                        const ci = @backingInt(r.class);
+                        const di = r.dst.index();
+                        const req_w: u8 = if (r.class == .gp) 8 else r.byte_size;
+                        const kill_w: u8 = if (r.class == .gp) 8 else r.byte_size;
+                        if (r.dst != tgt.scratchReg(r.class) and dead_w[ci][di] >= req_w) {
+                            keep_mask[abs_idx] = false;
+                            del_count.* += 1;
+                        } else {
+                            dead_w[ci][di] = @max(dead_w[ci][di], kill_w);
+                        }
+                    },
+                }
+            }
+        }
+    }.run;
+
+    const zero_dead: [2][64]u8 = .{ @splat(0), @splat(0) };
+
+    for (rpo_blocks) |bid| {
+        const blk = vfunc.blockConst(bid);
+        var dead_w: [2][64]u8 = zero_dead;
+
+        var k: usize = blk.insts.items.len;
+        while (k > 0) {
+            k -= 1;
+            const iid = blk.insts.items[k];
+            const inst = vfunc.insts.items[iid.index()];
+            const ops = vfunc.instOperands(iid);
+            if (inst.flags.is_remat and ops.len == 1 and ops[0].kind == .def) {
+                const h = split_state.vreg_homes[ops[0].vreg.index()];
+                if (h == .remat and h.remat == iid) continue;
+            }
+
+            // 1. Walk `after_inst` edits in reverse (`after_inst` loads are never foldable).
+            processReverse(target, old_edits, after_inst[iid.index()], keep, &dead_w, &zero_dead, &deleted);
+
+            // 2. Step backward across `VInst` `iid`, recording `dead_after` for foldable
+            //    `before_inst` reload verification.
+            var dead_after: [2][64]u8 = zero_dead;
+            if (inst.flags.is_call or inst.flags.is_ret or inst.flags.is_terminator) {
+                dead_w = zero_dead;
+            } else {
+                dead_after = dead_w;
+                const op_regs = operand_regs[inst.operands.start .. inst.operands.start + inst.operands.len];
+                for (ops, op_regs) |op, pr| {
+                    if (op.kind == .def and pr != .none) {
+                        const info = vfunc.vregInfo(op.vreg);
+                        const ci = @backingInt(info.class);
+                        const kill_w: u8 = if (info.class == .gp)
+                            (if (info.byte_size >= 4) 8 else 0)
+                        else
+                            info.byte_size;
+                        if (kill_w > 0) {
+                            dead_after[ci][pr.index()] = @max(dead_after[ci][pr.index()], kill_w);
+                            dead_w[ci][pr.index()] = @max(dead_w[ci][pr.index()], kill_w);
+                        }
+                    }
+                }
+                // Any operand read by `iid` (including `.early_def` / tied `.use`) is LIVE before `iid`.
+                for (ops, op_regs) |op, pr| {
+                    if (op.kind != .def and pr != .none) {
+                        const ci = @backingInt(vfunc.vregInfo(op.vreg).class);
+                        dead_w[ci][pr.index()] = 0;
+                    }
+                }
+                // Conservatively treat clobbered and scratch registers as potentially read/live.
+                var cm_gp = inst.clobbers_gp | target.scratch_gp.mask();
+                while (cm_gp != 0) {
+                    const idx: usize = @ctz(cm_gp);
+                    cm_gp &= cm_gp - 1;
+                    dead_w[@backingInt(RegClass.gp)][idx] = 0;
+                }
+                var cm_fp = inst.clobbers_fp | target.scratch_fp.mask();
+                while (cm_fp != 0) {
+                    const idx: usize = @ctz(cm_fp);
+                    cm_fp &= cm_fp - 1;
+                    dead_w[@backingInt(RegClass.fp)][idx] = 0;
+                }
+            }
+
+            // 3. Walk `before_inst` edits in reverse.
+            processReverse(target, old_edits, before_inst[iid.index()], keep, &dead_w, &dead_after, &deleted);
+
+            // Edge edits for `.before_terminator` blocks execute immediately before the
+            // terminator's `before_inst`, so conservatively mark all regs live above them.
+            if (inst.flags.is_terminator and blk.succs.items.len == 1 and
+                AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
+            {
+                dead_w = zero_dead;
+            }
+        }
+    }
+
+    if (deleted == 0) return 0;
+
+    // Compact surviving edits in-place into a fresh flat buffer and update all ranges.
+    var new_edits: std.ArrayListUnmanaged(Edit) = .empty;
+    errdefer new_edits.deinit(gpa);
+    try new_edits.ensureTotalCapacity(gpa, old_edits.len - deleted);
+
+    const compactRange = struct {
+        fn run(src: []const Edit, keep_mask: []const bool, range: *ExtraRange, out: *std.ArrayListUnmanaged(Edit)) void {
+            if (range.len == 0) {
+                range.* = .{};
+                return;
+            }
+            const out_start: u32 = @intCast(out.items.len);
+            for (range.start .. range.start + range.len) |abs_idx| {
+                if (keep_mask[abs_idx]) {
+                    out.appendAssumeCapacity(src[abs_idx]);
+                }
+            }
+            const new_len: u32 = @intCast(out.items.len - out_start);
+            range.* = if (new_len == 0) .{} else .{ .start = out_start, .len = new_len };
+        }
+    }.run;
+
+    for (rpo_blocks) |bid| {
+        const bi = bid.index();
+        const blk = vfunc.blockConst(bid);
+        for (blk.insts.items) |iid| {
+            compactRange(old_edits, keep, &before_inst[iid.index()], &new_edits);
+            compactRange(old_edits, keep, &after_inst[iid.index()], &new_edits);
+        }
+        for (0..blk.succs.items.len) |si| {
+            const er = &edge_edits[block_edge_base[bi] + si];
+            if (er.len == 0) {
+                er.* = .{};
+                continue;
+            }
+            const out_start: u32 = @intCast(new_edits.items.len);
+            new_edits.appendSliceAssumeCapacity(old_edits[er.start .. er.start + er.len]);
+            er.start = out_start;
+        }
+    }
+
+    edits.deinit(gpa);
+    edits.* = new_edits;
+    return deleted;
 }
 
 const LegalizeCtx = struct {

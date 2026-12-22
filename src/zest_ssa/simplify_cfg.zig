@@ -3000,6 +3000,15 @@ fn isCmovSelectableType(ty: ScalarType) bool {
     };
 }
 
+/// Returns true iff `.select` of `ty` is natively legal on BOTH x86_64 (`select_gp`/`select_fp`)
+/// and AArch64 (`csel`/`fcsel`). Excludes `.i128`, `.v128`, `.v256`, and `.void`.
+fn isSameTargetSelectType(ty: ScalarType) bool {
+    return switch (ty) {
+        .i1, .i8, .i16, .i32, .i64, .ptr, .f32, .f64 => true,
+        else => false,
+    };
+}
+
 /// Checks whether `arm_bb` is a small pure straight-line block (`0..3` cheap
 /// side-effect-free ops) with 0 block params ending in `jmp join_bb(...)`,
 /// where every non-local operand of `arm_bb`'s instructions and `jmp` args is
@@ -3124,12 +3133,13 @@ fn clonePureArmBeforeTerm(
     }
 }
 
-/// If-converts small pure diamonds (`br_if c, T, F -> join`) and pure triangles
-/// (`br_if c, A, join` / `br_if c, join, A`) with 1..2 differing GP/ptr args into
-/// straight-line `select` instructions (which lower to branchless `cmovCC` on x86_64).
+/// If-converts same-target branches (`br_if c, T(a), T(b)`), small pure diamonds
+/// (`br_if c, T, F -> join`), and pure triangles (`br_if c, A, join` / `br_if c, join, A`)
+/// with 1..2 differing selectable args into straight-line `select` instructions (which lower
+/// to branchless `cmovCC` on x86_64 and `csel`/`fcsel` on AArch64).
 fn ifConvertPureBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
     const num_blocks = func.blocks.items.len;
-    if (num_blocks < 3) return false;
+    if (num_blocks == 0) return false;
 
     // Build predecessor count + unique predecessor per block (for dominance chain).
     const pred_count = try gpa.alloc(u32, num_blocks);
@@ -3203,7 +3213,78 @@ fn ifConvertPureBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.E
         const br = func.getBrIf(term.data.br_if.payload);
         const then_bb = br.then_bb;
         const else_bb = br.else_bb;
-        if (then_bb == else_bb or then_bb == bid or else_bb == bid) continue;
+
+        // Case 0: Same-target `br_if cond, target(then_args), target(else_args)` (e.g.
+        // `lo = if (table[mid] < key) mid else lo;` in branchless binary search).
+        //
+        // Why: Both arms already target the same join block with zero side effects; keeping
+        // a conditional branch forces unpredictable 50/50 branch mispredicts AND prevents
+        // `mergeLinearBlocks` from fusing the join block into the loop body.
+        // How: When 0 args differ, collapse straight to `jmp target(then_args)`. When 1..2
+        // args differ and every differing param type is legal for `.select` on both x86_64
+        // and AArch64, emit `.select` before the terminator and rewrite to `jmp target(...)`.
+        if (then_bb == else_bb) {
+            const target_params = func.blockConst(then_bb).params.items;
+            const t_raw = func.extraInsts(br.then_args);
+            const f_raw = func.extraInsts(br.else_args);
+            if (t_raw.len == f_raw.len and t_raw.len == target_params.len) {
+                var diff_count: usize = 0;
+                var ok_types = true;
+                for (t_raw, f_raw, target_params) |tv, fv, jp| {
+                    if (tv != fv) {
+                        diff_count += 1;
+                        if (!isSameTargetSelectType(func.instConst(jp).ty)) {
+                            ok_types = false;
+                            break;
+                        }
+                    }
+                }
+                if (diff_count == 0) {
+                    const mut_t = func.instPtr(term_id);
+                    mut_t.op = .jmp;
+                    mut_t.data = .{ .jmp = .{ .target = then_bb, .args = br.then_args } };
+                    if (pred_count[then_bb.index()] > 1) pred_count[then_bb.index()] -= 1;
+                    stats.if_converted += 1;
+                    changed = true;
+                    continue;
+                }
+                if (ok_types and diff_count <= 2) {
+                    // Snapshot `t_raw` / `f_raw` before mutating `func.insts`/`func.extra`.
+                    t_args_buf.clearRetainingCapacity();
+                    try t_args_buf.appendSlice(gpa, t_raw);
+                    f_args_buf.clearRetainingCapacity();
+                    try f_args_buf.appendSlice(gpa, f_raw);
+                    merged_args.clearRetainingCapacity();
+                    for (t_args_buf.items, f_args_buf.items, target_params) |tv, fv, jp| {
+                        if (tv == fv) {
+                            try merged_args.append(gpa, tv);
+                        } else {
+                            const sel_ty = func.instConst(jp).ty;
+                            const sel_id = InstId.fromIndex(@intCast(func.insts.items.len));
+                            try func.insts.append(gpa, .{
+                                .op = .select,
+                                .ty = sel_ty,
+                                .block = bid,
+                                .data = .{ .select = .{ .cond = cond_id, .t = tv, .f = fv } },
+                            });
+                            const p_insts = &func.blockPtr(bid).insts;
+                            try p_insts.insert(gpa, p_insts.items.len - 1, sel_id);
+                            try merged_args.append(gpa, sel_id);
+                        }
+                    }
+                    const new_args = try func.addInstList(gpa, merged_args.items);
+                    const mut_t = func.instPtr(term_id);
+                    mut_t.op = .jmp;
+                    mut_t.data = .{ .jmp = .{ .target = then_bb, .args = new_args } };
+                    if (pred_count[then_bb.index()] > 1) pred_count[then_bb.index()] -= 1;
+                    stats.if_converted += 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            continue;
+        }
+        if (num_blocks < 3 or then_bb == bid or else_bb == bid) continue;
 
         // Collect guaranteed-dominating block chain for `bid`:
         // `{bid, single-pred ancestors..., bb0}`.

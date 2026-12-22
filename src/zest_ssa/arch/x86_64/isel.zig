@@ -197,6 +197,11 @@ pub const CastOp = struct {
     src_bytes: u8,
     dst_bytes: u8,
     signed: bool = false,
+    /// True iff `src` is a 32-bit GP value whose x86_64 producer is proven to write a
+    /// 32-bit GP destination (unconditionally zero-extending bits `[63:32]`), and all
+    /// regalloc transfers (`movl` 4B `load_spill`, `movq` `move_reg`) preserve zero-extension.
+    /// Allows `emit_mir` to elide redundant `movl r32, r32` when `dst == src`.
+    src_zero_ext_32: bool = false,
 };
 
 pub const BrTableCase = struct {
@@ -344,6 +349,60 @@ fn scalarRegClass(ty: ScalarType) ?RegClass {
         .i1, .i8, .i16, .i32, .i64, .ptr => .gp,
         .f32, .f64, .v128, .v256 => .fp,
         .void, .i128 => null,
+    };
+}
+
+/// Returns true iff `val_id` is an `.i32` SSA value whose x86_64 MIR lowering ALWAYS writes
+/// its 32-bit GP destination register via an x86-64 32-bit GP instruction (which architecturally
+/// zeros bits `[63:32]`), making a subsequent `zext(i32 -> i64)` a no-op when `dst == src`.
+///
+/// Why: Hot indexing loops (`base64_encode`, `crc32c_slice8`, `radix_sort_u32`) compute 32-bit
+/// shifts/masks (`shrl`/`andl`) and zero-extend to `usize` for table lookup, emitting redundant
+/// `movl %r8d, %r8d` instructions when `zext` is lowered blindly.
+/// How: Strictly allowlists 32-bit GP ops whose x86_64 lowering unconditionally writes `r32`.
+/// Conservatively returns `false` for `.param` (ABI upper 32 bits undefined), `.trunc`,
+/// `.bitcast`, `.call*`, `.select`, `.icmp`/`.fcmp`, `.vextract`, and variable-count legacy
+/// shifts/rotates (where `cl & 31 == 0` is a no-op that may not write the destination register).
+fn isGuaranteedZeroExt32(func: *const Func, val_id: InstId, opts: IselOptions) bool {
+    const src = func.instConst(val_id);
+    if (src.ty != .i32) return false;
+    return switch (src.op) {
+        .iconst,
+        .load,
+        .add,
+        .sub,
+        .mul,
+        .div_u,
+        .div_s,
+        .rem_u,
+        .rem_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .neg,
+        .bit_not,
+        .bswap,
+        .clz,
+        .ctz,
+        .popcnt,
+        .zext,
+        .sext,
+        .vmovemask,
+        => true,
+        .shl, .shr_u, .shr_s => blk: {
+            // `selectInst` lowers constant-count shifts via legacy `shl/shr/sar r32, imm8`
+            // even when `has_bmi2 == true`, so `(imm & 31) == 0` is an architectural no-op
+            // that leaves bits `[63:32]` dirty; only variable-count shifts use BMI2 `shlx/shrx/sarx`.
+            const b = func.instConst(src.data.bin.b);
+            if (b.op == .iconst) break :blk (b.data.imm64 & 31) != 0;
+            break :blk opts.has_bmi2;
+        },
+        .rotl, .rotr => blk: {
+            const b = func.instConst(src.data.bin.b);
+            if (b.op != .iconst) break :blk false;
+            break :blk opts.has_bmi2 or (b.data.imm64 & 31) != 0;
+        },
+        else => false,
     };
 }
 
@@ -3263,10 +3322,13 @@ const Ctx = struct {
                     return;
                 }
                 if (inst.op == .sext and src_ty == .i1) return error.Unsupported;
+                const elidable_zext32 = inst.op == .zext and src_bs == 4 and dst_bs == 8 and
+                    isGuaranteedZeroExt32(self.func, inst.data.un.a, self.opts);
                 const payload = try self.addCastOp(.{
                     .src_bytes = src_bs,
                     .dst_bytes = dst_bs,
                     .signed = inst.op == .sext,
+                    .src_zero_ext_32 = elidable_zext32,
                 });
                 const op: X86Op = switch (inst.op) {
                     .zext => .zext,
@@ -3277,7 +3339,7 @@ const Ctx = struct {
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
                     .{ .vreg = dst, .kind = .def },
                     .{ .vreg = a_v, .kind = .use },
-                }, .{ .payload = payload });
+                }, .{ .flags = .{ .is_move = elidable_zext32 }, .payload = payload });
             },
             .ptr_to_int, .int_to_ptr => {
                 const dst = self.vregOf(iid);
@@ -5887,5 +5949,140 @@ test "phase2 rank6: isel avoids peeling live IV add(i, 1) into SIB disp when old
             }
         }
         try testing.expect(saw_disp8);
+    }
+}
+
+test "Phase 3B Rank 4: isel marks 32-bit zero-extending zext elidable and guards trunc/param/bitcast" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Positive: `and(i32, 0x3f)` and `shr_u(i32, 8)` -> `zext(i32 -> i64)` MUST be marked
+    //    `src_zero_ext_32 = true` and `is_move = true`.
+    {
+        var f = Func.init("rank4_zext32_positive", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c3f = try f.addIconst(gpa, bb0, .i32, 0x3f);
+        const c8 = try f.addIconst(gpa, bb0, .i32, 8);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = x, .b = c3f } });
+        const shifted = try f.appendInst(gpa, bb0, .shr_u, .i32, .{ .bin = .{ .a = x, .b = c8 } });
+        const z1 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = masked } });
+        const z2 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = shifted } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = z1, .b = z2 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var elidable_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .zext) {
+                const c = res.cast_ops.items[vi.payload];
+                try testing.expect(c.src_zero_ext_32);
+                try testing.expect(vi.flags.is_move);
+                elidable_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), elidable_count);
+    }
+
+    // 2. Negative: `trunc(i64 -> i32)`, `param(i32)`, and `bitcast(f32 -> i32)` -> `zext(i32 -> i64)`
+    //    MUST NOT set `src_zero_ext_32`!
+    {
+        var f = Func.init("rank4_zext32_negative", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const p64 = try f.addBlockParam(gpa, bb0, .i64);
+        const p32 = try f.addBlockParam(gpa, bb0, .i32);
+        const pf32 = try f.addBlockParam(gpa, bb0, .f32);
+        const tr = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = p64 } });
+        const bc = try f.appendInst(gpa, bb0, .bitcast, .i32, .{ .un = .{ .a = pf32 } });
+        const z_tr = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tr } });
+        const z_p32 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = p32 } });
+        const z_bc = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = bc } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = z_tr, .b = z_p32 } });
+        const s2 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = s1, .b = z_bc } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var non_elidable_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .zext) {
+                const c = res.cast_ops.items[vi.payload];
+                try testing.expect(!c.src_zero_ext_32);
+                try testing.expect(!vi.flags.is_move);
+                non_elidable_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), non_elidable_count);
+    }
+
+    // 3. Round 1 adversarial finding (BMI2 + constant count `(imm & 31) == 0`):
+    //    `isel` checks `b_inst.op == .iconst` BEFORE `has_bmi2`, emitting legacy `shl/shr/sar r32, imm8`
+    //    (which is an architectural no-op when `imm & 31 == 0` and can leave bits `[63:32]` dirty!).
+    //    Therefore `shl(p32, 0)`, `shr_u(p32, 0)`, `shr_s(p32, 32)` -> `zext(i32 -> i64)` MUST NOT
+    //    be marked `src_zero_ext_32` even when `has_bmi2 == true`, whereas variable-count
+    //    `shl(p32, cnt)` under `has_bmi2 == true` lowers to BMI2 `shlx` and MUST stay elidable!
+    {
+        var f = Func.init("rank4_zext32_bmi2_shift0_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const p32 = try f.addBlockParam(gpa, bb0, .i32);
+        const cnt = try f.addBlockParam(gpa, bb0, .i32);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+
+        const s_shl0 = try f.appendInst(gpa, bb0, .shl, .i32, .{ .bin = .{ .a = p32, .b = c0 } });
+        const s_shru0 = try f.appendInst(gpa, bb0, .shr_u, .i32, .{ .bin = .{ .a = p32, .b = c0 } });
+        const s_shrs32 = try f.appendInst(gpa, bb0, .shr_s, .i32, .{ .bin = .{ .a = p32, .b = c32 } });
+        const s_var = try f.appendInst(gpa, bb0, .shl, .i32, .{ .bin = .{ .a = p32, .b = cnt } });
+
+        const z1 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = s_shl0 } });
+        const z2 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = s_shru0 } });
+        const z3 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = s_shrs32 } });
+        const z4 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = s_var } });
+
+        const a1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = z1, .b = z2 } });
+        const a2 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a1, .b = z3 } });
+        const a3 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a2, .b = z4 } });
+        _ = try f.addRet(gpa, bb0, &.{a3});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer res.deinit(gpa);
+
+        var elidable: usize = 0;
+        var non_elidable: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .zext) {
+                const c = res.cast_ops.items[vi.payload];
+                if (c.src_zero_ext_32) {
+                    try testing.expect(vi.flags.is_move);
+                    elidable += 1;
+                } else {
+                    try testing.expect(!vi.flags.is_move);
+                    non_elidable += 1;
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), non_elidable);
+        try testing.expectEqual(@as(usize, 1), elidable);
     }
 }

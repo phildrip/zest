@@ -24845,3 +24845,472 @@ test "phase2 rank8: vinsert(vzero, 0) fold, single-IV SLP limit-K, and 2-exit ro
         try verify_mod.verify(gpa, &f);
     }
 }
+
+test "Phase 3B Rank 1: dead save/restore cancellation, spill-slot reuse, and width/call guards" {
+    const gpa = testing.allocator;
+
+    // Tiny synthetic target with 3 allocatable GP regs (r0, r1, r2; scratch r3) and
+    // 2 allocatable FP regs (v0, v1; scratch v2) to deterministically trigger spills
+    // and emergency live-through save/restores.
+    const tiny_target: mach.TargetDesc = .{
+        .gp_allocatable = 0b0111,
+        .fp_allocatable = 0b0011,
+        .gp_caller_saved = 0b0111,
+        .gp_callee_saved = 0b0000,
+        .fp_caller_saved = 0b0011,
+        .fp_callee_saved = 0b0000,
+        .scratch_gp = mach.PhysReg.fromIndex(3),
+        .scratch_fp = mach.PhysReg.fromIndex(2),
+    };
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+    const r2 = mach.PhysReg.fromIndex(2);
+
+    // 1. Positive (Rank 1A + 1B): Inside a loop with 2 live-through GP regs (`lt0`, `lt1`)
+    //    pinned in `r0, r1`, run a sequential chain of 6 short-lived 4-byte local spilled temps
+    //    `t0 -> t1 -> t2 -> t3 -> t4 -> t5` (each dead before loop exit).
+    //    Verify:
+    //    - Rank 1A: ZERO redundant back-to-back `load_spill(r, s)` -> `store_spill(r, s)`
+    //      save/restore thrashing pairs remain, and ZERO dead `load_spill(r, s)` immediately
+    //      overwritten by another `load_spill(r, s2)` without an intervening read!
+    //    - Rank 1B: The 6 non-overlapping local 4-byte spilled temps reuse stack slots
+    //      (<= 3 4-byte spill slots total, instead of 6 separate slots!).
+    {
+        var vf = mach.VFunc.init("rank1_chacha_thrash_and_reuse", tiny_target);
+        defer vf.deinit(gpa);
+
+        const b_entry = try vf.addBlock(gpa);
+        const b_loop = try vf.addBlock(gpa);
+        const b_exit = try vf.addBlock(gpa);
+        vf.block(b_loop).loop_depth = 1;
+
+        const lt0 = try vf.addVReg(gpa, .gp, 8);
+        const lt1 = try vf.addVReg(gpa, .gp, 8);
+        const lt2 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, b_entry, 1, &.{
+            .{ .vreg = lt0, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = lt1, .kind = .def, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = lt2, .kind = .def, .constraint = .{ .fixed = r2 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b_entry, 99, &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, b_entry, b_loop, &.{});
+
+        // Pin `lt0, lt1, lt2` with high use density inside `b_loop` (2 uses per inst) so they
+        // stay in `r0, r1, r2`, forcing `t0..t5` to spill and triggering emergency save/restore.
+        for (0..16) |_| {
+            _ = try vf.appendInst(gpa, b_loop, 5, &.{
+                .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+                .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+                .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+                .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+                .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+                .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+                .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+                .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+                .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+            }, .{});
+        }
+        const seed = try vf.addVReg(gpa, .gp, 4);
+        _ = try vf.appendInst(gpa, b_loop, 6, &.{
+            .{ .vreg = seed, .kind = .def },
+        }, .{});
+        var prev = seed;
+        var last_t = seed;
+        for (0..6) |step| {
+            const nxt = try vf.addVReg(gpa, .gp, 4);
+            _ = try vf.appendInst(gpa, b_loop, @intCast(10 + step), &.{
+                .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = prev, .kind = .use },
+            }, .{});
+            prev = nxt;
+            last_t = nxt;
+        }
+        // Consume `last_t` in a normal instruction (not the terminator!) so `lt0..lt2` can all
+        // stay live in `r0, r1, r2` across the entire loop without needing 4 regs at the terminator!
+        _ = try vf.appendInst(gpa, b_loop, 20, &.{
+            .{ .vreg = last_t, .kind = .use },
+            .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b_loop, 21, &.{
+            .{ .vreg = lt0, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, b_loop, b_loop, &.{});
+        try vf.addEdge(gpa, b_loop, b_exit, &.{});
+
+        _ = try vf.appendInst(gpa, b_exit, 30, &.{
+            .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Confirm `lt0..lt2` stayed in regs (so `t0..t5` truly spilled and forced save/restores).
+        try testing.expect(alloc.vreg_homes[lt0.index()] == .reg);
+        try testing.expect(alloc.vreg_homes[lt1.index()] == .reg);
+        try testing.expect(alloc.vreg_homes[lt2.index()] == .reg);
+        try testing.expect(alloc.vreg_homes[last_t.index()] == .spill);
+
+        // Rank 1B: count 4-byte spill slots — 6 sequential local temps must pack into <= 3 slots!
+        var slots_4b: usize = 0;
+        for (alloc.spill_slots) |si| {
+            if (si.size == 4) slots_4b += 1;
+        }
+        try testing.expect(slots_4b > 0 and slots_4b <= 3);
+
+        // Rank 1A: inspect the flattened edit stream across consecutive instructions in `b_loop`.
+        // There must be NO `load_spill(r, s)` immediately followed (with no intervening inst) by
+        // `store_spill(r, s)` or immediately overwritten by another `load_spill(r, s2)`!
+        const loop_insts = vf.blockConst(b_loop).insts.items;
+        for (0..loop_insts.len - 1) |k| {
+            const after_k = alloc.afterInstEdits(loop_insts[k]);
+            const before_next = alloc.beforeInstEdits(loop_insts[k + 1]);
+            // Check every `load_spill` in `after_k` against edits in `before_next` before `inst[k+1]`.
+            for (after_k, 0..) |ed_a, ai| {
+                if (ed_a != .load_spill) continue;
+                const la = ed_a.load_spill;
+                // Check if read by any remaining edit in `after_k`.
+                var read_in_after = false;
+                for (after_k[ai + 1 ..]) |ed_a2| {
+                    switch (ed_a2) {
+                        .store_spill => |s| if (s.class == la.class and s.src == la.dst) {
+                            read_in_after = true;
+                        },
+                        .move_reg => |m| if (m.class == la.class and m.src == la.dst) {
+                            read_in_after = true;
+                        },
+                        else => {},
+                    }
+                }
+                if (read_in_after) continue;
+                for (before_next) |ed_b| {
+                    switch (ed_b) {
+                        .store_spill => |sb| {
+                            // Must NOT redundantly store the exact `(class, reg, slot, size)` just loaded!
+                            if (sb.class == la.class and sb.src == la.dst and sb.slot == la.slot and sb.byte_size == la.byte_size) {
+                                return error.TestUnexpectedResult;
+                            }
+                            if (sb.class == la.class and sb.src == la.dst) break;
+                        },
+                        .load_spill => |lb| {
+                            if (lb.class == la.class and lb.dst == la.dst and !lb.foldable) {
+                                // Unfoldable overwrite of `la.dst` with no intervening read means `la` was dead!
+                                return error.TestUnexpectedResult;
+                            }
+                            if (lb.class == la.class and lb.dst == la.dst) break;
+                        },
+                        .move_reg => |mb| {
+                            if (mb.class == la.class and mb.src == la.dst) break;
+                            if (mb.class == la.class and mb.dst == la.dst) break;
+                        },
+                        .remat => |rb| {
+                            if (rb.class == la.class and rb.dst == la.dst) break;
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Negative (Rank 1B): Loop-carried spilled value `lc` MUST NEVER share a spill slot
+    //    with a local spilled temp `loc` inside the loop body!
+    {
+        var vf = mach.VFunc.init("rank1b_loop_carried_no_alias", tiny_target);
+        defer vf.deinit(gpa);
+
+        const b_entry = try vf.addBlock(gpa);
+        const b_loop = try vf.addBlock(gpa);
+        const b_exit = try vf.addBlock(gpa);
+        vf.block(b_loop).loop_depth = 1;
+
+        const lt0 = try vf.addVReg(gpa, .gp, 8);
+        const lt1 = try vf.addVReg(gpa, .gp, 8);
+        const lt2 = try vf.addVReg(gpa, .gp, 8);
+        const lc = try vf.addVReg(gpa, .gp, 4);
+        _ = try vf.appendInst(gpa, b_entry, 1, &.{
+            .{ .vreg = lt0, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = lt1, .kind = .def, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = lt2, .kind = .def, .constraint = .{ .fixed = r2 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b_entry, 2, &.{
+            .{ .vreg = lc, .kind = .def },
+        }, .{});
+        _ = try vf.appendInst(gpa, b_entry, 99, &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, b_entry, b_loop, &.{});
+
+        for (0..16) |_| {
+            _ = try vf.appendInst(gpa, b_loop, 5, &.{
+                .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+                .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+                .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+                .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+                .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+                .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+                .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+                .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+                .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+            }, .{});
+        }
+        const loc = try vf.addVReg(gpa, .gp, 4);
+        _ = try vf.appendInst(gpa, b_loop, 10, &.{
+            .{ .vreg = loc, .kind = .def },
+            .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{});
+        const loc2 = try vf.addVReg(gpa, .gp, 4);
+        _ = try vf.appendInst(gpa, b_loop, 11, &.{
+            .{ .vreg = loc2, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = loc, .kind = .use },
+            .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b_loop, 12, &.{
+            .{ .vreg = loc2, .kind = .use },
+            .{ .vreg = lt2, .kind = .use, .constraint = .{ .fixed = r2 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b_loop, 13, &.{
+            .{ .vreg = lt0, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, b_loop, b_loop, &.{});
+        try vf.addEdge(gpa, b_loop, b_exit, &.{});
+
+        // `lc` is used in `b_exit` so it is live across the entire loop!
+        _ = try vf.appendInst(gpa, b_exit, 30, &.{
+            .{ .vreg = lc, .kind = .use },
+            .{ .vreg = lt0, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = lt1, .kind = .use, .constraint = .{ .fixed = r1 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        const lc_home = alloc.vreg_homes[lc.index()];
+        const loc_home = alloc.vreg_homes[loc.index()];
+        try testing.expect(lc_home == .spill and loc_home == .spill);
+        try testing.expect(lc_home.spill != loc_home.spill);
+    }
+
+    // 3. Negative (Rank 1A): Partial 1-byte GP def on `r0` MUST NOT kill a preceding 8-byte
+    //    `load_spill` into `r0`, and a call reading `r0` MUST NOT allow `load_spill` into `r0`
+    //    to be killed!
+    {
+        var vf = mach.VFunc.init("rank1a_partial_and_call_guards", tiny_target);
+        defer vf.deinit(gpa);
+
+        const b0 = try vf.addBlock(gpa);
+        const v0 = try vf.addVReg(gpa, .gp, 8);
+        const v1 = try vf.addVReg(gpa, .gp, 8);
+        const v2 = try vf.addVReg(gpa, .gp, 8);
+        const sp = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, b0, 1, &.{
+            .{ .vreg = v0, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = v1, .kind = .def, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = v2, .kind = .def, .constraint = .{ .fixed = r2 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b0, 10, &.{
+            .{ .vreg = sp, .kind = .def },
+        }, .{});
+        // Intervening uses of `v0, v1, v2` keep all 3 regs occupied so `sp` MUST spill!
+        for (0..4) |_| {
+            _ = try vf.appendInst(gpa, b0, 11, &.{
+                .{ .vreg = v0, .kind = .use, .constraint = .{ .fixed = r0 } },
+                .{ .vreg = v1, .kind = .use, .constraint = .{ .fixed = r1 } },
+                .{ .vreg = v2, .kind = .use, .constraint = .{ .fixed = r2 } },
+            }, .{});
+        }
+        // Call reading `sp` in `r0` (and clobbering `r0`); `v0..v2` are live-through across the call!
+        const call_iid = try vf.appendInst(gpa, b0, 2, &.{
+            .{ .vreg = sp, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_call = true }, .clobbers_gp = r0.mask() });
+        // Partial 1-byte def on `r0` (does NOT overwrite upper 56 bits of `r0`!)
+        const p1 = try vf.addVReg(gpa, .gp, 1);
+        _ = try vf.appendInst(gpa, b0, 3, &.{
+            .{ .vreg = p1, .kind = .def, .constraint = .{ .fixed = r0 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b0, 4, &.{
+            .{ .vreg = v0, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = v1, .kind = .use, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = v2, .kind = .use, .constraint = .{ .fixed = r2 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, b0, 5, &.{
+            .{ .vreg = p1, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // `sp` must have spilled, and `before_inst[call_iid]` MUST still reload `sp` into `r0`!
+        try testing.expect(alloc.vreg_homes[sp.index()] == .spill);
+        var saw_call_arg_r0 = false;
+        for (alloc.beforeInstEdits(call_iid)) |ed| {
+            if (ed == .load_spill and ed.load_spill.dst == r0) saw_call_arg_r0 = true;
+        }
+        try testing.expect(saw_call_arg_r0);
+    }
+}
+
+test "Phase 3B Rank 3: simplify_cfg if-converts same-target br_if (binary_search pattern) and guards illegal types" {
+    const gpa = testing.allocator;
+
+    // 1. Positive (1 differing i64 arg — binary_search_u64 inner step):
+    //    `bb0 -> bb_loop(lo, len)`: `br_if cond, bb_join(mid, len), bb_join(lo, len)`
+    {
+        const buildSameTarget = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("rank3_same_target_1diff", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i64);
+
+                const bb0 = try f.addBlock(alloc);
+                const bb_join = try f.addBlock(alloc);
+
+                const lo = try f.addBlockParam(alloc, bb0, .i64);
+                const mid = try f.addBlockParam(alloc, bb0, .i64);
+                const key = try f.addBlockParam(alloc, bb0, .i64);
+                const len = try f.addBlockParam(alloc, bb0, .i64);
+
+                const cond = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = mid, .b = key } });
+                _ = try f.addBrIf(alloc, bb0, cond, bb_join, &.{ mid, len }, bb_join, &.{ lo, len });
+
+                const p_lo = try f.addBlockParam(alloc, bb_join, .i64);
+                const p_len = try f.addBlockParam(alloc, bb_join, .i64);
+                const sum = try f.appendInst(alloc, bb_join, .add, .i64, .{ .bin = .{ .a = p_lo, .b = p_len } });
+                _ = try f.addRet(alloc, bb_join, &.{sum});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+        var orig = try buildSameTarget(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildSameTarget(gpa);
+        defer opt.deinit(gpa);
+        const stats = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+
+        try testing.expect(stats.if_converted >= 1);
+        var has_select = false;
+        var has_br_if = false;
+        for (opt.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                if (opt.instConst(iid).op == .select) has_select = true;
+                if (opt.instConst(iid).op == .br_if) has_br_if = true;
+            }
+        }
+        try testing.expect(has_select);
+        try testing.expect(!has_br_if);
+
+        // Exact semantic equivalence across true and false branches.
+        for ([_][4]u64{ .{ 10, 20, 30, 5 }, .{ 10, 40, 30, 5 }, .{ 10, 30, 30, 7 } }) |args| {
+            const r_orig = evalSsaFunc(&orig, &args);
+            const r_opt = evalSsaFunc(&opt, &args);
+            try testing.expect(EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 2. Positive (0 differing args): `br_if cond, bb_join(a), bb_join(a)` -> direct `jmp`, 0 `select`!
+    {
+        var f = Func.init("rank3_same_target_0diff", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_join, &.{a}, bb_join, &.{a});
+        const p = try f.addBlockParam(gpa, bb_join, .i64);
+        _ = try f.addRet(gpa, bb_join, &.{p});
+        try verify_mod.verify(gpa, &f);
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                try testing.expect(f.instConst(iid).op != .br_if);
+                try testing.expect(f.instConst(iid).op != .select);
+            }
+        }
+    }
+
+    // 3. Positive (2 differing args including f64): legal on BOTH x86_64 and AArch64!
+    {
+        var f = Func.init("rank3_same_target_2diff_f64", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const fa = try f.addBlockParam(gpa, bb0, .f64);
+        const fb = try f.addBlockParam(gpa, bb0, .f64);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a, .b = b } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_join, &.{ a, fa }, bb_join, &.{ b, fb });
+
+        _ = try f.addBlockParam(gpa, bb_join, .i64);
+        const pf = try f.addBlockParam(gpa, bb_join, .f64);
+        _ = try f.addRet(gpa, bb_join, &.{pf});
+        try verify_mod.verify(gpa, &f);
+
+        const stats = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(stats.if_converted >= 1);
+    }
+
+    // 4. Negative (non-selectable `.i128` and `.v128` types & 3 differing args): MUST NOT if-convert!
+    inline for (.{ ir.ScalarType.i128, ir.ScalarType.v128 }) |bad_ty| {
+        var f = Func.init("rank3_same_target_bad_ty", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, bad_ty);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const c = try f.addBlockParam(gpa, bb0, .i1);
+        const va = try f.addBlockParam(gpa, bb0, bad_ty);
+        const vb = try f.addBlockParam(gpa, bb0, bad_ty);
+        _ = try f.addBrIf(gpa, bb0, c, bb_join, &.{va}, bb_join, &.{vb});
+
+        const p = try f.addBlockParam(gpa, bb_join, bad_ty);
+        _ = try f.addRet(gpa, bb_join, &.{p});
+        try verify_mod.verify(gpa, &f);
+
+        const stats = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), stats.if_converted);
+        try testing.expectEqual(ir.Opcode.br_if, f.instConst(f.blockConst(bb0).terminator().?).op);
+    }
+
+    {
+        var f = Func.init("rank3_same_target_3diff", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const c = try f.addBlockParam(gpa, bb0, .i1);
+        const a1 = try f.addBlockParam(gpa, bb0, .i64);
+        const a2 = try f.addBlockParam(gpa, bb0, .i64);
+        const b1 = try f.addBlockParam(gpa, bb0, .i64);
+        const b2 = try f.addBlockParam(gpa, bb0, .i64);
+        const c1 = try f.addBlockParam(gpa, bb0, .i64);
+        const c2 = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addBrIf(gpa, bb0, c, bb_join, &.{ a1, b1, c1 }, bb_join, &.{ a2, b2, c2 });
+
+        const pa = try f.addBlockParam(gpa, bb_join, .i64);
+        const pb = try f.addBlockParam(gpa, bb_join, .i64);
+        const pc = try f.addBlockParam(gpa, bb_join, .i64);
+        const s1 = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = pa, .b = pb } });
+        const s2 = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = s1, .b = pc } });
+        _ = try f.addRet(gpa, bb_join, &.{s2});
+        try verify_mod.verify(gpa, &f);
+
+        const stats = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), stats.if_converted);
+        try testing.expectEqual(ir.Opcode.br_if, f.instConst(f.blockConst(bb0).terminator().?).op);
+    }
+}
