@@ -26425,3 +26425,154 @@ test "Phase 4B R1 Defect 2: resolveParallelCopies preserves live multi-width scr
         try testing.expectEqual(init_slots[0], st.regs[2]); // scr <- old S0
     }
 }
+
+test "Phase 4C Rank 4B: intra-block sinkLocalLoads (pos chains & neg barriers/multi-use)" {
+    const gpa = testing.allocator;
+
+    // 1. Positive (BLAKE3 quarter-round shape): two early load-chains (sched[0], sched[1])
+    //    separated from their consumers by pure arithmetic sink immediately before their
+    //    respective consumers while preserving exact evaluation results.
+    {
+        var f = Func.init("phase4c_rank4b_sink_load_chain", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const slot = try f.addSlot(gpa, .{ .size = 64, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i32);
+        const b0 = try f.addBlockParam(gpa, bb0, .i32);
+        const idx0 = try f.addBlockParam(gpa, bb0, .i64);
+
+        const sa = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const c7 = try f.addIconst(gpa, bb0, .i32, 7);
+        const c11 = try f.addIconst(gpa, bb0, .i32, 11);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sa, .val = c7, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const p4 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = c4 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p4, .val = c11, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+
+        // Early load chain (after stores, before pure arithmetic):
+        const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx0, .b = c2 } });
+        const ld_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh } });
+        const ld_val = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = ld_ptr, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+
+        // Intervening pure arithmetic:
+        const t1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = a0, .b = b0 } });
+        const t2 = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = t1, .b = b0 } });
+        const t3 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = t2, .b = a0 } });
+        // Consumer of `ld_val`:
+        const out = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = t3, .b = ld_val } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+        try verify_mod.verify(gpa, &f);
+
+        const before_r0 = evalSsaFunc(&f, &.{ 5, 9, 0 });
+        const before_r1 = evalSsaFunc(&f, &.{ 5, 9, 1 });
+
+        const sunk = try licm.sinkLocalLoads(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(sunk >= 3); // `ld_val`, `ld_ptr`, `sh` all sank!
+
+        const insts = f.blockConst(bb0).insts.items;
+        const posOf = struct {
+            fn find(list: []const ir.InstId, id: ir.InstId) usize {
+                for (list, 0..) |x, idx| {
+                    if (x == id) return idx;
+                }
+                unreachable;
+            }
+        }.find;
+        // `sh`, `ld_ptr`, `ld_val` must all appear AFTER `t3` and right before `out`!
+        try testing.expect(posOf(insts, t3) < posOf(insts, sh));
+        try testing.expect(posOf(insts, sh) < posOf(insts, ld_ptr));
+        try testing.expect(posOf(insts, ld_ptr) < posOf(insts, ld_val));
+        try testing.expectEqual(posOf(insts, out) - 1, posOf(insts, ld_val));
+
+        try testing.expect(EvalResult.eql(before_r0, evalSsaFunc(&f, &.{ 5, 9, 0 })));
+        try testing.expect(EvalResult.eql(before_r1, evalSsaFunc(&f, &.{ 5, 9, 1 })));
+    }
+
+    // 2. Positive: `zext(load i8)` sinks together with its `load` immediately before consumer
+    //    so `load` stays immediately adjacent to `zext` (preserving `fused_zext_load`).
+    {
+        var f = Func.init("phase4c_rank4b_sink_zext_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const ld = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const zx = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = ld } });
+        const t1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = x, .b = x } });
+        const t2 = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = t1, .b = x } });
+        const out = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = t2, .b = zx } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+        try verify_mod.verify(gpa, &f);
+
+        const sunk = try licm.sinkLocalLoads(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 2), sunk);
+        const insts = f.blockConst(bb0).insts.items;
+        try testing.expectEqual(t2, insts[1]);
+        try testing.expectEqual(ld, insts[2]);
+        try testing.expectEqual(zx, insts[3]);
+        try testing.expectEqual(out, insts[4]);
+    }
+
+    // 3. Negative soundness guards: MUST NOT sink a load past:
+    //    (a) `store`, (b) `call`, (c) `div_u` (trapping!), (d) `atomic_rmw`, (e) volatile load,
+    //    AND MUST NOT sink a volatile/atomic load or multi-use load!
+    {
+        const BarrierKind = enum { store, call, div_u, atomic_rmw, volatile_load };
+        inline for ([_]BarrierKind{ .store, .call, .div_u, .atomic_rmw, .volatile_load }) |bk| {
+            var f = Func.init("phase4c_rank4b_neg_barrier", .{ .ptr_bits = 64, .endian = .little });
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, .i32);
+            const bb0 = try f.addBlock(gpa);
+            const p = try f.addBlockParam(gpa, bb0, .ptr);
+            const d = try f.addBlockParam(gpa, bb0, .i32);
+            const ld = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+            const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+            const barrier_id: ir.InstId = switch (bk) {
+                .store => try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = c1, .off = 0, .flags = ir.MemFlags.fromAlign(4) } }),
+                .call => try f.addCall(gpa, bb0, .i32, .nav, 1, 0, &.{p}),
+                .div_u => try f.appendInst(gpa, bb0, .div_u, .i32, .{ .bin = .{ .a = d, .b = c1 } }),
+                .atomic_rmw => try f.appendInst(gpa, bb0, .atomic_rmw, .i32, .{ .atomic_rmw = .{ .op = .add, .flags = .{ .align_log2 = 2, .is_atomic = true }, .ptr = p, .val = c1 } }),
+                .volatile_load => try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = .{ .align_log2 = 2, .is_volatile = true } } }),
+            };
+            const out = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = ld, .b = d } });
+            _ = try f.addRet(gpa, bb0, &.{out});
+            try verify_mod.verify(gpa, &f);
+
+            const sunk = try licm.sinkLocalLoads(gpa, &f);
+            try verify_mod.verify(gpa, &f);
+            try testing.expectEqual(@as(u32, 0), sunk);
+            // `ld` must still precede `barrier_id`!
+            var ld_pos: usize = 0;
+            var bar_pos: usize = 0;
+            for (f.blockConst(bb0).insts.items, 0..) |x, idx| {
+                if (x == ld) ld_pos = idx;
+                if (x == barrier_id) bar_pos = idx;
+            }
+            try testing.expect(ld_pos < bar_pos);
+        }
+
+        // Volatile load & multi-use load MUST NOT sink even across pure arithmetic.
+        var f2 = Func.init("phase4c_rank4b_neg_vol_multi", .{ .ptr_bits = 64, .endian = .little });
+        defer f2.deinit(gpa);
+        try f2.addRetType(gpa, .i32);
+        const bb0 = try f2.addBlock(gpa);
+        const p = try f2.addBlockParam(gpa, bb0, .ptr);
+        const d = try f2.addBlockParam(gpa, bb0, .i32);
+        const vld = try f2.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = .{ .align_log2 = 2, .is_volatile = true } } });
+        const mld = try f2.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 4, .flags = ir.MemFlags.fromAlign(4) } });
+        const t = try f2.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = d, .b = d } });
+        const s1 = try f2.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = t, .b = vld } });
+        const s2 = try f2.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s1, .b = mld } });
+        const s3 = try f2.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s2, .b = mld } });
+        _ = try f2.addRet(gpa, bb0, &.{s3});
+        try verify_mod.verify(gpa, &f2);
+
+        const sunk = try licm.sinkLocalLoads(gpa, &f2);
+        try testing.expectEqual(@as(u32, 0), sunk);
+    }
+}

@@ -443,6 +443,8 @@ pub fn tryGenerateX86_64(
 
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
     if (sunk_insts > 0) post_licm_changed = true;
+    const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
+    if (sunk_loads > 0) post_licm_changed = true;
     const sched_stats = try schedule.run(gpa, &ssa_func);
     if (sched_stats.blocks_scheduled > 0) post_licm_changed = true;
     if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
@@ -834,6 +836,8 @@ pub fn tryGenerateAarch64(
 
         const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
         if (sunk_insts > 0) middle_end_changed = true;
+        const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
+        if (sunk_loads > 0) middle_end_changed = true;
         const sched_stats = try schedule.run(gpa, &ssa_func);
         if (sched_stats.blocks_scheduled > 0) middle_end_changed = true;
     }
