@@ -193,6 +193,7 @@ pub const MemOp = struct {
 };
 
 pub const CmpOp = struct {
+    slot: ir.SlotId = .none,
     is_fp: bool = false,
     icond: ICmpCond = .eq,
     fcond: FCmpCond = .oeq,
@@ -1094,6 +1095,7 @@ pub fn select(
             fn markAddr(self: *@This(), f: *const Func, ptr_id: InstId, base_off: i32) Allocator.Error!void {
                 switch (matchMemAddr(f, ptr_id, base_off, self.use_counts)) {
                     .stack => {},
+                    .stack_sib => |s| try self.mark(s.index),
                     .sib => |s| {
                         try self.mark(s.base);
                         try self.mark(s.index);
@@ -1474,7 +1476,87 @@ pub fn select(
         }
     }
 
+    // Stamp `allow_scratch_gp_temp` from a single audited allowlist of x86_64 opcodes
+    // whose `emit_mir` lowering never reads or clobbers `r10`, enabling `regalloc.legalizeInst`
+    // to use `r10` as a single GP temp before emergency-spilling a live-through GP register.
+    for (out.vfunc.insts.items) |*vi| {
+        const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+        if (x86OpAllowsScratchGpTemp(xop)) {
+            vi.flags.allow_scratch_gp_temp = true;
+        }
+    }
+
     return out;
+}
+
+/// Conservative allowlist of x86_64 VInst opcodes guaranteed NEVER to read or clobber
+/// `r10` (`xtarget.gp.r10`) internally during `emit_mir.emitVInst`.
+///
+/// Explicitly excludes every op that touches `r10` internally (`fconst_bits`, `div_*`,
+/// `rem_*`, `clz_bsr`, `ctz_bsf`, `int_to_float_*`, `float_to_int_*`, `fneg`, `fabs`,
+/// `vreduce`, `fcmp`, `br_if_fcmp`, `br_table`), plus all calls, string ops, and terminators.
+fn x86OpAllowsScratchGpTemp(xop: X86Op) bool {
+    return switch (xop) {
+        .mov_imm,
+        .load,
+        .load_slot,
+        .load_sib,
+        .store,
+        .store_slot,
+        .store_sib,
+        .lea_add,
+        .lea_add_imm,
+        .lea_scale,
+        .imul_imm,
+        .rorx_imm,
+        .shlx,
+        .shrx,
+        .sarx,
+        .andn,
+        .blsr,
+        .blsi,
+        .blsmsk,
+        .gp_alu_mem,
+        .gp_alu_sib,
+        .gp_rmw_mem,
+        .gp_rmw_sib,
+        .add,
+        .add_imm,
+        .sub,
+        .sub_imm,
+        .imul,
+        .bit_and,
+        .bit_and_imm,
+        .bit_or,
+        .bit_or_imm,
+        .bit_xor,
+        .bit_xor_imm,
+        .shl_cl,
+        .shr_cl,
+        .sar_cl,
+        .shl_imm,
+        .shr_imm,
+        .sar_imm,
+        .rol_cl,
+        .ror_cl,
+        .rol_imm,
+        .ror_imm,
+        .neg,
+        .bit_not,
+        .bool_not,
+        .bswap,
+        .clz,
+        .ctz,
+        .popcnt,
+        .zext,
+        .sext,
+        .trunc,
+        .trunc_i1,
+        .bitcast_gp_to_fp,
+        .bitcast_fp_to_gp,
+        => true,
+        else => false,
+    };
 }
 
 const SmallZeroMemsetMatch = struct {
@@ -1499,11 +1581,13 @@ fn matchSmallZeroMemset(func: *const Func, inst: *const ir.Inst, use_counts: []c
     if (len > 0) {
         const base_disp: i32 = switch (addr) {
             .stack => |st| st.disp,
+            .stack_sib => |s| s.disp,
             .sib => |s| s.disp,
             .reg_disp => |rd| rd.disp,
             .reg => 0,
         };
-        _ = std.math.add(i32, base_disp, @intCast(len)) catch return null;
+        const end_disp = std.math.add(i32, base_disp, @intCast(len)) catch return null;
+        if (addr == .stack_sib and (end_disp < -(1 << 24) or end_disp > (1 << 24))) return null;
     }
     return .{ .len = len, .addr = addr };
 }
@@ -1702,6 +1786,7 @@ fn visitMemAddr(
 ) void {
     switch (matchMemAddr(func, ptr_id, base_off, use_counts)) {
         .stack => {},
+        .stack_sib => |s| visitFn(ctx, s.index),
         .sib => |s| {
             visitFn(ctx, s.base);
             visitFn(ctx, s.index);
@@ -2095,6 +2180,9 @@ fn isUsedLaterInBlock(
 
 const MemAddrMatch = union(enum) {
     stack: struct { slot: ir.SlotId, disp: i32 },
+    /// Frame-pointer SIB `[rbp + idx*scale + (slot_disp + disp)]` with ZERO base register.
+    /// `disp` is bounded to `[-2^24, +2^24]` so `slot_disp + disp` cannot overflow `i32`.
+    stack_sib: struct { slot: ir.SlotId, index: InstId, scale: u8, disp: i32 },
     sib: struct { base: InstId, index: InstId, scale: u8, disp: i32 },
     reg_disp: struct { base: InstId, disp: i32 },
     reg: InstId,
@@ -2267,7 +2355,69 @@ fn matchScaledShift(func: *const Func, off_id: InstId, base_off64: i64, use_coun
     return null;
 }
 
+/// Unwraps `stack_addr(slot, off0)` or `ptr_add(stack_addr(slot, off0), iconst d)` into
+/// `(slot, total_disp)` when `slot_off + d + extra_disp64` lies in `[-2^24, +2^24]`.
+///
+/// Why: `frame_layout` bounds every local slot displacement to `[-256 KiB, -1]`, so
+/// capping the folded offset at `±16 MiB` guarantees `slot_disps[slot] + disp` fits
+/// safely inside signed `i32` with >2 GiB headroom (no `r10` fallback needed in `emit_mir`).
+/// Larger displacements return `null`, cleanly falling back to `lea` + reg-base `.sib`.
+fn matchStackBase(func: *const Func, base_id: InstId, extra_disp64: i64) ?struct { slot: ir.SlotId, disp: i32 } {
+    const max_stack_sib_disp: i64 = 1 << 24;
+    const base_inst = func.instConst(base_id);
+    if (base_inst.op == .stack_addr) {
+        if (base_inst.data.slot_off.off > std.math.maxInt(i32)) return null;
+        const sum64: i64 = @as(i64, @intCast(base_inst.data.slot_off.off)) + extra_disp64;
+        if (sum64 >= -max_stack_sib_disp and sum64 <= max_stack_sib_disp) {
+            return .{ .slot = base_inst.data.slot_off.slot, .disp = @intCast(sum64) };
+        }
+        return null;
+    }
+    if (base_inst.op == .ptr_add) {
+        const off_i = func.instConst(base_inst.data.bin.b);
+        if (off_i.op == .iconst) {
+            if (fitsI32(off_i.data.imm64, 8)) |d| {
+                const inner = func.instConst(base_inst.data.bin.a);
+                if (inner.op == .stack_addr and inner.data.slot_off.off <= std.math.maxInt(i32)) {
+                    const sum64: i64 = @as(i64, @intCast(inner.data.slot_off.off)) + @as(i64, d) + extra_disp64;
+                    if (sum64 >= -max_stack_sib_disp and sum64 <= max_stack_sib_disp) {
+                        return .{ .slot = inner.data.slot_off.slot, .disp = @intCast(sum64) };
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn matchSibOrStackSib(
+    func: *const Func,
+    base: InstId,
+    index: InstId,
+    scale: u8,
+    disp: i32,
+) MemAddrMatch {
+    if (matchStackBase(func, base, disp)) |sb| {
+        return .{ .stack_sib = .{
+            .slot = sb.slot,
+            .index = index,
+            .scale = scale,
+            .disp = sb.disp,
+        } };
+    }
+    return .{ .sib = .{
+        .base = base,
+        .index = index,
+        .scale = scale,
+        .disp = disp,
+    } };
+}
+
 fn matchMemAddr(func: *const Func, ptr_id: InstId, base_off: i32, use_counts: []const u32) MemAddrMatch {
+    return matchMemAddrDepth(func, ptr_id, base_off, use_counts, 0);
+}
+
+fn matchMemAddrDepth(func: *const Func, ptr_id: InstId, base_off: i32, use_counts: []const u32, depth: u8) MemAddrMatch {
     const ptr_inst = func.instConst(ptr_id);
     if (ptr_inst.op == .stack_addr) {
         if (ptr_inst.data.slot_off.off <= std.math.maxInt(i32)) {
@@ -2284,7 +2434,7 @@ fn matchMemAddr(func: *const Func, ptr_id: InstId, base_off: i32, use_counts: []
         const pa_off = ptr_inst.data.bin.b;
         const off_inst = func.instConst(pa_off);
 
-        // Pattern 1: `ptr_add(base, iconst d)` -> `[base + base_off + d]` (or stack slot!)
+        // Pattern 1: `ptr_add(base, iconst d)` -> `[base + base_off + d]` (or stack slot / nested SIB!)
         if (off_inst.op == .iconst) {
             if (fitsI32(off_inst.data.imm64, 8)) |d| {
                 if (std.math.add(i32, base_off, d)) |total_disp| {
@@ -2296,6 +2446,15 @@ fn matchMemAddr(func: *const Func, ptr_id: InstId, base_off: i32, use_counts: []
                             }
                         } else |_| {}
                     }
+                    // Fold `ptr_add(ptr_add(stack_addr_or_base, idx * scale), iconst d)` into
+                    // a single `.stack_sib` / `.sib` / `.stack` / `.reg_disp` with combined displacement.
+                    if (depth == 0 and base_inst.op == .ptr_add) {
+                        const sub = matchMemAddrDepth(func, pa_base, total_disp, use_counts, 1);
+                        switch (sub) {
+                            .stack, .stack_sib, .sib, .reg_disp => return sub,
+                            .reg => {},
+                        }
+                    }
                     return .{ .reg_disp = .{ .base = pa_base, .disp = total_disp } };
                 } else |_| {}
             }
@@ -2303,48 +2462,28 @@ fn matchMemAddr(func: *const Func, ptr_id: InstId, base_off: i32, use_counts: []
         }
 
         // Pattern 2: `ptr_add(base, shl(idx_or_add_sub, k))` with `k in 1..3`
-        // -> `[base + idx*(1<<k) + base_off ± c*(1<<k)]`
+        // -> `[base + idx*(1<<k) + base_off ± c*(1<<k)]` (or `[rbp + idx*(1<<k) + disp]`)
         if (matchScaledShift(func, pa_off, base_off, use_counts)) |sc| {
-            return .{ .sib = .{
-                .base = pa_base,
-                .index = sc.index,
-                .scale = sc.scale,
-                .disp = sc.disp,
-            } };
+            return matchSibOrStackSib(func, pa_base, sc.index, sc.scale, sc.disp);
         }
 
         // Pattern 3: `ptr_add(base, add/sub(X, c))` -> folds nested `shl(add/sub(idx, d), k)`
-        // or flat `[base + X*1 + base_off ± c]`.
+        // or flat `[base + X*1 + base_off ± c]` (or `[rbp + X*1 + disp]`).
         if (matchIndexDelta(func, pa_off)) |outer| {
             const outer_disp64: i64 = @as(i64, base_off) + outer.delta;
             if (matchScaledShift(func, outer.index, outer_disp64, use_counts)) |sc| {
-                return .{ .sib = .{
-                    .base = pa_base,
-                    .index = sc.index,
-                    .scale = sc.scale,
-                    .disp = sc.disp,
-                } };
+                return matchSibOrStackSib(func, pa_base, sc.index, sc.scale, sc.disp);
             }
             if (!shouldSkipIndexDeltaPeel(pa_off, outer.index, use_counts) and
                 outer_disp64 >= std.math.minInt(i32) and outer_disp64 <= std.math.maxInt(i32))
             {
-                return .{ .sib = .{
-                    .base = pa_base,
-                    .index = outer.index,
-                    .scale = 1,
-                    .disp = @intCast(outer_disp64),
-                } };
+                return matchSibOrStackSib(func, pa_base, outer.index, 1, @intCast(outer_disp64));
             }
         }
 
-        // Pattern 4: `ptr_add(base, idx)` -> `[base + idx*1 + base_off]`
+        // Pattern 4: `ptr_add(base, idx)` -> `[base + idx*1 + base_off]` (or `[rbp + idx*1 + disp]`)
         if (off_inst.ty == .i64) {
-            return .{ .sib = .{
-                .base = pa_base,
-                .index = pa_off,
-                .scale = 1,
-                .disp = base_off,
-            } };
+            return matchSibOrStackSib(func, pa_base, pa_off, 1, base_off);
         }
     }
     return .{ .reg = ptr_id };
@@ -2522,6 +2661,20 @@ const Ctx = struct {
                     .{ .vreg = dst, .kind = .def },
                 }, .{ .payload = payload });
             },
+            .stack_sib => |s| {
+                const idx_v = self.vregOf(s.index);
+                const payload = try self.addMemOp(.{
+                    .slot = s.slot,
+                    .disp = s.disp,
+                    .byte_size = bs,
+                    .scale = s.scale,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load_sib), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = idx_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
             .sib => |s| {
                 const base_v = self.vregOf(s.base);
                 const idx_v = self.vregOf(s.index);
@@ -2585,6 +2738,19 @@ const Ctx = struct {
                     .is_fp = is_fp,
                 });
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store_slot), &.{
+                    .{ .vreg = zero_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .stack_sib => |s| {
+                const payload = try self.addMemOp(.{
+                    .slot = s.slot,
+                    .disp = s.disp + off,
+                    .byte_size = byte_size,
+                    .scale = s.scale,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store_sib), &.{
+                    .{ .vreg = self.vregOf(s.index), .kind = .use },
                     .{ .vreg = zero_v, .kind = .use },
                 }, .{ .payload = payload });
             },
@@ -2686,6 +2852,24 @@ const Ctx = struct {
                     const reg_v = self.vregOf(reg_op_id);
                     const ld = self.func.instConst(fused_ld);
                     switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
+                        .stack_sib => |s| {
+                            const payload = try self.addVecMemOp(.{
+                                .vop = vb.op,
+                                .elem = vb.elem,
+                                .mem = .{
+                                    .slot = s.slot,
+                                    .disp = s.disp,
+                                    .byte_size = 32,
+                                    .scale = s.scale,
+                                    .is_fp = true,
+                                },
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vbin_sib), &.{
+                                .{ .vreg = dst, .kind = .def },
+                                .{ .vreg = reg_v, .kind = .use },
+                                .{ .vreg = self.vregOf(s.index), .kind = .use },
+                            }, .{ .payload = payload });
+                        },
                         .sib => |s| {
                             const payload = try self.addVecMemOp(.{
                                 .vop = vb.op,
@@ -2815,6 +2999,18 @@ const Ctx = struct {
                 const vec_bytes: u8 = if (inst.ty == .v256) 32 else 16;
                 const mem_bytes: u8 = @intCast((@as(u32, vec_bytes) / vl.dst_elem.byteSize()) * vl.src_elem.byteSize());
                 switch (matchMemAddr(self.func, vl.ptr, vl.off, self.use_counts)) {
+                    .stack_sib => |s| {
+                        const payload = try self.addVecLoadExtOp(.{
+                            .src_elem = vl.src_elem,
+                            .dst_elem = vl.dst_elem,
+                            .signed = vl.signed,
+                            .mem = .{ .slot = s.slot, .disp = s.disp, .byte_size = mem_bytes, .scale = s.scale, .is_fp = true },
+                        });
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vload_ext_sib), &.{
+                            .{ .vreg = dst, .kind = .def },
+                            .{ .vreg = self.vregOf(s.index), .kind = .use },
+                        }, .{ .payload = payload });
+                    },
                     .sib => |s| {
                         const payload = try self.addVecLoadExtOp(.{
                             .src_elem = vl.src_elem,
@@ -3077,6 +3273,24 @@ const Ctx = struct {
                                 }, .{ .payload = payload });
                             }
                         },
+                        .stack_sib => |s| {
+                            const payload = try self.addGpRmwMemOp(.{
+                                .kind = kind,
+                                .mem = .{ .slot = s.slot, .disp = s.disp, .byte_size = bs, .scale = s.scale },
+                                .is_imm = is_imm,
+                                .imm32 = imm32,
+                            });
+                            if (is_imm) {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_sib), &.{
+                                    .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                }, .{ .payload = payload });
+                            } else {
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_rmw_sib), &.{
+                                    .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                    .{ .vreg = self.vregOf(rmw.rhs), .kind = .use },
+                                }, .{ .payload = payload });
+                            }
+                        },
                         .sib => |s| {
                             const payload = try self.addGpRmwMemOp(.{
                                 .kind = kind,
@@ -3148,6 +3362,20 @@ const Ctx = struct {
                             .is_fp = is_fp,
                         });
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store_slot), &.{
+                            .{ .vreg = val_v, .kind = .use },
+                        }, .{ .payload = payload });
+                    },
+                    .stack_sib => |s| {
+                        const idx_v = self.vregOf(s.index);
+                        const payload = try self.addMemOp(.{
+                            .slot = s.slot,
+                            .disp = s.disp,
+                            .byte_size = bs,
+                            .scale = s.scale,
+                            .is_fp = is_fp,
+                        });
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store_sib), &.{
+                            .{ .vreg = idx_v, .kind = .use },
                             .{ .vreg = val_v, .kind = .use },
                         }, .{ .payload = payload });
                     },
@@ -3317,6 +3545,17 @@ const Ctx = struct {
                         }
                     }
                     switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
+                        .stack_sib => |s| {
+                            const payload = try self.addGpAluMemOp(.{
+                                .kind = kind,
+                                .mem = .{ .slot = s.slot, .disp = s.disp, .byte_size = bs, .scale = s.scale },
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.gp_alu_sib), &.{
+                                .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                                .{ .vreg = other_v, .kind = .use },
+                                .{ .vreg = self.vregOf(s.index), .kind = .use },
+                            }, .{ .payload = payload });
+                        },
                         .sib => |s| {
                             const payload = try self.addGpAluMemOp(.{
                                 .kind = kind,
@@ -4248,6 +4487,23 @@ const Ctx = struct {
                             const ld = self.func.instConst(ld_id);
                             const reg_v = self.vregOf(reg_id);
                             switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
+                                .stack_sib => |s| {
+                                    const payload = try self.addCmpOp(.{
+                                        .slot = s.slot,
+                                        .is_fp = false,
+                                        .icond = cmp_cond,
+                                        .byte_size = bs,
+                                        .scale = s.scale,
+                                        .imm32 = s.disp,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_sib), &.{
+                                        .{ .vreg = reg_v, .kind = .use },
+                                        .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
                                 .sib => |s| {
                                     const payload = try self.addCmpOp(.{
                                         .is_fp = false,
@@ -6686,5 +6942,181 @@ test "Phase 3C Rank 8: isel movzbl/movzwl byte-mask, memory RMW fusion, and dire
         }
         try testing.expectEqual(@as(usize, 1), rorx_count);
         try testing.expectEqual(@as(usize, 1), shr_count);
+    }
+}
+
+test "Phase 4B Ranks 1 & 3: stack-base SIB addressing (pos & neg) and allow_scratch_gp_temp flags" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Positive: stack-base SIB for load (scales 1, 2, 4, 8), zext(load), store, gp_alu_sib,
+    //    gp_rmw_sib, nested `ptr_add(ptr_add(stack_addr, shl), const_off)`, and `shl(sub(idx, 15), 2)`.
+    {
+        var f = Func.init("phase4b_rank1_stack_sib", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const slot = try f.addSlot(gpa, .{ .size = 256, .alignment = 16 });
+
+        const bb0 = try f.addBlock(gpa);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const acc0 = try f.addBlockParam(gpa, bb0, .i32);
+
+        const sa = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const c15 = try f.addIconst(gpa, bb0, .i64, 15);
+        const c12 = try f.addIconst(gpa, bb0, .i64, 12);
+        const c1_32 = try f.addIconst(gpa, bb0, .i32, 1);
+
+        // Scale 1: `ptr_add(stack_addr, idx)` -> load i8 + zext i64
+        const p_s1 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = idx } });
+        const ld_s1 = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p_s1, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const z_s1 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = ld_s1 } });
+
+        // Scale 2: `ptr_add(stack_addr, shl(idx, 1))` -> load i16 + zext i64
+        const sh1 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c1 } });
+        const p_s2 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh1 } });
+        const ld_s2 = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = p_s2, .off = 4, .flags = ir.MemFlags.fromAlign(2) } });
+        const z_s2 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = ld_s2 } });
+
+        // Scale 4 with negative index delta (SHA-256 `w[i - 15]`): `ptr_add(stack_addr, shl(sub(idx, 15), 2))` -> gp_alu_sib
+        const sub15 = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = idx, .b = c15 } });
+        const sh2_m15 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = sub15, .b = c2 } });
+        const p_m15 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh2_m15 } });
+        const ld_m15 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p_m15, .off = 64, .flags = ir.MemFlags.fromAlign(4) } });
+        const acc1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = acc0, .b = ld_m15 } });
+
+        // Nested `ptr_add(ptr_add(stack_addr, shl(idx, 2)), iconst 12)` -> store_sib
+        const sh2 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c2 } });
+        const p_s4 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh2 } });
+        const p_s4_c12 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p_s4, .b = c12 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_s4_c12, .val = acc1, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+
+        // Scale 4 RMW: `slot[idx] += 1` -> gp_rmw_sib with `slot != .none`
+        const ld_rmw = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p_s4, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const add_rmw = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = ld_rmw, .b = c1_32 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_s4, .val = add_rmw, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+
+        // Scale 8: `ptr_add(stack_addr, shl(idx, 3))` -> load i64
+        const sh3 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c3 } });
+        const p_s8 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh3 } });
+        const ld_s8 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p_s8, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+
+        const z_acc1 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = acc1 } });
+        const t0 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = z_s1, .b = z_s2 } });
+        const t1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = t0, .b = ld_s8 } });
+        const out = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = t1, .b = z_acc1 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var stack_addr_count: usize = 0;
+        var stack_load_sib: usize = 0;
+        var stack_store_sib: usize = 0;
+        var stack_alu_sib: usize = 0;
+        var stack_rmw_sib: usize = 0;
+        var saw_alu_disp4 = false;
+        var saw_alu_scale8 = false;
+        var saw_zext32_elidable = false;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            switch (xop) {
+                .stack_addr => stack_addr_count += 1,
+                .load_sib => {
+                    const m = res.mem_ops.items[vi.payload];
+                    if (m.slot != .none) {
+                        stack_load_sib += 1;
+                        try testing.expectEqual(@as(u32, 2), vi.operands.len); // [def, idx]
+                        try testing.expect(vi.flags.allow_scratch_gp_temp);
+                    }
+                },
+                .store_sib => {
+                    const m = res.mem_ops.items[vi.payload];
+                    if (m.slot != .none) {
+                        stack_store_sib += 1;
+                        try testing.expectEqual(@as(u32, 2), vi.operands.len); // [idx, val]
+                        try testing.expectEqual(@as(i32, 12), m.disp);
+                        try testing.expect(vi.flags.allow_scratch_gp_temp);
+                    }
+                },
+                .gp_alu_sib => {
+                    const am = res.gp_alu_mem_ops.items[vi.payload];
+                    if (am.mem.slot != .none) {
+                        stack_alu_sib += 1;
+                        try testing.expectEqual(@as(u32, 3), vi.operands.len); // [def, other, idx]
+                        if (am.mem.scale == 4 and am.mem.disp == 4) saw_alu_disp4 = true; // 64 - 15*4 = 4
+                        if (am.mem.scale == 8 and am.mem.disp == 0) saw_alu_scale8 = true;
+                        try testing.expect(vi.flags.allow_scratch_gp_temp);
+                    }
+                },
+                .gp_rmw_sib => {
+                    const rmw = res.gp_rmw_mem_ops.items[vi.payload];
+                    if (rmw.mem.slot != .none) {
+                        stack_rmw_sib += 1;
+                        try testing.expectEqual(@as(u32, 1), vi.operands.len); // [idx] (is_imm == true)
+                        try testing.expect(vi.flags.allow_scratch_gp_temp);
+                    }
+                },
+                .zext => {
+                    const c = res.cast_ops.items[vi.payload];
+                    if (c.src_bytes == 4 and c.src_zero_ext_32) saw_zext32_elidable = true;
+                },
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), stack_addr_count);
+        try testing.expectEqual(@as(usize, 2), stack_load_sib); // scale 1, 2
+        try testing.expectEqual(@as(usize, 1), stack_store_sib);
+        try testing.expectEqual(@as(usize, 2), stack_alu_sib); // scale 4 (disp=4) + scale 8 (disp=0)
+        try testing.expect(saw_alu_disp4);
+        try testing.expect(saw_alu_scale8);
+        try testing.expectEqual(@as(usize, 1), stack_rmw_sib);
+        try testing.expect(saw_zext32_elidable);
+    }
+
+    // 2. Negative guard: huge displacement (> 16 MiB) MUST NOT fold into stack-base SIB
+    //    (must keep `stack_addr` + normal reg-base `.sib` so `slot_disp + disp` can never overflow i32),
+    //    and scratch-clobbering ops (`div_u`) MUST keep `allow_scratch_gp_temp == false`!
+    {
+        var f = Func.init("phase4b_rank1_disp_overflow_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const slot = try f.addSlot(gpa, .{ .size = 64, .alignment = 4 });
+
+        const bb0 = try f.addBlock(gpa);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const d = try f.addBlockParam(gpa, bb0, .i32);
+        const sa = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const sh2 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c2 } });
+        const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh2 } });
+        const ld = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0x4000_0000, .flags = ir.MemFlags.fromAlign(4) } });
+        const q = try f.appendInst(gpa, bb0, .div_u, .i32, .{ .bin = .{ .a = ld, .b = d } });
+        _ = try f.addRet(gpa, bb0, &.{q});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var saw_stack_addr = false;
+        var saw_div = false;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .stack_addr) saw_stack_addr = true;
+            if (xop == .load_sib) {
+                try testing.expectEqual(ir.SlotId.none, res.mem_ops.items[vi.payload].slot);
+            }
+            if (xop == .div_u) {
+                saw_div = true;
+                try testing.expect(!vi.flags.allow_scratch_gp_temp);
+            }
+        }
+        try testing.expect(saw_stack_addr);
+        try testing.expect(saw_div);
     }
 }

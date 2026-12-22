@@ -127,6 +127,21 @@ pub fn emitMir(
     for (isel_res.mem_ops.items) |m| {
         if (m.slot != .none) slot_used[m.slot.index()] = true;
     }
+    for (isel_res.gp_alu_mem_ops.items) |am| {
+        if (am.mem.slot != .none) slot_used[am.mem.slot.index()] = true;
+    }
+    for (isel_res.gp_rmw_mem_ops.items) |rmw| {
+        if (rmw.mem.slot != .none) slot_used[rmw.mem.slot.index()] = true;
+    }
+    for (isel_res.vbin_mem_ops.items) |vm| {
+        if (vm.mem.slot != .none) slot_used[vm.mem.slot.index()] = true;
+    }
+    for (isel_res.vload_ext_ops.items) |vl| {
+        if (vl.mem.slot != .none) slot_used[vl.mem.slot.index()] = true;
+    }
+    for (isel_res.cmp_ops.items) |c| {
+        if (c.slot != .none) slot_used[c.slot.index()] = true;
+    }
 
     var layout = try frame_layout.compute(gpa, ssa_func, .{
         .used_callee_saved_gp = alloc.used_callee_saved_gp,
@@ -1864,7 +1879,13 @@ const Emitter = struct {
                                 .disp = m.disp,
                             } },
                         };
-                    } else sibMem(
+                    } else if (m.slot != .none) self.stackSibMem(
+                        m.slot,
+                        xtarget.gpReg64(regs[1]),
+                        bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                        m.disp,
+                        xtarget.memSize(m.byte_size),
+                    ) else sibMem(
                         xtarget.gpReg64(regs[1]),
                         xtarget.gpReg64(regs[2]),
                         bits.Memory.Scale.fromFactor(@intCast(m.scale)),
@@ -1895,7 +1916,13 @@ const Emitter = struct {
                         assert(self.slot_disps[m.slot.index()] < 0);
                         break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
                     },
-                    .store_sib => sibMem(
+                    .store_sib => if (m.slot != .none) self.stackSibMem(
+                        m.slot,
+                        xtarget.gpReg64(regs[0]),
+                        bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                        m.disp,
+                        xtarget.memSize(m.byte_size),
+                    ) else sibMem(
                         xtarget.gpReg64(regs[0]),
                         xtarget.gpReg64(regs[1]),
                         bits.Memory.Scale.fromFactor(@intCast(m.scale)),
@@ -1906,7 +1933,7 @@ const Emitter = struct {
                 };
                 const val_pr = switch (xop) {
                     .store_slot => regs[0],
-                    .store_sib => regs[2],
+                    .store_sib => if (m.slot != .none) regs[1] else regs[2],
                     else => regs[1],
                 };
                 if (m.is_fp) {
@@ -2017,7 +2044,13 @@ const Emitter = struct {
                                 .disp = am.mem.disp,
                             } },
                         };
-                    } else sibMem(
+                    } else if (am.mem.slot != .none) self.stackSibMem(
+                        am.mem.slot,
+                        xtarget.gpReg64(regs[2]),
+                        bits.Memory.Scale.fromFactor(@intCast(am.mem.scale)),
+                        am.mem.disp,
+                        xtarget.memSize(bs),
+                    ) else sibMem(
                         xtarget.gpReg64(regs[2]),
                         xtarget.gpReg64(regs[3]),
                         bits.Memory.Scale.fromFactor(@intCast(am.mem.scale)),
@@ -2041,7 +2074,13 @@ const Emitter = struct {
                     .bit_xor => .{ ._, .xor },
                 };
                 const mem: bits.Memory = if (xop == .gp_rmw_sib)
-                    sibMem(
+                    if (rmw.mem.slot != .none) self.stackSibMem(
+                        rmw.mem.slot,
+                        xtarget.gpReg64(regs[0]),
+                        bits.Memory.Scale.fromFactor(@intCast(rmw.mem.scale)),
+                        rmw.mem.disp,
+                        xtarget.memSize(bs),
+                    ) else sibMem(
                         xtarget.gpReg64(regs[0]),
                         xtarget.gpReg64(regs[1]),
                         bits.Memory.Scale.fromFactor(@intCast(rmw.mem.scale)),
@@ -2619,7 +2658,13 @@ const Emitter = struct {
             .vbin_mem, .vbin_sib => {
                 const vm = self.isel_res.vbin_mem_ops.items[inst.payload];
                 const mem: bits.Memory = if (xop == .vbin_sib)
-                    sibMem(
+                    if (vm.mem.slot != .none) self.stackSibMem(
+                        vm.mem.slot,
+                        xtarget.gpReg64(regs[2]),
+                        bits.Memory.Scale.fromFactor(@intCast(vm.mem.scale)),
+                        vm.mem.disp,
+                        .yword,
+                    ) else sibMem(
                         xtarget.gpReg64(regs[2]),
                         xtarget.gpReg64(regs[3]),
                         bits.Memory.Scale.fromFactor(@intCast(vm.mem.scale)),
@@ -3013,7 +3058,13 @@ const Emitter = struct {
                 const dst = xtarget.fpRegWidth(regs[0], dst_bs);
                 const msz = xtarget.memSize(vl.mem.byte_size);
                 const mem: bits.Memory = if (xop == .vload_ext_sib)
-                    sibMem(
+                    if (vl.mem.slot != .none) self.stackSibMem(
+                        vl.mem.slot,
+                        xtarget.gpReg64(regs[1]),
+                        bits.Memory.Scale.fromFactor(@intCast(vl.mem.scale)),
+                        vl.mem.disp,
+                        msz,
+                    ) else sibMem(
                         xtarget.gpReg64(regs[1]),
                         xtarget.gpReg64(regs[2]),
                         bits.Memory.Scale.fromFactor(@intCast(vl.mem.scale)),
@@ -3332,7 +3383,13 @@ const Emitter = struct {
                 const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
                 if (hoisted_before) try self.emitHoistedEdits(bid);
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const mem = sibMem(
+                const mem = if (c.slot != .none) self.stackSibMem(
+                    c.slot,
+                    xtarget.gpReg64(regs[1]),
+                    bits.Memory.Scale.fromFactor(@intCast(c.scale)),
+                    c.imm32,
+                    xtarget.memSize(c.byte_size),
+                ) else sibMem(
                     xtarget.gpReg64(regs[1]),
                     xtarget.gpReg64(regs[2]),
                     bits.Memory.Scale.fromFactor(@intCast(c.scale)),
@@ -3893,6 +3950,24 @@ const Emitter = struct {
             .ueq => .e,
             .one => .ne,
         };
+    }
+
+    /// Builds a frame-pointer-based SIB operand `[rbp + index*scale + (slot_disp + disp)]`.
+    /// `isel.matchStackBase` caps `|disp| <= 16 MiB` and `frame_layout` caps frames at 256 KiB,
+    /// so `slot_disp + disp` is guaranteed to fit in signed `i32` without needing `r10`.
+    fn stackSibMem(
+        self: *const Emitter,
+        slot: ir.SlotId,
+        index: Register,
+        scale: bits.Memory.Scale,
+        disp: i32,
+        size: bits.Memory.Size,
+    ) bits.Memory {
+        const base_disp = self.slot_disps[slot.index()];
+        assert(base_disp < 0);
+        assert(index != .rsp);
+        const total_disp = std.math.add(i32, base_disp, disp) catch unreachable;
+        return sibMem(.rbp, index, scale, total_disp, size);
     }
 
     /// Returns true iff `vreg` is defined in `bid` by a non-FP `.load`/`.load_slot`/`.load_sib`
@@ -6721,4 +6796,74 @@ test "Phase 3C R1 Defect 2: tryMatchFoldRmw does not panic on 0-operand call_nav
         if (t == .call) saw_call = true;
     }
     try testing.expect(saw_call);
+}
+
+test "Phase 4B Rank 1: emitMir lowers stack-base SIB to [rbp + idx*scale + disp] with zero lea" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = ir.Func.init("phase4b_rank1_emit_stack_sib", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i32);
+    const cfg_mod = @import("../../cfg.zig");
+    const slot = try f.addSlot(gpa, .{ .size = 64, .alignment = 4 });
+
+    const bb0 = try f.addBlock(gpa);
+    const idx = try f.addBlockParam(gpa, bb0, .i64);
+    const acc0 = try f.addBlockParam(gpa, bb0, .i32);
+    const sa = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+    const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+    const sh2 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c2 } });
+    const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh2 } });
+
+    // `store_sib` (stack base)
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = acc0, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    // `gp_rmw_sib` (stack base): `slot[idx] += 1`
+    const ld_r = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    const add_r = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = ld_r, .b = c1 } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = add_r, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    // `gp_alu_sib` (stack base): `acc0 + slot[idx]`
+    const ld_a = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    const sum = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = acc0, .b = ld_a } });
+    _ = try f.addRet(gpa, bb0, &.{sum});
+
+    var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var isel_res = try isel.select(gpa, &f, &cfg, .{});
+    defer isel_res.deinit(gpa);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+    defer emit_res.mir.deinit(gpa);
+
+    const tags = emit_res.mir.instructions.items(.tag);
+    const ops_arr = emit_res.mir.instructions.items(.ops);
+    const datas = emit_res.mir.instructions.items(.data);
+    var lea_count: usize = 0;
+    var rbp_sib_mov_store: usize = 0;
+    var rbp_sib_add_rmw: usize = 0;
+    var rbp_sib_add_alu: usize = 0;
+    for (tags, ops_arr, datas) |t, o, d| {
+        if (t == .lea) lea_count += 1;
+        const payload_opt: ?u32 = switch (o) {
+            .rm, .mr => d.rx.payload,
+            .mi_s => d.x.payload + 1,
+            else => null,
+        };
+        if (payload_opt) |pl| {
+            const mem = emit_res.mir.extraData(Mir.Memory, pl).data;
+            if (mem.info.base == .reg and mem.base == @backingInt(Register.rbp) and
+                mem.info.scale == .@"4" and mem.info.index != .none)
+            {
+                if (t == .mov and o == .mr) rbp_sib_mov_store += 1;
+                if (t == .add and o == .mi_s) rbp_sib_add_rmw += 1;
+                if (t == .add and o == .rm) rbp_sib_add_alu += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), lea_count);
+    try testing.expectEqual(@as(usize, 1), rbp_sib_mov_store);
+    try testing.expectEqual(@as(usize, 1), rbp_sib_add_rmw);
+    try testing.expectEqual(@as(usize, 1), rbp_sib_add_alu);
 }

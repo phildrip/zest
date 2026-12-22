@@ -214,7 +214,11 @@ pub const VInstFlags = packed struct(u8) {
     is_hoistable: bool = false,
     /// Pure, zero-use, zero-clobber, scratch-free single-def op that RA may rematerialize instead of spilling.
     is_remat: bool = false,
-    _pad: u2 = 0,
+    /// Target explicitly guarantees that emitting this instruction NEVER reads or clobbers
+    /// `target.scratch_gp` internally, so `legalizeInst` may use `target.scratch_gp` as a
+    /// single temporary GP operand register before emergency-spilling a live-through GP register.
+    allow_scratch_gp_temp: bool = false,
+    _pad: u1 = 0,
 };
 
 /// Generic virtual machine instruction.

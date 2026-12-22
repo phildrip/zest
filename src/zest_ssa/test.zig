@@ -25874,3 +25874,554 @@ test "Phase 3C R1 Defect 3: gvn bit_and peelDemandedOr handles func.insts reallo
         try testing.expect(EvalResult.eql(evalSsaFunc(&orig, &args), evalSsaFunc(&opt, &args)));
     }
 }
+
+test "Phase 4B Rank 2: backedge affinity consistency and spill-slot coalescing (pos & neg)" {
+    const gpa = testing.allocator;
+
+    // 1. Positive: 4 allocatable GP regs with 6 loop-carried state variables (`s0..s5`),
+    //    where `s_in` and `s_out` have deliberately skewed live lengths & exit uses (mimicking
+    //    ChaCha20 / BLAKE3). Every chain MUST either keep the SAME physical register across the
+    //    backedge OR coalesce into the SAME spill slot -> ZERO backedge parallel-copy edits!
+    {
+        const tiny_target: mach.TargetDesc = .{
+            .gp_allocatable = 0b0000_1111, // r0..r3
+            .fp_allocatable = 0b0000_0001, // f0
+            .gp_caller_saved = 0b0000_1111,
+            .gp_callee_saved = 0,
+            .fp_caller_saved = 0b0000_0001,
+            .fp_callee_saved = 0,
+            .scratch_gp = mach.PhysReg.fromIndex(4),
+            .scratch_fp = mach.PhysReg.fromIndex(1),
+        };
+        var vf = mach.VFunc.init("rank2_backedge_coalesce", tiny_target);
+        defer vf.deinit(gpa);
+
+        const bb_pre = try vf.addBlock(gpa);
+        const bb_loop = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_loop).loop_depth = 1;
+
+        var inits: [6]mach.VReg = undefined;
+        var params: [6]mach.VReg = undefined;
+        var outs: [6]mach.VReg = undefined;
+        for (0..6) |i| {
+            inits[i] = try vf.addBlockParam(gpa, bb_pre, .gp, 4);
+            params[i] = try vf.addBlockParam(gpa, bb_loop, .gp, 4);
+            outs[i] = try vf.addVReg(gpa, .gp, 4);
+        }
+        _ = try vf.appendInst(gpa, bb_pre, 10, &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_pre, bb_loop, &inits);
+
+        // Update state words in skewed order (so earlier params have short `in` / long `out`,
+        // while later params have long `in` / short `out`) using 2-address tied ops!
+        // Use `outs[0]` at `i == 5` (like ChaCha20/BLAKE3 quarter-rounds) so all 6 chains
+        // are genuinely non-overlapping across `params[i] -> outs[i]`.
+        for (0..6) |i| {
+            const partner = if (i + 1 < 6) params[i + 1] else outs[0];
+            _ = try vf.appendInst(gpa, bb_loop, 20, &.{
+                .{ .vreg = outs[i], .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = params[i], .kind = .use },
+                .{ .vreg = partner, .kind = .use },
+            }, .{ .flags = .{ .allow_scratch_gp_temp = true } });
+        }
+        // Conditional branch back to `bb_loop` or out to `bb_exit`.
+        _ = try vf.appendInst(gpa, bb_loop, 30, &.{
+            .{ .vreg = outs[0], .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_loop, bb_loop, &outs);
+        try vf.addEdge(gpa, bb_loop, bb_exit, &.{});
+
+        // Give `outs[4]` and `outs[5]` extra uses in `bb_exit` (skewing `prio_weight` vs `params`).
+        const ret_v = try vf.addVReg(gpa, .gp, 4);
+        _ = try vf.appendInst(gpa, bb_exit, 20, &.{
+            .{ .vreg = ret_v, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = outs[4], .kind = .use },
+            .{ .vreg = outs[5], .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_exit, 40, &.{
+            .{ .vreg = ret_v, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var res = try regalloc.allocate(gpa, &vf);
+        defer res.deinit(gpa);
+
+        // Locate the backedge (critical edge `bb_loop -> tramp -> bb_loop`).
+        const tramp_bid = vf.blockConst(bb_loop).succs.items[0].target;
+        try testing.expectEqual(bb_loop, vf.blockConst(tramp_bid).succs.items[0].target);
+
+        // Every single loop-carried chain MUST have identical home across the backedge ->
+        // ZERO backedge parallel-copy edits!
+        try testing.expectEqual(@as(usize, 0), res.edgeEdits(tramp_bid, 0).len);
+    }
+
+    // 2. Negative soundness test: overlapping loop-carried intervals (`s_old` is STILL used
+    //    AFTER `s_new` is defined!) MUST NOT coalesce into the same spill slot!
+    {
+        const tiny_target: mach.TargetDesc = .{
+            .gp_allocatable = 0b0000_0011, // only r0, r1
+            .fp_allocatable = 0b0000_0001,
+            .gp_caller_saved = 0b0000_0011,
+            .gp_callee_saved = 0,
+            .fp_caller_saved = 0b0000_0001,
+            .fp_callee_saved = 0,
+            .scratch_gp = mach.PhysReg.fromIndex(2),
+            .scratch_fp = mach.PhysReg.fromIndex(1),
+        };
+        var vf = mach.VFunc.init("rank2_overlap_no_coalesce", tiny_target);
+        defer vf.deinit(gpa);
+
+        const bb_pre = try vf.addBlock(gpa);
+        const bb_loop = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_loop).loop_depth = 1;
+
+        // 2 hot pinned loop-carried vars occupy r0, r1; 3rd var (`s_old` -> `s_new`) MUST spill!
+        const a0 = try vf.addBlockParam(gpa, bb_pre, .gp, 4);
+        const b0 = try vf.addBlockParam(gpa, bb_pre, .gp, 4);
+        const s0 = try vf.addBlockParam(gpa, bb_pre, .gp, 4);
+
+        const a_in = try vf.addBlockParam(gpa, bb_loop, .gp, 4);
+        const b_in = try vf.addBlockParam(gpa, bb_loop, .gp, 4);
+        const s_old = try vf.addBlockParam(gpa, bb_loop, .gp, 4);
+        const s_new = try vf.addVReg(gpa, .gp, 4);
+        const a_out = try vf.addVReg(gpa, .gp, 4);
+        const b_out = try vf.addVReg(gpa, .gp, 4);
+
+        _ = try vf.appendInst(gpa, bb_pre, 10, &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_pre, bb_loop, &.{ a0, b0, s0 });
+
+        // Define `s_new` using `a_in`, while `s_old` is STILL LIVE below!
+        _ = try vf.appendInst(gpa, bb_loop, 20, &.{
+            .{ .vreg = s_new, .kind = .def },
+            .{ .vreg = a_in, .kind = .use },
+        }, .{});
+        // Heavy uses of `a_in` and `b_in` so they claim `r0` and `r1`, AND read `s_old` AFTER `s_new` is defined!
+        _ = try vf.appendInst(gpa, bb_loop, 20, &.{
+            .{ .vreg = a_out, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = a_in, .kind = .use },
+            .{ .vreg = s_old, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_loop, 20, &.{
+            .{ .vreg = b_out, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = b_in, .kind = .use },
+            .{ .vreg = s_new, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_loop, 30, &.{
+            .{ .vreg = a_out, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_loop, bb_loop, &.{ a_out, b_out, s_new });
+        try vf.addEdge(gpa, bb_loop, bb_exit, &.{});
+
+        _ = try vf.appendInst(gpa, bb_exit, 40, &.{
+            .{ .vreg = b_out, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var res = try regalloc.allocate(gpa, &vf);
+        defer res.deinit(gpa);
+
+        // `s_old` and `s_new` overlap in `bb_loop`, so their homes MUST NOT be equal!
+        const h_old = res.vreg_homes[s_old.index()];
+        const h_new = res.vreg_homes[s_new.index()];
+        try testing.expect(!h_old.eql(h_new));
+    }
+}
+
+test "Phase 4B Rank 3: scratch_gp fallback in legalizeInst (pos & neg), parallel-copy scratch src, and reload-cache-aware temp selection" {
+    const gpa = testing.allocator;
+
+    // 1. Part 3A Positive vs Negative: 2 allocatable GP regs (`r0`, `r1`), both live-through
+    //    across an instruction reading a spilled 3rd value (`v2`):
+    //    - `allow_scratch_gp_temp = true`: uses `r2` (`scratch_gp`) with ZERO emergency save/restore!
+    //    - `allow_scratch_gp_temp = false`: MUST NOT use `r2` (`scratch_gp`) and MUST save/restore!
+    inline for (.{ true, false }) |allow_scr| {
+        const tiny_target: mach.TargetDesc = .{
+            .gp_allocatable = 0b0000_0011, // r0, r1
+            .fp_allocatable = 0b0000_0001,
+            .gp_caller_saved = 0b0000_0011,
+            .gp_callee_saved = 0,
+            .fp_caller_saved = 0b0000_0001,
+            .fp_callee_saved = 0,
+            .scratch_gp = mach.PhysReg.fromIndex(2),
+            .scratch_fp = mach.PhysReg.fromIndex(1),
+        };
+        var vf = mach.VFunc.init("rank3_scratch_fallback", tiny_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const v0 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const v1 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const v2 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const v3 = try vf.addVReg(gpa, .gp, 8);
+
+        // Make `v0` and `v1` heavier so `v2` is the spilled one while `v0` & `v1` are live-through.
+        const use_iid = try vf.appendInst(gpa, bb0, 20, &.{
+            .{ .vreg = v3, .kind = .def },
+            .{ .vreg = v2, .kind = .use },
+        }, .{ .flags = .{ .allow_scratch_gp_temp = allow_scr } });
+        // Keep `v0` and `v1` heavily used after `use_iid`.
+        const sum0 = try vf.addVReg(gpa, .gp, 8);
+        const sum1 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, 21, &.{
+            .{ .vreg = sum0, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v0, .kind = .use },
+            .{ .vreg = v1, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb0, 21, &.{
+            .{ .vreg = sum1, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = sum0, .kind = .use },
+            .{ .vreg = v3, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb0, 21, &.{
+            .{ .vreg = sum1, .kind = .use },
+            .{ .vreg = v0, .kind = .use },
+            .{ .vreg = v1, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var res = try regalloc.allocate(gpa, &vf);
+        defer res.deinit(gpa);
+
+        const op_range = vf.insts.items[use_iid.index()].operands;
+        const regs = res.operand_regs[op_range.start .. op_range.start + op_range.len];
+        const used_scratch = (regs[0] == tiny_target.scratch_gp or regs[1] == tiny_target.scratch_gp);
+        var has_emergency_save = false;
+        for (res.beforeInstEdits(use_iid)) |ed| {
+            if (ed == .store_spill) has_emergency_save = true;
+        }
+        if (allow_scr) {
+            try testing.expect(used_scratch);
+            // Zero emergency save/restore on `use_iid` when `r2` handles the spilled operand!
+            try testing.expect(!has_emergency_save);
+        } else {
+            try testing.expect(!used_scratch);
+            // Must have emitted an emergency save/restore of a live-through reg!
+            try testing.expect(has_emergency_save);
+        }
+    }
+
+    // 2. Part 3A Soundness: `resolveParallelCopies` MUST read `src = .reg(scratch)` BEFORE
+    //    emitting any `spill <- spill` copy that internally clobbers `scratch`!
+    {
+        const tiny_target: mach.TargetDesc = .{
+            .gp_allocatable = 0b0000_0011,
+            .fp_allocatable = 0b0000_0001,
+            .gp_caller_saved = 0b0000_0011,
+            .gp_callee_saved = 0,
+            .fp_caller_saved = 0b0000_0001,
+            .fp_callee_saved = 0,
+            .scratch_gp = mach.PhysReg.fromIndex(2),
+            .scratch_fp = mach.PhysReg.fromIndex(1),
+        };
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.appendSlice(gpa, &.{
+            .{ .size = 8, .alignment = 8 },
+            .{ .size = 8, .alignment = 8 },
+            .{ .size = 8, .alignment = 8 },
+        });
+        var cycle_tmp: mach.SpillSlot = .none;
+        var out_edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer out_edits.deinit(gpa);
+
+        const copies = [_]regalloc.ParallelCopy{
+            // Placed FIRST deliberately: would clobber scratch_gp if emitted before copy 1!
+            .{ .class = .gp, .dst = .{ .spill = mach.SpillSlot.fromIndex(0) }, .src = .{ .spill = mach.SpillSlot.fromIndex(1) }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = mach.SpillSlot.fromIndex(2) }, .src = .{ .reg = tiny_target.scratch_gp }, .byte_size = 8 },
+        };
+        try regalloc.resolveParallelCopies(gpa, tiny_target, &copies, &slots, &cycle_tmp, &out_edits);
+
+        // The very first edit MUST store `scratch_gp` into slot 2 BEFORE `load_spill(scratch_gp, slot 1)`!
+        try testing.expect(out_edits.items.len >= 3);
+        try testing.expect(out_edits.items[0] == .store_spill);
+        try testing.expectEqual(mach.SpillSlot.fromIndex(2), out_edits.items[0].store_spill.slot);
+        try testing.expectEqual(tiny_target.scratch_gp, out_edits.items[0].store_spill.src);
+    }
+
+    // 3. Part 3B: Reload-cache-aware temp selection keeps spilled `out_ptr` in one free reg
+    //    across intervening spilled-operand instructions so `out_ptr` is reloaded ONLY ONCE!
+    //    (Single block so `out_ptr` stays spilled throughout while `h2, h3` die mid-block,
+    //    freeing 2 regs `r2, r3` for the alternating `out_ptr` / `x0` / `x1` epilogue stores.)
+    {
+        const target4: mach.TargetDesc = .{
+            .gp_allocatable = 0b0000_1111, // r0..r3
+            .fp_allocatable = 0b0000_0001,
+            .gp_caller_saved = 0b0000_1111,
+            .gp_callee_saved = 0,
+            .fp_caller_saved = 0b0000_0001,
+            .fp_callee_saved = 0,
+            .scratch_gp = mach.PhysReg.fromIndex(4),
+            .scratch_fp = mach.PhysReg.fromIndex(1),
+        };
+        var vf = mach.VFunc.init("rank3b_reload_cache_hint", target4);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const out_ptr = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const x0 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const x1 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const h0 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const h1 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const h2 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        const h3 = try vf.addBlockParam(gpa, bb0, .gp, 8);
+
+        // Give `h0..h3` heavy use weight so they claim `r0..r3` and force `out_ptr`, `x0`, `x1` to spill!
+        for (0..4) |_| {
+            _ = try vf.appendInst(gpa, bb0, 52, &.{ .{ .vreg = h0, .kind = .use }, .{ .vreg = h1, .kind = .use } }, .{});
+            _ = try vf.appendInst(gpa, bb0, 52, &.{ .{ .vreg = h2, .kind = .use }, .{ .vreg = h3, .kind = .use } }, .{});
+        }
+        // `h2` and `h3` are now dead, leaving 2 free regs while `h0` & `h1` remain live-through.
+        // Naive `@ctz` would clobber `out_ptr`'s temp reg on `x0`/`x1` (3 reloads of `out_ptr`);
+        // reload-cache-aware selection keeps `out_ptr` cached -> ONLY 1 reload!
+        _ = try vf.appendInst(gpa, bb0, 50, &.{ .{ .vreg = out_ptr, .kind = .use }, .{ .vreg = h0, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, 51, &.{ .{ .vreg = x0, .kind = .use }, .{ .vreg = h1, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, 50, &.{ .{ .vreg = out_ptr, .kind = .use }, .{ .vreg = h0, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, 51, &.{ .{ .vreg = x1, .kind = .use }, .{ .vreg = h1, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, 50, &.{ .{ .vreg = out_ptr, .kind = .use }, .{ .vreg = h0, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, 40, &.{ .{ .vreg = h0, .kind = .use }, .{ .vreg = h1, .kind = .use } }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var res = try regalloc.allocate(gpa, &vf);
+        defer res.deinit(gpa);
+
+        const out_home = res.vreg_homes[out_ptr.index()];
+        try testing.expect(out_home == .spill);
+        const out_slot = out_home.spill;
+
+        var out_reloads: usize = 0;
+        for (vf.blockConst(bb0).insts.items) |iid| {
+            for (res.beforeInstEdits(iid)) |ed| {
+                if (ed == .load_spill and ed.load_spill.slot == out_slot) out_reloads += 1;
+            }
+        }
+        // `out_ptr` MUST be loaded from `out_slot` ONLY ONCE across all 3 stores in `bb0`!
+        try testing.expectEqual(@as(usize, 1), out_reloads);
+    }
+
+    // 4. Part 3A+Cache: When two consecutive `allow_scratch_gp_temp` instructions both operate
+    //    on the same spilled value via `scratch_gp` under full GP pressure (`xor; rorx`),
+    //    `runForwardSpillCachePass` caches `scratch_gp` across the scratch-safe boundary
+    //    (eliminating the 2nd reload and intermediate dead store!), while an intervening
+    //    `allow_scratch_gp_temp = false` instruction MUST invalidate `scratch_gp`!
+    inline for (.{ true, false }) |mid_scratch_safe| {
+        const tiny_target: mach.TargetDesc = .{
+            .gp_allocatable = 0b0000_0011, // r0, r1
+            .fp_allocatable = 0b0000_0001,
+            .gp_caller_saved = 0b0000_0011,
+            .gp_callee_saved = 0,
+            .fp_caller_saved = 0b0000_0001,
+            .fp_callee_saved = 0,
+            .scratch_gp = mach.PhysReg.fromIndex(2),
+            .scratch_fp = mach.PhysReg.fromIndex(1),
+        };
+        var vf = mach.VFunc.init("rank3_scratch_cache_chain", tiny_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const h0 = try vf.addBlockParam(gpa, bb0, .gp, 4);
+        const h1 = try vf.addBlockParam(gpa, bb0, .gp, 4);
+        const s0 = try vf.addBlockParam(gpa, bb0, .gp, 4);
+
+        // Make `h0`, `h1` heavy so they claim `r0`, `r1` and `s0 -> s1 -> s2` spill to one slot!
+        const s1 = try vf.addVReg(gpa, .gp, 4);
+        const s2 = try vf.addVReg(gpa, .gp, 4);
+        const i_xor = try vf.appendInst(gpa, bb0, 20, &.{
+            .{ .vreg = s1, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = s0, .kind = .use },
+            .{ .vreg = h0, .kind = .use },
+        }, .{ .flags = .{ .allow_scratch_gp_temp = true } });
+        // Optional intervening instruction that either preserves or clobbers `scratch_gp`.
+        _ = try vf.appendInst(gpa, bb0, 22, &.{
+            .{ .vreg = h0, .kind = .use },
+            .{ .vreg = h1, .kind = .use },
+        }, .{ .flags = .{ .allow_scratch_gp_temp = mid_scratch_safe } });
+        const i_ror = try vf.appendInst(gpa, bb0, 21, &.{
+            .{ .vreg = s2, .kind = .def },
+            .{ .vreg = s1, .kind = .use },
+        }, .{ .flags = .{ .allow_scratch_gp_temp = true } });
+        for (0..3) |_| {
+            _ = try vf.appendInst(gpa, bb0, 22, &.{ .{ .vreg = h0, .kind = .use }, .{ .vreg = h1, .kind = .use } }, .{});
+        }
+        _ = try vf.appendInst(gpa, bb0, 40, &.{
+            .{ .vreg = s2, .kind = .use },
+            .{ .vreg = h0, .kind = .use },
+            .{ .vreg = h1, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var res = try regalloc.allocate(gpa, &vf);
+        defer res.deinit(gpa);
+
+        try testing.expect(res.vreg_homes[s0.index()] == .spill);
+        try testing.expect(res.vreg_homes[s1.index()] == .spill);
+        const ror_before = res.beforeInstEdits(i_ror);
+        var ror_reloads_s1 = false;
+        for (ror_before) |ed| {
+            if (ed == .load_spill and ed.load_spill.slot == res.vreg_homes[s1.index()].spill) {
+                ror_reloads_s1 = true;
+            }
+        }
+        const xor_after = res.afterInstEdits(i_xor);
+        if (mid_scratch_safe) {
+            // `r2` (`scratch_gp`) stayed live across the safe mid inst -> 0 reload before `i_ror`!
+            try testing.expect(!ror_reloads_s1);
+            // If `s1` and `s2` coalesced to the same slot, `i_xor`'s intermediate store is also dead!
+            if (res.vreg_homes[s2.index()] == .spill and
+                res.vreg_homes[s2.index()].spill == res.vreg_homes[s1.index()].spill)
+            {
+                try testing.expectEqual(@as(usize, 0), xor_after.len);
+            }
+        } else {
+            // Unsafe mid inst invalidated `scratch_gp` -> MUST reload `s1` before `i_ror`!
+            try testing.expect(ror_reloads_s1);
+        }
+    }
+}
+
+test "Phase 4B R1 Defect 2: resolveParallelCopies preserves live multi-width scratch across cycles and spill swaps" {
+    const gpa = testing.allocator;
+
+    const target: mach.TargetDesc = .{
+        .gp_allocatable = 0b0000_0011, // r0, r1
+        .fp_allocatable = 0b0000_0001,
+        .gp_caller_saved = 0b0000_0011,
+        .gp_callee_saved = 0,
+        .fp_caller_saved = 0b0000_0001,
+        .fp_callee_saved = 0,
+        .scratch_gp = mach.PhysReg.fromIndex(2), // r2 (acts as x86 r10)
+        .scratch_fp = mach.PhysReg.fromIndex(1),
+    };
+    const r0 = mach.PhysReg.fromIndex(0);
+    const scr = target.scratch_gp;
+
+    // Tiny faithful x86_64/AArch64 edit interpreter: 4B GP loads/moves zero-extend to 64b,
+    // 4B GP stores write low 32 bits (truncating upper 32 bits if a caller mistakenly saved an
+    // 8B register at 4B width!).
+    const Sim = struct {
+        fn run(
+            edits: []const regalloc.Edit,
+            regs_in: [4]u64,
+            slots_in: [8]u64,
+        ) struct { regs: [4]u64, slots: [8]u64 } {
+            var regs = regs_in;
+            var slots = slots_in;
+            for (edits) |ed| {
+                switch (ed) {
+                    .move_reg => |m| {
+                        const mask: u64 = if (m.byte_size == 4) 0xffff_ffff else std.math.maxInt(u64);
+                        regs[m.dst.index()] = regs[m.src.index()] & mask;
+                    },
+                    .load_spill => |l| {
+                        const mask: u64 = if (l.byte_size == 4) 0xffff_ffff else std.math.maxInt(u64);
+                        regs[l.dst.index()] = slots[l.slot.index()] & mask;
+                    },
+                    .store_spill => |s| {
+                        const mask: u64 = if (s.byte_size == 4) 0xffff_ffff else std.math.maxInt(u64);
+                        slots[s.slot.index()] = regs[s.src.index()] & mask;
+                    },
+                    .remat => unreachable,
+                }
+            }
+            return .{ .regs = regs, .slots = slots };
+        }
+    };
+
+    const s0 = mach.SpillSlot.fromIndex(0);
+    const s1 = mach.SpillSlot.fromIndex(1);
+    const s2 = mach.SpillSlot.fromIndex(2);
+    const s3 = mach.SpillSlot.fromIndex(3);
+    const s4 = mach.SpillSlot.fromIndex(4);
+
+    // Case 1 (Repro 1): 3-copy cycle `[S0 <- scr, R0 <- S0, scr <- R0]`.
+    {
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.appendSlice(gpa, &.{.{ .size = 8, .alignment = 8 }});
+        var cycle_tmp: mach.SpillSlot = .none;
+        var out_edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer out_edits.deinit(gpa);
+
+        const copies = [_]regalloc.ParallelCopy{
+            .{ .class = .gp, .dst = .{ .spill = s0 }, .src = .{ .reg = scr }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .reg = r0 }, .src = .{ .spill = s0 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .reg = scr }, .src = .{ .reg = r0 }, .byte_size = 8 },
+        };
+        try regalloc.resolveParallelCopies(gpa, target, &copies, &slots, &cycle_tmp, &out_edits);
+
+        const init_regs = [4]u64{ 0xAAAA_1111_2222_3333, 0, 0xCCCC_5555_6666_7777, 0 };
+        const init_slots = [8]u64{ 0xBBBB_8888_9999_0000, 0, 0, 0, 0, 0, 0, 0 };
+        const st = Sim.run(out_edits.items, init_regs, init_slots);
+        try testing.expectEqual(init_regs[2], st.slots[0]); // S0 <- old scr
+        try testing.expectEqual(init_slots[0], st.regs[0]); // R0 <- old S0
+        try testing.expectEqual(init_regs[0], st.regs[2]); // scr <- old R0
+    }
+
+    // Case 2 (Repro 2): 2-copy swap `[S0 <- scr, scr <- S0]` (must not alias `cycle_tmp_slot` when saving `scr`!).
+    {
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.appendSlice(gpa, &.{.{ .size = 8, .alignment = 8 }});
+        var cycle_tmp: mach.SpillSlot = .none;
+        var out_edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer out_edits.deinit(gpa);
+
+        const copies = [_]regalloc.ParallelCopy{
+            .{ .class = .gp, .dst = .{ .spill = s0 }, .src = .{ .reg = scr }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .reg = scr }, .src = .{ .spill = s0 }, .byte_size = 8 },
+        };
+        try regalloc.resolveParallelCopies(gpa, target, &copies, &slots, &cycle_tmp, &out_edits);
+
+        const init_regs = [4]u64{ 0, 0, 0xDEAD_BEEF_CAFE_BABE, 0 };
+        const init_slots = [8]u64{ 0x1234_5678_9ABC_DEF0, 0, 0, 0, 0, 0, 0, 0 };
+        const st = Sim.run(out_edits.items, init_regs, init_slots);
+        try testing.expectEqual(init_regs[2], st.slots[0]); // S0 <- old scr
+        try testing.expectEqual(init_slots[0], st.regs[2]); // scr <- old S0
+    }
+
+    // Case 3 (Multi-width scratch reads): 8B read `{ S1 <- scr, 8 }` followed by 4B read `{ S2 <- scr, 4 }`
+    // while `{ S3 <- S4, 8 }` must save/restore `scr` (forced because `{ S1 <- scr }` and `{ scr <- S1 }` cycle!).
+    {
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.appendNTimes(gpa, .{ .size = 8, .alignment = 8 }, 5);
+        var cycle_tmp: mach.SpillSlot = .none;
+        var out_edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer out_edits.deinit(gpa);
+
+        const copies = [_]regalloc.ParallelCopy{
+            .{ .class = .gp, .dst = .{ .spill = s3 }, .src = .{ .spill = s4 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = s1 }, .src = .{ .reg = scr }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = s2 }, .src = .{ .reg = scr }, .byte_size = 4 },
+            .{ .class = .gp, .dst = .{ .reg = scr }, .src = .{ .spill = s1 }, .byte_size = 8 },
+        };
+        try regalloc.resolveParallelCopies(gpa, target, &copies, &slots, &cycle_tmp, &out_edits);
+
+        const init_regs = [4]u64{ 0, 0, 0xFEDC_BA98_7654_3210, 0 };
+        const init_slots = [8]u64{ 0, 0x1111_2222_3333_4444, 0, 0, 0x5555_6666_7777_8888, 0, 0, 0 };
+        const st = Sim.run(out_edits.items, init_regs, init_slots);
+        try testing.expectEqual(init_regs[2], st.slots[1]); // S1 <- full 64-bit old scr!
+        try testing.expectEqual(init_regs[2] & 0xffff_ffff, st.slots[2]); // S2 <- low 32-bit old scr!
+        try testing.expectEqual(init_slots[1], st.regs[2]); // scr <- old S1
+        try testing.expectEqual(init_slots[4], st.slots[3]); // S3 <- old S4
+    }
+
+    // Case 4 (Spill-to-spill cycle while `scr` is occupied): `[S0 <- S1, S1 <- S0, scr <- S0]`.
+    {
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.appendNTimes(gpa, .{ .size = 8, .alignment = 8 }, 2);
+        var cycle_tmp: mach.SpillSlot = .none;
+        var out_edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer out_edits.deinit(gpa);
+
+        const copies = [_]regalloc.ParallelCopy{
+            .{ .class = .gp, .dst = .{ .spill = s0 }, .src = .{ .spill = s1 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = s1 }, .src = .{ .spill = s0 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .reg = scr }, .src = .{ .spill = s0 }, .byte_size = 8 },
+        };
+        try regalloc.resolveParallelCopies(gpa, target, &copies, &slots, &cycle_tmp, &out_edits);
+
+        const init_regs = [4]u64{ 0, 0, 0, 0 };
+        const init_slots = [8]u64{ 0xAAAA_0000_AAAA_0000, 0xBBBB_1111_BBBB_1111, 0, 0, 0, 0, 0, 0 };
+        const st = Sim.run(out_edits.items, init_regs, init_slots);
+        try testing.expectEqual(init_slots[1], st.slots[0]); // S0 <- old S1
+        try testing.expectEqual(init_slots[0], st.slots[1]); // S1 <- old S0
+        try testing.expectEqual(init_slots[0], st.regs[2]); // scr <- old S0
+    }
+}
