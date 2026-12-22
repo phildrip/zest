@@ -528,6 +528,23 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
     const op_live_after = try gpa.alloc(bool, vfunc.operands.items.len);
     defer gpa.free(op_live_after);
 
+    // Precompute registers already touched by linear scan / fixed operands / clobbers
+    // (plus caller-saved regs) so `legalizeInst`'s spill-temp selection can prefer high-index
+    // already-used regs without forcing extra callee-saved prologue/epilogue saves.
+    var func_used_regs: [2]u64 = .{ vfunc.target.gp_caller_saved, vfunc.target.fp_caller_saved };
+    for (vfunc.vregs.items, split_state.vreg_homes) |info, h| {
+        if (h == .reg) func_used_regs[@backingInt(info.class)] |= h.reg.mask();
+    }
+    for (vfunc.insts.items) |inst| {
+        func_used_regs[@backingInt(RegClass.gp)] |= inst.clobbers_gp;
+        func_used_regs[@backingInt(RegClass.fp)] |= inst.clobbers_fp;
+    }
+    for (vfunc.operands.items) |op| {
+        if (op.constraint == .fixed) {
+            func_used_regs[@backingInt(vfunc.vregInfo(op.vreg).class)] |= op.constraint.fixed.mask();
+        }
+    }
+
     var legalize_ctx: LegalizeCtx = .{
         .gpa = gpa,
         .vfunc = vfunc,
@@ -538,6 +555,7 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         .edits = &edits,
         .cycle_tmp_slot = &cycle_tmp_slot,
         .save_slot_pool = &save_slot_pool,
+        .func_used_regs = func_used_regs,
     };
 
     for (rpo_blocks) |bid| {
@@ -664,6 +682,8 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         rpo_blocks,
         &split_state,
         operand_regs,
+        live_out,
+        words,
         num_home_slots,
         spill_slots.items.len,
         before_inst,
@@ -3413,6 +3433,8 @@ fn optimizeBlockSpillReloads(
     rpo_blocks: []const MBlockId,
     split_state: *const SplitState,
     operand_regs: []const PhysReg,
+    live_out: []const u64,
+    words: usize,
     num_home_slots: u32,
     num_spill_slots: usize,
     before_inst: []ExtraRange,
@@ -3454,6 +3476,8 @@ fn optimizeBlockSpillReloads(
             vfunc,
             rpo_blocks,
             split_state,
+            live_out,
+            words,
             num_home_slots,
             num_spill_slots,
             before_inst,
@@ -3467,26 +3491,28 @@ fn optimizeBlockSpillReloads(
 }
 
 /// Backward intra-block pass that deletes dead `store_spill(r, slot, w)` edits whose
-/// spill slot is overwritten at `>= w` bytes before any intervening `load_spill` or
-/// potential block-exit read.
+/// spill slot is never read before being overwritten at `>= w` bytes or reaching block
+/// exit without being live-out.
 ///
 /// Why: Once `runForwardSpillCachePass` eliminates a reload between two back-to-back
-/// updates of a spilled vreg (e.g. ChaCha20 `xor; rorx` writing the same slot `-0x48`),
-/// the first `store_spill` becomes completely dead. Deleting it also exposes dead-load
-/// / dead-move cleanup on the next round.
+/// updates (or between a single-block spilled temporary's def and its immediate sole use,
+/// e.g. BLAKE3's `movzbl` index spill), the `store_spill` becomes completely dead. Using
+/// exact `live_out` + outgoing edge homes/edits lets us eliminate dead home spill stores
+/// in addition to overwritten stores and emergency save slots.
 ///
-/// How: Walks each block backward over `after_inst` and `before_inst` edits maintaining
-/// `slot_dead_w[s]` (`0` = live, `w > 0` = guaranteed overwritten at `>= w` bytes before
-/// any read). Home spill slots (`< num_home_slots`) start live (`0`) at block exit and
-/// before `.before_terminator` edge edits; intra-instruction emergency save slots
-/// (`>= num_home_slots`) are never live across blocks so they start dead (`255`) at
-/// block exit (and reset to `0` at `.before_terminator` edge edits in case `cycle_tmp_slot`
-/// is referenced). Every `load_spill(_, s, _)` (including `foldable` ones) marks `s` live.
+/// How: For each block `bid`, initializes `slot_dead_w` to `255` (dead) and marks live
+/// (`0`) every spill slot holding a `live_out[bi]` vreg, an outgoing `edgeArgs` value, a
+/// successor `block_param` (covering coalesced spill-to-spill edges with 0 edge edits), or
+/// a `.load_spill` in `.on_edge` outgoing edits. Walks backward through `after_inst` and
+/// `before_inst` (and scans `.before_terminator` edge edits in reverse without deleting
+/// them to model their exact reads/overwrites).
 fn eliminateDeadBlockSpillStores(
     gpa: Allocator,
     vfunc: *const VFunc,
     rpo_blocks: []const MBlockId,
     split_state: *const SplitState,
+    live_out: []const u64,
+    words: usize,
     num_home_slots: u32,
     num_spill_slots: usize,
     before_inst: []ExtraRange,
@@ -3495,6 +3521,7 @@ fn eliminateDeadBlockSpillStores(
     block_edge_base: []const u32,
     edits: *std.ArrayListUnmanaged(Edit),
 ) Allocator.Error!u32 {
+    _ = num_home_slots;
     const old_edits = edits.items;
     if (old_edits.len == 0 or num_spill_slots == 0) return 0;
 
@@ -3511,7 +3538,7 @@ fn eliminateDeadBlockSpillStores(
         fn run(
             all_edits: []const Edit,
             range: ExtraRange,
-            keep_mask: []bool,
+            keep_mask: ?[]bool,
             dead_w: []u8,
             del_count: *u32,
         ) void {
@@ -3526,8 +3553,8 @@ fn eliminateDeadBlockSpillStores(
                     },
                     .store_spill => |s| {
                         const si = s.slot.index();
-                        if (dead_w[si] >= s.byte_size) {
-                            keep_mask[abs_idx] = false;
+                        if (keep_mask != null and dead_w[si] >= s.byte_size) {
+                            keep_mask.?[abs_idx] = false;
                             del_count.* += 1;
                         } else {
                             dead_w[si] = @max(dead_w[si], s.byte_size);
@@ -3539,12 +3566,52 @@ fn eliminateDeadBlockSpillStores(
         }
     }.run;
 
-    const home_bound = @min(@as(usize, num_home_slots), num_spill_slots);
     for (rpo_blocks) |bid| {
+        const bi = bid.index();
         const blk = vfunc.blockConst(bid);
-        @memset(slot_dead_w[0..home_bound], 0);
-        if (home_bound < num_spill_slots) {
-            @memset(slot_dead_w[home_bound..num_spill_slots], 255);
+        @memset(slot_dead_w, 255);
+
+        // 1. Mark spill slots live for all vregs live-out of `bid`.
+        if (words > 0) {
+            const out_bits = live_out[bi * words .. (bi + 1) * words];
+            for (out_bits, 0..) |word_val, wi| {
+                var bits = word_val;
+                while (bits != 0) {
+                    const tz: usize = @ctz(bits);
+                    bits &= bits - 1;
+                    const vi = wi * 64 + tz;
+                    if (vi >= vfunc.vregs.items.len) continue;
+                    const v = VReg.fromIndex(@intCast(vi));
+                    if (split_state.homeAtBlockEnd(v, bid) == .spill) {
+                        slot_dead_w[split_state.homeAtBlockEnd(v, bid).spill.index()] = 0;
+                    }
+                    if (split_state.vreg_homes[vi] == .spill) {
+                        slot_dead_w[split_state.vreg_homes[vi].spill.index()] = 0;
+                    }
+                }
+            }
+        }
+
+        // 2. Mark spill slots live for outgoing edge arguments, successor block params
+        //    (covering coalesced spill-to-spill edges), and `.on_edge` edge-edit reads.
+        const is_before_term_edge = blk.succs.items.len == 1 and
+            AllocResult.edgePlacement(vfunc, bid) == .before_terminator;
+        for (blk.succs.items, 0..) |edge, si| {
+            const target_blk = vfunc.blockConst(edge.target);
+            for (vfunc.edgeArgs(edge)) |arg_v| {
+                const h_end = split_state.homeAtBlockEnd(arg_v, bid);
+                if (h_end == .spill) slot_dead_w[h_end.spill.index()] = 0;
+            }
+            for (target_blk.params.items) |param_v| {
+                const h_start = split_state.homeAtBlockStart(param_v, edge.target);
+                if (h_start == .spill) slot_dead_w[h_start.spill.index()] = 0;
+            }
+            if (!is_before_term_edge) {
+                const er = edge_edits[block_edge_base[bi] + si];
+                for (old_edits[er.start .. er.start + er.len]) |ed| {
+                    if (ed == .load_spill) slot_dead_w[ed.load_spill.slot.index()] = 0;
+                }
+            }
         }
 
         var k: usize = blk.insts.items.len;
@@ -3562,11 +3629,10 @@ fn eliminateDeadBlockSpillStores(
             scanReverse(old_edits, before_inst[iid.index()], keep, slot_dead_w, &deleted);
 
             // Edge edits for `.before_terminator` blocks execute immediately before the
-            // terminator's `before_inst`, so mark all slots live above them.
-            if (inst.flags.is_terminator and blk.succs.items.len == 1 and
-                AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
-            {
-                @memset(slot_dead_w, 0);
+            // terminator's `before_inst`; scan them in reverse to model their exact reads
+            // and overwrites without deleting edge edits.
+            if (inst.flags.is_terminator and is_before_term_edge) {
+                scanReverse(old_edits, edge_edits[block_edge_base[bi]], null, slot_dead_w, &deleted);
             }
         }
     }
@@ -4222,13 +4288,7 @@ const BlockCacheHint = struct {
         }
     }
 
-    /// Selects a free register from `free_mask` (`!= 0`), preferring:
-    /// 1. An exact `(slot, byte_size)` match already cached in `free_mask` (100% cache hit!),
-    /// 2. A free register NOT holding another cached slot (`free_mask & ~cached_mask`),
-    /// 3. The least-recently-used (minimum `last_tick`) cached register in `free_mask` so
-    ///    repeatedly accessed spilled pointers (`out`, `cv`) survive across single-use reloads!
-    fn pickFreeReg(self: *const BlockCacheHint, rc: RegClass, free_mask: u64, slot_opt: ?SpillSlot, byte_size: u8) PhysReg {
-        assert(free_mask != 0);
+    fn findCachedReg(self: *const BlockCacheHint, rc: RegClass, free_mask: u64, slot_opt: ?SpillSlot, byte_size: u8) ?PhysReg {
         const ci = @backingInt(rc);
         if (slot_opt) |s| {
             if (rc == .fp or byte_size >= 4) {
@@ -4242,12 +4302,71 @@ const BlockCacheHint = struct {
                 }
             }
         }
+        return null;
+    }
+
+    /// Selects a free register from `free_mask` (`!= 0`), preferring:
+    /// 1. An exact `(slot, byte_size)` match already cached in `free_mask` (100% cache hit!),
+    /// 2. A free register NOT holding another cached slot (`free_mask & ~cached_mask`),
+    /// 3. The least-recently-used (minimum `last_tick`) cached register in `free_mask` so
+    ///    repeatedly accessed spilled pointers (`out`, `cv`) survive across single-use reloads!
+    fn pickFreeReg(self: *const BlockCacheHint, rc: RegClass, free_mask: u64, slot_opt: ?SpillSlot, byte_size: u8) PhysReg {
+        assert(free_mask != 0);
+        if (self.findCachedReg(rc, free_mask, slot_opt, byte_size)) |hit| return hit;
+        const ci = @backingInt(rc);
         const uncached = free_mask & ~self.cached_mask[ci];
         if (uncached != 0) return PhysReg.fromIndex(@intCast(@ctz(uncached)));
 
         var best_ri: u6 = @intCast(@ctz(free_mask));
         var best_tick: u32 = self.last_tick[ci][best_ri];
         var m = free_mask & (free_mask - 1);
+        while (m != 0) {
+            const ri: u6 = @intCast(@ctz(m));
+            m &= m - 1;
+            const t = self.last_tick[ci][ri];
+            if (t < best_tick) {
+                best_tick = t;
+                best_ri = ri;
+            }
+        }
+        return PhysReg.fromIndex(best_ri);
+    }
+
+    /// Def-aware free-register selector for spilled non-tied `.use` operands (e.g. a load's
+    /// spilled base pointer):
+    /// 1. Exact cache hit outside `avoid_mask` (0 reloads AND survives this instruction's def!).
+    /// 2. Exact cache hit inside `free_mask` (0 reloads right now!).
+    /// 3. Otherwise (must reload), avoid `avoid_mask` when non-empty and pick from the HIGH
+    ///    end (`63 - @clz`) of already-used/caller-saved uncached free registers so the newly
+    ///    reloaded pointer sits opposite linear scan's low-bit `@ctz` def assignments (killing
+    ///    cascading self-clobber reloads like BLAKE3's 8x `cv` prologue loads!).
+    fn pickFreeRegUse(
+        self: *const BlockCacheHint,
+        rc: RegClass,
+        free_mask: u64,
+        avoid_mask: u64,
+        prefer_mask: u64,
+        slot_opt: ?SpillSlot,
+        byte_size: u8,
+    ) PhysReg {
+        assert(free_mask != 0);
+        const non_def = free_mask & ~avoid_mask;
+        if (non_def != 0) {
+            if (self.findCachedReg(rc, non_def, slot_opt, byte_size)) |hit| return hit;
+        }
+        if (self.findCachedReg(rc, free_mask, slot_opt, byte_size)) |hit| return hit;
+
+        const cand = if (non_def != 0) non_def else free_mask;
+        const ci = @backingInt(rc);
+        const uncached = cand & ~self.cached_mask[ci];
+        if (uncached != 0) {
+            const pool = if ((uncached & prefer_mask) != 0) (uncached & prefer_mask) else uncached;
+            return PhysReg.fromIndex(@intCast(63 - @clz(pool)));
+        }
+
+        var best_ri: u6 = @intCast(@ctz(cand));
+        var best_tick: u32 = self.last_tick[ci][best_ri];
+        var m = cand & (cand - 1);
         while (m != 0) {
             const ri: u6 = @intCast(@ctz(m));
             m &= m - 1;
@@ -4305,6 +4424,7 @@ const LegalizeCtx = struct {
     edits: *std.ArrayListUnmanaged(Edit),
     cycle_tmp_slot: *SpillSlot,
     save_slot_pool: *[4]std.ArrayListUnmanaged(SpillSlot),
+    func_used_regs: [2]u64 = .{ 0, 0 },
     cache_hint: BlockCacheHint = .{},
 
     fn acquireSaveSlot(self: *LegalizeCtx, used_counts: *[4]usize, byte_size: u8) Allocator.Error!SpillSlot {
@@ -4537,6 +4657,23 @@ const LegalizeCtx = struct {
             d_mask.* |= chosen.mask();
         }
 
+        // Precompute physical registers that this instruction's defs/clobbers will overwrite
+        // (including `.any` defs whose linear-scan home is `.reg`) so Step 2c avoids loading
+        // a spilled use operand into a register that this very instruction immediately clobbers.
+        var inst_def_gp: u64 = used_def_gp | inst.clobbers_gp;
+        var inst_def_fp: u64 = used_def_fp | inst.clobbers_fp;
+        for (ops, 0..) |op, oi| {
+            if (op.kind == .use or op_regs[oi] != .none) continue;
+            const d_home = self.split_state.homeAtPos(op.vreg, def_pos);
+            if (d_home == .reg) {
+                if (self.vfunc.vregInfo(op.vreg).class == .gp) {
+                    inst_def_gp |= d_home.reg.mask();
+                } else {
+                    inst_def_fp |= d_home.reg.mask();
+                }
+            }
+        }
+
         // 2c. Assign remaining `.any` uses.
         for (ops, 0..) |op, oi| {
             if (op.kind != .use or op_regs[oi] != .none) continue;
@@ -4565,7 +4702,9 @@ const LegalizeCtx = struct {
                 chosen = home.reg;
             } else if ((avail & ~lt_mask) != 0) {
                 const pref_slot: ?SpillSlot = if (home == .spill) home.spill else null;
-                chosen = self.cache_hint.pickFreeReg(rc, avail & ~lt_mask, pref_slot, self.vfunc.vregInfo(op.vreg).byte_size);
+                const avoid_mask = if (rc == .gp) inst_def_gp else inst_def_fp;
+                const pref_regs = self.func_used_regs[@backingInt(rc)];
+                chosen = self.cache_hint.pickFreeRegUse(rc, avail & ~lt_mask, avoid_mask, pref_regs, pref_slot, self.vfunc.vregInfo(op.vreg).byte_size);
             } else if (inst.flags.is_terminator) {
                 // Terminators cannot emit after_inst restores; use reserved scratch if all
                 // allocatable regs hold live-through values.

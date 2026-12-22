@@ -5205,3 +5205,322 @@ pub fn unrollCountedLoops(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocato
 
     return total_unrolled;
 }
+
+/// Inserts a new `iconst` into `bb` immediately before `bb`'s terminator so it dominates
+/// every successor of `bb` without disturbing block-terminator invariants.
+fn insertIconstBeforeTerm(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    ty: ScalarType,
+    val: u64,
+) Allocator.Error!InstId {
+    const id = try func.addIconst(gpa, bb, ty, val);
+    const insts = &func.blockPtr(bb).insts;
+    const n = insts.items.len;
+    assert(n >= 2);
+    // Swap the newly appended `iconst` with the terminator immediately preceding it.
+    std.mem.swap(InstId, &insts.items[n - 2], &insts.items[n - 1]);
+    return id;
+}
+
+fn matchConstScaleOfIv(func: *const Func, inst: *const ir.Inst, iv: InstId, iv_ty: ScalarType) ?u64 {
+    if (inst.ty != iv_ty) return null;
+    if (inst.op == .shl and inst.data.bin.a == iv) {
+        const sh_i = func.instConst(inst.data.bin.b);
+        if (sh_i.op == .iconst and sh_i.data.imm64 >= 1 and sh_i.data.imm64 <= 16) {
+            return @as(u64, 1) << @intCast(sh_i.data.imm64);
+        }
+    } else if (inst.op == .mul) {
+        const c_id: InstId = if (inst.data.bin.a == iv)
+            inst.data.bin.b
+        else if (inst.data.bin.b == iv)
+            inst.data.bin.a
+        else
+            return null;
+        const ci = func.instConst(c_id);
+        if (ci.op == .iconst and ci.data.imm64 >= 2 and ci.data.imm64 <= 65536) {
+            return ci.data.imm64;
+        }
+    }
+    return null;
+}
+
+/// Returns true iff block `bid` belongs to loop `lid` (either directly or inside a
+/// nested sub-loop of `lid`).
+fn isBlockInLoop(cfg: *const Cfg, bid: BlockId, lid: LoopId) bool {
+    return isSameOrAncestorLoop(cfg, lid, cfg.block_loop[bid.index()]);
+}
+
+/// Strength-reduces counted induction variables whose ONLY non-latch/non-guard uses are
+/// identical constant-scale `shl(iv, k)` or `mul(iv, C)` ops (e.g. BLAKE3's round counter
+/// `r = 0..7` used solely via `r << 4` to index `blake3_msg_schedule`).
+///
+/// Why: Keeping an unscaled `r = 0..7` forces a `shl $4` on every iteration AND splits `r`
+/// from `r << 4` into two separate live ranges under high register pressure (causing `r` to
+/// spill in BLAKE3!). Scaling the IV directly (`r_off = 0, 16, ..., 112`) eliminates both
+/// the shift and the extra live range, raising `r_off`'s spill weight so it stays in a GP reg.
+///
+/// How: Requires a single outside preheader edge (`init_c`), a single backedge (`iv + step_c`),
+/// a dominating upper-bounding loop-exiting `br_if` guard (`stay_cond` in `{ult, ule, eq, ne}`
+/// against constant `limit_c`, with exact divisibility & strict `init_c < limit_c` for post-inc
+/// `.ne`), zero other uses of `iv`/`iv_next` across the entire function, and a strict
+/// checked-arithmetic no-overflow proof `(limit_c + step_c + 1) * scale <= max_val`.
+pub fn strengthReduceScaledIvs(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
+    if (cfg.loops.len == 0 or cfg.is_irreducible) return 0;
+
+    var total_reduced: u32 = 0;
+    var scale_insts: std.ArrayListUnmanaged(InstId) = .empty;
+    defer scale_insts.deinit(gpa);
+
+    for (cfg.loops, 0..) |lp, li| {
+        const lid = LoopId.fromIndex(@intCast(li));
+        const header = lp.header;
+        if (header.index() == 0) continue;
+
+        // Require exactly 1 outside predecessor (`preheader`) and 1 inside predecessor (`latch`).
+        var preheader: BlockId = .none;
+        var latch: BlockId = .none;
+        var outside_cnt: usize = 0;
+        var inside_cnt: usize = 0;
+        for (cfg.preds(header)) |p| {
+            if (isBlockInLoop(cfg, p, lid)) {
+                latch = p;
+                inside_cnt += 1;
+            } else {
+                preheader = p;
+                outside_cnt += 1;
+            }
+        }
+        if (outside_cnt != 1 or inside_cnt != 1) continue;
+        if (!cfg.dominates(preheader, header)) continue;
+
+        const pre_tid = func.blockConst(preheader).terminator() orelse continue;
+        const latch_tid = func.blockConst(latch).terminator() orelse continue;
+
+        // Extract the exact edge-arg slices entering `header` from `preheader` and `latch`.
+        const extractEdgeArgs = struct {
+            fn get(f: *const Func, tid: InstId, target: BlockId) ?ir.ExtraRange {
+                const t = f.instConst(tid);
+                return switch (t.op) {
+                    .jmp => if (t.data.jmp.target == target) t.data.jmp.args else null,
+                    .br_if => blk: {
+                        const br = f.getBrIf(t.data.br_if.payload);
+                        if (br.then_bb == target and br.else_bb == target) break :blk null;
+                        if (br.then_bb == target) break :blk br.then_args;
+                        if (br.else_bb == target) break :blk br.else_args;
+                        break :blk null;
+                    },
+                    else => null,
+                };
+            }
+        }.get;
+
+        const pre_args_range = extractEdgeArgs(func, pre_tid, header) orelse continue;
+        const latch_args_range = extractEdgeArgs(func, latch_tid, header) orelse continue;
+
+        const hdr_params = func.blockConst(header).params.items;
+        if (pre_args_range.len != hdr_params.len or latch_args_range.len != hdr_params.len) continue;
+
+        for (hdr_params, 0..) |iv, pidx| {
+            const iv_ty = func.instConst(iv).ty;
+            if (iv_ty != .i64 and iv_ty != .i32) continue;
+            const max_val: u64 = if (iv_ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+
+            const init_arg = func.extraInsts(pre_args_range)[pidx];
+            const init_inst = func.instConst(init_arg);
+            if (init_inst.op != .iconst) continue;
+            const init_c = init_inst.data.imm64;
+
+            const iv_next = func.extraInsts(latch_args_range)[pidx];
+            const next_inst = func.instConst(iv_next);
+            if (next_inst.op != .add or next_inst.ty != iv_ty) continue;
+            if (!isBlockInLoop(cfg, next_inst.block, lid)) continue;
+            const step_is_b = next_inst.data.bin.a == iv;
+            const step_is_a = next_inst.data.bin.b == iv;
+            if (!step_is_b and !step_is_a) continue;
+            const step_id = if (step_is_b) next_inst.data.bin.b else next_inst.data.bin.a;
+            const step_inst = func.instConst(step_id);
+            if (step_inst.op != .iconst or step_inst.data.imm64 == 0) continue;
+            const step_c = step_inst.data.imm64;
+
+            // Scan ALL uses of `iv` and `iv_next` across the entire function.
+            scale_insts.clearRetainingCapacity();
+            var scale: u64 = 0;
+            var guard_cmp: InstId = .none;
+            var guard_uses_next = false;
+            var limit_c: u64 = 0;
+            var limit_is_b = true;
+            var guard_cond: ir.ICmpCond = .ult;
+            var valid = true;
+
+            for (func.blocks.items) |*blk| {
+                if (!valid) break;
+                for (blk.insts.items) |iid| {
+                    if (!valid) break;
+                    const inst = func.instConst(iid);
+
+                    // Check if `iid` uses `iv` or `iv_next`.
+                    const UseScan = struct {
+                        target_iv: InstId,
+                        target_next: InstId,
+                        uses_iv: u32 = 0,
+                        uses_next: u32 = 0,
+                        fn visit(self: *@This(), op_id: InstId) error{}!void {
+                            if (op_id == self.target_iv) self.uses_iv += 1;
+                            if (op_id == self.target_next) self.uses_next += 1;
+                        }
+                    };
+                    var us: UseScan = .{ .target_iv = iv, .target_next = iv_next };
+                    func.forEachOperand(inst, &us, error{}, UseScan.visit) catch unreachable;
+
+                    if (us.uses_iv > 0) {
+                        if (iid == iv_next) {
+                            if (us.uses_iv != 1) valid = false;
+                        } else if (matchConstScaleOfIv(func, inst, iv, iv_ty)) |sc| {
+                            if (scale == 0) {
+                                scale = sc;
+                            } else if (scale != sc) {
+                                valid = false;
+                            }
+                            try scale_insts.append(gpa, iid);
+                        } else if (inst.op == .icmp and guard_cmp == .none and us.uses_iv == 1 and us.uses_next == 0) {
+                            const c_is_b = inst.data.icmp.a == iv;
+                            const other = if (c_is_b) inst.data.icmp.b else inst.data.icmp.a;
+                            const oi = func.instConst(other);
+                            if (oi.op == .iconst) {
+                                switch (inst.data.icmp.cond) {
+                                    .ult, .ule, .ugt, .uge, .ne, .eq => {
+                                        guard_cmp = iid;
+                                        guard_uses_next = false;
+                                        limit_c = oi.data.imm64;
+                                        limit_is_b = c_is_b;
+                                        guard_cond = inst.data.icmp.cond;
+                                    },
+                                    else => valid = false,
+                                }
+                            } else {
+                                valid = false;
+                            }
+                        } else {
+                            valid = false;
+                        }
+                    }
+
+                    if (us.uses_next > 0) {
+                        if (iid == latch_tid) {
+                            // `iv_next` may ONLY appear in `latch_tid` at `latch_args[pidx]`!
+                            if (us.uses_next != 1) valid = false;
+                        } else if (inst.op == .icmp and guard_cmp == .none and us.uses_next == 1 and us.uses_iv == 0) {
+                            const c_is_b = inst.data.icmp.a == iv_next;
+                            const other = if (c_is_b) inst.data.icmp.b else inst.data.icmp.a;
+                            const oi = func.instConst(other);
+                            if (oi.op == .iconst) {
+                                switch (inst.data.icmp.cond) {
+                                    .ult, .ule, .ugt, .uge, .ne, .eq => {
+                                        guard_cmp = iid;
+                                        guard_uses_next = true;
+                                        limit_c = oi.data.imm64;
+                                        limit_is_b = c_is_b;
+                                        guard_cond = inst.data.icmp.cond;
+                                    },
+                                    else => valid = false,
+                                }
+                            } else {
+                                valid = false;
+                            }
+                        } else {
+                            valid = false;
+                        }
+                    }
+                }
+            }
+
+            if (!valid or scale == 0 or scale_insts.items.len == 0 or guard_cmp == .none) continue;
+
+            // Prove `guard_cmp` drives a loop-exiting `br_if` in a block `guard_bb` directly
+            // in `lid` that dominates `latch`, and extract the exact `stay_cond` under which
+            // execution stays inside `lid`.
+            const guard_bb = func.instConst(guard_cmp).block;
+            if (cfg.block_loop[guard_bb.index()] != lid) continue;
+            if (!cfg.dominates(guard_bb, latch)) continue;
+            const guard_tid = func.blockConst(guard_bb).terminator() orelse continue;
+            const guard_term = func.instConst(guard_tid);
+            if (guard_term.op != .br_if or guard_term.data.br_if.cond != guard_cmp) continue;
+            const guard_br = func.getBrIf(guard_term.data.br_if.payload);
+            const then_in = isBlockInLoop(cfg, guard_br.then_bb, lid);
+            const else_in = isBlockInLoop(cfg, guard_br.else_bb, lid);
+            if (then_in == else_in) continue; // Both arms stay (inner branch) or both exit.
+
+            // Normalize to `val <stay_cond> limit_c` for staying inside `lid`.
+            var stay_cond = if (limit_is_b) guard_cond else guard_cond.swap();
+            if (!then_in) stay_cond = stay_cond.invert();
+            switch (stay_cond) {
+                .ult, .ule, .eq, .ne => {},
+                else => continue, // Reject lower-bounding `.ugt`/`.uge` which can wrap around maxInt!
+            }
+
+            // Strict no-overflow proof in unsigned `iv_ty` arithmetic:
+            // `(limit_c + step_c + 1) * scale <= max_val`, `init_c <= limit_c`, and for
+            // `stay_cond == .ne` exact divisibility + strict `init_c < limit_c` when post-inc
+            // so iteration 0 cannot overshoot `limit_c` and wrap around 2^W.
+            if (init_c > limit_c) continue;
+            if (stay_cond == .ne) {
+                if (guard_uses_next and init_c == limit_c) continue;
+                if ((limit_c - init_c) % step_c != 0) continue;
+            }
+            const bound1 = std.math.add(u64, limit_c, step_c) catch continue;
+            const bound2 = std.math.add(u64, bound1, 1) catch continue;
+            const max_scaled = std.math.mul(u64, bound2, scale) catch continue;
+            if (max_scaled > max_val) continue;
+
+            const init_scaled = init_c * scale;
+            const step_scaled = step_c * scale;
+            const limit_scaled = limit_c * scale;
+
+            // Emit scaled constants into `preheader` before its terminator so they strictly
+            // dominate the entire loop.
+            const c_init_s = try insertIconstBeforeTerm(gpa, func, preheader, iv_ty, init_scaled);
+            const c_step_s = try insertIconstBeforeTerm(gpa, func, preheader, iv_ty, step_scaled);
+            const c_lim_s = try insertIconstBeforeTerm(gpa, func, preheader, iv_ty, limit_scaled);
+
+            // Update preheader edge arg, `iv_next` step, and `guard_cmp` limit in place.
+            func.extra.items[pre_args_range.start + pidx] = @intFromEnum(c_init_s);
+            if (step_is_b) {
+                func.instPtr(iv_next).data.bin.b = c_step_s;
+            } else {
+                func.instPtr(iv_next).data.bin.a = c_step_s;
+            }
+            if (limit_is_b) {
+                func.instPtr(guard_cmp).data.icmp.b = c_lim_s;
+            } else {
+                func.instPtr(guard_cmp).data.icmp.a = c_lim_s;
+            }
+
+            // Rewrite every use of every `scale_inst` to `iv` directly and delete the dead
+            // `scale_inst`s from their blocks.
+            const repl = try gpa.alloc(InstId, func.insts.items.len);
+            defer gpa.free(repl);
+            @memset(repl, .none);
+            for (scale_insts.items) |si| {
+                repl[si.index()] = iv;
+            }
+            for (func.blocks.items) |*blk| {
+                for (blk.insts.items) |iid| {
+                    simplify_cfg.rewriteOperands(func, iid, repl);
+                }
+                var write_i: usize = 0;
+                for (blk.insts.items) |iid| {
+                    if (repl[iid.index()] != .none) continue;
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                }
+                blk.insts.items.len = write_i;
+            }
+
+            total_reduced += 1;
+        }
+    }
+
+    return total_reduced;
+}

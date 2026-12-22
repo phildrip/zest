@@ -398,7 +398,8 @@ pub fn tryGenerateX86_64(
         if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
     }
     const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
-    if (vec_stats.changedAny()) {
+    const coalesced_copies = try vec_loop.coalesceContiguousCopies(gpa, &ssa_func, vec_cfg.vec_bytes);
+    if (vec_stats.changedAny() or coalesced_copies > 0) {
         post_licm_changed = true;
         _ = try simplify_cfg.run(gpa, &ssa_func);
         ssa_cfg.deinit(gpa);
@@ -409,6 +410,16 @@ pub fn tryGenerateX86_64(
             if (scfg_v2.changedAny()) {
                 ssa_cfg.deinit(gpa);
                 ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+        }
+        if (vec_stats.fast_arms_vectorized > 0) {
+            const licm_v = try licm.run(gpa, &ssa_func, &ssa_cfg);
+            if (licm_v.changedAny()) {
+                const scfg_v3 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_v3.changedAny()) {
+                    ssa_cfg.deinit(gpa);
+                    ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+                }
             }
         }
     }
@@ -439,6 +450,10 @@ pub fn tryGenerateX86_64(
                 ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
             }
         }
+    }
+
+    if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
     }
 
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
@@ -796,7 +811,8 @@ pub fn tryGenerateAarch64(
         }
 
         const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
-        if (vec_stats.changedAny()) {
+        const coalesced_copies = try vec_loop.coalesceContiguousCopies(gpa, &ssa_func, vec_cfg.vec_bytes);
+        if (vec_stats.changedAny() or coalesced_copies > 0) {
             middle_end_changed = true;
             _ = try simplify_cfg.run(gpa, &ssa_func);
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
@@ -805,6 +821,15 @@ pub fn tryGenerateAarch64(
                 const scfg_v2 = try simplify_cfg.run(gpa, &ssa_func);
                 if (scfg_v2.changedAny()) {
                     try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+            if (vec_stats.fast_arms_vectorized > 0) {
+                const licm_v = try licm.run(gpa, &ssa_func, &ssa_cfg);
+                if (licm_v.changedAny()) {
+                    const scfg_v3 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_v3.changedAny()) {
+                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                    }
                 }
             }
         }
@@ -832,6 +857,10 @@ pub fn tryGenerateAarch64(
                     try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
                 }
             }
+        }
+
+        if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
         }
 
         const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);

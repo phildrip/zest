@@ -1194,6 +1194,18 @@ pub fn select(
                         try dh.mark(inst.data.store.val);
                     }
                 },
+                .memcpy => {
+                    if (matchSmallConstMemcpy(func, inst, use_counts)) |m| {
+                        if (m.len > 0) {
+                            try dh.markAddr(func, inst.data.mem_op.dst, 0);
+                            try dh.markAddr(func, inst.data.mem_op.src_or_byte, 0);
+                        }
+                    } else {
+                        try dh.mark(inst.data.mem_op.dst);
+                        try dh.mark(inst.data.mem_op.src_or_byte);
+                        try dh.mark(inst.data.mem_op.len);
+                    }
+                },
                 .memset => {
                     if (matchSmallZeroMemset(func, inst, use_counts)) |m| {
                         if (m.len > 0) {
@@ -1577,6 +1589,42 @@ const SmallZeroMemsetMatch = struct {
     len: u32,
     addr: MemAddrMatch,
 };
+
+const SmallConstMemcpyMatch = struct {
+    len: u32,
+    dst_addr: MemAddrMatch,
+    src_addr: MemAddrMatch,
+};
+
+fn memAddrDispFits(addr: MemAddrMatch, len: u32) bool {
+    if (len == 0) return true;
+    const base_disp: i32 = switch (addr) {
+        .stack => |st| st.disp,
+        .stack_sib => |s| s.disp,
+        .sib => |s| s.disp,
+        .reg_disp => |rd| rd.disp,
+        .reg => 0,
+    };
+    const end_disp = std.math.add(i32, base_disp, @intCast(len)) catch return false;
+    if (addr == .stack_sib and (end_disp < -(1 << 24) or end_disp > (1 << 24))) return false;
+    return true;
+}
+
+/// Returns `{ .len, .dst_addr, .src_addr }` when `inst` is a non-volatile, non-atomic
+/// `.memcpy` with constant length `0 <= len <= 256` and valid `i32` displacement ranges
+/// on both source and destination — eligible for fast inline unaligned chunked copy
+/// (`32B` AVX2 / `16B` SSE2 / `8/4/2/1B` GP) instead of `rep movsb`.
+fn matchSmallConstMemcpy(func: *const Func, inst: *const ir.Inst, use_counts: []const u32) ?SmallConstMemcpyMatch {
+    if (inst.op != .memcpy) return null;
+    if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return null;
+    const len_i = func.instConst(inst.data.mem_op.len);
+    if (len_i.op != .iconst or len_i.data.imm64 > 256) return null;
+    const len: u32 = @intCast(len_i.data.imm64);
+    const dst_addr = matchMemAddr(func, inst.data.mem_op.dst, 0, use_counts);
+    const src_addr = matchMemAddr(func, inst.data.mem_op.src_or_byte, 0, use_counts);
+    if (!memAddrDispFits(dst_addr, len) or !memAddrDispFits(src_addr, len)) return null;
+    return .{ .len = len, .dst_addr = dst_addr, .src_addr = src_addr };
+}
 
 /// Returns `{ .len, .addr }` when `inst` is a non-volatile, non-atomic `.memset` with
 /// constant byte `0`, constant length `0 <= len <= 256`, and displacement range that fits
@@ -2198,6 +2246,18 @@ fn forEachEffectiveOperand(
                 }
             } else {
                 visitFn(ctx, inst.data.store.val);
+            }
+        },
+        .memcpy => {
+            if (matchSmallConstMemcpy(func, inst, fusion.use_counts)) |m| {
+                if (m.len > 0) {
+                    visitMemAddr(func, inst.data.mem_op.dst, 0, fusion.use_counts, ctx, visitFn);
+                    visitMemAddr(func, inst.data.mem_op.src_or_byte, 0, fusion.use_counts, ctx, visitFn);
+                }
+            } else {
+                visitFn(ctx, inst.data.mem_op.dst);
+                visitFn(ctx, inst.data.mem_op.src_or_byte);
+                visitFn(ctx, inst.data.mem_op.len);
             }
         },
         .memset => {
@@ -3159,6 +3219,82 @@ const Ctx = struct {
         }
     }
 
+    /// Emits a single chunk load (`load_slot`, `load_sib`, or `load`) at `addr + off`
+    /// into a freshly allocated temporary VReg for inline constant-size `.memcpy` lowering.
+    fn emitMemChunkLoad(
+        self: *Ctx,
+        mb: MBlockId,
+        addr: MemAddrMatch,
+        off: i32,
+        byte_size: u8,
+        is_fp: bool,
+    ) IselError!VReg {
+        const vf = &self.out.vfunc;
+        const dst_v = try vf.addVReg(self.gpa, if (is_fp) .fp else .gp, byte_size);
+        switch (addr) {
+            .stack => |st| {
+                const payload = try self.addMemOp(.{
+                    .slot = st.slot,
+                    .disp = st.disp + off,
+                    .byte_size = byte_size,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load_slot), &.{
+                    .{ .vreg = dst_v, .kind = .def },
+                }, .{ .payload = payload });
+            },
+            .stack_sib => |s| {
+                const payload = try self.addMemOp(.{
+                    .slot = s.slot,
+                    .disp = s.disp + off,
+                    .byte_size = byte_size,
+                    .scale = s.scale,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load_sib), &.{
+                    .{ .vreg = dst_v, .kind = .def },
+                    .{ .vreg = self.vregOf(s.index), .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .sib => |s| {
+                const payload = try self.addMemOp(.{
+                    .disp = s.disp + off,
+                    .byte_size = byte_size,
+                    .scale = s.scale,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load_sib), &.{
+                    .{ .vreg = dst_v, .kind = .def },
+                    .{ .vreg = self.vregOf(s.base), .kind = .use },
+                    .{ .vreg = self.vregOf(s.index), .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .reg_disp => |rd| {
+                const payload = try self.addMemOp(.{
+                    .disp = rd.disp + off,
+                    .byte_size = byte_size,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load), &.{
+                    .{ .vreg = dst_v, .kind = .def },
+                    .{ .vreg = self.vregOf(rd.base), .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .reg => |r| {
+                const payload = try self.addMemOp(.{
+                    .disp = off,
+                    .byte_size = byte_size,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load), &.{
+                    .{ .vreg = dst_v, .kind = .def },
+                    .{ .vreg = self.vregOf(r), .kind = .use },
+                }, .{ .payload = payload });
+            },
+        }
+        return dst_v;
+    }
+
     /// Emits a single zero-chunk store (`store_slot`, `store_sib`, or `store`) at `addr + off`
     /// for inline small-zero `memset` lowering.
     fn emitZeroChunkStore(
@@ -3863,6 +3999,33 @@ const Ctx = struct {
                 }
             },
             .memcpy => {
+                if (matchSmallConstMemcpy(self.func, inst, self.use_counts)) |m| {
+                    if (m.len == 0) return;
+                    // Emit non-overlapping descending chunks (`32B` AVX2 / `16B` SSE2 /
+                    // `8/4/2/1B` GP) so small constant-size copies avoid `rep movsb`'s
+                    // microcode startup penalty and remain strictly overlap-safe.
+                    var off: u32 = 0;
+                    while (off < m.len) {
+                        const rem = m.len - off;
+                        const chunk: u8 = if (rem >= 32 and self.opts.has_avx2)
+                            32
+                        else if (rem >= 16)
+                            16
+                        else if (rem >= 8)
+                            8
+                        else if (rem >= 4)
+                            4
+                        else if (rem >= 2)
+                            2
+                        else
+                            1;
+                        const is_fp = chunk >= 16;
+                        const tmp_v = try self.emitMemChunkLoad(mb, m.src_addr, @intCast(off), chunk, is_fp);
+                        try self.emitZeroChunkStore(mb, m.dst_addr, @intCast(off), chunk, is_fp, tmp_v);
+                        off += chunk;
+                    }
+                    return;
+                }
                 const dst_v = self.vregOf(inst.data.mem_op.dst);
                 const src_v = self.vregOf(inst.data.mem_op.src_or_byte);
                 const len_v = self.vregOf(inst.data.mem_op.len);
@@ -8233,5 +8396,96 @@ test "Phase 4C R1 Defect 3: sext narrow mem-imm br_if guards and 64-bit br_if_te
             }
         }
         try testing.expectEqual(tc.expect_fuse, saw_test);
+    }
+}
+
+test "Phase 5 Rank 5.3A: vectorized inline constant-size memcpy (AVX2/SSE2) and volatile/large/dynamic negatives" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    for ([_]bool{ true, false }) |has_avx2| {
+        for ([_]u64{ 16, 19, 32, 37, 48, 64 }) |len| {
+            var f = Func.init("p5_rank53_const_memcpy", t64);
+            defer f.deinit(gpa);
+            const bb0 = try f.addBlock(gpa);
+            const dst = try f.addBlockParam(gpa, bb0, .ptr);
+            const src = try f.addBlockParam(gpa, bb0, .ptr);
+            const len_c = try f.addIconst(gpa, bb0, .i64, len);
+            _ = try f.appendInst(gpa, bb0, .memcpy, .void, .{
+                .mem_op = .{ .dst = dst, .src_or_byte = src, .len = len_c, .flags = ir.MemFlags.fromAlign(1) },
+            });
+            _ = try f.addRet(gpa, bb0, &.{});
+
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var sel = try select(gpa, &f, &cfg, .{ .has_avx2 = has_avx2 });
+            defer sel.deinit(gpa);
+
+            var saw_rep = false;
+            var load_bytes: u64 = 0;
+            var store_bytes: u64 = 0;
+            var load_32_count: u32 = 0;
+            var load_16_count: u32 = 0;
+            for (sel.vfunc.insts.items) |vinst| {
+                const xop: X86Op = @fromBackingInt(@intCast(vinst.arch_op));
+                if (xop == .rep_movsb) saw_rep = true;
+                if (xop == .load or xop == .load_slot or xop == .load_sib) {
+                    const m = sel.mem_ops.items[vinst.payload];
+                    load_bytes += m.byte_size;
+                    if (m.byte_size == 32) load_32_count += 1;
+                    if (m.byte_size == 16) load_16_count += 1;
+                }
+                if (xop == .store or xop == .store_slot or xop == .store_sib) {
+                    const m = sel.mem_ops.items[vinst.payload];
+                    store_bytes += m.byte_size;
+                }
+            }
+            try testing.expect(!saw_rep);
+            try testing.expectEqual(len, load_bytes);
+            try testing.expectEqual(len, store_bytes);
+            if (len == 64) {
+                if (has_avx2) {
+                    try testing.expectEqual(@as(u32, 2), load_32_count);
+                } else {
+                    try testing.expectEqual(@as(u32, 4), load_16_count);
+                }
+            }
+        }
+    }
+
+    // Negative guards: volatile / large (>256B) / dynamic-len `.memcpy` MUST stay `rep_movsb`.
+    const NegKind = enum { volatile_mc, large_mc, dynamic_mc };
+    inline for ([_]NegKind{ .volatile_mc, .large_mc, .dynamic_mc }) |nk| {
+        var f = Func.init("p5_rank53_neg_memcpy", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const src = try f.addBlockParam(gpa, bb0, .ptr);
+        const dyn_len = try f.addBlockParam(gpa, bb0, .i64);
+        const len_id = switch (nk) {
+            .volatile_mc => try f.addIconst(gpa, bb0, .i64, 32),
+            .large_mc => try f.addIconst(gpa, bb0, .i64, 300),
+            .dynamic_mc => dyn_len,
+        };
+        _ = try f.appendInst(gpa, bb0, .memcpy, .void, .{
+            .mem_op = .{
+                .dst = dst,
+                .src_or_byte = src,
+                .len = len_id,
+                .flags = .{ .align_log2 = 0, .is_volatile = (nk == .volatile_mc) },
+            },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var sel = try select(gpa, &f, &cfg, .{ .has_avx2 = true });
+        defer sel.deinit(gpa);
+        var saw_rep = false;
+        for (sel.vfunc.insts.items) |vinst| {
+            if (@as(X86Op, @fromBackingInt(@intCast(vinst.arch_op))) == .rep_movsb) saw_rep = true;
+        }
+        try testing.expect(saw_rep);
     }
 }

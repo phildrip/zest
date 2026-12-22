@@ -549,6 +549,184 @@ const UnrollCtx = struct {
         return data_stores == 1;
     }
 
+    fn bodyHasNoStoresOrCalls(uctx: *const UnrollCtx, body: []const Air.Inst.Index) bool {
+        const tags = uctx.air.instructions.items(.tag);
+        for (body) |inst| {
+            switch (tags[@backingInt(inst)]) {
+                .store,
+                .store_safe,
+                .call,
+                .call_always_tail,
+                .call_never_tail,
+                .call_never_inline,
+                .loop,
+                .switch_br,
+                .loop_switch_br,
+                => return false,
+                .block => if (!uctx.bodyHasNoStoresOrCalls(uctx.air.unwrapBlock(inst).body)) return false,
+                .dbg_inline_block => if (!uctx.bodyHasNoStoresOrCalls(uctx.air.unwrapDbgBlock(inst).body)) return false,
+                .cond_br => {
+                    const cb = uctx.air.unwrapCondBr(inst);
+                    if (!uctx.bodyHasNoStoresOrCalls(cb.then_body)) return false;
+                    if (!uctx.bodyHasNoStoresOrCalls(cb.else_body)) return false;
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    fn condTestsByteLoad(uctx: *const UnrollCtx, cond_ref: Air.Inst.Ref, byte_load: Air.Inst.Index, depth: u8) bool {
+        if (depth >= 6) return false;
+        const idx = cond_ref.toIndexAllowNone() orelse return false;
+        const tags = uctx.air.instructions.items(.tag);
+        const datas = uctx.air.instructions.items(.data);
+        switch (tags[@backingInt(idx)]) {
+            .cmp_eq, .cmp_eq_optimized, .cmp_neq, .cmp_neq_optimized, .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized, .cmp_gt, .cmp_gt_optimized, .cmp_gte, .cmp_gte_optimized => {
+                const bin = datas[@backingInt(idx)].bin_op;
+                return bin.lhs.toIndexAllowNone() == byte_load or bin.rhs.toIndexAllowNone() == byte_load;
+            },
+            .not => return uctx.condTestsByteLoad(datas[@backingInt(idx)].ty_op.operand, byte_load, depth + 1),
+            .bit_or, .bit_and => {
+                const bin = datas[@backingInt(idx)].bin_op;
+                return uctx.condTestsByteLoad(bin.lhs, byte_load, depth + 1) or
+                    uctx.condTestsByteLoad(bin.rhs, byte_load, depth + 1);
+            },
+            .block => {
+                const blk_body = uctx.air.unwrapBlock(idx).body;
+                if (!uctx.bodyHasNoStoresOrCalls(blk_body)) return false;
+                for (blk_body) |bi| {
+                    if (tags[@backingInt(bi)] == .cond_br) {
+                        const cb = uctx.air.unwrapCondBr(bi);
+                        if (uctx.condTestsByteLoad(cb.condition, byte_load, depth + 1)) return true;
+                    }
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    const FastArmScanState = struct {
+        byte_load: ?Air.Inst.Index = null,
+        guard_cb: ?Air.Inst.Index = null,
+        ok: bool = true,
+    };
+
+    fn scanFastArmBody(
+        uctx: *const UnrollCtx,
+        inc_store: Air.Inst.Index,
+        body: []const Air.Inst.Index,
+        state: *FastArmScanState,
+        depth: u8,
+    ) void {
+        if (!state.ok or depth >= 4) {
+            state.ok = false;
+            return;
+        }
+        const zcu = uctx.zcu;
+        const ip = &zcu.intern_pool;
+        const tags = uctx.air.instructions.items(.tag);
+        const datas = uctx.air.instructions.items(.data);
+
+        for (body) |inst| {
+            if (!state.ok) return;
+            if (inst == inc_store) continue;
+            switch (tags[@backingInt(inst)]) {
+                .store,
+                .store_safe,
+                .call,
+                .call_always_tail,
+                .call_never_tail,
+                .call_never_inline,
+                .switch_br,
+                .loop_switch_br,
+                .loop,
+                => {
+                    state.ok = false;
+                    return;
+                },
+                .slice_elem_val, .ptr_elem_val => {
+                    const ty = uctx.air.typeOfIndex(inst, ip);
+                    if (ty.zigTypeTag(zcu) == .int and ty.intInfo(zcu).bits == 8 and ty.intInfo(zcu).signedness == .unsigned) {
+                        if (state.byte_load != null) {
+                            state.ok = false;
+                            return;
+                        }
+                        state.byte_load = inst;
+                    }
+                },
+                .load => {
+                    const ty = uctx.air.typeOfIndex(inst, ip);
+                    if (ty.zigTypeTag(zcu) == .int and ty.intInfo(zcu).bits == 8 and ty.intInfo(zcu).signedness == .unsigned) {
+                        const ptr_idx = datas[@backingInt(inst)].ty_op.operand.toIndexAllowNone();
+                        if (ptr_idx != null and tags[@backingInt(ptr_idx.?)] != .alloc) {
+                            if (state.byte_load != null) {
+                                state.ok = false;
+                                return;
+                            }
+                            state.byte_load = inst;
+                        }
+                    }
+                },
+                .cond_br => {
+                    if (state.guard_cb != null) {
+                        state.ok = false;
+                        return;
+                    }
+                    state.guard_cb = inst;
+                },
+                .block => {
+                    const blk_ty = uctx.air.typeOfIndex(inst, ip);
+                    const bbody = uctx.air.unwrapBlock(inst).body;
+                    // Pure value-producing blocks (e.g. `bool` short-circuit `or`/`and` blocks)
+                    // are inspected via `condTestsByteLoad`; void statement blocks (e.g. Zig's
+                    // `continue` block and `if` block) are walked directly.
+                    if (blk_ty.toIntern() == .void_type) {
+                        uctx.scanFastArmBody(inc_store, bbody, state, depth + 1);
+                    } else if (!uctx.bodyHasNoStoresOrCalls(bbody)) {
+                        state.ok = false;
+                        return;
+                    }
+                },
+                .dbg_inline_block => {
+                    const blk_ty = uctx.air.typeOfIndex(inst, ip);
+                    const bbody = uctx.air.unwrapDbgBlock(inst).body;
+                    if (blk_ty.toIntern() == .void_type) {
+                        uctx.scanFastArmBody(inc_store, bbody, state, depth + 1);
+                    } else if (!uctx.bodyHasNoStoresOrCalls(bbody)) {
+                        state.ok = false;
+                        return;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Returns true when `iter_body` is a stride-1 `u8` byte-scanning loop with a pure
+    /// fast arm (no top-level stores other than `inc_store`, a single `u8` element load,
+    /// and a branch guard comparing that `u8` load where at least one arm has zero stores
+    /// or calls — e.g. `scanLines`, `memchr`, `countJsonEscapes`).
+    ///
+    /// Why: Leaving such loops un-unrolled at AIR level lets `zest_ssa/vec_loop.zig`'s
+    /// `vectorizeFastArmLoop` vectorize the full loop into 16B/32B `vmovemask` + `ctz`
+    /// SIMD chunks instead of unrolling the main loop 4x scalar.
+    fn isFastArmByteScanLoop(
+        uctx: *const UnrollCtx,
+        inc_store: Air.Inst.Index,
+        iter_body: []const Air.Inst.Index,
+    ) bool {
+        var state: FastArmScanState = .{};
+        uctx.scanFastArmBody(inc_store, iter_body, &state, 0);
+        if (!state.ok) return false;
+        const bl = state.byte_load orelse return false;
+        const gcb = state.guard_cb orelse return false;
+        const cb = uctx.air.unwrapCondBr(gcb);
+        if (!uctx.condTestsByteLoad(cb.condition, bl, 0)) return false;
+        return uctx.bodyHasNoStoresOrCalls(cb.then_body) or uctx.bodyHasNoStoresOrCalls(cb.else_body);
+    }
+
     fn detectVecReduction(
         uctx: *const UnrollCtx,
         i_alloc: Air.Inst.Index,
@@ -1328,6 +1506,9 @@ const UnrollCtx = struct {
         if (ssa_enabled and (target.cpu.arch == .x86_64 or is_aarch64_neon)) {
             if (vec_red_opt != null) return false;
             if (num_reds == 0 and uctx.isSimpleElementwiseStoreLoop(i_alloc, inc_store, iter_body_copy)) {
+                return false;
+            }
+            if (uctx.isFastArmByteScanLoop(inc_store, iter_body_copy)) {
                 return false;
             }
         }
