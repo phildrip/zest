@@ -970,7 +970,9 @@ fn buildCall(
                 {
                     try attributes.addParamAttr(llvm_arg_i, .nonnull, &o.builder);
                 }
-                if (ptr_info.flags.is_const) {
+                if (ptr_info.flags.is_const and
+                    ZestCommon.isDeeplyInteriorImmutable(zcu, .fromInterned(ptr_info.child), 0))
+                {
                     try attributes.addParamAttr(llvm_arg_i, .readonly, &o.builder);
                 }
                 const elem_align: Builder.Alignment.Lazy = switch (ptr_info.flags.alignment) {
@@ -8469,6 +8471,7 @@ const wasm_c_abi = @import("../wasm/abi.zig");
 const x86_64_abi = @import("../x86_64/abi.zig");
 
 const Zcu = @import("../../Zcu.zig");
+const ZestCommon = @import("../../zest_common.zig");
 const Air = @import("../../Air.zig");
 const Module = @import("../../Module.zig");
 const InternPool = @import("../../InternPool.zig");

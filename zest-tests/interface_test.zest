@@ -2562,3 +2562,501 @@ test "round 7A: I.Const identity, Self.Const helpers, coercions, StitchFunc, Rc.
         try std.testing.expectEqual(@as(i32, 77), r.parent().?.get());
     }
 }
+
+// ---------------------------------------------------------------------------
+// 22. Round 8A: `std.zest.Cell(T)`, `std.zest.Weak(T)`/`Weak(I)`, `std.zest.RefCell(T)`
+// ---------------------------------------------------------------------------
+
+const LockableDoc = struct {
+    items: std.ArrayListUnmanaged(u32),
+    lock_count: std.zest.Cell(u32),
+    dirty: std.zest.Cell(bool),
+
+    pub fn lock(self: *const LockableDoc) u32 {
+        const next = self.lock_count.get() + 1;
+        self.lock_count.set(next);
+        self.dirty.set(true);
+        return next;
+    }
+
+    pub fn unlock(self: *const LockableDoc) u32 {
+        const prev = self.lock_count.replace(self.lock_count.get() - 1);
+        return prev;
+    }
+
+    pub fn deinit(self: LockableDoc, alloc: std.mem.Allocator) void {
+        var s = self;
+        s.items.deinit(alloc);
+    }
+};
+
+const LockableIface = interface {
+    fn lock(self: *const Self) u32;
+    fn getLocks(self: *const Self) u32;
+    fn setLabel(self: *Self, v: u32) void;
+};
+
+const LockableNode = struct {
+    label: u32,
+    locks: std.zest.Cell(u32),
+
+    pub fn lock(self: *const LockableNode) u32 {
+        const n = self.locks.get() + 1;
+        self.locks.set(n);
+        return n;
+    }
+
+    pub fn getLocks(self: *const LockableNode) u32 {
+        return self.locks.get();
+    }
+
+    pub fn setLabel(self: *LockableNode, v: u32) void {
+        self.label = v;
+    }
+};
+
+test "round 8A feature 1: std.zest.Cell(T) zero-cost interior mutability" {
+    const alloc = std.testing.allocator;
+
+    const Mode = enum(u8) { idle, active, done };
+    const PureStats = struct { count: u32, weight: f32 };
+
+    comptime {
+        std.debug.assert(std.zest.Cell(u32).__zest_is_cell);
+        std.debug.assert(std.zest.Cell(u32).Child == u32);
+        std.debug.assert(@sizeOf(std.zest.Cell(u32)) == @sizeOf(u32));
+        std.debug.assert(@sizeOf(std.zest.Cell(bool)) == @sizeOf(bool));
+        std.debug.assert(@sizeOf(std.zest.Cell(std.zest.Identity)) == @sizeOf(std.zest.Identity));
+    }
+
+    // 1. Scalar, enum, Identity, and pure-Value struct Cells (get/set/replace).
+    {
+        var cu = std.zest.Cell(u32).init(10);
+        try std.testing.expectEqual(@as(u32, 10), cu.get());
+        cu.set(25);
+        try std.testing.expectEqual(@as(u32, 25), cu.get());
+        try std.testing.expectEqual(@as(u32, 25), cu.replace(42));
+        try std.testing.expectEqual(@as(u32, 42), cu.get());
+
+        var cm = std.zest.Cell(Mode).init(.idle);
+        try std.testing.expectEqual(Mode.idle, cm.replace(.active));
+        try std.testing.expectEqual(Mode.active, cm.get());
+
+        var cs = std.zest.Cell(PureStats).init(.{ .count = 1, .weight = 1.5 });
+        const old_s = cs.replace(.{ .count = 3, .weight = 2.5 });
+        try std.testing.expectEqual(@as(u32, 1), old_s.count);
+        try std.testing.expectEqual(@as(u32, 3), cs.get().count);
+
+        var target: u64 = 7;
+        const id_t = std.zest.identityOf(&target);
+        var cid = std.zest.Cell(std.zest.Identity).init(.{ .raw = 0 });
+        cid.set(id_t);
+        try std.testing.expect(std.zest.Identity.eql(cid.get(), id_t));
+    }
+
+    // 2. Interior mutation through `*const Owner` and shared `Rc(Owner)` (zero `@constCast`).
+    {
+        var doc: LockableDoc = .{
+            .items = .empty,
+            .lock_count = std.zest.Cell(u32).init(0),
+            .dirty = std.zest.Cell(bool).init(false),
+        };
+        defer doc.deinit(alloc);
+        try doc.items.append(alloc, 99);
+
+        const ro_a: *const LockableDoc = &doc;
+        const ro_b: *const LockableDoc = &doc;
+        try std.testing.expectEqual(@as(u32, 1), ro_a.lock());
+        try std.testing.expectEqual(@as(u32, 2), ro_b.lock());
+        try std.testing.expect(ro_a.dirty.get());
+        try std.testing.expectEqual(@as(u32, 2), ro_a.unlock());
+        try std.testing.expectEqual(@as(u32, 1), ro_b.lock_count.get());
+
+        // Also inside shared Rc with strongCount() == 2 and behind I.Const!
+        var rc1 = try std.zest.Rc(LockableNode).init(alloc, .{
+            .label = 5,
+            .locks = std.zest.Cell(u32).init(0),
+        });
+        defer rc1.deinit(alloc);
+        var rc2 = rc1.clone();
+        defer rc2.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 1), rc1.get().lock());
+        try std.testing.expectEqual(@as(u32, 2), rc2.get().lock());
+        const iface_c: LockableIface.Const = rc1.get();
+        try std.testing.expectEqual(@as(u32, 3), iface_c.lock());
+        try std.testing.expectEqual(@as(u32, 3), rc2.get().getLocks());
+    }
+}
+
+test "round 8A feature 2: std.zest.Weak(T) and std.zest.Weak(I) lifecycle, fromWeak, upcast, cycles" {
+    const alloc = std.testing.allocator;
+
+    comptime {
+        std.debug.assert(@sizeOf(std.zest.Rc(u64)) == 8);
+        std.debug.assert(@sizeOf(std.zest.Weak(u64)) == 8);
+        std.debug.assert(@sizeOf(std.zest.Rc(Counter)) == 16);
+        std.debug.assert(@sizeOf(std.zest.Weak(Counter)) == 16);
+        std.debug.assert(@sizeOf(std.zest.Weak(MutSub7)) == 16);
+    }
+
+    // 1. Concrete Rc(u64) + Weak(u64): downgrade, upgrade, counts, identity, getMut soundness.
+    {
+        var w1: std.zest.Weak(u64) = undefined;
+        var w2: std.zest.Weak(u64) = undefined;
+        var rc_id: std.zest.Identity = .{ .raw = 0 };
+        {
+            var rc = try std.zest.Rc(u64).init(alloc, 100);
+            defer rc.deinit(alloc);
+            rc_id = rc.identity();
+            try std.testing.expectEqual(@as(usize, 1), rc.strongCount());
+            try std.testing.expectEqual(@as(usize, 0), rc.weakCount());
+            try std.testing.expect(rc.getMut() != null);
+
+            w1 = rc.downgrade();
+            errdefer w1.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), rc.weakCount());
+            try std.testing.expectEqual(@as(usize, 1), w1.weakCount());
+            try std.testing.expectEqual(@as(usize, 1), w1.strongCount());
+            try std.testing.expect(w1.isAlive());
+            try std.testing.expect(std.zest.Identity.eql(w1.identity(), rc_id));
+            // Rust Rc::get_mut soundness: while a Weak exists, getMut returns null!
+            try std.testing.expect(rc.getMut() == null);
+
+            w2 = w1.clone();
+            errdefer w2.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 2), rc.weakCount());
+            try std.testing.expectEqual(@as(usize, 2), w2.weakCount());
+
+            // Upgrade while alive succeeds and bumps strongCount to 2.
+            if (w1.upgrade()) |up_val| {
+                var up = up_val;
+                defer up.deinit(alloc);
+                try std.testing.expectEqual(@as(u64, 100), up.get().*);
+                try std.testing.expectEqual(@as(usize, 2), w2.strongCount());
+                try std.testing.expect(std.zest.Identity.eql(up.identity(), rc_id));
+            } else {
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(@as(usize, 1), w1.strongCount());
+        }
+        // Inner scope dropped the last strong Rc while w1 & w2 remain alive!
+        defer w1.deinit(alloc);
+        defer w2.deinit(alloc);
+        try std.testing.expect(!w1.isAlive());
+        try std.testing.expect(!w2.isAlive());
+        try std.testing.expectEqual(@as(usize, 0), w1.strongCount());
+        try std.testing.expectEqual(@as(usize, 2), w1.weakCount());
+        try std.testing.expect(std.zest.Identity.eql(w1.identity(), rc_id));
+        if (w1.upgrade()) |up_val| {
+            var up = up_val;
+            up.deinit(alloc);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // 2. Deterministic immediate payload destruction BEFORE Weak drops!
+    {
+        const DropTracker = struct {
+            arena: std.zest.Arena,
+            tag: u32,
+            pub fn deinit(self: @This()) void {
+                var a = self.arena;
+                a.deinit();
+            }
+        };
+        var w = blk: {
+            var dt: DropTracker = dt_blk: {
+                var a = std.zest.Arena.init(alloc);
+                errdefer a.deinit();
+                _ = try a.allocBytes(128);
+                break :dt_blk .{ .arena = a, .tag = 7 };
+            };
+            var rc = rc_blk: {
+                errdefer dt.deinit();
+                break :rc_blk try std.zest.Rc(DropTracker).init(alloc, dt);
+            };
+            defer rc.deinit(alloc);
+            try std.testing.expectEqual(@as(u32, 7), rc.get().tag);
+            break :blk rc.downgrade();
+        };
+        defer w.deinit(alloc);
+        // Strong Rc dropped at end of `blk`: DropTracker.deinit() freed the Arena
+        // chunk immediately while the control block stays alive for `w`.
+        try std.testing.expect(!w.isAlive());
+        try std.testing.expectEqual(@as(usize, 0), w.strongCount());
+        try std.testing.expectEqual(@as(usize, 1), w.weakCount());
+    }
+
+    // 3. After Weak drops, Rc.getMut() succeeds again!
+    {
+        var rc = try std.zest.Rc(u32).init(alloc, 5);
+        defer rc.deinit(alloc);
+        {
+            var w = rc.downgrade();
+            defer w.deinit(alloc);
+            try std.testing.expect(rc.getMut() == null);
+        }
+        try std.testing.expectEqual(@as(usize, 0), rc.weakCount());
+        const pm = rc.getMut() orelse return error.TestUnexpectedResult;
+        pm.* = 88;
+        try std.testing.expectEqual(@as(u32, 88), rc.get().*);
+    }
+
+    // 4. Polymorphic Weak(I): downgrade, fromWeak, upcast(Super), upcast(I.Const), ArrayList(Weak(I)).
+    {
+        const WeakPair = struct {
+            super: std.zest.Weak(MutBase7),
+            super_const: std.zest.Weak(MutBase7.Const),
+        };
+        var weak_list: std.ArrayListUnmanaged(std.zest.Weak(MutBase7)) = .empty;
+        defer std.zest.deinitOwnedList(&weak_list, alloc);
+
+        var pair: WeakPair = blk: {
+            var rc_concrete = try std.zest.Rc(Sub7Impl).init(alloc, .{ .v = 11, .e = 22 });
+            defer rc_concrete.deinit(alloc);
+            const orig_id = rc_concrete.identity();
+
+            const w_concrete = rc_concrete.downgrade();
+            var w_sub = std.zest.Weak(MutSub7).fromWeak(w_concrete);
+            defer w_sub.deinit(alloc);
+            try std.testing.expect(std.zest.Identity.eql(w_sub.identity(), orig_id));
+            try std.testing.expect(w_sub.isAlive());
+
+            var w_super = w_sub.clone().upcast(MutBase7);
+            errdefer w_super.deinit(alloc);
+            var w_super_const = w_sub.clone().upcast(MutBase7.Const);
+            errdefer w_super_const.deinit(alloc);
+
+            // Upgrade Weak(MutBase7) -> Rc(MutBase7), verify exact downcast .as(Sub7Impl)!
+            if (w_super.upgrade()) |up_val| {
+                var up = up_val;
+                defer up.deinit(alloc);
+                try std.testing.expectEqual(@as(i32, 11), up.viewConst().get());
+                try std.testing.expectEqual(@as(i32, 22), up.viewConst().doubledConst());
+                const hit = up.as(Sub7Impl) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(i32, 22), hit.e);
+            } else {
+                return error.TestUnexpectedResult;
+            }
+
+            // Store Weak(I) inside ArrayListUnmanaged(Weak(MutBase7))!
+            {
+                var w_item1 = w_sub.clone().upcast(MutBase7);
+                errdefer w_item1.deinit(alloc);
+                try weak_list.append(alloc, w_item1);
+            }
+            {
+                var w_item2 = w_super.clone();
+                errdefer w_item2.deinit(alloc);
+                try weak_list.append(alloc, w_item2);
+            }
+            try std.testing.expectEqual(@as(usize, 5), rc_concrete.weakCount());
+            break :blk .{ .super = w_super, .super_const = w_super_const };
+        };
+        defer std.zest.deinitOwned(WeakPair, &pair, alloc);
+
+        // Strong Rc dropped at end of `blk`; all Weak handles immediately report expired.
+        try std.testing.expect(!pair.super.isAlive());
+        try std.testing.expect(!pair.super_const.isAlive());
+        try std.testing.expect(!weak_list.items[0].isAlive());
+        if (pair.super_const.upgrade()) |up_val| {
+            var up = up_val;
+            up.deinit(alloc);
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "round 8A feature 3: std.zest.RefCell(T) and Rc(RefCell(T)) dynamic borrows and cyclic graphs" {
+    const alloc = std.testing.allocator;
+
+    // 1. Standalone RefCell(u32) (no deinit required) & RefCell(ArrayListUnmanaged(u32)).
+    {
+        var scalar_cell = std.zest.RefCell(u32).init(10);
+        {
+            var g = scalar_cell.borrowMut();
+            defer g.deinit();
+            g.get().* = 20;
+            try std.testing.expectEqual(@as(u32, 20), g.getConst().*);
+            if (scalar_cell.tryBorrow()) |r_val| {
+                var r = r_val;
+                r.deinit();
+                return error.TestUnexpectedResult;
+            }
+            if (scalar_cell.tryBorrowMut()) |m_val| {
+                var m = m_val;
+                m.deinit();
+                return error.TestUnexpectedResult;
+            }
+        }
+        {
+            var r1 = scalar_cell.borrow();
+            defer r1.deinit();
+            var r2 = scalar_cell.borrow();
+            defer r2.deinit();
+            try std.testing.expectEqual(@as(u32, 40), r1.get().* + r2.get().*);
+            if (scalar_cell.tryBorrowMut()) |m_val| {
+                var m = m_val;
+                m.deinit();
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        var list_cell = std.zest.RefCell(std.ArrayListUnmanaged(u32)).init(.empty);
+        defer list_cell.deinit(alloc);
+        {
+            var g = list_cell.borrowMut();
+            defer g.deinit();
+            try g.get().append(alloc, 7);
+            try g.get().append(alloc, 8);
+        }
+        {
+            var r = list_cell.borrow();
+            defer r.deinit();
+            try std.testing.expectEqual(@as(usize, 2), r.get().items.len);
+            try std.testing.expectEqual(@as(u32, 15), r.get().items[0] + r.get().items[1]);
+        }
+    }
+
+    // 2. Shared Rc(RefCell(ArrayListUnmanaged(u32))) with strongCount() == 2.
+    {
+        var rc1 = blk: {
+            var init_cell = std.zest.RefCell(std.ArrayListUnmanaged(u32)).init(.empty);
+            errdefer init_cell.deinit(alloc);
+            break :blk try std.zest.Rc(std.zest.RefCell(std.ArrayListUnmanaged(u32))).init(alloc, init_cell);
+        };
+        defer rc1.deinit(alloc);
+        var rc2 = rc1.clone();
+        defer rc2.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), rc1.strongCount());
+
+        {
+            var g = rc2.get().borrowMut();
+            defer g.deinit();
+            try g.get().append(alloc, 101);
+            try g.get().append(alloc, 202);
+            // Dynamic conflict check through the other Rc clone returns null!
+            if (rc1.get().tryBorrow()) |r_val| {
+                var r = r_val;
+                r.deinit();
+                return error.TestUnexpectedResult;
+            }
+            if (rc1.get().tryBorrowMut()) |m_val| {
+                var m = m_val;
+                m.deinit();
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        // After g.deinit(), rc1.get().tryBorrow() succeeds and sees the mutations!
+        if (rc1.get().tryBorrow()) |r_val| {
+            var r = r_val;
+            defer r.deinit();
+            try std.testing.expectEqual(@as(usize, 2), r.get().items.len);
+            try std.testing.expectEqual(@as(u32, 303), r.get().items[0] + r.get().items[1]);
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // 3. PDFium-style cyclic parent/child graph: Rc(RefCell(GraphNode)) + Weak parent back-pointer
+    //    AND self-Weak cycle (verifies reentrant destroy_value with collective weak hold, 0 leaks!).
+    {
+        const GraphNode = struct {
+            const Self = @This();
+            id: u32,
+            parent: ?std.zest.Weak(std.zest.RefCell(Self)) = null,
+            children: std.ArrayListUnmanaged(std.zest.Rc(std.zest.RefCell(Self))) = .empty,
+        };
+        const NodeCell = std.zest.RefCell(GraphNode);
+        const NodeRc = std.zest.Rc(NodeCell);
+
+        var root = blk: {
+            var c = NodeCell.init(.{ .id = 1 });
+            errdefer c.deinit(alloc);
+            break :blk try NodeRc.init(alloc, c);
+        };
+        defer root.deinit(alloc);
+        var child = blk: {
+            var c = NodeCell.init(.{ .id = 2 });
+            errdefer c.deinit(alloc);
+            break :blk try NodeRc.init(alloc, c);
+        };
+        defer child.deinit(alloc);
+
+        // Link parent <-> child AND root self-weak back-pointer!
+        {
+            var cg = child.get().borrowMut();
+            defer cg.deinit();
+            if (std.zest.replace(&cg.get().parent, root.downgrade())) |old_val| {
+                var old = old_val;
+                old.deinit(alloc);
+            }
+        }
+        {
+            var rg = root.get().borrowMut();
+            defer rg.deinit();
+            if (std.zest.replace(&rg.get().parent, root.downgrade())) |old_val| {
+                var old = old_val;
+                old.deinit(alloc);
+            }
+            var child_clone = child.clone();
+            errdefer child_clone.deinit(alloc);
+            try rg.get().children.append(alloc, child_clone);
+        }
+
+        // Traverse child -> parent via Weak.upgrade() -> RefCell.borrow().
+        {
+            var cg = child.get().borrow();
+            defer cg.deinit();
+            if (cg.get().parent) |*pw| {
+                if (pw.upgrade()) |p_rc_val| {
+                    var p_rc = p_rc_val;
+                    defer p_rc.deinit(alloc);
+                    var pg = p_rc.get().borrow();
+                    defer pg.deinit();
+                    try std.testing.expectEqual(@as(u32, 1), pg.get().id);
+                    try std.testing.expectEqual(@as(usize, 1), pg.get().children.items.len);
+                } else {
+                    return error.TestUnexpectedResult;
+                }
+            } else {
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+noinline fn mutateThroughConstCell(c: *const std.zest.Cell(u32)) void {
+    c.set(c.get() + 10);
+}
+
+noinline fn mutateThroughConstRefCell(rc: *const std.zest.RefCell(u32)) void {
+    var g = rc.borrowMut();
+    defer g.deinit();
+    g.get().* += 20;
+}
+
+test "round 8A defect 6: *const Cell and *const RefCell interior mutation survives LLVM optimization" {
+    var c = std.zest.Cell(u32).init(5);
+    const before_c = c.get();
+    mutateThroughConstCell(&c);
+    const after_c = c.get();
+    try std.testing.expectEqual(@as(u32, 5), before_c);
+    try std.testing.expectEqual(@as(u32, 15), after_c);
+
+    var rc = std.zest.RefCell(u32).init(7);
+    const before_rc = blk: {
+        var r = rc.borrow();
+        defer r.deinit();
+        break :blk r.get().*;
+    };
+    mutateThroughConstRefCell(&rc);
+    const after_rc = blk: {
+        var r = rc.borrow();
+        defer r.deinit();
+        break :blk r.get().*;
+    };
+    try std.testing.expectEqual(@as(u32, 7), before_rc);
+    try std.testing.expectEqual(@as(u32, 27), after_rc);
+}

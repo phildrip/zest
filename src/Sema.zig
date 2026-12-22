@@ -37,6 +37,7 @@ const LowerZon = @import("Sema/LowerZon.zig");
 const arith = @import("Sema/arith.zig");
 const Module = @import("Module.zig");
 const ZestCheck = @import("zest_check.zig");
+const ZestCore = @import("zest_core.zig");
 
 pt: Zcu.PerThread,
 /// Alias to `zcu.gpa`.
@@ -31566,6 +31567,29 @@ fn analyzeRef(
 
     // No `requireRuntimeBlock`; it's okay to `ref` to a runtime value in a comptime context,
     // it's just that we can only use the *type* of the result, since the value is runtime-known.
+
+    // In Core Zest, taking a `*const` pointer or invoking a `*const Self` method on a
+    // runtime non-lvalue (`const` local, by-value parameter, or temporary rvalue) whose
+    // type contains `std.zest.Cell` or `std.zest.RefCell` would spill a fresh throwaway
+    // bitwise copy onto the stack per call — silently losing `Cell` writes, bypassing
+    // `RefCell` dynamic exclusivity, or causing double-free/leak on `RefCell(Owner)`.
+    // Checked here in `analyzeRef` so it holds unconditionally even under `-Dstrip=true`
+    // (where `dbg_var_ptr` is absent), while preserving `zest.core.type_wall` diagnostics
+    // for forbidden payloads (`classifyType == .forbidden`).
+    if (!block.isComptime()) {
+        const file_scope = block.getFileScope(zcu);
+        if (file_scope.isZest() and file_scope.mod != zcu.std_mod and
+            ZestCore.typeContainsInteriorCell(operand_ty, zcu) and
+            ZestCore.classifyType(operand_ty, zcu) != .forbidden)
+        {
+            return sema.fail(
+                block,
+                src,
+                "zest.core.const_interior_mut: cannot take pointer or call '*const' method on non-lvalue/const interior-mutable type '{f}' (bind to a 'var' or heap allocation like Box/Rc instead)",
+                .{operand_ty.fmt(zcu)},
+            );
+        }
+    }
 
     const mut_ptr_type = try pt.ptrType(.{
         .child = operand_ty.toIntern(),

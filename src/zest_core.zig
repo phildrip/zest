@@ -283,9 +283,17 @@ fn isSendSafeSpawnArgTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
         },
         .@"struct" => {
             if (zcu.isInterfaceType(u)) return false;
-            // `std.zest.Rc` uses a non-atomic reference count and is strictly single-threaded
-            // (non-Send): forbid passing or capturing it across concurrent tasks/scopes.
-            if (ZestCommon.isStdZestRc(u, zcu)) return false;
+            // `Rc`, `Weak`, `Cell`, `RefCell`, and `RefCell.{Ref,RefMut}` use non-atomic
+            // single-threaded state and are strictly non-Send: forbid passing or capturing
+            // them across concurrent tasks/scopes.
+            if (ZestCommon.isStdZestRc(u, zcu) or
+                ZestCommon.isStdZestWeak(u, zcu) or
+                ZestCommon.isStdZestCell(u, zcu) or
+                ZestCommon.isStdZestRefCell(u, zcu) or
+                ZestCommon.isStdZestRefCellGuard(u, zcu))
+            {
+                return false;
+            }
             if (ZestCommon.isIoType(u, zcu)) return true;
             if (isSendSafeMutSyncType(u, zcu)) return true;
             if (u.isTuple(zcu)) {
@@ -330,6 +338,213 @@ fn isSendSafeSpawnArgTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
     }
 }
 
+/// Returns true iff `ty` (recursively traversing value-embedded aggregates, arrays,
+/// vectors, optionals, error unions, and tagged unions) is or contains a strictly
+/// single-threaded non-Send primitive (`Rc`, `Weak`, `Cell`, `RefCell`, `RefCell.Ref`,
+/// `RefCell.RefMut`).
+///
+/// Why: `Cell(T)` is classified in the `.value` universe so it composes inside any struct,
+/// yet it MUST NOT be smuggled across thread/fiber boundaries via `std.atomic.Value`,
+/// `Mutex`, `AsyncMutex`, `Channel`, `Future`, or `selectFirst`.
+fn typeContainsNonSend(ty: Type, zcu: *Zcu) bool {
+    var stack: [32]InternPool.Index = undefined;
+    return typeContainsNonSendRec(ty, zcu, &stack, 0);
+}
+
+fn typeContainsNonSendRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth: usize) bool {
+    const u = ZestCommon.unwrapOptAndErr(ty, zcu);
+    if (ZestCommon.isPoisonOrNone(u) or depth >= 32) return false;
+    const ip = &zcu.intern_pool;
+    const key_ip = u.toIntern();
+    for (stack[0..depth]) |prev| if (prev == key_ip) return false;
+    stack[depth] = key_ip;
+    switch (u.zigTypeTag(zcu)) {
+        .array, .vector => return typeContainsNonSendRec(u.childType(zcu), zcu, stack, depth + 1),
+        .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
+            if (ZestCommon.isStdZestRc(u, zcu) or
+                ZestCommon.isStdZestWeak(u, zcu) or
+                ZestCommon.isStdZestCell(u, zcu) or
+                ZestCommon.isStdZestRefCell(u, zcu) or
+                ZestCommon.isStdZestRefCellGuard(u, zcu))
+            {
+                return true;
+            }
+            if (u.isTuple(zcu)) {
+                for (ip.indexToKey(key_ip).tuple_type.types.get(ip)) |fty_ip| {
+                    if (typeContainsNonSendRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+                }
+                return false;
+            }
+            const st = ip.loadStructType(key_ip);
+            if (st.layout == .@"packed" or !ZestCommon.structFieldsAreResolved(st, ip)) return false;
+            for (st.field_types.get(ip)) |fty_ip| {
+                if (typeContainsNonSendRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        .@"union" => {
+            const un = ip.loadUnionType(key_ip);
+            if (un.layout == .@"packed" or !ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+            for (un.field_types.get(ip)) |fty_ip| {
+                if (typeContainsNonSendRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Returns true iff `ty` (recursively traversing value-embedded aggregates/arrays/unions)
+/// is or contains an interior-mutable `std.zest.Cell(T)` or `std.zest.RefCell(T)`.
+///
+/// Why: Taking a comptime `.ptr` to a `const` global or `.uav` containing `Cell`/`RefCell`
+/// would point into `.rodata`, causing a runtime SIGSEGV when `.set()` or `.borrowMut()`
+/// writes through `@constCast`.
+pub fn typeContainsInteriorCell(ty: Type, zcu: *Zcu) bool {
+    var stack: [32]InternPool.Index = undefined;
+    return typeContainsInteriorCellRec(ty, zcu, &stack, 0);
+}
+
+fn typeContainsInteriorCellRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth: usize) bool {
+    const u = ZestCommon.unwrapOptAndErr(ty, zcu);
+    if (ZestCommon.isPoisonOrNone(u) or depth >= 32) return false;
+    const ip = &zcu.intern_pool;
+    const key_ip = u.toIntern();
+    for (stack[0..depth]) |prev| if (prev == key_ip) return false;
+    stack[depth] = key_ip;
+    switch (u.zigTypeTag(zcu)) {
+        .array, .vector => return typeContainsInteriorCellRec(u.childType(zcu), zcu, stack, depth + 1),
+        .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
+            if (ZestCommon.isStdZestCell(u, zcu) or ZestCommon.isStdZestRefCell(u, zcu)) return true;
+            if (u.isTuple(zcu)) {
+                for (ip.indexToKey(key_ip).tuple_type.types.get(ip)) |fty_ip| {
+                    if (typeContainsInteriorCellRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+                }
+                return false;
+            }
+            const st = ip.loadStructType(key_ip);
+            if (st.layout == .@"packed" or !ZestCommon.structFieldsAreResolved(st, ip)) return false;
+            for (st.field_types.get(ip)) |fty_ip| {
+                if (typeContainsInteriorCellRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        .@"union" => {
+            const un = ip.loadUnionType(key_ip);
+            if (un.layout == .@"packed" or !ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+            for (un.field_types.get(ip)) |fty_ip| {
+                if (typeContainsInteriorCellRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Returns true iff `ty` (recursively traversing value-embedded aggregates/arrays/unions)
+/// is or contains a `std.zest.RefCell(T)`.
+fn typeContainsRefCell(ty: Type, zcu: *Zcu) bool {
+    var stack: [32]InternPool.Index = undefined;
+    return typeContainsRefCellRec(ty, zcu, &stack, 0);
+}
+
+fn typeContainsRefCellRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth: usize) bool {
+    const u = ZestCommon.unwrapOptAndErr(ty, zcu);
+    if (ZestCommon.isPoisonOrNone(u) or depth >= 32) return false;
+    const ip = &zcu.intern_pool;
+    const key_ip = u.toIntern();
+    for (stack[0..depth]) |prev| if (prev == key_ip) return false;
+    stack[depth] = key_ip;
+    switch (u.zigTypeTag(zcu)) {
+        .array, .vector => return typeContainsRefCellRec(u.childType(zcu), zcu, stack, depth + 1),
+        .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
+            if (ZestCommon.isStdZestRefCell(u, zcu)) return true;
+            if (ZestCommon.isStdZestRefCellGuard(u, zcu) or
+                ZestCommon.isStdZestBox(u, zcu) or
+                ZestCommon.isStdZestRc(u, zcu) or
+                ZestCommon.isStdZestWeak(u, zcu))
+            {
+                return false;
+            }
+            if (u.isTuple(zcu)) {
+                for (ip.indexToKey(key_ip).tuple_type.types.get(ip)) |fty_ip| {
+                    if (typeContainsRefCellRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+                }
+                return false;
+            }
+            const st = ip.loadStructType(key_ip);
+            if (st.layout == .@"packed" or !ZestCommon.structFieldsAreResolved(st, ip)) return false;
+            for (st.field_types.get(ip)) |fty_ip| {
+                if (typeContainsRefCellRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        .@"union" => {
+            const un = ip.loadUnionType(key_ip);
+            if (un.layout == .@"packed" or !ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+            for (un.field_types.get(ip)) |fty_ip| {
+                if (typeContainsRefCellRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Returns true iff `ty` (recursively traversing value-embedded aggregates/arrays/unions)
+/// is or contains an affine `std.zest.RefCell(T).Ref` or `std.zest.RefCell(T).RefMut` guard.
+fn typeContainsRefCellGuard(ty: Type, zcu: *Zcu) bool {
+    var stack: [32]InternPool.Index = undefined;
+    return typeContainsRefCellGuardRec(ty, zcu, &stack, 0);
+}
+
+fn typeContainsRefCellGuardRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth: usize) bool {
+    const u = ZestCommon.unwrapOptAndErr(ty, zcu);
+    if (ZestCommon.isPoisonOrNone(u) or depth >= 32) return false;
+    const ip = &zcu.intern_pool;
+    const key_ip = u.toIntern();
+    for (stack[0..depth]) |prev| if (prev == key_ip) return false;
+    stack[depth] = key_ip;
+    switch (u.zigTypeTag(zcu)) {
+        .array, .vector => return typeContainsRefCellGuardRec(u.childType(zcu), zcu, stack, depth + 1),
+        .@"struct" => {
+            if (zcu.isInterfaceType(u)) return false;
+            if (ZestCommon.isStdZestRefCellGuard(u, zcu)) return true;
+            if (ZestCommon.isStdZestRefCell(u, zcu) or
+                ZestCommon.isStdZestBox(u, zcu) or
+                ZestCommon.isStdZestRc(u, zcu) or
+                ZestCommon.isStdZestWeak(u, zcu))
+            {
+                return false;
+            }
+            if (u.isTuple(zcu)) {
+                for (ip.indexToKey(key_ip).tuple_type.types.get(ip)) |fty_ip| {
+                    if (typeContainsRefCellGuardRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+                }
+                return false;
+            }
+            const st = ip.loadStructType(key_ip);
+            if (st.layout == .@"packed" or !ZestCommon.structFieldsAreResolved(st, ip)) return false;
+            for (st.field_types.get(ip)) |fty_ip| {
+                if (typeContainsRefCellGuardRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        .@"union" => {
+            const un = ip.loadUnionType(key_ip);
+            if (un.layout == .@"packed" or !ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+            for (un.field_types.get(ip)) |fty_ip| {
+                if (typeContainsRefCellGuardRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn isDirectHeapOwnerType(ty: Type, zcu: *Zcu) bool {
     const u = ZestCommon.unwrapOptAndErr(ty, zcu);
     if (ZestCommon.isPoisonOrNone(u) or u.zigTypeTag(zcu) != .@"struct") return false;
@@ -339,6 +554,8 @@ fn isDirectHeapOwnerType(ty: Type, zcu: *Zcu) bool {
         ZestCommon.isMultiArrayListStruct(u, zcu) or
         ZestCommon.isStdZestBox(u, zcu) or
         ZestCommon.isStdZestRc(u, zcu) or
+        ZestCommon.isStdZestWeak(u, zcu) or
+        ZestCommon.isStdZestRefCellGuard(u, zcu) or
         ZestCommon.isStdZestOwnedSlice(u, zcu) or
         ZestCommon.isStdZestSlotMap(u, zcu) or
         isStdZestScope(u, zcu) or
@@ -412,6 +629,75 @@ fn extractRcChildType(u: Type, zcu: *Zcu) ?Type {
                             }
                         }
                     }
+                }
+                break;
+            }
+        }
+    }
+    for (st.captures.get(ip)) |cap| {
+        switch (cap.unwrap()) {
+            .@"comptime" => |ci| {
+                if (ci != .none and ip.typeOf(ci) == .type_type) {
+                    return .fromInterned(ci);
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Extracts the payload type `T` (concrete or interface `I`) from `std.zest.Weak(T)`.
+///
+/// How: Identical to `extractRcChildType` — inspects `ctrl: ?*RcBlock(T)`'s `value` field
+/// when resolved, falling back to the struct's comptime type capture for interface `Weak(I)`
+/// and recursive structs (`const Node = struct { parent: ?Weak(Node) };`).
+fn extractWeakChildType(u: Type, zcu: *Zcu) ?Type {
+    return extractRcChildType(u, zcu);
+}
+
+/// Extracts the payload type `T` from `std.zest.Cell(T)`.
+fn extractCellChildType(u: Type, zcu: *Zcu) ?Type {
+    const ip = &zcu.intern_pool;
+    if (u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return null;
+    const st = ip.loadStructType(u.toIntern());
+    if (ZestCommon.structFieldsAreResolved(st, ip)) {
+        for (st.field_names.get(ip), st.field_types.get(ip)) |fname_ip, fty_ip| {
+            if (std.mem.eql(u8, fname_ip.toSlice(ip), "value")) {
+                return .fromInterned(fty_ip);
+            }
+        }
+    }
+    for (st.captures.get(ip)) |cap| {
+        switch (cap.unwrap()) {
+            .@"comptime" => |ci| {
+                if (ci != .none and ip.typeOf(ci) == .type_type) {
+                    return .fromInterned(ci);
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Extracts the payload type `T` from `std.zest.RefCell(T)`.
+fn extractRefCellChildType(u: Type, zcu: *Zcu) ?Type {
+    return extractCellChildType(u, zcu);
+}
+
+/// Extracts the payload type `T` from `std.zest.RefCell(T).Ref` or `RefCell(T).RefMut`.
+fn extractRefCellGuardChildType(u: Type, zcu: *Zcu) ?Type {
+    const ip = &zcu.intern_pool;
+    if (u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return null;
+    const st = ip.loadStructType(u.toIntern());
+    if (ZestCommon.structFieldsAreResolved(st, ip)) {
+        for (st.field_names.get(ip), st.field_types.get(ip)) |fname_ip, fty_ip| {
+            if (std.mem.eql(u8, fname_ip.toSlice(ip), "cell")) {
+                const ptr_ty = ZestCommon.unwrapOptAndErr(.fromInterned(fty_ip), zcu);
+                if (!ZestCommon.isPoisonOrNone(ptr_ty) and ptr_ty.zigTypeTag(zcu) == .pointer) {
+                    const cell_ty = ptr_ty.childType(zcu);
+                    if (extractRefCellChildType(cell_ty, zcu)) |child| return child;
                 }
                 break;
             }
@@ -569,14 +855,20 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
                 ZestCommon.isStdZestMutex(u, zcu, .{ .unwrap_opt_err = false }) or
                 ZestCommon.isStdZestAsyncMutex(u, zcu, .{ .unwrap_opt_err = false }) or
                 ZestCommon.isStdZestChannel(u, zcu, .{ .unwrap_opt_err = false }) or
+                ZestCommon.isStdZestRefCellGuard(u, zcu) or
                 isManagedStdContainer(u, zcu))
             {
                 break :blk false;
             }
-            // Pure heap owners (Box, Rc, OwnedSlice, SlotMap, unmanaged ArrayList/HashMap/ArrayHashMap)
+            if (ZestCommon.isStdZestRefCell(u, zcu)) {
+                const elem = extractRefCellChildType(u, zcu) orelse break :blk false;
+                break :blk isContainerSafeOwnerTypeRec(elem, zcu, stack, depth + 1, allow_zest_arena);
+            }
+            // Pure heap owners (Box, Rc, Weak, OwnedSlice, SlotMap, unmanaged ArrayList/HashMap/ArrayHashMap)
             // are trivially relocatable and uniformly destructible via `deinitOwned`.
             if (ZestCommon.isStdZestBox(u, zcu) or
                 ZestCommon.isStdZestRc(u, zcu) or
+                ZestCommon.isStdZestWeak(u, zcu) or
                 ZestCommon.isStdZestOwnedSlice(u, zcu) or
                 ZestCommon.isStdZestSlotMap(u, zcu) or
                 ZestCommon.isArrayListStruct(u, zcu) or
@@ -644,13 +936,18 @@ fn typeCanContainIoOrTaskRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
         .pointer => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .array, .vector => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .@"struct" => blk: {
-            // `SimIo`, `Uring`, `Arena`, `Allocator`, `Box`, `Rc`, and interfaces are not borrowed `std.Io`/task handles.
+            // `SimIo`, `Uring`, `Arena`, `Allocator`, `Box`, `Rc`, `Weak`, `Cell`, `RefCell`,
+            // `RefCell.{Ref,RefMut}`, and interfaces are not borrowed `std.Io`/task handles.
             if (zcu.isInterfaceType(u)) break :blk false;
             if (ZestCommon.isStdZestSimIo(u, zcu) or
                 ZestCommon.isStdZestUring(u, zcu) or
                 ZestCommon.isStdZestArena(u, zcu) or
                 ZestCommon.isStdZestBox(u, zcu) or
                 ZestCommon.isStdZestRc(u, zcu) or
+                ZestCommon.isStdZestWeak(u, zcu) or
+                ZestCommon.isStdZestCell(u, zcu) or
+                ZestCommon.isStdZestRefCell(u, zcu) or
+                ZestCommon.isStdZestRefCellGuard(u, zcu) or
                 ZestCommon.isMemAllocatorType(u, zcu))
             {
                 break :blk false;
@@ -1257,8 +1554,9 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
                 const st = ip.loadStructType(key_ip);
                 if (!ZestCommon.structFieldsAreResolved(st, ip)) return .forbidden;
                 for (st.field_types.get(ip)) |fty_ip| {
-                    const fu = classifyTypeRec(.fromInterned(fty_ip), zcu, pt, stack, depth + 1);
-                    if (fu != .value) return .forbidden;
+                    const fty: Type = .fromInterned(fty_ip);
+                    const fu = classifyTypeRec(fty, zcu, pt, stack, depth + 1);
+                    if (fu != .value or typeContainsNonSend(fty, zcu)) return .forbidden;
                 }
                 return .value;
             }
@@ -1266,25 +1564,47 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
                 const st = ip.loadStructType(key_ip);
                 if (!ZestCommon.structFieldsAreResolved(st, ip)) return .forbidden;
                 for (st.field_types.get(ip)) |fty_ip| {
-                    const fu = classifyTypeRec(.fromInterned(fty_ip), zcu, pt, stack, depth + 1);
-                    if (fu != .value) return .forbidden;
+                    const fty: Type = .fromInterned(fty_ip);
+                    const fu = classifyTypeRec(fty, zcu, pt, stack, depth + 1);
+                    if (fu != .value or typeContainsNonSend(fty, zcu)) return .forbidden;
                 }
                 return .owner;
             }
             if (ZestCommon.isStdZestAsyncMutex(u, zcu, .{ .unwrap_opt_err = false })) {
                 const val_ty = extractAsyncMutexPayloadType(u, zcu) orelse return .forbidden;
-                if (classifyTypeRec(val_ty, zcu, pt, stack, depth + 1) != .value) return .forbidden;
+                if (classifyTypeRec(val_ty, zcu, pt, stack, depth + 1) != .value or typeContainsNonSend(val_ty, zcu)) return .forbidden;
                 return .owner;
             }
             if (ZestCommon.isStdZestChannel(u, zcu, .{ .unwrap_opt_err = false })) {
                 const elem_ty = extractChannelElemType(u, zcu, pt) orelse return .forbidden;
-                if (classifyTypeRec(elem_ty, zcu, pt, stack, depth + 1) != .value) return .forbidden;
+                if (classifyTypeRec(elem_ty, zcu, pt, stack, depth + 1) != .value or typeContainsNonSend(elem_ty, zcu)) return .forbidden;
                 return .view;
             }
             if (ZestCommon.isAnyFutureType(u, zcu)) {
                 const res_ty = extractFutureResultType(u, zcu) orelse return .forbidden;
-                if (classifyTypeRec(res_ty, zcu, pt, stack, depth + 1) != .value) return .forbidden;
+                if (classifyTypeRec(res_ty, zcu, pt, stack, depth + 1) != .value or typeContainsNonSend(res_ty, zcu)) return .forbidden;
                 return .owner;
+            }
+            if (ZestCommon.isStdZestCell(u, zcu)) {
+                const elem = extractCellChildType(u, zcu) orelse return .forbidden;
+                if (classifyTypeRec(elem, zcu, pt, stack, depth + 1) != .value) return .forbidden;
+                return .value;
+            }
+            if (ZestCommon.isStdZestRefCell(u, zcu)) {
+                const elem = extractRefCellChildType(u, zcu) orelse return .forbidden;
+                if (zcu.isInterfaceType(elem)) return .forbidden;
+                const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
+                if (eu == .value) return .owner;
+                if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
+                return .forbidden;
+            }
+            if (ZestCommon.isStdZestRefCellGuard(u, zcu)) {
+                const elem = extractRefCellGuardChildType(u, zcu) orelse return .forbidden;
+                if (zcu.isInterfaceType(elem)) return .forbidden;
+                const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
+                if (eu == .value) return .owner;
+                if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
+                return .forbidden;
             }
             if (ZestCommon.isStdZestBox(u, zcu)) {
                 stack[depth].is_owning_indirection = true;
@@ -1307,6 +1627,15 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
                 // Permit `std.zest.Arena`-owning concrete structs inside `Rc(Concrete)`
                 // (destructible via `destroyRcPayload`) so polymorphic factories can
                 // allocate `Rc(Concrete)` and convert zero-copy via `Rc(I).fromRc`.
+                if (eu == .owner and isBoxInterfaceSafeOwnerType(elem, zcu)) return .owner;
+                return .forbidden;
+            }
+            if (ZestCommon.isStdZestWeak(u, zcu)) {
+                stack[depth].is_owning_indirection = true;
+                const elem = extractWeakChildType(u, zcu) orelse return .forbidden;
+                if (zcu.isInterfaceType(elem)) return .owner;
+                const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
+                if (eu == .value) return .owner;
                 if (eu == .owner and isBoxInterfaceSafeOwnerType(elem, zcu)) return .owner;
                 return .forbidden;
             }
@@ -1728,6 +2057,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const fu = classifyTypeRec(fty, zcu, null, &cstack, depth + 1);
                     if (fu == .forbidden) return explainForbiddenTypeRec(fty, zcu, stack, depth + 1, path, path_len, buf);
+                    if (typeContainsNonSend(fty, zcu)) return formatForbiddenReason(buf, p, "std.atomic.Value cannot wrap non-Send type '{f}'", .{fty.fmt(zcu)});
                     if (fu != .value) return formatForbiddenReason(buf, p, "std.atomic.Value requires a Value payload (got {s})", .{universeDisplayName(fu)});
                 }
             }
@@ -1739,6 +2069,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const fu = classifyTypeRec(fty, zcu, null, &cstack, depth + 1);
                     if (fu == .forbidden) return explainForbiddenTypeRec(fty, zcu, stack, depth + 1, path, path_len, buf);
+                    if (typeContainsNonSend(fty, zcu)) return formatForbiddenReason(buf, p, "zest.Mutex cannot wrap non-Send type '{f}'", .{fty.fmt(zcu)});
                     if (fu != .value) return formatForbiddenReason(buf, p, "zest.Mutex requires a Value payload (got {s})", .{universeDisplayName(fu)});
                 }
             }
@@ -1747,6 +2078,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const vu = classifyTypeRec(val_ty, zcu, null, &cstack, depth + 1);
                     if (vu == .forbidden) return explainForbiddenTypeRec(val_ty, zcu, stack, depth + 1, path, path_len, buf);
+                    if (typeContainsNonSend(val_ty, zcu)) return formatForbiddenReason(buf, p, "zest.AsyncMutex cannot wrap non-Send type '{f}'", .{val_ty.fmt(zcu)});
                     if (vu != .value) return formatForbiddenReason(buf, p, "zest.AsyncMutex requires a Send-safe Value payload (got {s})", .{universeDisplayName(vu)});
                 }
                 return formatForbiddenReason(buf, p, "zest.AsyncMutex requires a Send-safe Value payload", .{});
@@ -1756,6 +2088,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const eu = classifyTypeRec(elem_ty, zcu, null, &cstack, depth + 1);
                     if (eu == .forbidden) return explainForbiddenTypeRec(elem_ty, zcu, stack, depth + 1, path, path_len, buf);
+                    if (typeContainsNonSend(elem_ty, zcu)) return formatForbiddenReason(buf, p, "zest.Channel cannot carry non-Send type '{f}'", .{elem_ty.fmt(zcu)});
                     if (eu != .value) return formatForbiddenReason(buf, p, "zest.Channel requires a Send-safe Value element type (got {s})", .{universeDisplayName(eu)});
                 }
                 return formatForbiddenReason(buf, p, "zest.Channel requires a Send-safe Value element type", .{});
@@ -1765,9 +2098,35 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const ru = classifyTypeRec(res_ty, zcu, null, &cstack, depth + 1);
                     if (ru == .forbidden) return explainForbiddenTypeRec(res_ty, zcu, stack, depth + 1, path, path_len, buf);
+                    if (typeContainsNonSend(res_ty, zcu)) return formatForbiddenReason(buf, p, "Future cannot return non-Send type '{f}'", .{res_ty.fmt(zcu)});
                     if (ru != .value) return formatForbiddenReason(buf, p, "Future requires a Send-safe Value result type (got {s})", .{universeDisplayName(ru)});
                 }
                 return formatForbiddenReason(buf, p, "Future requires a Send-safe Value result type", .{});
+            }
+            if (ZestCommon.isStdZestCell(u, zcu)) {
+                if (extractCellChildType(u, zcu)) |elem| {
+                    var cstack = stack.*;
+                    const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
+                    if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
+                    if (eu != .value) return formatForbiddenReason(buf, p, "std.zest.Cell requires a copyable pure Value payload (got {s})", .{universeDisplayName(eu)});
+                }
+                return formatForbiddenReason(buf, p, "std.zest.Cell requires a copyable pure Value payload", .{});
+            }
+            if (ZestCommon.isStdZestRefCell(u, zcu) or ZestCommon.isStdZestRefCellGuard(u, zcu)) {
+                const elem_opt = if (ZestCommon.isStdZestRefCell(u, zcu)) extractRefCellChildType(u, zcu) else extractRefCellGuardChildType(u, zcu);
+                if (elem_opt) |elem| {
+                    if (zcu.isInterfaceType(elem)) {
+                        return formatForbiddenReason(buf, p, "std.zest.RefCell cannot store borrowed View interface '{f}' (use Value or movable Owner)", .{elem.fmt(zcu)});
+                    }
+                    var cstack = stack.*;
+                    const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
+                    if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
+                    if (eu == .owner and !isContainerSafeOwnerType(elem, zcu)) {
+                        return formatForbiddenReason(buf, p, "std.zest.RefCell cannot store non-movable lock/scope/allocator owner '{f}'", .{elem.fmt(zcu)});
+                    }
+                    if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "std.zest.RefCell requires Value or movable Owner payload (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
+                }
+                return formatForbiddenReason(buf, p, "std.zest.RefCell requires Value or movable Owner payload", .{});
             }
             if (ZestCommon.isStdZestBox(u, zcu)) {
                 stack[depth].is_owning_indirection = true;
@@ -1800,6 +2159,22 @@ fn explainForbiddenTypeRec(
                     if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'Rc' requires Value or movable Owner payload (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                 }
                 return formatForbiddenReason(buf, p, "container 'Rc' requires Value or movable Owner payload", .{});
+            }
+            if (ZestCommon.isStdZestWeak(u, zcu)) {
+                stack[depth].is_owning_indirection = true;
+                if (extractWeakChildType(u, zcu)) |elem| {
+                    if (zcu.isInterfaceType(elem)) {
+                        return formatForbiddenReason(buf, p, "interface Weak requires a valid interface type", .{});
+                    }
+                    var cstack = stack.*;
+                    const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
+                    if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
+                    if (eu == .owner and !isBoxInterfaceSafeOwnerType(elem, zcu)) {
+                        return formatForbiddenReason(buf, p, "container 'Weak' cannot store non-movable lock/scope/allocator owner '{f}'", .{elem.fmt(zcu)});
+                    }
+                    if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'Weak' requires Value or movable Owner payload (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
+                }
+                return formatForbiddenReason(buf, p, "container 'Weak' requires Value or movable Owner payload", .{});
             }
             if (ZestCommon.isArrayListStruct(u, zcu)) {
                 stack[depth].is_owning_indirection = true;
@@ -3044,7 +3419,7 @@ const CoreChecker = struct {
                 .dbg_empty_stmt, .arg, .unreach, .trap, .breakpoint, .inferred_alloc, .inferred_alloc_comptime, .ret_addr, .frame_addr, .err_return_trace, .ret_ptr => {},
                 .alloc => {
                     const elem_ty = self.air.typeOfIndex(inst, ip).childType(self.zcu);
-                    if (isHeapOwnerType(elem_ty, self.zcu)) {
+                    if (isHeapOwnerType(elem_ty, self.zcu) and !typeContainsInteriorCell(elem_ty, self.zcu)) {
                         try self.const_spill_cands.put(self.zcu.gpa, inst, .{});
                     }
                 },
@@ -3404,6 +3779,88 @@ const CoreChecker = struct {
         return null;
     }
 
+    /// Resolves the root InternPool `BaseAddr` (unwrapping `.field`, `.arr_elem`,
+    /// `.opt_payload`, and `.eu_payload` derivations).
+    fn resolveIpRootBaseAddr(self: *const CoreChecker, base: InternPool.Key.Ptr.BaseAddr) InternPool.Key.Ptr.BaseAddr {
+        const ip = &self.zcu.intern_pool;
+        var cur = base;
+        for (0..8) |_| {
+            switch (cur) {
+                .field => |f| {
+                    if (ip.indexToKey(f.base) != .ptr) return cur;
+                    cur = ip.indexToKey(f.base).ptr.base_addr;
+                },
+                .arr_elem => |e| {
+                    if (ip.indexToKey(e.base) != .ptr) return cur;
+                    cur = ip.indexToKey(e.base).ptr.base_addr;
+                },
+                .opt_payload, .eu_payload => |b| {
+                    if (ip.indexToKey(b) != .ptr) return cur;
+                    cur = ip.indexToKey(b).ptr.base_addr;
+                },
+                else => return cur,
+            }
+        }
+        return cur;
+    }
+
+    /// Recovers the concrete target `Type` behind a type-erased `*const anyopaque`
+    /// InternPool pointer (such as a devirtualized interface receiver pointing into a
+    /// `const` global `.nav`, `.uav`, or `.comptime_field` in `.rodata`).
+    fn resolveIpPtrBaseTargetType(self: *const CoreChecker, base: InternPool.Key.Ptr.BaseAddr) ?Type {
+        const ip = &self.zcu.intern_pool;
+        return switch (base) {
+            .nav => |nav| if (ip.getNav(nav).resolved) |r| .fromInterned(r.type) else null,
+            .uav => |uav| .fromInterned(ip.typeOf(uav.val)),
+            .comptime_field => |cf| .fromInterned(ip.typeOf(cf)),
+            .field => |f| blk: {
+                const base_ptr_ty: Type = .fromInterned(ip.typeOf(f.base));
+                if (!ZestCommon.isPoisonOrNone(base_ptr_ty) and base_ptr_ty.zigTypeTag(self.zcu) == .pointer) {
+                    const parent_ty = base_ptr_ty.childType(self.zcu);
+                    if (!ZestCommon.isPoisonOrNone(parent_ty) and parent_ty.zigTypeTag(self.zcu) == .@"struct" and
+                        f.index < parent_ty.structFieldCount(self.zcu))
+                    {
+                        break :blk parent_ty.fieldType(f.index, self.zcu);
+                    }
+                }
+                if (ip.indexToKey(f.base) == .ptr) {
+                    break :blk self.resolveIpPtrBaseTargetType(ip.indexToKey(f.base).ptr.base_addr);
+                }
+                break :blk null;
+            },
+            .arr_elem => |e| blk: {
+                const base_ptr_ty: Type = .fromInterned(ip.typeOf(e.base));
+                if (!ZestCommon.isPoisonOrNone(base_ptr_ty) and base_ptr_ty.zigTypeTag(self.zcu) == .pointer) {
+                    const parent_ty = base_ptr_ty.childType(self.zcu);
+                    if (!ZestCommon.isPoisonOrNone(parent_ty) and parent_ty.zigTypeTag(self.zcu) == .array) {
+                        break :blk parent_ty.childType(self.zcu);
+                    }
+                }
+                if (ip.indexToKey(e.base) == .ptr) {
+                    break :blk self.resolveIpPtrBaseTargetType(ip.indexToKey(e.base).ptr.base_addr);
+                }
+                break :blk null;
+            },
+            .opt_payload => |b| blk: {
+                if (ip.indexToKey(b) == .ptr) {
+                    if (self.resolveIpPtrBaseTargetType(ip.indexToKey(b).ptr.base_addr)) |t| {
+                        break :blk if (t.zigTypeTag(self.zcu) == .optional) t.optionalChild(self.zcu) else t;
+                    }
+                }
+                break :blk null;
+            },
+            .eu_payload => |b| blk: {
+                if (ip.indexToKey(b) == .ptr) {
+                    if (self.resolveIpPtrBaseTargetType(ip.indexToKey(b).ptr.base_addr)) |t| {
+                        break :blk if (t.zigTypeTag(self.zcu) == .error_union) t.errorUnionPayload(self.zcu) else t;
+                    }
+                }
+                break :blk null;
+            },
+            else => null,
+        };
+    }
+
     fn checkGlobalIpAccess(
         self: *const CoreChecker,
         ip_idx: InternPool.Index,
@@ -3432,6 +3889,24 @@ const CoreChecker = struct {
                             return self.fail("zest.core.global_mut: mutable pointer to const global '{s}' is forbidden in Core Zest", .{
                                 ip.getNav(cnav).name.toSlice(ip),
                             });
+                        }
+                    }
+                    const effective_child: Type = if (!ZestCommon.isPoisonOrNone(child) and child.zigTypeTag(self.zcu) == .@"opaque")
+                        (self.resolveIpPtrBaseTargetType(p.base_addr) orelse child)
+                    else
+                        child;
+                    if (!ZestCommon.isPoisonOrNone(effective_child) and typeContainsInteriorCell(effective_child, self.zcu)) {
+                        if (self.resolveIpConstNav(p.base_addr)) |cnav| {
+                            return self.fail("zest.core.global_mut: cannot take pointer to const global '{s}' containing interior-mutable Cell/RefCell '{f}'", .{
+                                ip.getNav(cnav).name.toSlice(ip),
+                                effective_child.fmt(self.zcu),
+                            });
+                        }
+                        switch (self.resolveIpRootBaseAddr(p.base_addr)) {
+                            .uav, .comptime_field => return self.fail("zest.core.const_interior_mut: cannot take pointer to comptime constant containing interior-mutable Cell/RefCell '{f}' (store in a runtime 'var' or heap allocation instead)", .{
+                                effective_child.fmt(self.zcu),
+                            }),
+                            else => {},
                         }
                     }
                 }
@@ -4646,9 +5121,11 @@ const CoreChecker = struct {
             ZestCommon.fqnMatchesPrefix(fqn, "array_hash_map.Custom(") or
             ZestCommon.fqnMatchesPrefix(fqn, "heap.ArenaAllocator.") or
             ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating.") or
-            ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(") or
-            ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(") or
-            ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(") or
+            ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Box(") or
+            ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Rc(") or
+            ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Weak(") or
+            ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.RefCell(") or
+            ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.OwnedSlice(") or
             isSlotMapMethodFqn(fqn) or
             isStdZestArenaMethodFqn(fqn);
     }
@@ -4703,9 +5180,11 @@ const CoreChecker = struct {
             std.mem.eql(u8, name, "deinitOwned");
     }
 
-    /// Returns true if `fqn`/`name` is `std.zest.replace`.
+    /// Returns true if `fqn`/`name` is top-level `std.zest.replace` (excluding container
+    /// methods such as `std.zest.Cell(T).replace` and `std.zest.Box(T).replace`).
     fn isZestReplaceCall(is_std: bool, fqn: []const u8, name: []const u8) bool {
-        return is_std and ZestCommon.fqnMatchesPrefix(fqn, "zest.") and std.mem.eql(u8, name, "replace");
+        return is_std and std.mem.eql(u8, name, "replace") and
+            (std.mem.eql(u8, fqn, "zest.replace") or std.mem.endsWith(u8, fqn, ".zest.replace"));
     }
 
     /// Returns true if `fqn`/`name` is `std.zest.OwnedSlice(T).fromArrayList`.
@@ -4718,14 +5197,14 @@ const CoreChecker = struct {
     /// is appended to the returned borrow origin).
     fn isHeapDerefBorrowCall(is_std: bool, fqn: []const u8, name: []const u8) bool {
         if (!is_std) return false;
-        if (ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(")) {
+        if (ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Box(")) {
             return std.mem.eql(u8, name, "get") or
                 std.mem.eql(u8, name, "getMut") or
                 std.mem.eql(u8, name, "view") or
                 std.mem.eql(u8, name, "viewConst") or
                 std.mem.eql(u8, name, "as");
         }
-        if (ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(")) {
+        if (ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Rc(")) {
             return std.mem.eql(u8, name, "get") or
                 std.mem.eql(u8, name, "getMut") or
                 std.mem.eql(u8, name, "view") or
@@ -4733,6 +5212,10 @@ const CoreChecker = struct {
                 std.mem.eql(u8, name, "viewMut") or
                 std.mem.eql(u8, name, "as") or
                 std.mem.eql(u8, name, "asMut");
+        }
+        if (ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.RefCell(")) {
+            return std.mem.eql(u8, name, "get") or
+                std.mem.eql(u8, name, "getConst");
         }
         if (ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(")) {
             return std.mem.eql(u8, name, "slice") or std.mem.eql(u8, name, "constSlice");
@@ -4795,6 +5278,18 @@ const CoreChecker = struct {
         }
         if (ZestCommon.isStdZestRc(u, zcu)) {
             const child = extractRcChildType(u, zcu) orelse return false;
+            return isHeapOwnerType(child, zcu);
+        }
+        if (ZestCommon.isStdZestWeak(u, zcu)) {
+            const child = extractWeakChildType(u, zcu) orelse return false;
+            return isHeapOwnerType(child, zcu);
+        }
+        if (ZestCommon.isStdZestRefCell(u, zcu)) {
+            const child = extractRefCellChildType(u, zcu) orelse return false;
+            return isHeapOwnerType(child, zcu);
+        }
+        if (ZestCommon.isStdZestRefCellGuard(u, zcu)) {
+            const child = extractRefCellGuardChildType(u, zcu) orelse return false;
             return isHeapOwnerType(child, zcu);
         }
         if (ZestCommon.isStdZestSlotMap(u, zcu)) {
@@ -5429,7 +5924,8 @@ const CoreChecker = struct {
                         if (typeCanReachUring(child, self.zcu) or
                             ZestCommon.isStdZestProvidedPacket(child, self.zcu) or
                             ZestCommon.isStdZestGpuGlobalSlice(child, self.zcu) or
-                            ZestCommon.isAnyFutureType(child, self.zcu))
+                            ZestCommon.isAnyFutureType(child, self.zcu) or
+                            ZestCommon.isStdZestRefCellGuard(child, self.zcu))
                         {
                             return self.fail("zest.core.type_wall: comptime pointer to '{f}' is forbidden in Core Zest (runtime handles must live in a local initialized 'var')", .{child.fmt(self.zcu)});
                         }
@@ -5498,11 +5994,21 @@ const CoreChecker = struct {
                         }
                         continue;
                     }
+                    if (ZestCommon.isStdZestRefCell(ty, self.zcu)) {
+                        if (under_ptr or !self.isInitialRefCellAggregate(ty, agg)) {
+                            return self.fail("zest.core.type_wall: forged struct-literal construction or comptime pointer to '{f}' is forbidden in Core Zest (use 'init(...)')", .{ty.fmt(self.zcu)});
+                        }
+                    }
+                    if (ZestCommon.isStdZestCell(ty, self.zcu) and under_ptr) {
+                        return self.fail("zest.core.const_interior_mut: comptime pointer to interior-mutable '{f}' is forbidden in Core Zest (store in a runtime 'var' or heap allocation)", .{ty.fmt(self.zcu)});
+                    }
                     if (ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
                         ZestCommon.isStdZestGpuGlobalSlice(ty, self.zcu) or
                         ZestCommon.isAnyFutureType(ty, self.zcu) or
                         ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
                         ZestCommon.isStdZestRc(ty, self.zcu) or
+                        ZestCommon.isStdZestWeak(ty, self.zcu) or
+                        ZestCommon.isStdZestRefCellGuard(ty, self.zcu) or
                         (ZestCommon.isStdZestArena(ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)))
                     {
                         return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
@@ -5524,6 +6030,35 @@ const CoreChecker = struct {
                 else => {},
             }
         }
+    }
+
+    /// Returns true iff `agg` is a clean unborrowed `std.zest.RefCell(T)` aggregate
+    /// (`borrow_state == 0`), allowing default field initializers (`RefCell(T).init(...)`)
+    /// while rejecting forged non-zero `borrow_state` literals.
+    fn isInitialRefCellAggregate(self: *const CoreChecker, ty: Type, agg: InternPool.Key.Aggregate) bool {
+        if (!ZestCommon.isStdZestRefCell(ty, self.zcu)) return false;
+        const ip = &self.zcu.intern_pool;
+        const st = ip.loadStructType(ty.toIntern());
+        if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+        const fnames = st.field_names.get(ip);
+        const elems = switch (agg.storage) {
+            .elems => |es| es,
+            else => return false,
+        };
+        if (elems.len != fnames.len) return false;
+        for (fnames, elems) |fname_ip, elem_ip| {
+            if (std.mem.eql(u8, fname_ip.toSlice(ip), "borrow_state")) {
+                return switch (ip.indexToKey(elem_ip)) {
+                    .int => |iv| switch (iv.storage) {
+                        .u64 => |u| u == 0,
+                        .i64 => |si| si == 0,
+                        else => false,
+                    },
+                    else => false,
+                };
+            }
+        }
+        return false;
     }
 
     /// Returns true iff `agg` is an empty `std.zest.SlotMap(T)` aggregate (`.empty`:
@@ -6002,6 +6537,8 @@ const CoreChecker = struct {
                         cur_ty = extractBoxChildType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isStdZestRc(cur_ty, self.zcu)) {
                         cur_ty = extractRcChildType(cur_ty, self.zcu) orelse return null;
+                    } else if (ZestCommon.isStdZestRefCellGuard(cur_ty, self.zcu)) {
+                        cur_ty = extractRefCellGuardChildType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isStdZestOwnedSlice(cur_ty, self.zcu)) {
                         cur_ty = extractOwnedSliceElemType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isStdZestSlotMap(cur_ty, self.zcu)) {
@@ -8058,9 +8595,13 @@ const CoreChecker = struct {
         }
 
         const u = classifyType(ret_ty, self.zcu);
-        if (u != .ref and u != .view) return;
-        if (self.isStaticRefValue(val_ref, 0)) return;
-        if (is_ret_load and self.ret_ptr_has_static_store and !self.ret_ptr_unknown_origin and self.ret_ptr_ref_places.items.len == 0) return;
+        const ret_has_refcell_guard = typeContainsRefCellGuard(ret_ty, self.zcu);
+        if (u != .ref and u != .view and !ret_has_refcell_guard) return;
+        if (ret_has_refcell_guard and self.isNullRef(val_ref)) return;
+        if (!ret_has_refcell_guard) {
+            if (self.isStaticRefValue(val_ref, 0)) return;
+            if (is_ret_load and self.ret_ptr_has_static_store and !self.ret_ptr_unknown_origin and self.ret_ptr_ref_places.items.len == 0) return;
+        }
 
         var origins: std.ArrayListUnmanaged(Place) = .empty;
         defer origins.deinit(self.zcu.gpa);
@@ -8068,6 +8609,9 @@ const CoreChecker = struct {
         try self.collectRefOriginPlaces(val_ref, is_ret_load, &origins, &has_unknown);
 
         if (origins.items.len == 0) {
+            if (ret_has_refcell_guard) {
+                return self.fail("zest.core.dangling_return: cannot return RefCell borrow guard '{f}' whose borrowed cell lifetime cannot be proven", .{ret_ty.fmt(self.zcu)});
+            }
             if (self.borrow_src_param) |expected_param| {
                 return self.fail(
                     "zest.core.return_borrow: cannot prove returned ref/view '{f}' originates solely from param {d} (make the borrowed source parameter 0, or return an index/range instead)",
@@ -8084,6 +8628,9 @@ const CoreChecker = struct {
                 .alloc => return self.fail("zest.core.dangling_return: cannot return ref/view '{f}' pointing to local stack variable", .{ret_ty.fmt(self.zcu)}),
                 .param => |pid| {
                     const expected_param = self.borrow_src_param orelse {
+                        if (ret_has_refcell_guard) {
+                            return self.fail("zest.core.dangling_return: returning RefCell borrow guard '{f}' requires a Ref/View/Owner parameter", .{ret_ty.fmt(self.zcu)});
+                        }
                         return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal (make the borrowed source parameter 0, or return an index/range instead)", .{ret_ty.fmt(self.zcu)});
                     };
                     if (pid != expected_param) {
@@ -8091,7 +8638,7 @@ const CoreChecker = struct {
                     }
                 },
             }
-            if (p.readonly_view and !isReadOnlyViewOrConstOwnerPtrType(ret_ty, self.zcu)) {
+            if (!ret_has_refcell_guard and p.readonly_view and !isReadOnlyViewOrConstOwnerPtrType(ret_ty, self.zcu)) {
                 return self.fail("zest.core.const_interior_mut: cannot return mutable ref/view '{f}' from *const view/owner", .{ret_ty.fmt(self.zcu)});
             }
         }
@@ -8407,7 +8954,7 @@ const CoreChecker = struct {
                     }
                 }
                 if (ZestCommon.isStdZestRc(ret_unwrapped_for_policy, self.zcu) and
-                    ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(") and
+                    ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Rc(") and
                     std.mem.eql(u8, callee_name, "fromRc") and
                     arg_refs.len >= 1)
                 {
@@ -8421,6 +8968,28 @@ const CoreChecker = struct {
                             if (!ok) {
                                 return self.fail("zest.core.type_wall: std.zest.Rc({f}).fromRc cannot wrap borrowed/non-movable type '{f}' ({s})", .{
                                     rc_child.fmt(self.zcu),
+                                    concrete_ty.fmt(self.zcu),
+                                    universeDisplayName(vu),
+                                });
+                            }
+                        }
+                    }
+                }
+                if (ZestCommon.isStdZestWeak(ret_unwrapped_for_policy, self.zcu) and
+                    ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Weak(") and
+                    std.mem.eql(u8, callee_name, "fromWeak") and
+                    arg_refs.len >= 1)
+                {
+                    if (extractWeakChildType(ret_unwrapped_for_policy, self.zcu)) |weak_child| {
+                        if (self.zcu.isInterfaceType(weak_child)) {
+                            const src_weak_ty = self.air.typeOf(arg_refs[0], ip);
+                            const concrete_ty = extractWeakChildType(src_weak_ty, self.zcu) orelse src_weak_ty;
+                            const vu = classifyType(concrete_ty, self.zcu);
+                            const ok = (vu == .value or (vu == .owner and isBoxInterfaceSafeOwnerType(concrete_ty, self.zcu))) and
+                                !ZestCommon.typeCanContainScope(concrete_ty, self.zcu, 0);
+                            if (!ok) {
+                                return self.fail("zest.core.type_wall: std.zest.Weak({f}).fromWeak cannot wrap borrowed/non-movable type '{f}' ({s})", .{
+                                    weak_child.fmt(self.zcu),
                                     concrete_ty.fmt(self.zcu),
                                     universeDisplayName(vu),
                                 });
@@ -8507,17 +9076,61 @@ const CoreChecker = struct {
                     }
                     if (ZestCommon.isStdZestRc(recv_base, self.zcu) and
                         containerHasOwnerElements(recv_base, self.zcu) and
-                        ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc("))
+                        ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Rc("))
                     {
                         if (!std.mem.eql(u8, callee_name, "deinit") and
                             !std.mem.eql(u8, callee_name, "clone") and
+                            !std.mem.eql(u8, callee_name, "downgrade") and
                             !std.mem.eql(u8, callee_name, "get") and
                             !std.mem.eql(u8, callee_name, "getMut") and
                             !std.mem.eql(u8, callee_name, "strongCount") and
+                            !std.mem.eql(u8, callee_name, "weakCount") and
                             !std.mem.eql(u8, callee_name, "identity") and
-                            !std.mem.eql(u8, callee_name, "fromRc"))
+                            !std.mem.eql(u8, callee_name, "fromRc") and
+                            !std.mem.eql(u8, callee_name, "upcast"))
                         {
                             return self.fail("zest.core.unsupported_op: Rc.{s} is not allowed on Owner-payload Rc '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
+                        }
+                    }
+                    if (ZestCommon.isStdZestWeak(recv_base, self.zcu) and
+                        containerHasOwnerElements(recv_base, self.zcu) and
+                        ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.Weak("))
+                    {
+                        if (!std.mem.eql(u8, callee_name, "deinit") and
+                            !std.mem.eql(u8, callee_name, "clone") and
+                            !std.mem.eql(u8, callee_name, "upgrade") and
+                            !std.mem.eql(u8, callee_name, "isAlive") and
+                            !std.mem.eql(u8, callee_name, "strongCount") and
+                            !std.mem.eql(u8, callee_name, "weakCount") and
+                            !std.mem.eql(u8, callee_name, "identity") and
+                            !std.mem.eql(u8, callee_name, "fromWeak") and
+                            !std.mem.eql(u8, callee_name, "upcast"))
+                        {
+                            return self.fail("zest.core.unsupported_op: Weak.{s} is not allowed on Owner-payload Weak '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
+                        }
+                    }
+                    if (ZestCommon.isStdZestRefCell(recv_base, self.zcu) and
+                        containerHasOwnerElements(recv_base, self.zcu) and
+                        ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.RefCell("))
+                    {
+                        if (!std.mem.eql(u8, callee_name, "deinit") and
+                            !std.mem.eql(u8, callee_name, "borrow") and
+                            !std.mem.eql(u8, callee_name, "tryBorrow") and
+                            !std.mem.eql(u8, callee_name, "borrowMut") and
+                            !std.mem.eql(u8, callee_name, "tryBorrowMut"))
+                        {
+                            return self.fail("zest.core.unsupported_op: RefCell.{s} is not allowed on Owner-payload RefCell '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
+                        }
+                    }
+                    if (ZestCommon.isStdZestRefCellGuard(recv_base, self.zcu) and
+                        containerHasOwnerElements(recv_base, self.zcu) and
+                        ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.RefCell("))
+                    {
+                        if (!std.mem.eql(u8, callee_name, "deinit") and
+                            !std.mem.eql(u8, callee_name, "get") and
+                            !std.mem.eql(u8, callee_name, "getConst"))
+                        {
+                            return self.fail("zest.core.unsupported_op: RefCell guard '{s}' is not allowed on Owner-payload '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
                         }
                     }
                     if (ZestCommon.isStdZestOwnedSlice(recv_base, self.zcu) and
@@ -9116,7 +9729,7 @@ const CoreChecker = struct {
         else
             null;
 
-        if (is_select_first and classifyType(ret_ty, self.zcu) != .value) {
+        if (is_select_first and (classifyType(ret_ty, self.zcu) != .value or typeContainsNonSend(ret_ty, self.zcu))) {
             return self.fail("zest.core.type_wall: std.zest.selectFirst branch return types must be Send-safe Value types, got '{f}'", .{ret_ty.fmt(self.zcu)});
         }
 
@@ -9647,8 +10260,14 @@ const CoreChecker = struct {
                     };
                     const is_sync_channel_recv = ai == 0 and is_sync_std_call and
                         ZestCommon.isStdZestChannel(arg_ty.childType(self.zcu), self.zcu, .{ .unwrap_opt_err = false });
+                    // A `RefCell(T).Ref` or `RefCell(T).RefMut` guard holds only a SHARED
+                    // borrow on its backing `RefCell`/`Rc`; calling `get`, `getConst`, or
+                    // `deinit` on the guard mutates only the guard or dynamically-checked
+                    // interior and must never trigger a false mutable conflict against
+                    // sibling guards sharing the same `RefCell`/`Rc`.
+                    const is_refcell_guard_recv = ZestCommon.isStdZestRefCellGuard(arg_ty.childType(self.zcu), self.zcu);
                     if (self.slot_places.get(arg_slot)) |sp| {
-                        if (sp.readonly_view and !sp.transitive_ro_backing and !is_ro_view_cursor_ptr and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
+                        if (sp.readonly_view and !sp.transitive_ro_backing and !is_ro_view_cursor_ptr and !is_refcell_guard_recv and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                             return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                         }
                         var backing = sp;
@@ -9665,7 +10284,7 @@ const CoreChecker = struct {
                             (if (self.isBorrowDescendant(ai_inst, orig_holder)) ai_inst else orig_holder)
                         else
                             orig_holder;
-                        backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader or is_ro_view_cursor_ptr or is_identity_of or sp.transitive_ro_backing)
+                        backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader or is_ro_view_cursor_ptr or is_refcell_guard_recv or is_identity_of or sp.transitive_ro_backing)
                             false
                         else
                             arg_ty.ptrIsMutable(self.zcu);
@@ -9680,7 +10299,7 @@ const CoreChecker = struct {
                     }
                     if (self.alt_places.get(arg_slot)) |alts| {
                         for (alts.items) |ap| {
-                            if (ap.readonly_view and !ap.transitive_ro_backing and !is_ro_view_cursor_ptr and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
+                            if (ap.readonly_view and !ap.transitive_ro_backing and !is_ro_view_cursor_ptr and !is_refcell_guard_recv and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                                 return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                             }
                             var backing = ap;
@@ -9694,7 +10313,7 @@ const CoreChecker = struct {
                                 (if (self.isBorrowDescendant(ai_inst, orig_holder)) ai_inst else orig_holder)
                             else
                                 orig_holder;
-                            backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader or is_ro_view_cursor_ptr or is_identity_of or ap.transitive_ro_backing)
+                            backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader or is_ro_view_cursor_ptr or is_refcell_guard_recv or is_identity_of or ap.transitive_ro_backing)
                                 false
                             else
                                 arg_ty.ptrIsMutable(self.zcu);
@@ -10042,7 +10661,24 @@ const CoreChecker = struct {
 
         // Propagate single-source borrow return from the first Ref/View/Owner argument
         // (matching callee's borrow_src_param) & track heap owner results.
-        if ((ru == .ref or ru == .view) and arg_refs.len > 0) {
+        // Also propagate shared borrows onto affine `RefCell(T).Ref` / `RefMut` guards so
+        // the borrowed `RefCell` / enclosing `Rc` stays pinned until the guard is deinited.
+        const ret_is_refcell_guard = typeContainsRefCellGuard(ret_ty, self.zcu);
+        const is_refcell_guard_get_mut = is_std and ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.RefCell(") and
+            std.mem.eql(u8, callee_name, "get") and arg_refs.len >= 1 and blk_rgm: {
+            const bty = ZestCommon.unwrapOptAndErr(self.air.typeOf(arg_refs[0], ip), self.zcu);
+            break :blk_rgm !ZestCommon.isPoisonOrNone(bty) and bty.zigTypeTag(self.zcu) == .pointer and
+                ZestCommon.isStdZestRefCellRefMut(bty.childType(self.zcu), self.zcu);
+        };
+        const is_refcell_guard_get_const = is_std and ZestCommon.fqnOuterMatchesPrefix(fqn, "zest.RefCell(") and
+            (std.mem.eql(u8, callee_name, "get") or std.mem.eql(u8, callee_name, "getConst")) and
+            !is_refcell_guard_get_mut and arg_refs.len >= 1 and blk_rgc: {
+            const bty = ZestCommon.unwrapOptAndErr(self.air.typeOf(arg_refs[0], ip), self.zcu);
+            break :blk_rgc !ZestCommon.isPoisonOrNone(bty) and bty.zigTypeTag(self.zcu) == .pointer and
+                ZestCommon.isStdZestRefCellGuard(bty.childType(self.zcu), self.zcu);
+        };
+        const is_refcell_guard_get = is_refcell_guard_get_mut or is_refcell_guard_get_const;
+        if ((ru == .ref or ru == .view or ret_is_refcell_guard) and arg_refs.len > 0) {
             const borrow_src_idx: ?usize = blk_bs: {
                 for (arg_refs, 0..) |arg, ai| {
                     const eff_ty: Type = if (ai < callee_param_types.len) blk_pt: {
@@ -10064,7 +10700,7 @@ const CoreChecker = struct {
                         bty;
                     break :blk_rv ZestCommon.isIoReaderType(bbase, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "Io.Reader.");
                 };
-                if (!is_zest_arena_alloc) {
+                if (!is_zest_arena_alloc and !is_refcell_guard_get) {
                     if (self.resolveAllocRoot(borrow_arg)) |arg0_slot| {
                         if (!self.slot_places.contains(arg0_slot) or self.countBorrowsForHolder(arg0_slot) > 1) {
                             try self.copyBorrowsToHolder(arg0_slot, inst);
@@ -10092,6 +10728,12 @@ const CoreChecker = struct {
                 // backing places (marking backing places `readonly_view = true` when `View`
                 // holds only read-only borrows so multiple cursors over the same slice can
                 // coexist while still blocking dangling returns and cursor aliasing).
+                //
+                // For `RefCell.{Ref,RefMut}.{get,getConst}`, NEVER unwrap the guard's backing
+                // `RefCell`/`Rc` slot: the returned `*T` / `*const T` MUST borrow directly from
+                // the guard itself so `guard.deinit()` and aliased `guard.get()` calls conflict
+                // statically while sibling `tryBorrow()` calls on the underlying `RefCell`/`Rc`
+                // remain allowed to compile.
                 const drop_cursor_slot_on_unwrap = is_std and !ZestCommon.fqnMatchesPrefix(fqn, "zest.interface.");
                 const borrow_arg_ty = ZestCommon.unwrapOptAndErr(self.air.typeOf(borrow_arg, ip), self.zcu);
                 const borrow_arg_ro_view_ptr = !ZestCommon.isPoisonOrNone(borrow_arg_ty) and
@@ -10100,7 +10742,7 @@ const CoreChecker = struct {
                 var unwrapped_origins: std.ArrayListUnmanaged(Place) = .empty;
                 defer unwrapped_origins.deinit(self.zcu.gpa);
                 for (arg0_origins.items) |raw_p0| {
-                    if (raw_p0.root == .alloc and raw_p0.len == 0) {
+                    if (!is_refcell_guard_get and raw_p0.root == .alloc and raw_p0.len == 0) {
                         const slot = raw_p0.root.alloc;
                         if (self.unknown_origin_insts.contains(slot)) {
                             arg0_unknown = true;
@@ -10153,32 +10795,51 @@ const CoreChecker = struct {
                         }
                     }
                     rp.holder = inst;
-                    // Derive mutability of the returned borrow from the return type itself:
-                    // - Optional/error-union wrappers around mutable pointers/entries (`?*V`,
-                    //   `?Entry`, `[]V`) keep `is_mut = true` (e.g. `getPtr`, `getEntry`, `values`).
-                    // - Purely read-only returned views (`?Record { payload: []const u8 }`,
-                    //   `[]const u8`) downgrade to a shared borrow (`is_mut = false`).
-                    // - `std.Io.Reader.fixed(buf)` borrows `buf` as a shared read-only view
-                    //   (`is_mut = false`) because its buffer views are `readonly_view = true`
-                    //   and direct `.buffer` field access is forbidden by the Type Wall, while
-                    //   concurrent mutation of `buf` is still rejected as `alias_conflict`.
-                    // - `*const` / `readonly_view` receivers never yield a mutable borrow.
-                    const ret_unwrapped = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
-                    const ret_is_ro_const_owner = self.isConstPtrToViewOrOwner(ret_unwrapped) or
-                        self.isReadOnlyConstOwnerContainerType(ret_ty);
-                    if (ret_is_ro_const_owner) {
+                    if (ret_is_refcell_guard) {
+                        // A `RefCell` borrow guard holds a shared borrow on its `RefCell`/`Rc`
+                        // so multiple dynamic `borrow`/`tryBorrow`/`borrowMut` calls compile
+                        // while any move/write/`deinit` on the `RefCell`/`Rc` is rejected.
+                        rp.readonly_view = false;
+                        rp.is_mut = false;
+                    } else if (is_refcell_guard_get_mut) {
+                        // `RefMut.get()` dynamically proved exclusive interior access; clear any
+                        // inherited `readonly_view` and borrow the `RefMut` guard mutably so
+                        // simultaneous `g.get()` calls conflict statically.
+                        rp.readonly_view = false;
+                        rp.is_mut = true;
+                    } else if (is_refcell_guard_get_const) {
+                        // `Ref.get()` and `RefMut.getConst()` always yield a read-only interior
+                        // borrow anchored on the guard (`readonly_view = true`).
                         rp.readonly_view = true;
+                        rp.is_mut = false;
+                    } else {
+                        // Derive mutability of the returned borrow from the return type itself:
+                        // - Optional/error-union wrappers around mutable pointers/entries (`?*V`,
+                        //   `?Entry`, `[]V`) keep `is_mut = true` (e.g. `getPtr`, `getEntry`, `values`).
+                        // - Purely read-only returned views (`?Record { payload: []const u8 }`,
+                        //   `[]const u8`) downgrade to a shared borrow (`is_mut = false`).
+                        // - `std.Io.Reader.fixed(buf)` borrows `buf` as a shared read-only view
+                        //   (`is_mut = false`) because its buffer views are `readonly_view = true`
+                        //   and direct `.buffer` field access is forbidden by the Type Wall, while
+                        //   concurrent mutation of `buf` is still rejected as `alias_conflict`.
+                        // - `*const` / `readonly_view` receivers never yield a mutable borrow.
+                        const ret_unwrapped = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
+                        const ret_is_ro_const_owner = self.isConstPtrToViewOrOwner(ret_unwrapped) or
+                            self.isReadOnlyConstOwnerContainerType(ret_ty);
+                        if (ret_is_ro_const_owner) {
+                            rp.readonly_view = true;
+                        }
+                        const is_io_reader_fixed = is_std and
+                            std.mem.eql(u8, callee_name, "fixed") and
+                            ZestCommon.isIoReaderType(ret_unwrapped, self.zcu);
+                        const ret_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu) and
+                            !(!isHeapOwnerType(ret_ty, self.zcu) and isReadOnlyViewOrConstOwnerPtrType(ret_ty, self.zcu));
+                        rp.is_mut = ret_is_mut_capable and
+                            !rp.readonly_view and
+                            !is_io_reader_fixed and
+                            !(mal_col != null and param_readonly) and
+                            !(ZestCommon.isMultiArrayListSliceStruct(ret_unwrapped, self.zcu) and param_readonly);
                     }
-                    const is_io_reader_fixed = is_std and
-                        std.mem.eql(u8, callee_name, "fixed") and
-                        ZestCommon.isIoReaderType(ret_unwrapped, self.zcu);
-                    const ret_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu) and
-                        !(!isHeapOwnerType(ret_ty, self.zcu) and isReadOnlyViewOrConstOwnerPtrType(ret_ty, self.zcu));
-                    rp.is_mut = ret_is_mut_capable and
-                        !rp.readonly_view and
-                        !is_io_reader_fixed and
-                        !(mal_col != null and param_readonly) and
-                        !(ZestCommon.isMultiArrayListSliceStruct(ret_unwrapped, self.zcu) and param_readonly);
                     if (oi == 0 and !self.ssa_places.contains(inst)) {
                         try self.ssa_places.put(self.zcu.gpa, inst, rp);
                     } else {
@@ -10598,6 +11259,7 @@ const CoreChecker = struct {
             return self.fail("zest.core.global_mut: mutable global or non-const comptime receiver in devirtualized interface call is forbidden", .{});
         }
         try self.checkGlobalAccess(recv_arg);
+        try self.checkNoForgedHandleConstRef(recv_arg);
         _ = try self.checkTypeAllowed(ret_ty, "interface call return value");
 
         const ArgPlace = struct { place: Place, arg_idx: usize };
@@ -10741,10 +11403,11 @@ const CoreChecker = struct {
             }
         }
 
-        // 3. Propagate borrow origins to returned ref/view, and track returned heap Owners.
+        // 3. Propagate borrow origins to returned ref/view or RefCell guard, and track returned heap Owners.
         const ret_u = classifyType(ret_ty, self.zcu);
-        if (ret_u == .ref or ret_u == .view) {
-            if (ret_has_unknown.* or (!recv_is_static_const and ret_origins.items.len == 0)) {
+        const ret_is_refcell_guard = typeContainsRefCellGuard(ret_ty, self.zcu);
+        if (ret_u == .ref or ret_u == .view or ret_is_refcell_guard) {
+            if (ret_has_unknown.* or ((!recv_is_static_const or ret_is_refcell_guard) and ret_origins.items.len == 0)) {
                 try self.unknown_origin_insts.put(gpa, inst, {});
             }
             const ret_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu) and
@@ -10760,10 +11423,15 @@ const CoreChecker = struct {
                     }
                 }
                 rp.holder = inst;
-                if (ret_is_ro_const_owner) {
-                    rp.readonly_view = true;
+                if (ret_is_refcell_guard) {
+                    rp.readonly_view = false;
+                    rp.is_mut = false;
+                } else {
+                    if (ret_is_ro_const_owner) {
+                        rp.readonly_view = true;
+                    }
+                    rp.is_mut = ret_is_mut_capable and !rp.readonly_view;
                 }
-                rp.is_mut = ret_is_mut_capable and !rp.readonly_view;
                 if (oi == 0 and !self.ssa_places.contains(inst)) {
                     try self.ssa_places.put(gpa, inst, rp);
                 } else {
@@ -11344,6 +12012,37 @@ const CoreChecker = struct {
                                     try self.markOwnerStoredByPlace(dp, data.bin_op.rhs, alloc_elem);
                                     try self.attachPendingFutureBorrows(data.bin_op.rhs, dp);
                                 }
+                                // Propagate dynamic borrow origins onto local `RefCell.{Ref,RefMut}`
+                                // guard slots so the borrowed `RefCell`/enclosing `Rc` remains
+                                // pinned for the full lifetime of the guard (through `guard.deinit()`).
+                                if (typeContainsRefCellGuard(alloc_elem, self.zcu) or typeContainsRefCellGuard(rhs_ty, self.zcu)) {
+                                    if (!self.isUndefRef(data.bin_op.rhs) and !self.isNullRef(data.bin_op.rhs)) {
+                                        if (data.bin_op.rhs.toIndex()) |ri| {
+                                            _ = self.transferBorrowsToSlot(ri, alloc_inst);
+                                            try self.copyAltPlacesToInst(ri, alloc_inst);
+                                        }
+                                        var g_origins: std.ArrayListUnmanaged(Place) = .empty;
+                                        defer g_origins.deinit(self.zcu.gpa);
+                                        var g_unk = false;
+                                        try self.collectRefOriginPlaces(data.bin_op.rhs, false, &g_origins, &g_unk);
+                                        if (g_unk) {
+                                            try self.unknown_origin_insts.put(self.zcu.gpa, alloc_inst, {});
+                                        }
+                                        for (g_origins.items, 0..) |gp_raw, gi| {
+                                            var gp = gp_raw;
+                                            gp.holder = alloc_inst;
+                                            gp.is_mut = false;
+                                            gp.readonly_view = false;
+                                            if (gi == 0 and self.slot_places.get(alloc_inst) == null) {
+                                                try self.slot_places.put(self.zcu.gpa, alloc_inst, gp);
+                                            } else {
+                                                try self.addAltPlaceForInst(alloc_inst, gp);
+                                            }
+                                            try self.recordBorrow(alloc_inst, gp);
+                                        }
+                                        try self.ensureActiveBorrowsForAltPlaces(alloc_inst);
+                                    }
+                                }
                             }
                             var rhs_ao: std.ArrayListUnmanaged(Place) = .empty;
                             defer rhs_ao.deinit(self.zcu.gpa);
@@ -11384,12 +12083,12 @@ const CoreChecker = struct {
                                         }
                                     }
                                 }
-                                if (vu == .ref or vu == .view) {
+                                if (vu == .ref or vu == .view or typeContainsRefCellGuard(val_ty, self.zcu)) {
                                     const ret_key_opt = self.resolveRetPtrFieldKey(dst_ptr);
                                     const is_ret_top_level = if (ret_key_opt) |rk| rk.len == 0 else false;
-                                    if (self.isUndefRef(data.bin_op.rhs)) {
-                                        // Placeholder undef write before field stores; uninit reads are caught by UninitChecker.
-                                    } else if (self.isStaticRefValue(data.bin_op.rhs, 0) and
+                                    if (self.isUndefRef(data.bin_op.rhs) or (typeContainsRefCellGuard(val_ty, self.zcu) and self.isNullRef(data.bin_op.rhs))) {
+                                        // Placeholder undef write or null optional guard.
+                                    } else if (!typeContainsRefCellGuard(val_ty, self.zcu) and self.isStaticRefValue(data.bin_op.rhs, 0) and
                                         (is_ret_top_level or !ZestCommon.typeCanContainMutablePtrOrSlice(val_ty, self.zcu)))
                                     {
                                         self.ret_ptr_has_static_store = true;
@@ -11465,9 +12164,10 @@ const CoreChecker = struct {
                                     }
                                 }
                                 if (typeCanContainIoOrTask(val_ty, self.zcu) or
+                                    typeContainsRefCellGuard(val_ty, self.zcu) or
                                     ZestCommon.isMemAllocatorType(ZestCommon.unwrapOptAndErr(val_ty, self.zcu), self.zcu))
                                 {
-                                    return self.fail("zest.core.stored_ref: cannot store borrowed capability/task handle '{f}' into non-local memory", .{val_ty.fmt(self.zcu)});
+                                    return self.fail("zest.core.stored_ref: cannot store borrowed capability/task/guard handle '{f}' into non-local memory", .{val_ty.fmt(self.zcu)});
                                 }
                                 var rhs_ao: std.ArrayListUnmanaged(Place) = .empty;
                                 defer rhs_ao.deinit(self.zcu.gpa);
@@ -11500,11 +12200,11 @@ const CoreChecker = struct {
                         if (typeContainsMutex(loaded_ty, self.zcu)) {
                             return self.fail("zest.core.mutex_bypass: cannot copy std.zest.Mutex value '{f}'", .{loaded_ty.fmt(self.zcu)});
                         }
-                        if (isHeapOwnerType(loaded_ty, self.zcu) and self.isIndirectOwnerPtr(data.ty_op.operand)) {
+                        if ((isHeapOwnerType(loaded_ty, self.zcu) or typeContainsRefCell(loaded_ty, self.zcu)) and self.isIndirectOwnerPtr(data.ty_op.operand)) {
                             const only_std_owner_method = self.owner_load_std_method_use.contains(inst) and
                                 !self.owner_load_other_use.contains(inst);
                             if (!only_std_owner_method) {
-                                return self.fail("zest.core.use_after_move: cannot copy affine owner '{f}' out of borrowed pointer, Box, or container (borrow via '*const T'/'*T' or move out via 'intoInner'/'pop'/'swapRemove'/'fetchRemove'/'std.zest.replace')", .{loaded_ty.fmt(self.zcu)});
+                                return self.fail("zest.core.use_after_move: cannot copy affine owner or RefCell '{f}' out of borrowed pointer, Box, or container (borrow via '*const T'/'*T' or move out via 'intoInner'/'pop'/'swapRemove'/'fetchRemove'/'std.zest.replace')", .{loaded_ty.fmt(self.zcu)});
                             }
                         }
                         if (self.resolveAllocRoot(data.ty_op.operand)) |lslot| {
@@ -11521,9 +12221,35 @@ const CoreChecker = struct {
                                 ZestCommon.isMultiArrayListSliceStruct(loaded_ty, self.zcu);
                             const lu = classifyType(loaded_ty, self.zcu);
                             if (!is_mal_header_copy) {
-                                var read_p = rp;
-                                read_p.is_mut = false;
-                                try self.checkAccessAgainstBorrowsEx(read_p, pos, if (lu == .ref or lu == .view) inst else null);
+                                if (typeContainsRefCell(loaded_ty, self.zcu)) {
+                                    // Copying/moving a `RefCell` by value while a `Ref`/`RefMut` guard
+                                    // is active would duplicate its live `borrow_state` and alias its
+                                    // interior; require exclusive unborrowed access on load.
+                                    var move_rc_p = rp;
+                                    move_rc_p.is_mut = true;
+                                    try self.checkAccessAgainstAllBorrows(move_rc_p, pos, false);
+                                } else {
+                                    var read_p = rp;
+                                    read_p.is_mut = false;
+                                    try self.checkAccessAgainstBorrowsEx(read_p, pos, if (lu == .ref or lu == .view) inst else null);
+                                }
+                            }
+                            if (typeContainsRefCellGuard(loaded_ty, self.zcu)) {
+                                if (self.resolveAllocRoot(data.ty_op.operand)) |gslot| {
+                                    try self.copyAltPlacesToInst(gslot, inst);
+                                    if (self.unknown_origin_insts.contains(gslot)) {
+                                        try self.unknown_origin_insts.put(self.zcu.gpa, inst, {});
+                                    }
+                                    if (self.slot_places.get(gslot)) |gsp| {
+                                        var gp = gsp;
+                                        gp.holder = inst;
+                                        gp.is_mut = false;
+                                        gp.readonly_view = false;
+                                        try self.ssa_places.put(self.zcu.gpa, inst, gp);
+                                        try self.recordBorrow(inst, gp);
+                                    }
+                                    try self.ensureActiveBorrowsForAltPlaces(inst);
+                                }
                             }
                             if (lu == .owner or lu == .ref or lu == .view) {
                                 var load_ao: std.ArrayListUnmanaged(Place) = .empty;
@@ -12169,8 +12895,11 @@ const CoreChecker = struct {
                             for (br_aos.items) |ao| try self.appendUniquePlace(gop_ao.value_ptr, ao);
                         }
                         const bu = classifyType(blk_ty, self.zcu);
-                        if (bu == .ref or bu == .view) {
-                            const br_is_static = self.isStaticRefValue(br_op, 0);
+                        if (bu == .ref or bu == .view or typeContainsRefCellGuard(blk_ty, self.zcu)) {
+                            const br_is_static = if (typeContainsRefCellGuard(blk_ty, self.zcu))
+                                self.isNullRef(br_op)
+                            else
+                                self.isStaticRefValue(br_op, 0);
                             if (self.blk_all_static.getPtr(target_blk)) |all_s| {
                                 if (!br_is_static) all_s.* = false;
                             } else {
@@ -12841,6 +13570,10 @@ const CoreChecker = struct {
                             ZestCommon.isStdZestGpuGlobalSlice(ty, self.zcu) or
                             ZestCommon.isAnyFutureType(ty, self.zcu) or
                             ZestCommon.isStdZestRc(ty, self.zcu) or
+                            ZestCommon.isStdZestWeak(ty, self.zcu) or
+                            ZestCommon.isStdZestCell(ty, self.zcu) or
+                            ZestCommon.isStdZestRefCell(ty, self.zcu) or
+                            ZestCommon.isStdZestRefCellGuard(ty, self.zcu) or
                             self.zcu.isInterfaceType(ty) or
                             ((ZestCommon.isStdZestSlotMap(ty, self.zcu) or
                                 ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
@@ -12878,7 +13611,7 @@ const CoreChecker = struct {
                                 try self.recordAllocatorOriginForInst(inst, inst, ao);
                             }
                             const el_u = classifyType(el_ty, self.zcu);
-                            if (el_u == .ref or el_u == .view) {
+                            if (el_u == .ref or el_u == .view or typeContainsRefCellGuard(el_ty, self.zcu)) {
                                 if (!self.isStaticRefValue(el, 0)) {
                                     const is_ptr_to_sync_channel = el_ty.zigTypeTag(self.zcu) == .pointer and
                                         ZestCommon.isStdZestChannel(el_ty.childType(self.zcu), self.zcu, .{ .unwrap_opt_err = false });
@@ -12949,7 +13682,7 @@ const CoreChecker = struct {
                         for (ui_ao.items) |ao| {
                             try self.recordAllocatorOriginForInst(inst, inst, ao);
                         }
-                        if (u == .ref or u == .view) {
+                        if (u == .ref or u == .view or typeContainsRefCellGuard(ty, self.zcu)) {
                             if (ui.init.toIndex()) |ui_inst| {
                                 _ = self.transferBorrowsToSlot(ui_inst, inst);
                                 try self.copyAltPlacesToInst(ui_inst, inst);
@@ -12976,8 +13709,8 @@ const CoreChecker = struct {
                         const op = data.ty_op.operand;
                         try self.checkGlobalAccess(op);
                         const op_ty = self.air.typeOf(op, ip);
-                        if ((isHeapOwnerType(op_ty, self.zcu) or typeContainsMutex(op_ty, self.zcu)) and op.toInterned() == null) {
-                            return self.fail("zest.core.use_after_move: cannot duplicate runtime affine heap owner/Mutex '{f}' via @splat", .{op_ty.fmt(self.zcu)});
+                        if ((isHeapOwnerType(op_ty, self.zcu) or typeContainsMutex(op_ty, self.zcu) or typeContainsRefCell(op_ty, self.zcu)) and op.toInterned() == null) {
+                            return self.fail("zest.core.use_after_move: cannot duplicate runtime affine heap owner/Mutex/RefCell '{f}' via @splat", .{op_ty.fmt(self.zcu)});
                         }
                         const op_was_ssa = if (op.toIndex()) |oi| self.ssa_owners.contains(oi) else false;
                         try self.consumeSsaOwner(op);
@@ -12990,7 +13723,7 @@ const CoreChecker = struct {
                         for (sp_ao.items) |ao| {
                             try self.recordAllocatorOriginForInst(inst, inst, ao);
                         }
-                        if (u == .ref or u == .view) {
+                        if (u == .ref or u == .view or typeContainsRefCellGuard(ty, self.zcu)) {
                             if (ty.arrayLen(self.zcu) >= 2 and ZestCommon.typeCanContainMutablePtrOrSlice(op_ty, self.zcu)) {
                                 return self.fail("zest.core.alias_conflict: @splat duplicates mutable reference/view of type '{f}'", .{op_ty.fmt(self.zcu)});
                             }
@@ -13067,7 +13800,8 @@ const CoreChecker = struct {
                         const op = data.ty_op.operand;
                         const was_ssa_owner = if (op.toIndex()) |oi| self.ssa_owners.contains(oi) else false;
                         try self.consumeSsaOwner(op);
-                        if (was_ssa_owner and isHeapOwnerType(self.air.typeOfIndex(inst, ip), self.zcu)) {
+                        const res_ty = self.air.typeOfIndex(inst, ip);
+                        if (was_ssa_owner and isHeapOwnerType(res_ty, self.zcu)) {
                             try self.addSsaOwner(inst);
                         }
                         if (op.toIndex()) |oi| {
@@ -13075,6 +13809,14 @@ const CoreChecker = struct {
                                 try self.borrow_parent.put(self.zcu.gpa, inst, oi);
                             }
                             try self.copyAltPlacesToInst(oi, inst);
+                            if (typeContainsRefCellGuard(res_ty, self.zcu)) {
+                                if (self.ssa_places.get(oi)) |sp| {
+                                    var gp = sp;
+                                    gp.holder = inst;
+                                    try self.ssa_places.put(self.zcu.gpa, inst, gp);
+                                    try self.recordBorrow(inst, gp);
+                                }
+                            }
                             try self.ensureActiveBorrowsForAltPlaces(inst);
                         }
                         try self.copyPendingFutureBorrows(op, inst);
@@ -13092,7 +13834,8 @@ const CoreChecker = struct {
                         try self.checkNoForgedHandleConstRef(op);
                         const was_ssa_owner = if (op.toIndex()) |oi| self.ssa_owners.contains(oi) else false;
                         try self.consumeSsaOwner(op);
-                        if (isHeapOwnerType(self.air.typeOfIndex(inst, ip), self.zcu) and
+                        const res_ty = self.air.typeOfIndex(inst, ip);
+                        if (isHeapOwnerType(res_ty, self.zcu) and
                             (was_ssa_owner or !self.isNonOwningOwnerValue(op)))
                         {
                             try self.addSsaOwner(inst);
@@ -13102,6 +13845,14 @@ const CoreChecker = struct {
                                 try self.borrow_parent.put(self.zcu.gpa, inst, oi);
                             }
                             try self.copyAltPlacesToInst(oi, inst);
+                            if (typeContainsRefCellGuard(res_ty, self.zcu)) {
+                                if (self.ssa_places.get(oi)) |sp| {
+                                    var gp = sp;
+                                    gp.holder = inst;
+                                    try self.ssa_places.put(self.zcu.gpa, inst, gp);
+                                    try self.recordBorrow(inst, gp);
+                                }
+                            }
                             try self.ensureActiveBorrowsForAltPlaces(inst);
                         }
                         try self.copyPendingFutureBorrows(op, inst);
@@ -13199,7 +13950,19 @@ const CoreChecker = struct {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
                             }
                             if (ZestCommon.isStdZestRc(struct_ty, self.zcu)) {
-                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/get/getMut/view/viewMut/as/asMut/strongCount/deinit)", .{struct_ty.fmt(self.zcu)});
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/downgrade/get/getMut/view/viewConst/viewMut/as/asMut/strongCount/weakCount/deinit)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (ZestCommon.isStdZestWeak(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/upgrade/isAlive/strongCount/weakCount/identity/deinit)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (ZestCommon.isStdZestCell(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/set/replace)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (ZestCommon.isStdZestRefCell(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use borrow/tryBorrow/borrowMut/tryBorrowMut/deinit)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (ZestCommon.isStdZestRefCellGuard(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getConst/deinit)", .{struct_ty.fmt(self.zcu)});
                             }
                             if (self.zcu.isInterfaceType(struct_ty) and !self.iface_dispatch_insts.contains(inst)) {
                                 return self.fail("zest.core.type_wall: direct field access on interface '{f}' is forbidden in Core Zest", .{struct_ty.fmt(self.zcu)});
@@ -13279,8 +14042,10 @@ const CoreChecker = struct {
                         if (typeContainsMutex(res_ty, self.zcu)) {
                             return self.fail("zest.core.mutex_bypass: cannot copy std.zest.Mutex value '{f}'", .{res_ty.fmt(self.zcu)});
                         }
-                        if (isHeapOwnerType(res_ty, self.zcu) and !self.isNonOwningOwnerValue(data.bin_op.lhs)) {
-                            return self.fail("zest.core.use_after_move: cannot copy affine owner '{f}' out of SSA array value (store the array in a 'var' so elements are tracked per slot)", .{res_ty.fmt(self.zcu)});
+                        if (typeContainsRefCell(res_ty, self.zcu) or
+                            (isHeapOwnerType(res_ty, self.zcu) and !self.isNonOwningOwnerValue(data.bin_op.lhs)))
+                        {
+                            return self.fail("zest.core.use_after_move: cannot copy affine owner or RefCell '{f}' out of SSA array value (store the array in a 'var' so elements are tracked per slot)", .{res_ty.fmt(self.zcu)});
                         }
                         const ru = classifyType(res_ty, self.zcu);
                         if (ru == .owner or ru == .ref or ru == .view) {
@@ -13349,8 +14114,8 @@ const CoreChecker = struct {
                         if (typeContainsMutex(res_ty, self.zcu)) {
                             return self.fail("zest.core.mutex_bypass: cannot copy std.zest.Mutex value '{f}'", .{res_ty.fmt(self.zcu)});
                         }
-                        if (isHeapOwnerType(res_ty, self.zcu)) {
-                            return self.fail("zest.core.use_after_move: cannot copy affine owner '{f}' out of slice or container (borrow via '&items[i]'/'for (items) |*item|' or move out via 'pop'/'swapRemove'/'orderedRemove'/'swap')", .{res_ty.fmt(self.zcu)});
+                        if (isHeapOwnerType(res_ty, self.zcu) or typeContainsRefCell(res_ty, self.zcu)) {
+                            return self.fail("zest.core.use_after_move: cannot copy affine owner or RefCell '{f}' out of slice or container (borrow via '&items[i]'/'for (items) |*item|' or move out via 'pop'/'swapRemove'/'orderedRemove'/'swap')", .{res_ty.fmt(self.zcu)});
                         }
                         const ru = classifyType(res_ty, self.zcu);
                         if (ru == .owner or ru == .ref or ru == .view) {
@@ -13440,7 +14205,19 @@ const CoreChecker = struct {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
                         }
                         if (ZestCommon.isStdZestRc(struct_ty, self.zcu)) {
-                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/get/getMut/view/viewMut/as/asMut/strongCount/deinit)", .{struct_ty.fmt(self.zcu)});
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/downgrade/get/getMut/view/viewConst/viewMut/as/asMut/strongCount/weakCount/deinit)", .{struct_ty.fmt(self.zcu)});
+                        }
+                        if (ZestCommon.isStdZestWeak(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use clone/upgrade/isAlive/strongCount/weakCount/identity/deinit)", .{struct_ty.fmt(self.zcu)});
+                        }
+                        if (ZestCommon.isStdZestCell(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/set/replace)", .{struct_ty.fmt(self.zcu)});
+                        }
+                        if (ZestCommon.isStdZestRefCell(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use borrow/tryBorrow/borrowMut/tryBorrowMut/deinit)", .{struct_ty.fmt(self.zcu)});
+                        }
+                        if (ZestCommon.isStdZestRefCellGuard(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getConst/deinit)", .{struct_ty.fmt(self.zcu)});
                         }
                         if (self.zcu.isInterfaceType(struct_ty)) {
                             return self.fail("zest.core.type_wall: direct field access on interface '{f}' is forbidden in Core Zest", .{struct_ty.fmt(self.zcu)});
@@ -13487,8 +14264,10 @@ const CoreChecker = struct {
                         if (typeContainsMutex(res_ty, self.zcu)) {
                             return self.fail("zest.core.mutex_bypass: cannot copy std.zest.Mutex value '{f}'", .{res_ty.fmt(self.zcu)});
                         }
-                        if (isHeapOwnerType(res_ty, self.zcu) and !self.isNonOwningOwnerValue(sf.struct_operand)) {
-                            return self.fail("zest.core.use_after_move: cannot copy affine owner '{f}' out of SSA struct/tuple value (store in a 'var' so fields are tracked individually)", .{res_ty.fmt(self.zcu)});
+                        if (typeContainsRefCell(res_ty, self.zcu) or
+                            (isHeapOwnerType(res_ty, self.zcu) and !self.isNonOwningOwnerValue(sf.struct_operand)))
+                        {
+                            return self.fail("zest.core.use_after_move: cannot copy affine owner or RefCell '{f}' out of SSA struct/tuple value (store in a 'var' so fields are tracked individually)", .{res_ty.fmt(self.zcu)});
                         }
                         const ru = classifyType(res_ty, self.zcu);
                         if (ru == .owner or ru == .ref or ru == .view) {
@@ -13646,7 +14425,7 @@ const CoreChecker = struct {
                         }
                         const ret_ty = self.air.typeOfIndex(inst, ip);
                         const ru = classifyType(ret_ty, self.zcu);
-                        if (ru == .ref or ru == .view) {
+                        if (ru == .ref or ru == .view or typeContainsRefCellGuard(ret_ty, self.zcu)) {
                             if (self.isStaticRefValue(b.lhs, 0) and self.isStaticRefValue(b.rhs, 0)) {
                                 try self.ssa_static_refs.put(self.zcu.gpa, inst, {});
                             }

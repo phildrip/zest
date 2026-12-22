@@ -1061,6 +1061,88 @@ const case_pos_self_const_in_virtual_sig = struct {
     }
 };
 
+const case_pos_round8a_cell_weak_refcell = struct {
+    const Base8 = interface {
+        fn get(self: *const Self) i32;
+        fn bump(self: *Self) void;
+    };
+    const Sub8 = interface {
+        Base8;
+        fn tag(self: *const Self) u32;
+    };
+    const Impl8 = struct {
+        v: i32,
+        locks: std.zest.Cell(u32),
+        pub fn get(self: *const Impl8) i32 {
+            self.locks.set(self.locks.get() + 1);
+            return self.v;
+        }
+        pub fn bump(self: *Impl8) void {
+            self.v += 1;
+        }
+        pub fn tag(self: *const Impl8) u32 {
+            return self.locks.get();
+        }
+    };
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+
+        // 1. Cell(u32) through *const struct & I.Const.
+        var imp: Impl8 = .{ .v = 10, .locks = std.zest.Cell(u32).init(0) };
+        const ro_sub: Sub8.Const = &imp;
+        std.mem.doNotOptimizeAway(ro_sub.get() + @as(i32, @intCast(ro_sub.tag())));
+
+        // 2. Weak(T) & Weak(I): downgrade, upgrade, fromWeak, upcast, ArrayList(Weak(I)).
+        var rc_c = std.zest.Rc(Impl8).init(alloc, .{ .v = 5, .locks = std.zest.Cell(u32).init(0) }) catch return;
+        defer rc_c.deinit(alloc);
+        const w_c = rc_c.downgrade();
+        const w_sub = std.zest.Weak(Sub8).fromWeak(w_c);
+        var w_base = w_sub.upcast(Base8);
+        defer w_base.deinit(alloc);
+        if (w_base.upgrade()) |up_val| {
+            var up = up_val;
+            defer up.deinit(alloc);
+            std.mem.doNotOptimizeAway(up.viewConst().get());
+        }
+        var wlist: std.ArrayListUnmanaged(std.zest.Weak(Base8)) = .empty;
+        defer std.zest.deinitOwnedList(&wlist, alloc);
+        const w_clone = w_base.clone();
+        wlist.append(alloc, w_clone) catch {
+            var wc = w_clone;
+            wc.deinit(alloc);
+            return;
+        };
+
+        // 3. RefCell(T) & Rc(RefCell(ArrayList)): shared mutation + tryBorrow/tryBorrowMut.
+        var rc1 = blk: {
+            var init_cell = std.zest.RefCell(std.ArrayListUnmanaged(u32)).init(.empty);
+            break :blk std.zest.Rc(std.zest.RefCell(std.ArrayListUnmanaged(u32))).init(alloc, init_cell) catch {
+                init_cell.deinit(alloc);
+                return;
+            };
+        };
+        defer rc1.deinit(alloc);
+        var rc2 = rc1.clone();
+        defer rc2.deinit(alloc);
+        {
+            var g = rc2.get().borrowMut();
+            defer g.deinit();
+            g.get().append(alloc, 42) catch return;
+            if (rc1.get().tryBorrow()) |r_val| {
+                var r = r_val;
+                r.deinit();
+            }
+        }
+        {
+            var r1 = rc1.get().borrow();
+            defer r1.deinit();
+            var r2 = rc2.get().borrow();
+            defer r2.deinit();
+            std.mem.doNotOptimizeAway(r1.get().items.len + r2.get().items.len);
+        }
+    }
+};
+
 pub fn main() void {
     case_pos_interface_readonly_and_mut.zest_entry();
     case_pos_interface_downcast.zest_entry();
@@ -1090,4 +1172,5 @@ pub fn main() void {
     case_pos_opt_const_owner_param_recursion.zest_entry();
     case_pos_const_map_iter_return.zest_entry();
     case_pos_self_const_in_virtual_sig.zest_entry();
+    case_pos_round8a_cell_weak_refcell.zest_entry();
 }
