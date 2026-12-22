@@ -2460,12 +2460,13 @@ const LowerCtx = struct {
                 const nav_obj = ip.getNav(nav);
                 const resolved = nav_obj.resolved orelse return self.fail("const_ptr_nav_unresolved");
                 if (resolved.@"threadlocal") return self.fail("const_ptr_tls");
+                const is_extern = nav_obj.getExtern(ip) != null;
                 const nav_ty: Type = .fromInterned(resolved.type);
-                if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and nav_obj.getExtern(ip) == null) {
+                if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and !is_extern) {
                     return self.emitDanglingZstPtr(zcu.navAlignment(nav), total_off);
                 }
                 const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
-                    .sym = .{ .kind = .nav, .id = @backingInt(nav) },
+                    .sym = .{ .kind = .nav, .id = @backingInt(nav), .is_extern = is_extern },
                 });
                 return .{ .scalar = try self.emitPtrAddConst(base_id, total_off) };
             },
@@ -6295,18 +6296,19 @@ const LowerCtx = struct {
                         const use_tlv = zcu.comp.config.any_non_single_threaded or is_extern;
                         const op: ir.Opcode = if (use_tlv) .tls_addr else .sym_addr;
                         const base_id = try self.func.appendInst(self.gpa, self.cur_bb, op, .ptr, .{
-                            .sym = .{ .kind = .nav, .id = @backingInt(ty_nav.nav) },
+                            .sym = .{ .kind = .nav, .id = @backingInt(ty_nav.nav), .is_extern = is_extern },
                         });
                         self.vals[bi] = .{ .scalar = base_id };
                         continue;
                     }
+                    const is_extern = nav_obj.getExtern(ip) != null;
                     const nav_ty: Type = .fromInterned(resolved.type);
-                    if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and nav_obj.getExtern(ip) == null) {
+                    if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and !is_extern) {
                         self.vals[bi] = try self.emitDanglingZstPtr(zcu.navAlignment(ty_nav.nav), 0);
                         continue;
                     }
                     const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
-                        .sym = .{ .kind = .nav, .id = @backingInt(ty_nav.nav) },
+                        .sym = .{ .kind = .nav, .id = @backingInt(ty_nav.nav), .is_extern = is_extern },
                     });
                     self.vals[bi] = .{ .scalar = base_id };
                 },

@@ -54,6 +54,7 @@ pub const amdgcn = struct {
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 const X86Bits = @import("codegen/x86_64/bits.zig");
 const AArch64Mir = @import("codegen/aarch64/Mir.zig");
+const AArch64Instruction = @import("codegen/aarch64/encoding.zig").Instruction;
 const SpirvMir = @import("codegen/spirv/Mir.zig");
 
 /// Returns true iff ZestSSA will be attempted for `nav_index` on x86_64 or aarch64.
@@ -219,8 +220,9 @@ pub fn tryGenerateX86_64(
 
     // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
     // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
-    // Bypassed when tracing or collecting stack budgets (budget needs post-opt `ssa_func`).
-    const cache_enabled = !trace_matched and budget_mode == .off and !(if (comp.environ_map.get("ZEST_SSA_NO_CACHE")) |v|
+    // Bypassed for trivial loop-free functions (where syscalls cost more than compiling),
+    // when tracing, or when collecting stack budgets (budget needs post-opt `ssa_func`).
+    const cache_enabled = !trace_matched and budget_mode == .off and func_cache.shouldDiskCache(&ssa_func) and !(if (comp.environ_map.get("ZEST_SSA_NO_CACHE")) |v|
         std.mem.eql(u8, v, "1")
     else
         false);
@@ -593,132 +595,231 @@ pub fn tryGenerateAarch64(
         };
     }
 
-    // Target-independent SSA optimization pipeline (mem2reg, simplify_cfg, gvn, range, licm, schedule).
-    // Note: `func_cache` currently serializes `X86Mir` and is bypassed on AArch64 so x86_64 & aarch64
-    // cache entries can never collide.
+    // Target-independent SSA middle-end pipeline + content-addressed per-function BLAKE3 cache.
+    //
+    // Why `.debug` fast path: ZestSSA is enabled for `.debug` on AArch64 so `build_runner` and
+    // `zest test` avoid legacy `Select.zig`, but running full Release passes (`gvn`, `range`,
+    // 3x `licm`, `vec_loop`, loop rotation/unrolling, sinking, scheduling, `mach_licm`) wastes
+    // significant compile time on unoptimized builds. On `.debug`, we run only cheap O(N)
+    // `mem2reg` + unreachable-block compaction to keep stack traffic and CFG dense for ISel/regalloc.
+    // `mod.optimize_mode` is hashed into the cache key so `.debug` and `.release_*` MIR never collide.
+    const is_debug = mod.optimize_mode == .debug;
+    const vec_cfg: vec_loop.VecConfig = if (is_debug) .{} else vecConfigForTarget(target_res.*);
+    const a64_isel_opts: aarch64.isel.IselOptions = .{
+        .any_error_tracing = comp.config.any_error_tracing,
+    };
+
+    const cache_enabled = !trace_matched and budget_mode == .off and func_cache.shouldDiskCache(&ssa_func) and !(if (comp.environ_map.get("ZEST_SSA_NO_CACHE")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false);
+    var cache_key: ?func_cache.KeyResult = null;
+    defer if (cache_key) |*ck| ck.deinit(gpa);
+
+    if (cache_enabled) {
+        comptime std.debug.assert(
+            @typeInfo(aarch64.isel.IselOptions).@"struct".field_names.len == 1,
+        );
+        const cache_cfg: func_cache.CacheConfig = .{
+            .compiler_version = build_options.version ++ "\x00" ++ build_options.zest_version,
+            .mir_schema_hash = a64_mir_schema_hash,
+            .optimize_mode = mod.optimize_mode,
+            .pic = mod.pic,
+            .strip = mod.strip,
+            .any_error_tracing = comp.config.any_error_tracing,
+            .allow_jump_table = true,
+            .needs_stack_probe = false,
+            .arch = target_res.cpu.arch,
+            .os_tag = target_res.os.tag,
+            .abi = target_res.abi,
+            .ofmt = target_res.ofmt,
+            .cpu_features = target_res.cpu.features,
+            .vec_cfg = vec_cfg,
+            .isel_opts = .{
+                .any_error_tracing = a64_isel_opts.any_error_tracing,
+                .has_lzcnt = false,
+                .has_bmi = false,
+                .has_bmi2 = false,
+                .has_popcnt = false,
+                .has_ssse3 = false,
+                .has_sse4_1 = false,
+                .has_avx = false,
+                .has_avx2 = false,
+                .has_fma = false,
+                .needs_stack_probe = false,
+            },
+        };
+        cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
+        const ck = &cache_key.?;
+        if (try func_cache.loadA64FromDir(
+            gpa,
+            comp.io,
+            comp.dirs.global_cache.handle,
+            &ck.digest,
+            ck.nav_table.raw_navs.items.len,
+            ssa_func.uavs.items.len,
+            ssa_func.lazy_syms.items.len,
+            ssa_func.extern_syms.items.len,
+        )) |blob_val| {
+            var blob = blob_val;
+            defer blob.deinit(gpa);
+            if (try blobToA64Mir(
+                gpa,
+                &blob,
+                &ck.nav_table,
+                ssa_func.uavs.items,
+                ssa_func.lazy_syms.items,
+                ssa_func.extern_syms.items,
+            )) |cached_mir_val| {
+                var cached_mir = cached_mir_val;
+                errdefer cached_mir.deinit(gpa);
+                if (print_stats) {
+                    const mir_insts = cached_mir.prologue.len + cached_mir.body.len + cached_mir.epilogue.len;
+                    logLine(zcu, "ZEST_SSA cache hit (aarch64): {s} (mir={d})\n", .{
+                        fqn,
+                        mir_insts,
+                    });
+                }
+                return cached_mir;
+            }
+        }
+    }
+
     var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     defer ssa_cfg.deinit(gpa);
 
+    var middle_end_changed = false;
     const m2r_stats = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
-    const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
-    if (scfg1.changedAny()) {
-        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+    if (m2r_stats.slots_promoted > 0 or m2r_stats.loads_eliminated > 0 or m2r_stats.stores_eliminated > 0) {
+        middle_end_changed = true;
     }
-    const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-    if (gvn_stats.dce_removed > 0 and ssa_func.slots.items.len > 0) {
-        _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
-    }
-    const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
-    if (scfg2.changedAny()) {
-        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-    }
-    if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
-        _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        const scfg_eq = try simplify_cfg.run(gpa, &ssa_func);
-        if (scfg_eq.changedAny()) {
+
+    if (is_debug) {
+        var scfg_dbg: simplify_cfg.Stats = .{};
+        if (try simplify_cfg.compactUnreachableBlocks(gpa, &ssa_func, &scfg_dbg)) {
+            middle_end_changed = true;
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         }
-    }
-    const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
-    if (range1.changedAny()) {
-        const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);
-        if (scfg_r1.changedAny()) {
+    } else {
+        const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg1.changedAny()) {
+            middle_end_changed = true;
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         }
-        const gvn_r1 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        if (gvn_r1.changedAny()) {
-            const scfg_g1 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg_g1.changedAny()) {
+        const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_stats.changedAny()) middle_end_changed = true;
+        if (gvn_stats.dce_removed > 0 and ssa_func.slots.items.len > 0) {
+            _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+        }
+        const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg2.changedAny()) {
+            middle_end_changed = true;
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
+            middle_end_changed = true;
+            _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_eq = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_eq.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
         }
-    }
-    var licm_changed_any = false;
-    var post_licm_changed = range1.changedAny();
-    var licm_round: usize = 0;
-    while (licm_round < 3) : (licm_round += 1) {
-        const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
-        if (!licm_stats.changedAny()) break;
-        licm_changed_any = true;
-        const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
-        if (scfg3.changedAny()) {
-            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-            post_licm_changed = true;
-        }
-        const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        if (gvn2.changedAny()) {
-            post_licm_changed = true;
-            const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg4.changedAny()) {
+        const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
+        if (range1.changedAny()) {
+            middle_end_changed = true;
+            const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_r1.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
-        }
-        const range2 = try range.run(gpa, &ssa_func, &ssa_cfg);
-        if (range2.changedAny()) {
-            post_licm_changed = true;
-            const scfg_r2 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg_r2.changedAny()) {
-                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-            }
-            if (scfg_r2.blocks_removed > 0) {
-                const m2r_post2 = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
-                if (m2r_post2.slots_promoted > 0) {
-                    const scfg_m2 = try simplify_cfg.run(gpa, &ssa_func);
-                    if (scfg_m2.changedAny()) {
-                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-                    }
-                }
-            }
-            const gvn_r2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-            if (gvn_r2.changedAny()) {
-                const scfg_g2 = try simplify_cfg.run(gpa, &ssa_func);
-                if (scfg_g2.changedAny()) {
+            const gvn_r1 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_r1.changedAny()) {
+                const scfg_g1 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_g1.changedAny()) {
                     try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
                 }
             }
         }
-        if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
-    }
+        var licm_round: usize = 0;
+        while (licm_round < 3) : (licm_round += 1) {
+            const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+            if (!licm_stats.changedAny()) break;
+            middle_end_changed = true;
+            const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg3.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+            const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn2.changedAny()) {
+                const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg4.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+            const range2 = try range.run(gpa, &ssa_func, &ssa_cfg);
+            if (range2.changedAny()) {
+                const scfg_r2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_r2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+                if (scfg_r2.blocks_removed > 0) {
+                    const m2r_post2 = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+                    if (m2r_post2.slots_promoted > 0) {
+                        const scfg_m2 = try simplify_cfg.run(gpa, &ssa_func);
+                        if (scfg_m2.changedAny()) {
+                            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                        }
+                    }
+                }
+                const gvn_r2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+                if (gvn_r2.changedAny()) {
+                    const scfg_g2 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_g2.changedAny()) {
+                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                    }
+                }
+            }
+            if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
+        }
 
-    const vec_cfg = vecConfigForTarget(target_res.*);
-    const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
-    if (vec_stats.changedAny()) {
-        post_licm_changed = true;
-        _ = try simplify_cfg.run(gpa, &ssa_func);
-        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-    }
-
-    if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
-        post_licm_changed = true;
-        const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
-        if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
+        const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
+        if (vec_stats.changedAny()) {
+            middle_end_changed = true;
+            _ = try simplify_cfg.run(gpa, &ssa_func);
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         }
-    }
 
-    if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
-        post_licm_changed = true;
-        const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
-        const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
-        if (gvn_u.changedAny() or scfg_u.changedAny()) {
-            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
-        }
-        const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
-        if (licm_u.changedAny()) {
-            const scfg_u2 = try simplify_cfg.run(gpa, &ssa_func);
-            if (scfg_u2.changedAny()) {
+        if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+            const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
+            if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
         }
+
+        if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+            const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
+            if (gvn_u.changedAny() or scfg_u.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+            const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
+            if (licm_u.changedAny()) {
+                const scfg_u2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_u2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+        }
+
+        const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
+        if (sunk_insts > 0) middle_end_changed = true;
+        const sched_stats = try schedule.run(gpa, &ssa_func);
+        if (sched_stats.blocks_scheduled > 0) middle_end_changed = true;
     }
 
-    const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
-    if (sunk_insts > 0) post_licm_changed = true;
-    const sched_stats = try schedule.run(gpa, &ssa_func);
-    if (sched_stats.blocks_scheduled > 0) post_licm_changed = true;
-
-    if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
+    if (run_verify and middle_end_changed) {
         verify.verify(gpa, &ssa_func) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -732,9 +833,7 @@ pub fn tryGenerateAarch64(
         dumpTraceSsa(zcu, fqn, &ssa_func, &ssa_cfg);
     }
 
-    var isel_res = aarch64.isel.select(gpa, &ssa_func, &ssa_cfg, .{
-        .any_error_tracing = comp.config.any_error_tracing,
-    }) catch |err| switch (err) {
+    var isel_res = aarch64.isel.select(gpa, &ssa_func, &ssa_cfg, a64_isel_opts) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (a64_isel): {s}\n", .{fqn});
@@ -746,7 +845,9 @@ pub fn tryGenerateAarch64(
     defer isel_res.deinit(gpa);
 
     _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
-    _ = try mach_licm.run(gpa, &isel_res.vfunc);
+    if (!is_debug) {
+        _ = try mach_licm.run(gpa, &isel_res.vfunc);
+    }
 
     var alloc = regalloc.allocate(gpa, &isel_res.vfunc) catch |err| switch (err) {
         error.InsufficientRegisters => {
@@ -763,7 +864,7 @@ pub fn tryGenerateAarch64(
     };
     defer alloc.deinit(gpa);
 
-    var emit_res = aarch64.emit_mir.emitMir(gpa, ip, &ssa_func, &isel_res, &alloc) catch |err| switch (err) {
+    var emit_res = aarch64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (a64_emit_mir): {s}\n", .{fqn});
@@ -773,6 +874,22 @@ pub fn tryGenerateAarch64(
         error.OutOfMemory => return error.OutOfMemory,
     };
     errdefer emit_res.mir.deinit(gpa);
+
+    if (cache_key) |*ck| {
+        if (try a64MirToBlob(
+            gpa,
+            &emit_res.mir,
+            emit_res.total_stack_bytes,
+            &ck.nav_table,
+            ssa_func.uavs.items,
+            ssa_func.lazy_syms.items,
+            ssa_func.extern_syms.items,
+        )) |blob_val| {
+            var blob = blob_val;
+            defer blob.deinit(gpa);
+            try func_cache.saveA64ToDir(gpa, comp.io, comp.dirs.global_cache.handle, &ck.digest, &blob);
+        }
+    }
 
     if (budget_mode != .off) {
         try recordStackBudget(gpa, zcu, comp, func_info.owner_nav, fqn, &ssa_func, emit_res.total_stack_bytes, budget_mode);
@@ -1741,6 +1858,284 @@ fn blobToX86Mir(
     };
 }
 
+/// Comptime BLAKE3 digest over `AArch64Mir` struct/reloc schemas and instruction word
+/// size, distinct from `x86_mir_schema_hash` so x86_64 and AArch64 cache keys can never collide.
+const a64_mir_schema_hash: [32]u8 = computeA64MirSchemaHash();
+
+fn computeA64MirSchemaHash() [32]u8 {
+    @setEvalBranchQuota(1_000_000);
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("ZESTSA64_MIR_SCHEMA_V1");
+    var inst_sz_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &inst_sz_b, @intCast(AArch64Instruction.size), .little);
+    h.update(&inst_sz_b);
+    inline for (.{
+        AArch64Mir,
+        AArch64Mir.Reloc,
+        AArch64Mir.Reloc.Nav,
+        AArch64Mir.Reloc.Uav,
+        AArch64Mir.Reloc.Lazy,
+        AArch64Mir.Reloc.Global,
+        AArch64Mir.Reloc.Literal,
+    }) |S| {
+        const si = @typeInfo(S).@"struct";
+        var flen_b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &flen_b, @intCast(si.field_names.len), .little);
+        h.update(&flen_b);
+        inline for (si.field_names, si.field_types) |fname, FType| {
+            var nlen_b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &nlen_b, @intCast(fname.len), .little);
+            h.update(&nlen_b);
+            h.update(fname);
+            var sz_b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &sz_b, @intCast(@sizeOf(FType)), .little);
+            h.update(&sz_b);
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Converts an `AArch64Mir` emitted by `ZestSSA` into a position-independent
+/// `CachedA64MirBlob` with dense local symbol indices (never raw `InternPool` IDs or
+/// host pointers). Returns `null` cleanly (with zero leaks) if any relocation references
+/// an unmapped symbol or exceeds `u32` wire bounds.
+fn a64MirToBlob(
+    gpa: Allocator,
+    mir: *const AArch64Mir,
+    total_stack_bytes: u32,
+    nav_table: *const func_cache.NavTable,
+    uavs: []const ir.UavEntry,
+    lazy_syms: []const ir.LazySymEntry,
+    extern_syms: []const [:0]const u8,
+) Allocator.Error!?func_cache.CachedA64MirBlob {
+    const body_len = mir.body.len;
+    const pro_len = mir.prologue.len;
+    const epi_len = mir.epilogue.len;
+    if (body_len > std.math.maxInt(u32) or pro_len > std.math.maxInt(u32) or epi_len > std.math.maxInt(u32)) {
+        return null;
+    }
+    const total_words = std.math.add(usize, body_len, std.math.add(usize, pro_len, epi_len) catch return null) catch return null;
+
+    var ok = false;
+    const words = try gpa.alloc(u32, total_words);
+    defer if (!ok) gpa.free(words);
+    for (mir.body, 0..) |inst, i| {
+        words[i] = @bitCast(inst);
+    }
+    for (mir.prologue, 0..) |inst, i| {
+        words[body_len + i] = @bitCast(inst);
+    }
+    for (mir.epilogue, 0..) |inst, i| {
+        words[body_len + pro_len + i] = @bitCast(inst);
+    }
+
+    const literals = try gpa.dupe(u32, mir.literals);
+    defer if (!ok) gpa.free(literals);
+
+    const literal_relocs = try gpa.alloc(u32, mir.literal_relocs.len);
+    defer if (!ok) gpa.free(literal_relocs);
+    for (mir.literal_relocs, 0..) |lr, i| {
+        if (lr.label >= body_len) return null;
+        literal_relocs[i] = lr.label;
+    }
+
+    const nav_relocs = try gpa.alloc(func_cache.A64Reloc, mir.nav_relocs.len);
+    defer if (!ok) gpa.free(nav_relocs);
+    for (mir.nav_relocs, 0..) |nr, i| {
+        if (nr.reloc.label >= body_len) return null;
+        const local_idx = nav_table.lookupLocal(@backingInt(nr.nav)) orelse return null;
+        nav_relocs[i] = .{
+            .label = nr.reloc.label,
+            .sym_index = local_idx,
+            .addend = nr.reloc.addend,
+        };
+    }
+
+    const uav_relocs = try gpa.alloc(func_cache.A64Reloc, mir.uav_relocs.len);
+    defer if (!ok) gpa.free(uav_relocs);
+    for (mir.uav_relocs, 0..) |ur, i| {
+        if (ur.reloc.label >= body_len) return null;
+        const uav_val: u32 = @backingInt(ur.uav.val);
+        const uav_ty: u32 = @backingInt(ur.uav.orig_ty);
+        const uav_idx: u32 = find_uav: {
+            for (uavs, 0..) |u, idx| {
+                if (u.val == uav_val and u.orig_ty == uav_ty) break :find_uav @intCast(idx);
+            }
+            return null;
+        };
+        uav_relocs[i] = .{
+            .label = ur.reloc.label,
+            .sym_index = uav_idx,
+            .addend = ur.reloc.addend,
+        };
+    }
+
+    const lazy_relocs = try gpa.alloc(func_cache.A64Reloc, mir.lazy_relocs.len);
+    defer if (!ok) gpa.free(lazy_relocs);
+    for (mir.lazy_relocs, 0..) |lr, i| {
+        if (lr.reloc.label >= body_len) return null;
+        const lr_kind: u8 = switch (lr.symbol.kind) {
+            .code => 0,
+            .const_data => 1,
+        };
+        const lr_ty: u32 = @backingInt(lr.symbol.ty);
+        const lazy_idx: u32 = find_lazy: {
+            for (lazy_syms, 0..) |ls, idx| {
+                if (ls.kind == lr_kind and ls.ty == lr_ty) break :find_lazy @intCast(idx);
+            }
+            return null;
+        };
+        lazy_relocs[i] = .{
+            .label = lr.reloc.label,
+            .sym_index = lazy_idx,
+            .addend = lr.reloc.addend,
+        };
+    }
+
+    const global_relocs = try gpa.alloc(func_cache.A64Reloc, mir.global_relocs.len);
+    defer if (!ok) gpa.free(global_relocs);
+    for (mir.global_relocs, 0..) |gr, i| {
+        if (gr.reloc.label >= body_len) return null;
+        const gr_name = std.mem.span(gr.name);
+        const ext_idx: u32 = find_ext: {
+            for (extern_syms, 0..) |es, idx| {
+                if (es.ptr == gr.name or std.mem.eql(u8, es, gr_name)) break :find_ext @intCast(idx);
+            }
+            return null;
+        };
+        global_relocs[i] = .{
+            .label = gr.reloc.label,
+            .sym_index = ext_idx,
+            .addend = gr.reloc.addend,
+        };
+    }
+
+    ok = true;
+    return .{
+        .total_stack_bytes = total_stack_bytes,
+        .body_len = @intCast(body_len),
+        .pro_len = @intCast(pro_len),
+        .epi_len = @intCast(epi_len),
+        .words = words,
+        .literals = literals,
+        .literal_relocs = literal_relocs,
+        .nav_relocs = nav_relocs,
+        .uav_relocs = uav_relocs,
+        .lazy_relocs = lazy_relocs,
+        .global_relocs = global_relocs,
+    };
+}
+
+/// Reconstructs an owned `AArch64Mir` from a validated `CachedA64MirBlob`, re-materializing
+/// all symbolic Nav, UAV, LazySymbol, and extern-symbol references from the current
+/// compilation's tables. Validates every slice and index bound upfront before allocating
+/// so malformed inputs return `null` with zero leaks.
+fn blobToA64Mir(
+    gpa: Allocator,
+    blob: *const func_cache.CachedA64MirBlob,
+    nav_table: *const func_cache.NavTable,
+    uavs: []const ir.UavEntry,
+    lazy_syms: []const ir.LazySymEntry,
+    extern_syms: []const [:0]const u8,
+) Allocator.Error!?AArch64Mir {
+    const body_len: usize = blob.body_len;
+    const pro_len: usize = blob.pro_len;
+    const epi_len: usize = blob.epi_len;
+    const total = std.math.add(usize, body_len, std.math.add(usize, pro_len, epi_len) catch return null) catch return null;
+    if (total != blob.words.len) return null;
+
+    // Validate every relocation index and symbol bound before allocating any output memory.
+    for (blob.literal_relocs) |lbl| {
+        if (lbl >= body_len) return null;
+    }
+    for (blob.nav_relocs) |r| {
+        if (r.label >= body_len or r.sym_index >= nav_table.raw_navs.items.len) return null;
+    }
+    for (blob.uav_relocs) |r| {
+        if (r.label >= body_len or r.sym_index >= uavs.len) return null;
+    }
+    for (blob.lazy_relocs) |r| {
+        if (r.label >= body_len or r.sym_index >= lazy_syms.len) return null;
+        if (lazy_syms[r.sym_index].kind > 1) return null;
+    }
+    for (blob.global_relocs) |r| {
+        if (r.label >= body_len or r.sym_index >= extern_syms.len) return null;
+    }
+
+    const buf = try gpa.alloc(AArch64Instruction, total);
+    errdefer gpa.free(buf);
+    for (blob.words, 0..) |w, i| {
+        buf[i] = @bitCast(w);
+    }
+
+    const literals = try gpa.dupe(u32, blob.literals);
+    errdefer gpa.free(literals);
+
+    const literal_relocs = try gpa.alloc(AArch64Mir.Reloc.Literal, blob.literal_relocs.len);
+    errdefer gpa.free(literal_relocs);
+    for (blob.literal_relocs, 0..) |lbl, i| {
+        literal_relocs[i] = .{ .label = lbl };
+    }
+
+    const nav_relocs = try gpa.alloc(AArch64Mir.Reloc.Nav, blob.nav_relocs.len);
+    errdefer gpa.free(nav_relocs);
+    for (blob.nav_relocs, 0..) |r, i| {
+        nav_relocs[i] = .{
+            .nav = @fromBackingInt(nav_table.raw_navs.items[r.sym_index]),
+            .reloc = .{ .label = r.label, .addend = r.addend },
+        };
+    }
+
+    const uav_relocs = try gpa.alloc(AArch64Mir.Reloc.Uav, blob.uav_relocs.len);
+    errdefer gpa.free(uav_relocs);
+    for (blob.uav_relocs, 0..) |r, i| {
+        const u = uavs[r.sym_index];
+        uav_relocs[i] = .{
+            .uav = .{
+                .val = @fromBackingInt(u.val),
+                .orig_ty = @fromBackingInt(u.orig_ty),
+            },
+            .reloc = .{ .label = r.label, .addend = r.addend },
+        };
+    }
+
+    const lazy_relocs = try gpa.alloc(AArch64Mir.Reloc.Lazy, blob.lazy_relocs.len);
+    errdefer gpa.free(lazy_relocs);
+    for (blob.lazy_relocs, 0..) |r, i| {
+        const entry = lazy_syms[r.sym_index];
+        lazy_relocs[i] = .{
+            .symbol = .{
+                .kind = if (entry.kind == 0) .code else .const_data,
+                .ty = @fromBackingInt(entry.ty),
+            },
+            .reloc = .{ .label = r.label, .addend = r.addend },
+        };
+    }
+
+    const global_relocs = try gpa.alloc(AArch64Mir.Reloc.Global, blob.global_relocs.len);
+    errdefer gpa.free(global_relocs);
+    for (blob.global_relocs, 0..) |r, i| {
+        global_relocs[i] = .{
+            .name = extern_syms[r.sym_index].ptr,
+            .reloc = .{ .label = r.label, .addend = r.addend },
+        };
+    }
+
+    return .{
+        .body = buf[0..body_len],
+        .prologue = buf[body_len .. body_len + pro_len],
+        .epilogue = buf[body_len + pro_len .. total],
+        .literals = literals,
+        .nav_relocs = nav_relocs,
+        .uav_relocs = uav_relocs,
+        .lazy_relocs = lazy_relocs,
+        .global_relocs = global_relocs,
+        .literal_relocs = literal_relocs,
+    };
+}
+
 /// Comptime BLAKE3 digest over `X86Mir` enum/struct schemas (`Tag`, `Ops`, `Fixes`,
 /// `Register`, and `Memory.Info`). Included in every cache key so any enum renumbering
 /// or layout change automatically invalidates stale disk entries.
@@ -2068,6 +2463,115 @@ test "func_cache: ri_64 uses .ri union payload on round-trip & bounds check" {
     var bad_blob = dec_blob;
     bad_blob.data = bad_data;
     try testing.expect((try blobToX86Mir(gpa, &bad_blob, &nav_table, &.{})) == null);
+}
+
+test "func_cache: a64MirToBlob -> serializeA64 -> deserializeA64 -> blobToA64Mir round-trip & malformed rejection" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // Build a synthetic AArch64Mir with body(4) + prologue(1) + epilogue(1), literals,
+    // literal_relocs, nav_relocs, uav_relocs, lazy_relocs, and global_relocs.
+    const total = 4 + 1 + 1;
+    const buf = try gpa.alloc(AArch64Instruction, total);
+    buf[0] = .bl(0);
+    buf[1] = .ldr(.x0, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } });
+    buf[2] = .add(.x0, .x0, .{ .immediate = 0 });
+    buf[3] = .adrp(.x0, 0);
+    buf[4] = .nop();
+    buf[5] = .ret(null);
+
+    const literals = try gpa.dupe(u32, &.{ 0xdeadbeef, 0xcafebabe });
+    const nav_relocs = try gpa.dupe(AArch64Mir.Reloc.Nav, &.{
+        .{ .nav = @fromBackingInt(100), .reloc = .{ .label = 3, .addend = 0 } },
+        .{ .nav = @fromBackingInt(200), .reloc = .{ .label = 2, .addend = 8 } },
+    });
+    const uav_relocs = try gpa.dupe(AArch64Mir.Reloc.Uav, &.{
+        .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(600) }, .reloc = .{ .label = 1, .addend = 4 } },
+    });
+    const lazy_relocs = try gpa.dupe(AArch64Mir.Reloc.Lazy, &.{
+        .{ .symbol = .{ .kind = .const_data, .ty = @fromBackingInt(700) }, .reloc = .{ .label = 2, .addend = 0 } },
+    });
+    const global_relocs = try gpa.dupe(AArch64Mir.Reloc.Global, &.{
+        .{ .name = "__addtf3", .reloc = .{ .label = 0, .addend = 0 } },
+    });
+    const literal_relocs = try gpa.dupe(AArch64Mir.Reloc.Literal, &.{
+        .{ .label = 1 },
+    });
+
+    var orig_mir: AArch64Mir = .{
+        .body = buf[0..4],
+        .prologue = buf[4..5],
+        .epilogue = buf[5..6],
+        .literals = literals,
+        .nav_relocs = nav_relocs,
+        .uav_relocs = uav_relocs,
+        .lazy_relocs = lazy_relocs,
+        .global_relocs = global_relocs,
+        .literal_relocs = literal_relocs,
+    };
+    defer orig_mir.deinit(gpa);
+
+    var nav_table1: func_cache.NavTable = .{};
+    defer nav_table1.deinit(gpa);
+    _ = try nav_table1.intern(gpa, 100);
+    _ = try nav_table1.intern(gpa, 200);
+    const uavs1 = [_]ir.UavEntry{.{ .val = 500, .orig_ty = 600 }};
+    const lazy1 = [_]ir.LazySymEntry{.{ .kind = 1, .ty = 700 }};
+    const exts1 = [_][:0]const u8{"__addtf3"};
+
+    var blob = (try a64MirToBlob(gpa, &orig_mir, 32, &nav_table1, &uavs1, &lazy1, &exts1)) orelse
+        return error.TestExpectedBlob;
+    defer blob.deinit(gpa);
+
+    const wire = try func_cache.serializeA64(gpa, &blob);
+    defer gpa.free(wire);
+    try testing.expectEqualStrings("ZESTSA64", wire[0..8]);
+    // Distinct comptime schema hash from x86_64.
+    try testing.expect(!std.mem.eql(u8, &a64_mir_schema_hash, &x86_mir_schema_hash));
+
+    var dec_blob = (try func_cache.deserializeA64(gpa, wire, 2, 1, 1, 1)) orelse
+        return error.TestExpectedDeserialize;
+    defer dec_blob.deinit(gpa);
+
+    // Re-materialize into Compilation #2 with completely shifted Nav, UAV, LazySym, and ExternSym!
+    var nav_table2: func_cache.NavTable = .{};
+    defer nav_table2.deinit(gpa);
+    _ = try nav_table2.intern(gpa, 9100);
+    _ = try nav_table2.intern(gpa, 9200);
+    const uavs2 = [_]ir.UavEntry{.{ .val = 7500, .orig_ty = 7600 }};
+    const lazy2 = [_]ir.LazySymEntry{.{ .kind = 1, .ty = 8700 }};
+    const exts2 = [_][:0]const u8{"__addtf3"};
+
+    var remat_mir = (try blobToA64Mir(gpa, &dec_blob, &nav_table2, &uavs2, &lazy2, &exts2)) orelse
+        return error.TestExpectedRematMir;
+    defer remat_mir.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 4), remat_mir.body.len);
+    try testing.expectEqual(@as(usize, 1), remat_mir.prologue.len);
+    try testing.expectEqual(@as(usize, 1), remat_mir.epilogue.len);
+    try testing.expectEqualSlices(u32, literals, remat_mir.literals);
+    try testing.expectEqual(@as(u32, 1), remat_mir.literal_relocs[0].label);
+    try testing.expectEqual(@as(u32, 9100), @backingInt(remat_mir.nav_relocs[0].nav));
+    try testing.expectEqual(@as(u32, 9200), @backingInt(remat_mir.nav_relocs[1].nav));
+    try testing.expectEqual(@as(u64, 8), remat_mir.nav_relocs[1].reloc.addend);
+    try testing.expectEqual(@as(u32, 7500), @backingInt(remat_mir.uav_relocs[0].uav.val));
+    try testing.expectEqual(@as(u32, 7600), @backingInt(remat_mir.uav_relocs[0].uav.orig_ty));
+    try testing.expectEqual(@as(u64, 4), remat_mir.uav_relocs[0].reloc.addend);
+    try testing.expectEqual(link.File.LazySymbol.Kind.const_data, remat_mir.lazy_relocs[0].symbol.kind);
+    try testing.expectEqual(@as(u32, 8700), @backingInt(remat_mir.lazy_relocs[0].symbol.ty));
+    try testing.expectEqualStrings("__addtf3", std.mem.span(remat_mir.global_relocs[0].name));
+
+    // Malformed #1: body_len + pro_len + epi_len != words.len -> null, 0 leaks.
+    var bad_len_blob = dec_blob;
+    bad_len_blob.body_len += 1;
+    try testing.expect((try blobToA64Mir(gpa, &bad_len_blob, &nav_table2, &uavs2, &lazy2, &exts2)) == null);
+
+    // Malformed #2: Invalid lazy_sym kind (> 1) -> null, 0 leaks.
+    const bad_lazy = [_]ir.LazySymEntry{.{ .kind = 99, .ty = 8700 }};
+    try testing.expect((try blobToA64Mir(gpa, &dec_blob, &nav_table2, &uavs2, &bad_lazy, &exts2)) == null);
+
+    // Malformed #3: Missing extern_sym -> null, 0 leaks.
+    try testing.expect((try blobToA64Mir(gpa, &dec_blob, &nav_table2, &uavs2, &lazy2, &.{})) == null);
 }
 
 test {

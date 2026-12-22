@@ -9789,6 +9789,560 @@ test "func_cache: disk round-trip and corrupt/truncated file recovery" {
     try testing.expectEqual(@as(u32, 64), recovered.total_stack_bytes);
 }
 
+test "func_cache: shouldDiskCache skips tiny loop-free functions and keeps loops or complex functions" {
+    const gpa = testing.allocator;
+
+    // 1. Tiny loop-free function below threshold -> false.
+    {
+        var f = Func.init("tiny_getter", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const c1 = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 1 });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = c1 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(!func_cache.shouldDiskCache(&f));
+    }
+
+    // 2. Boundary: MIN_DISK_CACHE_INSTS - 1 loop-free -> false; MIN_DISK_CACHE_INSTS -> true.
+    {
+        var f = Func.init("boundary_below", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        var cur = try f.addBlockParam(gpa, bb0, .i64);
+        const one = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 1 });
+        // Already have 2 insts (param + iconst); need MIN_DISK_CACHE_INSTS - 1 total including ret.
+        while (f.insts.items.len + 1 < func_cache.MIN_DISK_CACHE_INSTS - 1) {
+            cur = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = cur, .b = one } });
+        }
+        _ = try f.addRet(gpa, bb0, &.{cur});
+        try testing.expectEqual(func_cache.MIN_DISK_CACHE_INSTS - 1, f.insts.items.len);
+        try testing.expect(!func_cache.shouldDiskCache(&f));
+    }
+    {
+        var f = Func.init("boundary_at", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        var cur = try f.addBlockParam(gpa, bb0, .i64);
+        const one = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 1 });
+        while (f.insts.items.len + 1 < func_cache.MIN_DISK_CACHE_INSTS) {
+            cur = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = cur, .b = one } });
+        }
+        _ = try f.addRet(gpa, bb0, &.{cur});
+        try testing.expectEqual(func_cache.MIN_DISK_CACHE_INSTS, f.insts.items.len);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+
+    // 3. Forward-only diamond below threshold -> still loop-free -> false.
+    {
+        var f = Func.init("tiny_diamond", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+        const c1 = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 10 });
+        _ = try f.addJmp(gpa, bb1, bb3, &.{c1});
+        const c2 = try f.appendInst(gpa, bb2, .iconst, .i64, .{ .imm64 = 20 });
+        _ = try f.addJmp(gpa, bb2, bb3, &.{c2});
+        const merged = try f.addBlockParam(gpa, bb3, .i64);
+        _ = try f.addRet(gpa, bb3, &.{merged});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(!func_cache.shouldDiskCache(&f));
+    }
+
+    // 4. Tiny function with a `jmp` loop backedge -> true.
+    {
+        var f = Func.init("tiny_jmp_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{});
+        _ = try f.addJmp(gpa, bb1, bb1, &.{});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+
+    // 5. Tiny function with a `br_if` loop backedge -> true.
+    {
+        var f = Func.init("tiny_brif_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{n});
+        const iv = try f.addBlockParam(gpa, bb1, .i64);
+        const zero = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 0 });
+        const one = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 1 });
+        const next = try f.appendInst(gpa, bb1, .sub, .i64, .{ .bin = .{ .a = iv, .b = one } });
+        const keep = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = next, .b = zero } });
+        _ = try f.addBrIf(gpa, bb1, keep, bb1, &.{next}, bb2, &.{});
+        _ = try f.addRet(gpa, bb2, &.{zero});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+
+    // 6. Tiny function with a `br_table` loop backedge -> true.
+    {
+        var f = Func.init("tiny_brtable_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{n});
+        const state = try f.addBlockParam(gpa, bb1, .i64);
+        const zero = try f.appendInst(gpa, bb1, .iconst, .i64, .{ .imm64 = 0 });
+        const cases = [_]Func.SwitchCaseInput{
+            .{ .lo = 1, .hi = 1, .target = bb1, .args = &.{zero} },
+        };
+        _ = try f.addBrTable(gpa, bb1, state, bb2, &.{}, &cases);
+        _ = try f.addRet(gpa, bb2, &.{zero});
+        try testing.expect(f.insts.items.len < func_cache.MIN_DISK_CACHE_INSTS);
+        try testing.expect(func_cache.shouldDiskCache(&f));
+    }
+}
+
+test "func_cache: stateless saveToDir across buckets/tmpDirs and exact-size loadFromDir edge cases" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tags1 = [_]u8{ 7, 8 };
+    var ops1 = [_]u8{ 11, 22 };
+    var data1 = [_][func_cache.INST_DATA_WIRE_SIZE]u8{
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        .{ 8, 7, 6, 5, 4, 3, 2, 1 },
+    };
+    const blob1: func_cache.CachedMirBlob = .{
+        .total_stack_bytes = 32,
+        .tags = &tags1,
+        .ops = &ops1,
+        .data = &data1,
+        .extra = &.{},
+        .table = &.{},
+        .patches = &.{},
+    };
+
+    var tags2 = [_]u8{ 9, 10, 11 };
+    var ops2 = [_]u8{ 33, 44, 55 };
+    var data2 = [_][func_cache.INST_DATA_WIRE_SIZE]u8{
+        .{ 10, 20, 30, 40, 50, 60, 70, 80 },
+        .{ 11, 21, 31, 41, 51, 61, 71, 81 },
+        .{ 12, 22, 32, 42, 52, 62, 72, 82 },
+    };
+    const blob2: func_cache.CachedMirBlob = .{
+        .total_stack_bytes = 96,
+        .tags = &tags2,
+        .ops = &ops2,
+        .data = &data2,
+        .extra = &.{},
+        .table = &.{},
+        .patches = &.{},
+    };
+
+    // Two distinct digests sharing bucket byte 0xab.
+    var digest_a: [32]u8 = @splat(0);
+    digest_a[0] = 0xab;
+    digest_a[31] = 0x01;
+    var digest_b: [32]u8 = @splat(0);
+    digest_b[0] = 0xab;
+    digest_b[31] = 0x02;
+
+    // 1. Fresh tmpDir 1: first save hits FileNotFound -> createDirPath -> retry succeeds;
+    //    second save into the same bucket takes the fast path without createDirPath.
+    var tmp1 = testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    try func_cache.saveToDir(gpa, io, tmp1.dir, &digest_a, &blob1);
+    try func_cache.saveToDir(gpa, io, tmp1.dir, &digest_b, &blob2);
+
+    var hit_a = (try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_a.deinit(gpa);
+    try testing.expectEqual(@as(u32, 32), hit_a.total_stack_bytes);
+    try testing.expectEqualSlices(u8, &tags1, hit_a.tags);
+
+    var hit_b = (try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_b, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_b.deinit(gpa);
+    try testing.expectEqual(@as(u32, 96), hit_b.total_stack_bytes);
+    try testing.expectEqualSlices(u8, &tags2, hit_b.tags);
+
+    // 2. Distinct fresh tmpDir 2 using the SAME bucket 0xab must also create the bucket
+    //    and succeed (verifies zero stale global bucket state).
+    var tmp2 = testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    try func_cache.saveToDir(gpa, io, tmp2.dir, &digest_a, &blob1);
+    var hit_tmp2 = (try func_cache.loadFromDir(gpa, io, tmp2.dir, &digest_a, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_tmp2.deinit(gpa);
+    try testing.expectEqual(@as(u32, 32), hit_tmp2.total_stack_bytes);
+
+    // 3. Deleting the bucket dir under tmp1 and saving again must recover via FileNotFound.
+    try tmp1.dir.deleteTree(io, func_cache.CACHE_SUBDIR);
+    try func_cache.saveToDir(gpa, io, tmp1.dir, &digest_a, &blob1);
+    var hit_recreated = (try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit_recreated.deinit(gpa);
+    try testing.expectEqual(@as(u32, 32), hit_recreated.total_stack_bytes);
+
+    // 4. loadFromDir edge cases: empty file, directory at path, oversized sparse file.
+    var rel_buf: [96]u8 = undefined;
+    const rel_a = func_cache.formatCacheRelPath(&digest_a, &rel_buf);
+
+    // Empty file (< HEADER_SIZE) -> clean miss.
+    try tmp1.dir.writeFile(io, .{ .sub_path = rel_a, .data = "" });
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) == null);
+
+    // Oversized file (> MAX_CACHE_FILE_BYTES) -> rejected cleanly BEFORE allocation.
+    {
+        var f = try tmp1.dir.createFile(io, rel_a, .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, func_cache.MAX_CACHE_FILE_BYTES + 1);
+    }
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) == null);
+
+    // Directory at cache file path -> clean miss (no error).
+    try tmp1.dir.deleteFile(io, rel_a);
+    try tmp1.dir.createDirPath(io, rel_a);
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp1.dir, &digest_a, 0, 0)) == null);
+}
+
+fn defaultA64TestCacheConfig() func_cache.CacheConfig {
+    return .{
+        .compiler_version = "0.17.1-zest-a64-test",
+        .mir_schema_hash = @splat(0xa6),
+        .optimize_mode = .fast,
+        .pic = true,
+        .strip = false,
+        .any_error_tracing = false,
+        .allow_jump_table = true,
+        .needs_stack_probe = false,
+        .arch = .aarch64,
+        .os_tag = .macos,
+        .abi = .none,
+        .ofmt = .macho,
+        .cpu_features = std.Target.aarch64.featureSet(&.{ .fp_armv8, .neon }),
+        .vec_cfg = .{
+            .vec_bytes = 16,
+            .unroll_factor = 4,
+            .has_int_mul_i16 = true,
+            .has_int_mul_i32 = true,
+            .has_float_vec = true,
+            .has_int_minmax = true,
+            .has_load_ext = true,
+            .has_fma = true,
+            .has_vselect = true,
+        },
+        .isel_opts = .{
+            .any_error_tracing = false,
+            .has_lzcnt = false,
+            .has_bmi = false,
+            .has_bmi2 = false,
+            .has_popcnt = false,
+            .has_ssse3 = false,
+            .has_sse4_1 = false,
+            .has_avx = false,
+            .has_avx2 = false,
+            .has_fma = false,
+            .needs_stack_probe = false,
+        },
+    };
+}
+
+fn buildA64CacheTestFunc(
+    gpa: std.mem.Allocator,
+    nav_local: u32,
+    nav_ext: u32,
+    is_ext_second: bool,
+    uav_val: u32,
+    uav_ty: u32,
+    lazy_kind: u8,
+    lazy_ty: u32,
+) !Func {
+    var f = Func.init("a64_cache_test_fn", .{ .ptr_bits = 64, .endian = .little });
+    errdefer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const uav0 = try f.addUav(gpa, uav_val, uav_ty);
+    const lazy0 = try f.addLazySym(gpa, lazy_kind, lazy_ty);
+    const ext0 = try f.addExternSym(gpa, "__addtf3");
+    const bb0 = try f.addBlock(gpa);
+    const p0 = try f.addBlockParam(gpa, bb0, .i64);
+    const n_loc = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{
+        .sym = .{ .kind = .nav, .id = nav_local, .is_extern = false },
+    });
+    const n_ext = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{
+        .sym = .{ .kind = .nav, .id = nav_ext, .is_extern = is_ext_second },
+    });
+    const u_ptr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{
+        .sym = .{ .kind = .uav, .id = uav0 },
+    });
+    const l_ptr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{
+        .sym = .{ .kind = .lazy_sym, .id = lazy0 },
+    });
+    const call_r = try f.addCall(gpa, bb0, .i64, .extern_sym, ext0, 0, &.{ p0, n_loc, n_ext, u_ptr, l_ptr });
+    _ = try f.addRet(gpa, bb0, &.{call_r});
+    return f;
+}
+
+test "func_cache: AArch64 blob serialize -> deserialize round-trip with Nav/UAV/Lazy/Global remapping" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg = defaultA64TestCacheConfig();
+
+    // Compilation 1: Navs=(100, 200), UAV=(500, 600), Lazy=(kind=1, ty=700), Extern="__addtf3".
+    var f1 = try buildA64CacheTestFunc(gpa, 100, 200, true, 500, 600, 1, 700);
+    defer f1.deinit(gpa);
+    var k1 = try func_cache.computeKey(gpa, &f1, cfg);
+    defer k1.deinit(gpa);
+
+    // Compilation 2: Completely shifted InternPool IDs for Nav, UAV, and LazySym.ty ->
+    // MUST produce the EXACT same BLAKE3 cache key!
+    var f2 = try buildA64CacheTestFunc(gpa, 9100, 9200, true, 7500, 7600, 1, 8888);
+    defer f2.deinit(gpa);
+    var k2 = try func_cache.computeKey(gpa, &f2, cfg);
+    defer k2.deinit(gpa);
+    try testing.expectEqualSlices(u8, &k1.digest, &k2.digest);
+    try testing.expectEqualSlices(u32, &.{ 100, 200 }, k1.nav_table.raw_navs.items);
+    try testing.expectEqualSlices(u32, &.{ 9100, 9200 }, k2.nav_table.raw_navs.items);
+
+    // Cold probe must miss.
+    try testing.expect((try func_cache.loadA64FromDir(gpa, io, tmp.dir, &k1.digest, 2, 1, 1, 1)) == null);
+
+    // Build synthetic AArch64 MIR blob with body(5) + prologue(2) + epilogue(1), literals,
+    // literal_relocs, nav_relocs, uav_relocs, lazy_relocs, and global_relocs.
+    var words = [_]u32{
+        0x90000000, 0x91000000, 0x90000001, 0xf9400021, 0x94000000, // body (5 words)
+        0xa9bf7bfd, 0x910003fd, // prologue (2 words)
+        0xd65f03c0, // epilogue (1 word)
+    };
+    var literals = [_]u32{ 0x12345678, 0x9abcdef0 };
+    var lit_relocs = [_]u32{2};
+    var nav_relocs = [_]func_cache.A64Reloc{
+        .{ .label = 0, .sym_index = 0, .addend = 0 },
+        .{ .label = 1, .sym_index = 1, .addend = 16 },
+    };
+    var uav_relocs = [_]func_cache.A64Reloc{
+        .{ .label = 2, .sym_index = 0, .addend = 8 },
+    };
+    var lazy_relocs = [_]func_cache.A64Reloc{
+        .{ .label = 3, .sym_index = 0, .addend = 0 },
+    };
+    var global_relocs = [_]func_cache.A64Reloc{
+        .{ .label = 4, .sym_index = 0, .addend = 0 },
+    };
+    const orig_blob: func_cache.CachedA64MirBlob = .{
+        .total_stack_bytes = 64,
+        .body_len = 5,
+        .pro_len = 2,
+        .epi_len = 1,
+        .words = &words,
+        .literals = &literals,
+        .literal_relocs = &lit_relocs,
+        .nav_relocs = &nav_relocs,
+        .uav_relocs = &uav_relocs,
+        .lazy_relocs = &lazy_relocs,
+        .global_relocs = &global_relocs,
+    };
+
+    // Verify wire magic is distinct `"ZESTSA64"` and round-trips through disk.
+    const wire = try func_cache.serializeA64(gpa, &orig_blob);
+    defer gpa.free(wire);
+    try testing.expectEqualStrings("ZESTSA64", wire[0..8]);
+
+    try func_cache.saveA64ToDir(gpa, io, tmp.dir, &k1.digest, &orig_blob);
+    var hit = (try func_cache.loadA64FromDir(
+        gpa,
+        io,
+        tmp.dir,
+        &k2.digest,
+        k2.nav_table.raw_navs.items.len,
+        f2.uavs.items.len,
+        f2.lazy_syms.items.len,
+        f2.extern_syms.items.len,
+    )) orelse return error.TestExpectedCacheHit;
+    defer hit.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 64), hit.total_stack_bytes);
+    try testing.expectEqual(@as(u32, 5), hit.body_len);
+    try testing.expectEqual(@as(u32, 2), hit.pro_len);
+    try testing.expectEqual(@as(u32, 1), hit.epi_len);
+    try testing.expectEqualSlices(u32, &words, hit.words);
+    try testing.expectEqualSlices(u32, &literals, hit.literals);
+    try testing.expectEqualSlices(u32, &lit_relocs, hit.literal_relocs);
+    try testing.expectEqual(@as(usize, 2), hit.nav_relocs.len);
+    try testing.expectEqual(@as(usize, 1), hit.uav_relocs.len);
+    try testing.expectEqual(@as(usize, 1), hit.lazy_relocs.len);
+    try testing.expectEqual(@as(usize, 1), hit.global_relocs.len);
+
+    // Remap dense indices into Compilation 2's shifted symbol tables!
+    try testing.expectEqual(@as(u32, 9100), k2.nav_table.raw_navs.items[hit.nav_relocs[0].sym_index]);
+    try testing.expectEqual(@as(u32, 9200), k2.nav_table.raw_navs.items[hit.nav_relocs[1].sym_index]);
+    try testing.expectEqual(@as(u64, 16), hit.nav_relocs[1].addend);
+    try testing.expectEqual(@as(u32, 7500), f2.uavs.items[hit.uav_relocs[0].sym_index].val);
+    try testing.expectEqual(@as(u32, 7600), f2.uavs.items[hit.uav_relocs[0].sym_index].orig_ty);
+    try testing.expectEqual(@as(u64, 8), hit.uav_relocs[0].addend);
+    try testing.expectEqual(@as(u8, 1), f2.lazy_syms.items[hit.lazy_relocs[0].sym_index].kind);
+    try testing.expectEqual(@as(u32, 8888), f2.lazy_syms.items[hit.lazy_relocs[0].sym_index].ty);
+    try testing.expectEqualStrings("__addtf3", f2.extern_syms.items[hit.global_relocs[0].sym_index]);
+}
+
+test "func_cache: AArch64 key sensitivity (is_extern, optimize_mode, CPU features, lazy_sym kind) & ISel propagation" {
+    const gpa = testing.allocator;
+    const base_cfg = defaultA64TestCacheConfig();
+
+    var f_base = try buildA64CacheTestFunc(gpa, 10, 20, false, 500, 600, 1, 700);
+    defer f_base.deinit(gpa);
+    var k_base = try func_cache.computeKey(gpa, &f_base, base_cfg);
+    defer k_base.deinit(gpa);
+
+    // 1. Toggling `is_extern` on a `.nav` sym_addr MUST produce a different cache key!
+    var f_ext = try buildA64CacheTestFunc(gpa, 10, 20, true, 500, 600, 1, 700);
+    defer f_ext.deinit(gpa);
+    var k_ext = try func_cache.computeKey(gpa, &f_ext, base_cfg);
+    defer k_ext.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_ext.digest));
+
+    // Verify `a64_isel.select` preserves `is_extern` on `isel_res.syms`.
+    {
+        var ssa_cfg = try Cfg.compute(gpa, &f_ext);
+        defer ssa_cfg.deinit(gpa);
+        var isel_res = try a64_isel.select(gpa, &f_ext, &ssa_cfg, .{});
+        defer isel_res.deinit(gpa);
+        var saw_local = false;
+        var saw_ext = false;
+        for (isel_res.syms.items) |sym| {
+            if (sym.kind == .nav and sym.id == 10) {
+                try testing.expect(!sym.is_extern);
+                saw_local = true;
+            }
+            if (sym.kind == .nav and sym.id == 20) {
+                try testing.expect(sym.is_extern);
+                saw_ext = true;
+            }
+        }
+        try testing.expect(saw_local and saw_ext);
+    }
+
+    // 2. Changing `optimize_mode` (`.debug` vs `.fast` vs `.safe` vs `.small`) MUST produce different keys!
+    inline for (.{ std.builtin.OptimizeMode.debug, std.builtin.OptimizeMode.safe, std.builtin.OptimizeMode.small }) |mode| {
+        var cfg_m = base_cfg;
+        cfg_m.optimize_mode = mode;
+        var km = try func_cache.computeKey(gpa, &f_base, cfg_m);
+        defer km.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_base.digest, &km.digest));
+    }
+
+    // 3. Changing AArch64 CPU features (`aes`, `sha2`, `lse`) MUST produce different keys!
+    inline for (.{
+        std.Target.aarch64.Feature.aes,
+        std.Target.aarch64.Feature.sha2,
+        std.Target.aarch64.Feature.lse,
+    }) |feat| {
+        var cfg_feat = base_cfg;
+        cfg_feat.cpu_features.addFeature(@intFromEnum(feat));
+        var kf = try func_cache.computeKey(gpa, &f_base, cfg_feat);
+        defer kf.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_base.digest, &kf.digest));
+    }
+
+    // 4. Changing `lazy_syms[0].kind` (0 vs 1) MUST produce a different key, while
+    //    changing `lazy_syms[0].ty` MUST keep the exact same key!
+    var f_lazy_kind = try buildA64CacheTestFunc(gpa, 10, 20, false, 500, 600, 0, 700);
+    defer f_lazy_kind.deinit(gpa);
+    var k_lazy_kind = try func_cache.computeKey(gpa, &f_lazy_kind, base_cfg);
+    defer k_lazy_kind.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_lazy_kind.digest));
+}
+
+test "func_cache: AArch64 corrupt, truncated, OOB, and wrong-magic (ZESTSSA1) blobs cleanly return null" {
+    const gpa = testing.allocator;
+
+    // 1. Feeding a valid x86_64 ("ZESTSSA1") blob to AArch64 decoder MUST return null, and vice versa.
+    var x86_tags = [_]u8{1};
+    var x86_ops = [_]u8{2};
+    var x86_data = [_][func_cache.INST_DATA_WIRE_SIZE]u8{.{ 0, 0, 0, 0, 0, 0, 0, 0 }};
+    const x86_blob: func_cache.CachedMirBlob = .{
+        .total_stack_bytes = 0,
+        .tags = &x86_tags,
+        .ops = &x86_ops,
+        .data = &x86_data,
+        .extra = &.{},
+        .table = &.{},
+        .patches = &.{},
+    };
+    const x86_wire = try func_cache.serialize(gpa, &x86_blob);
+    defer gpa.free(x86_wire);
+    try testing.expect((try func_cache.deserializeA64(gpa, x86_wire, 4, 4, 4, 4)) == null);
+
+    var a64_words = [_]u32{ 0xd503201f, 0xd65f03c0 };
+    var nav_relocs = [_]func_cache.A64Reloc{.{ .label = 0, .sym_index = 0, .addend = 0 }};
+    var uav_relocs = [_]func_cache.A64Reloc{.{ .label = 0, .sym_index = 0, .addend = 0 }};
+    var lazy_relocs = [_]func_cache.A64Reloc{.{ .label = 0, .sym_index = 0, .addend = 0 }};
+    var global_relocs = [_]func_cache.A64Reloc{.{ .label = 0, .sym_index = 0, .addend = 0 }};
+    var lit_relocs = [_]u32{0};
+    const a64_blob: func_cache.CachedA64MirBlob = .{
+        .total_stack_bytes = 16,
+        .body_len = 1,
+        .pro_len = 0,
+        .epi_len = 1,
+        .words = &a64_words,
+        .literals = &.{},
+        .literal_relocs = &lit_relocs,
+        .nav_relocs = &nav_relocs,
+        .uav_relocs = &uav_relocs,
+        .lazy_relocs = &lazy_relocs,
+        .global_relocs = &global_relocs,
+    };
+    const a64_wire = try func_cache.serializeA64(gpa, &a64_blob);
+    defer gpa.free(a64_wire);
+
+    // Feeding "ZESTSA64" to x86_64 decoder MUST return null.
+    try testing.expect((try func_cache.deserialize(gpa, a64_wire, 4, 4)) == null);
+
+    // 2. Truncated header / truncated payload -> null.
+    try testing.expect((try func_cache.deserializeA64(gpa, a64_wire[0 .. func_cache.A64_HEADER_SIZE - 1], 4, 4, 4, 4)) == null);
+    try testing.expect((try func_cache.deserializeA64(gpa, a64_wire[0 .. a64_wire.len - 1], 4, 4, 4, 4)) == null);
+
+    // 3. Flipped payload bit -> BLAKE3 mismatch -> null.
+    const flipped = try gpa.dupe(u8, a64_wire);
+    defer gpa.free(flipped);
+    flipped[func_cache.A64_HEADER_SIZE] ^= 0x01;
+    try testing.expect((try func_cache.deserializeA64(gpa, flipped, 4, 4, 4, 4)) == null);
+
+    // 4. Bad format version -> null.
+    const bad_ver = try gpa.dupe(u8, a64_wire);
+    defer gpa.free(bad_ver);
+    std.mem.writeInt(u32, bad_ver[8..12], func_cache.CACHE_FORMAT_VERSION + 1, .little);
+    try testing.expect((try func_cache.deserializeA64(gpa, bad_ver, 4, 4, 4, 4)) == null);
+
+    // 5. Tight symbol bounds reject OOB sym_index cleanly with 0 leaks.
+    try testing.expect((try func_cache.deserializeA64(gpa, a64_wire, 0, 1, 1, 1)) == null);
+    try testing.expect((try func_cache.deserializeA64(gpa, a64_wire, 1, 0, 1, 1)) == null);
+    try testing.expect((try func_cache.deserializeA64(gpa, a64_wire, 1, 1, 0, 1)) == null);
+    try testing.expect((try func_cache.deserializeA64(gpa, a64_wire, 1, 1, 1, 0)) == null);
+
+    // 6. OOB label >= body_len -> null with 0 leaks.
+    var bad_label_nav = [_]func_cache.A64Reloc{.{ .label = 1, .sym_index = 0, .addend = 0 }};
+    var bad_label_blob = a64_blob;
+    bad_label_blob.nav_relocs = &bad_label_nav;
+    const bad_label_wire = try func_cache.serializeA64(gpa, &bad_label_blob);
+    defer gpa.free(bad_label_wire);
+    try testing.expect((try func_cache.deserializeA64(gpa, bad_label_wire, 1, 1, 1, 1)) == null);
+}
+
 test "zest-ahp: vmovemask and vshufb verify, GVN, interpret, and invalidate func_cache on ISA flags" {
     const gpa = testing.allocator;
 

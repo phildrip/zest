@@ -1,4 +1,4 @@
-//! Per-function content-addressed BLAKE3 cache for ZestSSA x86_64 codegen.
+//! Per-function content-addressed BLAKE3 cache for ZestSSA x86_64 and AArch64 codegen.
 //!
 //! ## Why this exists
 //! Zig 0.17's `-fincremental` keeps `Zcu`/`InternPool` in memory across `--listen`
@@ -11,37 +11,57 @@
 //!
 //! ## Soundness invariant
 //! None of ZestSSA's passes after `lower_air` touch `Zcu` or `InternPool`. Therefore
-//! the emitted `X86Mir` (modulo remapping `InternPool.Nav.Index` and UAV `(val, orig_ty)`
-//! pairs) is a pure mathematical function of:
+//! the emitted target MIR (modulo remapping `InternPool.Nav.Index`, UAV `(val, orig_ty)`,
+//! `LazySymbol`, and `extern_syms` pointers) is a pure mathematical function of:
 //!   `(canonical_ssa_func, CacheConfig)`.
 //!
 //! To make the BLAKE3 key stable across compilations (where `InternPool.Nav.Index` and
 //! `InternPool.Index` arena numbers shift), `computeKey` normalizes every `.nav` symbol
 //! ID in `ir.Func` to a dense local index `0..N` in first-encounter order (`NavTable`),
-//! while `.uav` IDs are already dense local indices into `ir.Func.uavs`. On a cache hit,
-//! symbolic `SymPatch` records re-materialize the current compilation's exact `Nav.Index`
-//! and UAV `(val, orig_ty)` pairs back into the deserialized `X86Mir`.
+//! while `.uav`, `.lazy_sym`, and `.extern_sym` IDs are already dense local indices into
+//! `ir.Func.{uavs,lazy_syms,extern_syms}` (without hashing raw `InternPool.Index` values).
+//! On a cache hit, symbolic patch/reloc records re-materialize the current compilation's
+//! exact symbol references back into the deserialized MIR.
 //!
-//! ## Wire format (little-endian, ABI-independent across Debug/Release compiler builds)
-//! ```
-//! Header (64 bytes):
-//!   [0..8]   magic:             [8]u8 = "ZESTSSA1"
-//!   [8..12]  format_version:    u32   = 1
-//!   [12..16] total_stack_bytes: u32
-//!   [16..20] inst_count:        u32
-//!   [20..24] extra_count:       u32
-//!   [24..28] table_count:       u32
-//!   [28..32] patch_count:       u32
-//!   [32..64] payload_blake3:    [32]u8  (BLAKE3 over all payload bytes)
+//! ## Wire formats (little-endian, ABI-independent across Debug/Release compiler builds)
+//! - x86_64 (`CACHE_MAGIC = "ZESTSSA1"`, 64-byte header):
+//!   ```
+//!   Header (64 bytes):
+//!     [0..8]   magic:             [8]u8 = "ZESTSSA1"
+//!     [8..12]  format_version:    u32   = CACHE_FORMAT_VERSION
+//!     [12..16] total_stack_bytes: u32
+//!     [16..20] inst_count:        u32
+//!     [20..24] extra_count:       u32
+//!     [24..28] table_count:       u32
+//!     [28..32] patch_count:       u32
+//!     [32..64] payload_blake3:    [32]u8  (BLAKE3 over header[0..32] ++ payload)
+//!   ```
+//! - AArch64 (`CACHE_A64_MAGIC = "ZESTSA64"`, 84-byte header):
+//!   ```
+//!   Header (84 bytes):
+//!     [0..8]   magic:              [8]u8 = "ZESTSA64"
+//!     [8..12]  format_version:     u32   = CACHE_FORMAT_VERSION
+//!     [12..16] total_stack_bytes:  u32
+//!     [16..20] body_len:           u32
+//!     [20..24] pro_len:            u32
+//!     [24..28] epi_len:            u32
+//!     [28..32] literals_len:       u32
+//!     [32..36] literal_relocs_len: u32
+//!     [36..40] nav_relocs_len:     u32
+//!     [40..44] uav_relocs_len:     u32
+//!     [44..48] lazy_relocs_len:    u32
+//!     [48..52] global_relocs_len:  u32
+//!     [52..84] integrity_blake3:   [32]u8 (BLAKE3 over header[0..52] ++ payload)
 //!
-//! Payload (immediately after Header):
-//!   tags:    [inst_count]u8
-//!   ops:     [inst_count]u8
-//!   data:    [inst_count][8]u8  (normalized 8-byte wire encoding; nav/uav fields zeroed)
-//!   extra:   [extra_count]u32   (nav/uav base/extra words zeroed)
-//!   table:   [table_count]u32
-//!   patches: [patch_count]SymPatch (12 bytes each: kind u8, pad [3]u8, site_index u32, sym_index u32)
-//! ```
+//!   Payload (immediately after Header):
+//!     words:          [body_len + pro_len + epi_len]u32 (packed [body | prologue | epilogue])
+//!     literals:       [literals_len]u32
+//!     literal_relocs: [literal_relocs_len]u32
+//!     nav_relocs:     [nav_relocs_len]A64Reloc    (16B each: label u32, sym_index u32, addend u64)
+//!     uav_relocs:     [uav_relocs_len]A64Reloc    (16B each)
+//!     lazy_relocs:    [lazy_relocs_len]A64Reloc   (16B each)
+//!     global_relocs:  [global_relocs_len]A64Reloc (16B each)
+//!   ```
 //!
 //! ## Concurrency & corruption resilience
 //! Writes go to a random-suffixed temp file in `<cache_dir>/zest_ssa_v1/<xx>/` and are
@@ -59,14 +79,57 @@ const vec_loop = @import("vec_loop.zig");
 
 pub const CACHE_SUBDIR = "zest_ssa_v1";
 pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
+/// Distinct magic for AArch64 MIR blobs so x86_64 and AArch64 entries can never be misread.
+pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 9;
+pub const CACHE_FORMAT_VERSION: u32 = 10;
 pub const HEADER_SIZE: usize = 64;
+pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
 pub const SYM_PATCH_WIRE_SIZE: usize = 12;
+pub const A64_RELOC_WIRE_SIZE: usize = 16;
 /// Hard ceiling on cache file size read from disk to guard against corrupt/hostile files.
 pub const MAX_CACHE_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum lowered SSA instruction count for loop-free functions to be worth disk caching.
+///
+/// Why: Tiny straight-line/acyclic functions compile through ZestSSA in ~10-20 us, which is
+/// faster than computing the BLAKE3 key plus issuing 4-7 filesystem syscalls for cache probe/save.
+/// Functions with any loop backedge always qualify because loop optimization passes are expensive.
+pub const MIN_DISK_CACHE_INSTS: usize = 24;
+
+/// Returns `true` iff `func` is complex enough that disk caching saves net compile time.
+///
+/// How: Evaluated deterministically on the lowered `ir.Func` right before `computeKey` so
+/// trivial loop-free functions skip key hashing, disk probe, and disk write alike. Any
+/// CFG edge `u -> v` with `v <= u` is conservatively treated as a potential loop backedge
+/// (every directed cycle in indexed blocks must contain at least one non-increasing edge).
+pub fn shouldDiskCache(func: *const ir.Func) bool {
+    if (func.insts.items.len >= MIN_DISK_CACHE_INSTS) return true;
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const term_id = blk.terminator() orelse continue;
+        const term = func.instConst(term_id);
+        switch (term.op) {
+            .jmp => {
+                if (term.data.jmp.target.index() <= bi) return true;
+            },
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                if (br.then_bb.index() <= bi or br.else_bb.index() <= bi) return true;
+            },
+            .br_table => {
+                const view = func.getBrTable(term.data.br_table.payload);
+                if (view.default_bb.index() <= bi) return true;
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(func, @intCast(ci));
+                    if (c.target.index() <= bi) return true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
 
 /// Target-specific instruction-selection feature flags hashed into the BLAKE3 key.
 /// Kept decoupled from `arch/x86_64/isel.zig` so `func_cache.zig` has zero imports
@@ -187,6 +250,48 @@ pub const CachedMirBlob = struct {
     }
 };
 
+/// Single symbolic relocation entry in a cached AArch64 MIR blob.
+///
+/// `label` indexes `mir.body` (reversed body order, `< body_len`), and `sym_index` is a
+/// dense local index into `NavTable.raw_navs`, `ir.Func.uavs`, `ir.Func.lazy_syms`, or
+/// `ir.Func.extern_syms` depending on which relocation array owns the entry.
+pub const A64Reloc = struct {
+    label: u32,
+    sym_index: u32,
+    addend: u64 = 0,
+};
+
+/// Flat, owned representation of a cached AArch64 MIR function, decoupled from
+/// `codegen/aarch64/Mir.zig` and `InternPool` so it can be unit-tested standalone and
+/// serialized with zero undefined padding bytes.
+///
+/// `words` packs `[body | prologue | epilogue]` contiguously in the exact layout required
+/// by `codegen/aarch64/Mir.zig:deinit`, where `words.len == body_len + pro_len + epi_len`.
+pub const CachedA64MirBlob = struct {
+    total_stack_bytes: u32,
+    body_len: u32,
+    pro_len: u32,
+    epi_len: u32,
+    words: []u32,
+    literals: []u32,
+    literal_relocs: []u32,
+    nav_relocs: []A64Reloc,
+    uav_relocs: []A64Reloc,
+    lazy_relocs: []A64Reloc,
+    global_relocs: []A64Reloc,
+
+    pub fn deinit(self: *CachedA64MirBlob, gpa: Allocator) void {
+        gpa.free(self.words);
+        gpa.free(self.literals);
+        gpa.free(self.literal_relocs);
+        gpa.free(self.nav_relocs);
+        gpa.free(self.uav_relocs);
+        gpa.free(self.lazy_relocs);
+        gpa.free(self.global_relocs);
+        self.* = undefined;
+    }
+};
+
 pub const KeyResult = struct {
     digest: [32]u8,
     nav_table: NavTable,
@@ -285,14 +390,14 @@ pub fn computeKey(
         hashU16(&h, slot.alignment);
     }
 
-    // UAVs are already deduplicated into dense local indices 0..uavs.len.
-    // Raw InternPool indices are not hashed because they shift across compilations;
-    // only the count matters for bounds, and each sym_addr(.uav, idx) hashes `idx`.
+    // UAVs and lazy_syms are already deduplicated into dense local indices 0..len.
+    // Raw InternPool indices (`uav.val`, `uav.orig_ty`, `lazy_sym.ty`) are intentionally
+    // NOT hashed because they shift across compilations; only counts and `lazy_sym.kind`
+    // affect emitted MIR, and cache hits re-materialize the current compilation's exact IDs.
     hashU32(&h, @intCast(func.uavs.items.len));
     hashU32(&h, @intCast(func.lazy_syms.items.len));
     for (func.lazy_syms.items) |ls| {
         hashU8(&h, ls.kind);
-        hashU32(&h, ls.ty);
     }
     hashU32(&h, @intCast(func.extern_syms.items.len));
     for (func.extern_syms.items) |sym_name| {
@@ -334,6 +439,7 @@ pub fn computeKey(
             },
             .sym_addr, .tls_addr => {
                 hashU8(&h, @backingInt(inst.data.sym.kind));
+                hashBool(&h, inst.data.sym.is_extern);
                 const normalized_id: u32 = switch (inst.data.sym.kind) {
                     .nav => try nav_table.intern(gpa, inst.data.sym.id),
                     .uav, .extern_sym, .lazy_sym => inst.data.sym.id,
@@ -774,6 +880,189 @@ pub fn deserialize(
     };
 }
 
+/// Serializes an AArch64 MIR blob into a single contiguous little-endian byte buffer
+/// with an 84-byte `"ZESTSA64"` header and a BLAKE3 integrity checksum covering both
+/// header metadata and payload bytes.
+pub fn serializeA64(gpa: Allocator, blob: *const CachedA64MirBlob) Allocator.Error![]u8 {
+    const total_words = std.math.add(usize, blob.body_len, std.math.add(usize, blob.pro_len, blob.epi_len) catch return error.OutOfMemory) catch
+        return error.OutOfMemory;
+    assert(total_words == blob.words.len);
+
+    const payload_len = checkedA64PayloadLen(
+        total_words,
+        blob.literals.len,
+        blob.literal_relocs.len,
+        blob.nav_relocs.len,
+        blob.uav_relocs.len,
+        blob.lazy_relocs.len,
+        blob.global_relocs.len,
+    ) orelse return error.OutOfMemory;
+    const total_len = std.math.add(usize, A64_HEADER_SIZE, payload_len) catch return error.OutOfMemory;
+
+    const buf = try gpa.alloc(u8, total_len);
+    errdefer gpa.free(buf);
+
+    var off: usize = A64_HEADER_SIZE;
+    for (blob.words) |w| {
+        std.mem.writeInt(u32, buf[off..][0..4], w, .little);
+        off += 4;
+    }
+    for (blob.literals) |lit| {
+        std.mem.writeInt(u32, buf[off..][0..4], lit, .little);
+        off += 4;
+    }
+    for (blob.literal_relocs) |lbl| {
+        std.mem.writeInt(u32, buf[off..][0..4], lbl, .little);
+        off += 4;
+    }
+    inline for (.{ blob.nav_relocs, blob.uav_relocs, blob.lazy_relocs, blob.global_relocs }) |relocs| {
+        for (relocs) |r| {
+            std.mem.writeInt(u32, buf[off..][0..4], r.label, .little);
+            std.mem.writeInt(u32, buf[off + 4 ..][0..4], r.sym_index, .little);
+            std.mem.writeInt(u64, buf[off + 8 ..][0..8], r.addend, .little);
+            off += A64_RELOC_WIRE_SIZE;
+        }
+    }
+    assert(off == total_len);
+
+    @memcpy(buf[0..8], &CACHE_A64_MAGIC);
+    std.mem.writeInt(u32, buf[8..12], CACHE_FORMAT_VERSION, .little);
+    std.mem.writeInt(u32, buf[12..16], blob.total_stack_bytes, .little);
+    std.mem.writeInt(u32, buf[16..20], blob.body_len, .little);
+    std.mem.writeInt(u32, buf[20..24], blob.pro_len, .little);
+    std.mem.writeInt(u32, buf[24..28], blob.epi_len, .little);
+    std.mem.writeInt(u32, buf[28..32], @intCast(blob.literals.len), .little);
+    std.mem.writeInt(u32, buf[32..36], @intCast(blob.literal_relocs.len), .little);
+    std.mem.writeInt(u32, buf[36..40], @intCast(blob.nav_relocs.len), .little);
+    std.mem.writeInt(u32, buf[40..44], @intCast(blob.uav_relocs.len), .little);
+    std.mem.writeInt(u32, buf[44..48], @intCast(blob.lazy_relocs.len), .little);
+    std.mem.writeInt(u32, buf[48..52], @intCast(blob.global_relocs.len), .little);
+
+    var integrity_hash: [32]u8 = undefined;
+    var bh = Blake3.init(.{});
+    bh.update(buf[0..52]);
+    bh.update(buf[A64_HEADER_SIZE..]);
+    bh.final(&integrity_hash);
+    @memcpy(buf[52..84], &integrity_hash);
+
+    return buf;
+}
+
+/// Validates and deserializes a cached AArch64 MIR byte buffer.
+/// Returns `null` (with zero leaks) on any corruption: bad/x86_64 magic, wrong version,
+/// truncated or oversized buffer, BLAKE3 checksum mismatch, or out-of-bounds label/symbol index.
+pub fn deserializeA64(
+    gpa: Allocator,
+    bytes: []const u8,
+    max_nav_count: usize,
+    max_uav_count: usize,
+    max_lazy_count: usize,
+    max_extern_count: usize,
+) Allocator.Error!?CachedA64MirBlob {
+    if (bytes.len < A64_HEADER_SIZE or bytes.len > MAX_CACHE_FILE_BYTES) return null;
+    if (!std.mem.eql(u8, bytes[0..8], &CACHE_A64_MAGIC)) return null;
+
+    const version = std.mem.readInt(u32, bytes[8..12], .little);
+    if (version != CACHE_FORMAT_VERSION) return null;
+
+    const total_stack_bytes = std.mem.readInt(u32, bytes[12..16], .little);
+    const body_len = std.mem.readInt(u32, bytes[16..20], .little);
+    const pro_len = std.mem.readInt(u32, bytes[20..24], .little);
+    const epi_len = std.mem.readInt(u32, bytes[24..28], .little);
+    const literals_len: usize = std.mem.readInt(u32, bytes[28..32], .little);
+    const literal_relocs_len: usize = std.mem.readInt(u32, bytes[32..36], .little);
+    const nav_relocs_len: usize = std.mem.readInt(u32, bytes[36..40], .little);
+    const uav_relocs_len: usize = std.mem.readInt(u32, bytes[40..44], .little);
+    const lazy_relocs_len: usize = std.mem.readInt(u32, bytes[44..48], .little);
+    const global_relocs_len: usize = std.mem.readInt(u32, bytes[48..52], .little);
+
+    const total_words = std.math.add(usize, body_len, std.math.add(usize, pro_len, epi_len) catch return null) catch return null;
+    const expected_payload = checkedA64PayloadLen(
+        total_words,
+        literals_len,
+        literal_relocs_len,
+        nav_relocs_len,
+        uav_relocs_len,
+        lazy_relocs_len,
+        global_relocs_len,
+    ) orelse return null;
+    if (bytes.len - A64_HEADER_SIZE != expected_payload) return null;
+
+    var actual_hash: [32]u8 = undefined;
+    var bh = Blake3.init(.{});
+    bh.update(bytes[0..52]);
+    bh.update(bytes[A64_HEADER_SIZE..]);
+    bh.final(&actual_hash);
+    if (!std.mem.eql(u8, &actual_hash, bytes[52..84])) return null;
+
+    var ok = false;
+    const words = try gpa.alloc(u32, total_words);
+    defer if (!ok) gpa.free(words);
+    const literals = try gpa.alloc(u32, literals_len);
+    defer if (!ok) gpa.free(literals);
+    const literal_relocs = try gpa.alloc(u32, literal_relocs_len);
+    defer if (!ok) gpa.free(literal_relocs);
+    const nav_relocs = try gpa.alloc(A64Reloc, nav_relocs_len);
+    defer if (!ok) gpa.free(nav_relocs);
+    const uav_relocs = try gpa.alloc(A64Reloc, uav_relocs_len);
+    defer if (!ok) gpa.free(uav_relocs);
+    const lazy_relocs = try gpa.alloc(A64Reloc, lazy_relocs_len);
+    defer if (!ok) gpa.free(lazy_relocs);
+    const global_relocs = try gpa.alloc(A64Reloc, global_relocs_len);
+    defer if (!ok) gpa.free(global_relocs);
+
+    var off: usize = A64_HEADER_SIZE;
+    for (words) |*w| {
+        w.* = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+    }
+    for (literals) |*lit| {
+        lit.* = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+    }
+    for (literal_relocs) |*lbl| {
+        const label = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        if (label >= body_len) return null;
+        lbl.* = label;
+        off += 4;
+    }
+
+    const reloc_slices = .{
+        .{ nav_relocs, max_nav_count },
+        .{ uav_relocs, max_uav_count },
+        .{ lazy_relocs, max_lazy_count },
+        .{ global_relocs, max_extern_count },
+    };
+    inline for (reloc_slices) |pair| {
+        const dst = pair[0];
+        const max_sym = pair[1];
+        for (dst) |*r| {
+            const label = std.mem.readInt(u32, bytes[off..][0..4], .little);
+            const sym_index = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
+            const addend = std.mem.readInt(u64, bytes[off + 8 ..][0..8], .little);
+            off += A64_RELOC_WIRE_SIZE;
+            if (label >= body_len or sym_index >= max_sym) return null;
+            r.* = .{ .label = label, .sym_index = sym_index, .addend = addend };
+        }
+    }
+    assert(off == bytes.len);
+
+    ok = true;
+    return .{
+        .total_stack_bytes = total_stack_bytes,
+        .body_len = body_len,
+        .pro_len = pro_len,
+        .epi_len = epi_len,
+        .words = words,
+        .literals = literals,
+        .literal_relocs = literal_relocs,
+        .nav_relocs = nav_relocs,
+        .uav_relocs = uav_relocs,
+        .lazy_relocs = lazy_relocs,
+        .global_relocs = global_relocs,
+    };
+}
+
 /// Formats the relative cache path `zest_ssa_v1/<xx>/<64-hex>.bin` into `out_buf`.
 pub fn formatCacheRelPath(digest: *const [32]u8, out_buf: *[96]u8) []const u8 {
     const hex = std.fmt.bytesToHex(digest.*, .lower);
@@ -784,54 +1073,66 @@ pub fn formatCacheRelPath(digest: *const [32]u8, out_buf: *[96]u8) []const u8 {
     }) catch unreachable;
 }
 
-/// Loads and validates a cached MIR blob from `cache_root_dir`.
-/// Returns `null` on cache miss, corrupt file, or any non-OOM I/O error.
-pub fn loadFromDir(
+/// Shared single-`pread` bounded file reader for cache hits.
+///
+/// Why/How: Opens the file, checks `stat()` for regular file and bounded size
+/// (`min_size ..= MAX_CACHE_FILE_BYTES`) before allocating exact `size` bytes,
+/// and reads via positional `readPositional` until `size` bytes are filled. That
+/// completes a warm cache hit in a single `pread` syscall without `readFileAlloc`'s
+/// extra EOF `read` syscall. Returns `null` on cache miss, corrupt/oversized/non-file
+/// entry, or any non-OOM I/O error.
+fn readCacheFile(
     gpa: Allocator,
     io: std.Io,
     cache_root_dir: std.Io.Dir,
     digest: *const [32]u8,
-    max_nav_count: usize,
-    max_uav_count: usize,
-) Allocator.Error!?CachedMirBlob {
+    min_size: usize,
+) Allocator.Error!?[]u8 {
     var path_buf: [96]u8 = undefined;
     const rel_path = formatCacheRelPath(digest, &path_buf);
 
-    const file_bytes = cache_root_dir.readFileAlloc(
-        io,
-        rel_path,
-        gpa,
-        .limited(MAX_CACHE_FILE_BYTES),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer gpa.free(file_bytes);
+    var file = cache_root_dir.openFile(io, rel_path, .{}) catch return null;
+    defer file.close(io);
 
-    return deserialize(gpa, file_bytes, max_nav_count, max_uav_count);
+    const st = file.stat(io) catch return null;
+    if (st.kind != .file) return null;
+    if (st.size < min_size or st.size > MAX_CACHE_FILE_BYTES) return null;
+    const file_size: usize = @intCast(st.size);
+
+    const file_bytes = try gpa.alloc(u8, file_size);
+    errdefer gpa.free(file_bytes);
+
+    var off: usize = 0;
+    while (off < file_size) {
+        const n = file.readPositional(io, &.{file_bytes[off..]}, off) catch {
+            gpa.free(file_bytes);
+            return null;
+        };
+        if (n == 0) {
+            gpa.free(file_bytes);
+            return null;
+        }
+        off += n;
+    }
+
+    return file_bytes;
 }
 
-/// Atomically writes `blob` into `cache_root_dir` using a random-suffixed temporary file
-/// followed by `rename`. Non-OOM I/O errors are ignored so a read-only cache directory or
-/// concurrent race never breaks compilation.
-pub fn saveToDir(
-    gpa: Allocator,
+/// Shared atomic temp-file-then-rename writer for cache entries.
+///
+/// Why/How: Tries `writeFile` directly first and only calls `createDirPath` when
+/// `writeFile` returns `error.FileNotFound`. This is 100% stateless — safe across
+/// arbitrary `cache_root_dir` handles, test `tmpDir`s, and deleted directories — while
+/// eliminating redundant `mkdirat`/`fstatat` syscalls on ~99.9% of saves once the 256
+/// bucket directories exist. Non-OOM I/O errors are ignored so a read-only cache
+/// directory or concurrent race never breaks compilation.
+fn writeCacheFile(
     io: std.Io,
     cache_root_dir: std.Io.Dir,
     digest: *const [32]u8,
-    blob: *const CachedMirBlob,
-) Allocator.Error!void {
-    const encoded = try serialize(gpa, blob);
-    defer gpa.free(encoded);
-
+    encoded: []const u8,
+) void {
     const hex = std.fmt.bytesToHex(digest.*, .lower);
-    var dir_buf: [32]u8 = undefined;
-    const bucket_dir = std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{
-        CACHE_SUBDIR,
-        hex[0..2],
-    }) catch unreachable;
-
-    cache_root_dir.createDirPath(io, bucket_dir) catch return;
 
     var rand_bytes: [8]u8 = undefined;
     io.random(&rand_bytes);
@@ -848,15 +1149,109 @@ pub fn saveToDir(
     var final_buf: [96]u8 = undefined;
     const final_path = formatCacheRelPath(digest, &final_buf);
 
-    cache_root_dir.writeFile(io, .{ .sub_path = tmp_path, .data = encoded }) catch {
-        cache_root_dir.deleteFile(io, tmp_path) catch {};
-        return;
+    cache_root_dir.writeFile(io, .{ .sub_path = tmp_path, .data = encoded }) catch |err| switch (err) {
+        error.FileNotFound => {
+            var dir_buf: [32]u8 = undefined;
+            const bucket_dir = std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{
+                CACHE_SUBDIR,
+                hex[0..2],
+            }) catch unreachable;
+            cache_root_dir.createDirPath(io, bucket_dir) catch return;
+            cache_root_dir.writeFile(io, .{ .sub_path = tmp_path, .data = encoded }) catch {
+                cache_root_dir.deleteFile(io, tmp_path) catch {};
+                return;
+            };
+        },
+        else => {
+            cache_root_dir.deleteFile(io, tmp_path) catch {};
+            return;
+        },
     };
 
     std.Io.Dir.rename(cache_root_dir, tmp_path, cache_root_dir, final_path, io) catch {
         cache_root_dir.deleteFile(io, tmp_path) catch {};
         return;
     };
+}
+
+/// Loads and validates a cached x86_64 MIR blob from `cache_root_dir`.
+pub fn loadFromDir(
+    gpa: Allocator,
+    io: std.Io,
+    cache_root_dir: std.Io.Dir,
+    digest: *const [32]u8,
+    max_nav_count: usize,
+    max_uav_count: usize,
+) Allocator.Error!?CachedMirBlob {
+    const file_bytes = (try readCacheFile(gpa, io, cache_root_dir, digest, HEADER_SIZE)) orelse return null;
+    defer gpa.free(file_bytes);
+    return deserialize(gpa, file_bytes, max_nav_count, max_uav_count);
+}
+
+/// Atomically writes an x86_64 MIR blob into `cache_root_dir`.
+pub fn saveToDir(
+    gpa: Allocator,
+    io: std.Io,
+    cache_root_dir: std.Io.Dir,
+    digest: *const [32]u8,
+    blob: *const CachedMirBlob,
+) Allocator.Error!void {
+    const encoded = try serialize(gpa, blob);
+    defer gpa.free(encoded);
+    writeCacheFile(io, cache_root_dir, digest, encoded);
+}
+
+/// Loads and validates a cached AArch64 MIR blob from `cache_root_dir`.
+pub fn loadA64FromDir(
+    gpa: Allocator,
+    io: std.Io,
+    cache_root_dir: std.Io.Dir,
+    digest: *const [32]u8,
+    max_nav_count: usize,
+    max_uav_count: usize,
+    max_lazy_count: usize,
+    max_extern_count: usize,
+) Allocator.Error!?CachedA64MirBlob {
+    const file_bytes = (try readCacheFile(gpa, io, cache_root_dir, digest, A64_HEADER_SIZE)) orelse return null;
+    defer gpa.free(file_bytes);
+    return deserializeA64(gpa, file_bytes, max_nav_count, max_uav_count, max_lazy_count, max_extern_count);
+}
+
+/// Atomically writes an AArch64 MIR blob into `cache_root_dir`.
+pub fn saveA64ToDir(
+    gpa: Allocator,
+    io: std.Io,
+    cache_root_dir: std.Io.Dir,
+    digest: *const [32]u8,
+    blob: *const CachedA64MirBlob,
+) Allocator.Error!void {
+    const encoded = try serializeA64(gpa, blob);
+    defer gpa.free(encoded);
+    writeCacheFile(io, cache_root_dir, digest, encoded);
+}
+
+fn checkedA64PayloadLen(
+    total_words: usize,
+    literals_len: usize,
+    literal_relocs_len: usize,
+    nav_relocs_len: usize,
+    uav_relocs_len: usize,
+    lazy_relocs_len: usize,
+    global_relocs_len: usize,
+) ?usize {
+    const u32_count = std.math.add(
+        usize,
+        total_words,
+        std.math.add(usize, literals_len, literal_relocs_len) catch return null,
+    ) catch return null;
+    const reloc_count = std.math.add(
+        usize,
+        std.math.add(usize, nav_relocs_len, uav_relocs_len) catch return null,
+        std.math.add(usize, lazy_relocs_len, global_relocs_len) catch return null,
+    ) catch return null;
+    const u32_bytes = std.math.mul(usize, u32_count, 4) catch return null;
+    const reloc_bytes = std.math.mul(usize, reloc_count, A64_RELOC_WIRE_SIZE) catch return null;
+    return std.math.add(usize, u32_bytes, reloc_bytes) catch return null;
 }
 
 fn checkedPayloadLen(
