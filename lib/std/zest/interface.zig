@@ -337,6 +337,47 @@ pub inline fn upcast(comptime Super: type, sub: anytype, comptime embed_field: [
     };
 }
 
+/// Extracts the canonical `*const Super.VTable` embedded inside `sub_vt: *const Sub.VTable`
+/// in O(1), supporting both direct and transitive embedded super-interfaces.
+///
+/// Why: Used by `std.zest.Rc(Sub).upcast(Super)` to convert a polymorphic reference-counted
+/// handle with zero allocation while preserving exact canonical VTable pointer identity
+/// so `rc_super.as(Concrete)` and `rc_super.view().as(Concrete)` remain exact.
+///
+/// How: Sema flattens and deduplicates every direct and transitive embedded super-interface
+/// into `__embed_k: *const Super.VTable` fields on `Sub.VTable`, so a comptime scan finds
+/// the unique field name and loads the canonical super-vtable pointer in one dereference.
+pub inline fn upcastVTable(
+    comptime Sub: type,
+    comptime Super: type,
+    sub_vt: *const Sub.VTable,
+) *const Super.VTable {
+    comptime {
+        if (!@hasDecl(Sub, "__zest_is_interface")) {
+            @compileError("std.zest.interface.upcastVTable: source type '" ++ @typeName(Sub) ++ "' is not a Core .zest interface");
+        }
+        if (!@hasDecl(Super, "__zest_is_interface")) {
+            @compileError("std.zest.interface.upcastVTable: target type '" ++ @typeName(Super) ++ "' is not a Core .zest interface");
+        }
+    }
+    if (comptime Sub == Super) return sub_vt;
+    const embed_field = comptime blk: {
+        const vt_info = @typeInfo(Sub.VTable).@"struct";
+        var found: ?[]const u8 = null;
+        for (vt_info.field_names, vt_info.field_types) |fname, fty| {
+            if (std.mem.startsWith(u8, fname, "__embed_") and fty == *const Super.VTable) {
+                if (found != null) {
+                    @compileError("std.zest.interface.upcastVTable: ambiguous embedded super-interface '" ++ @typeName(Super) ++ "' in '" ++ @typeName(Sub) ++ "'");
+                }
+                found = fname;
+            }
+        }
+        if (found) |f| break :blk f;
+        @compileError("interface '" ++ @typeName(Sub) ++ "' does not embed interface '" ++ @typeName(Super) ++ "'");
+    };
+    return @field(sub_vt.*, embed_field);
+}
+
 /// Optional sub-interface upcast `?Sub` -> `?Super` in O(1).
 pub inline fn upcastOpt(comptime Super: type, opt_sub: anytype, comptime embed_field: []const u8) ?Super {
     const sub = opt_sub orelse return null;

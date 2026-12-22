@@ -608,6 +608,176 @@ const case_pos_interface_box_from_box = struct {
     }
 };
 
+const case_pos_rc_from_rc_and_upcast = struct {
+    const Base = interface {
+        fn tag(self: *const Self) u32;
+    };
+    const Derived = interface {
+        Base;
+        fn bump(self: *Self, delta: u32) void;
+    };
+    const ArenaNode = struct {
+        id: u32,
+        arena: std.zest.Arena,
+        pub fn tag(self: *const ArenaNode) u32 {
+            return self.id;
+        }
+        pub fn bump(self: *ArenaNode, delta: u32) void {
+            self.id += delta;
+        }
+        pub fn deinit(self: ArenaNode) void {
+            var r = self;
+            r.arena.deinit();
+        }
+    };
+    fn convertRcParam(rc: std.zest.Rc(MemCounter)) std.zest.Rc(Counter) {
+        std.mem.doNotOptimizeAway(rc.get().val);
+        return std.zest.Rc(Counter).fromRc(rc);
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        {
+            const rc = std.zest.Rc(MemCounter).init(alloc, .{ .val = 11 }) catch return;
+            var ri = convertRcParam(rc);
+            defer ri.deinit(alloc);
+            std.mem.doNotOptimizeAway(ri.as(MemCounter).?.val);
+        }
+        {
+            const rc_node = blk: {
+                var n: ArenaNode = .{ .id = 5, .arena = std.zest.Arena.init(alloc) };
+                errdefer n.deinit();
+                _ = n.arena.dupe(u8, "core-rc-upcast") catch {
+                    n.deinit();
+                    return;
+                };
+                break :blk std.zest.Rc(ArenaNode).init(alloc, n) catch {
+                    n.deinit();
+                    return;
+                };
+            };
+            const id0 = rc_node.identity();
+            var rc_sub = std.zest.Rc(Derived).fromRc(rc_node);
+            var rc_sub2 = rc_sub.clone();
+            var rc_sup = rc_sub.upcast(Base);
+            defer rc_sub2.deinit(alloc);
+            defer rc_sup.deinit(alloc);
+            std.mem.doNotOptimizeAway(std.zest.Identity.eql(id0, rc_sup.identity()));
+            std.mem.doNotOptimizeAway(rc_sup.view().tag());
+            std.mem.doNotOptimizeAway(rc_sup.as(ArenaNode).?.id);
+        }
+    }
+};
+
+const case_pos_same_param_cursor_traversal = struct {
+    const TreeNode = interface {
+        fn parent(self: *const Self) ?TreeNode;
+        fn tag(self: *const Self) u32;
+        pub fn getRoot(self: Self) ?TreeNode {
+            var cur: ?TreeNode = self;
+            while (cur.?.parent()) |p| {
+                cur = p;
+            }
+            return cur;
+        }
+    };
+    const Impl = struct {
+        id: u32,
+        up: ?std.zest.Box(Impl) = null,
+        pub fn parent(self: *const Impl) ?TreeNode {
+            if (self.up) |*p| return p.get();
+            return null;
+        }
+        pub fn tag(self: *const Impl) u32 {
+            return self.id;
+        }
+    };
+    const ListNode = struct {
+        val: i32,
+        next: ?std.zest.Box(ListNode) = null,
+    };
+    fn walkList(head: *const ListNode) ?*const ListNode {
+        var cur: ?*const ListNode = head;
+        while (cur) |n| {
+            if (n.next) |*nxt| {
+                cur = nxt.get();
+            } else {
+                return n;
+            }
+        }
+        cur = null;
+        return cur;
+    }
+    fn bumpList(head: *ListNode) void {
+        var cur: ?*ListNode = head;
+        while (cur) |n| {
+            n.val += 1;
+            if (n.next) |*nxt| {
+                cur = nxt.getMut();
+            } else {
+                cur = null;
+            }
+        }
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        {
+            const r = std.zest.Box(Impl).init(alloc, .{ .id = 1 }) catch return;
+            var c_val: Impl = .{ .id = 2, .up = r };
+            var c = std.zest.Box(Impl).init(alloc, c_val) catch {
+                std.zest.deinitOwned(Impl, &c_val, alloc);
+                return;
+            };
+            defer c.deinit(alloc);
+            const view: TreeNode = c.get();
+            if (view.getRoot()) |rt| std.mem.doNotOptimizeAway(rt.tag());
+        }
+        {
+            const l2 = std.zest.Box(ListNode).init(alloc, .{ .val = 2 }) catch return;
+            var l1_val: ListNode = .{ .val = 1, .next = l2 };
+            var l1 = std.zest.Box(ListNode).init(alloc, l1_val) catch {
+                std.zest.deinitOwned(ListNode, &l1_val, alloc);
+                return;
+            };
+            defer l1.deinit(alloc);
+            if (walkList(l1.get())) |tail| std.mem.doNotOptimizeAway(tail.val);
+            bumpList(l1.getMut());
+            std.mem.doNotOptimizeAway(l1.get().val);
+        }
+    }
+};
+
+const case_pos_iface_concurrent_const_owner_ptr = struct {
+    const LinkedItem = struct {
+        val: i32,
+        next: ?std.zest.Box(LinkedItem) = null,
+    };
+    const NodeHolder = interface {
+        fn getNode(self: *const Self) ?*const LinkedItem;
+        fn bump(self: *Self) void;
+    };
+    const Impl = struct {
+        item: LinkedItem,
+        pub fn getNode(self: *const Impl) ?*const LinkedItem {
+            return &self.item;
+        }
+        pub fn bump(self: *Impl) void {
+            self.item.val += 1;
+        }
+    };
+    fn readBoth(h: NodeHolder) i32 {
+        const a = h.getNode();
+        const b = h.getNode();
+        return a.?.val + b.?.val;
+    }
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const tail = std.zest.Box(LinkedItem).init(alloc, .{ .val = 1 }) catch return;
+        var impl: Impl = .{ .item = .{ .val = 21, .next = tail } };
+        defer std.zest.deinitOwned(Impl, &impl, alloc);
+        std.mem.doNotOptimizeAway(readBoth(&impl));
+    }
+};
+
 pub fn main() void {
     case_pos_interface_readonly_and_mut.zest_entry();
     case_pos_interface_downcast.zest_entry();
@@ -629,4 +799,7 @@ pub fn main() void {
     case_pos_ro_view_cursor_iface_helpers_and_upcast.zest_entry();
     case_pos_interface_embed_helper_autoforward.zest_entry();
     case_pos_interface_box_from_box.zest_entry();
+    case_pos_rc_from_rc_and_upcast.zest_entry();
+    case_pos_same_param_cursor_traversal.zest_entry();
+    case_pos_iface_concurrent_const_owner_ptr.zest_entry();
 }

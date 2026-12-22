@@ -391,7 +391,7 @@ fn extractBoxChildType(u: Type, zcu: *Zcu) ?Type {
 ///
 /// How: Inspects the `ctrl: ?*Block` field's inner `value` field when resolved, falling
 /// back to the struct's comptime type capture for interface `Rc(I)` (whose `ctrl` points
-/// to `RcIfaceHeader`) and recursive structs (`const Node = struct { next: ?Rc(Node) };`).
+/// to `RcHeader`) and recursive structs (`const Node = struct { next: ?Rc(Node) };`).
 fn extractRcChildType(u: Type, zcu: *Zcu) ?Type {
     const ip = &zcu.intern_pool;
     if (u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return null;
@@ -1304,7 +1304,10 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
                 if (zcu.isInterfaceType(elem)) return .owner;
                 const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
                 if (eu == .value) return .owner;
-                if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
+                // Permit `std.zest.Arena`-owning concrete structs inside `Rc(Concrete)`
+                // (destructible via `destroyRcPayload`) so polymorphic factories can
+                // allocate `Rc(Concrete)` and convert zero-copy via `Rc(I).fromRc`.
+                if (eu == .owner and isBoxInterfaceSafeOwnerType(elem, zcu)) return .owner;
                 return .forbidden;
             }
             if (ZestCommon.isArrayListStruct(u, zcu)) {
@@ -1791,7 +1794,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                     if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                    if (eu == .owner and !isContainerSafeOwnerType(elem, zcu)) {
+                    if (eu == .owner and !isBoxInterfaceSafeOwnerType(elem, zcu)) {
                         return formatForbiddenReason(buf, p, "container 'Rc' cannot store non-movable lock/scope/allocator owner '{f}'", .{elem.fmt(zcu)});
                     }
                     if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'Rc' requires Value or movable Owner payload (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
@@ -3531,8 +3534,9 @@ const CoreChecker = struct {
     }
 
     fn isConstPtrToViewOrOwner(self: *const CoreChecker, ty: Type) bool {
-        if (ZestCommon.isPoisonOrNone(ty) or ty.zigTypeTag(self.zcu) != .pointer) return false;
-        const info = ty.ptrInfo(self.zcu);
+        const u = ZestCommon.unwrapOptAndErr(ty, self.zcu);
+        if (ZestCommon.isPoisonOrNone(u) or u.zigTypeTag(self.zcu) != .pointer) return false;
+        const info = u.ptrInfo(self.zcu);
         if (!info.flags.is_const or info.flags.size != .one) return false;
         const child = Type.fromInterned(info.child);
         return classifyType(child, self.zcu) == .view or isHeapOwnerType(child, self.zcu);
@@ -4697,6 +4701,461 @@ const CoreChecker = struct {
             .opt => |o| o.val == .none,
             else => false,
         };
+    }
+
+    /// Returns true iff `ref` is a comptime-known `null` optional literal (explicitly
+    /// excluding `undefined`), used for safe null-termination of same-parameter cursors.
+    fn isNullOptionalRef(self: *const CoreChecker, ref: Air.Inst.Ref) bool {
+        const ip = &self.zcu.intern_pool;
+        const idx = ref.toInterned() orelse return false;
+        return switch (ip.indexToKey(idx)) {
+            .simple_value => |sv| sv == .null,
+            .opt => |o| o.val == .none,
+            else => false,
+        };
+    }
+
+    /// Returns true iff `super` represents the same memory region or a strict ancestor
+    /// of `sub` (so every borrow/alias check anchored on `super` strictly covers every
+    /// access through `sub`, including across loop backedges).
+    fn placeSubsumes(super: Place, sub: Place) bool {
+        if (!PlaceRoot.eql(super.root, sub.root)) return false;
+        if (super.truncated) return false;
+        if (super.len == 0) return true;
+        if (sub.len < super.len) return false;
+        for (super.steps[0..super.len], sub.steps[0..super.len]) |sa, sb| {
+            if (!std.meta.eql(sa, sb)) return false;
+        }
+        return true;
+    }
+
+    /// Returns true iff `agg_elem_places` records any per-field/per-element origin for
+    /// `inst` (such as `std.zest.splitAt` disjoint slice pairs or multi-origin structs).
+    fn hasAggElemPlacesForInst(self: *const CoreChecker, inst: Air.Inst.Index) bool {
+        var it = self.agg_elem_places.keyIterator();
+        while (it.next()) |k| {
+            if (k.inst == inst) return true;
+        }
+        return false;
+    }
+
+    /// Applies reversed projection steps (`rev_steps`, outermost-first) onto `base`,
+    /// preserving `base.root` and `base.readonly_view` while marking `.truncated` on
+    /// overflow or `dropped_leaf`.
+    fn applyTrailingPlaceSteps(base: Place, rev_steps: []const PlaceStep, dropped_leaf: bool) Place {
+        var out = base;
+        var i: usize = rev_steps.len;
+        while (i > 0) {
+            i -= 1;
+            if (!out.push(rev_steps[i])) {
+                out.truncated = true;
+                break;
+            }
+        }
+        if (dropped_leaf) out.truncated = true;
+        return out;
+    }
+
+    /// Recursively verifies EVERY provenance origin reachable through `ref` (with
+    /// accumulated reversed projection steps `in_rev_steps`) is strictly subsumed by
+    /// `existing_p` (`.param(k)`), failing closed on depth cap, `unknown_origin_insts`,
+    /// `agg_elem_places`, local `.alloc` addresses (never unwrapping `.alloc` without
+    /// a `.load`), non-null static literals, or any unrecognized AIR instruction.
+    ///
+    /// Why: Prevents both `&local_ref` use-after-return and origin smuggling where
+    /// `resolvePlace(rhs)` resolves to `param(k)` while an intermediate AIR node
+    /// (`struct_field_ptr*`, `slice_elem_ptr`, `wrap_optional`, `load`, `select`,
+    /// `aggregate_init`, `union_init`, or a multi-origin call/block) carries
+    /// `alt_places`, `unknown_origin_insts`, or `agg_elem_places` referencing another
+    /// parameter, a local variable, or an unknown origin.
+    fn validateCursorRhsOriginsRec(
+        self: *const CoreChecker,
+        ref: Air.Inst.Ref,
+        existing_p: Place,
+        in_rev_steps: []const PlaceStep,
+        in_dropped_leaf: bool,
+        depth: usize,
+        combined_ro: *bool,
+        checked_any: *bool,
+        saw_null_ref: *bool,
+    ) bool {
+        if (depth >= 32) return false;
+        if (self.isUndefRef(ref)) return false;
+        if (self.isNullOptionalRef(ref)) {
+            saw_null_ref.* = true;
+            return true;
+        }
+
+        const ip = &self.zcu.intern_pool;
+        const ref_ty = self.air.typeOf(ref, ip);
+        const inst = ref.toIndex() orelse {
+            return classifyType(ref_ty, self.zcu) == .value;
+        };
+
+        if (self.unknown_origin_insts.contains(inst)) return false;
+        if (self.hasAggElemPlacesForInst(inst)) return false;
+
+        if (self.spilled_ssas.get(inst)) |spill_slot| {
+            if (self.unknown_origin_insts.contains(spill_slot)) return false;
+            if (self.hasAggElemPlacesForInst(spill_slot)) return false;
+            if (self.alt_places.get(spill_slot)) |alts| {
+                for (alts.items) |ap| {
+                    const projected = applyTrailingPlaceSteps(ap, in_rev_steps, in_dropped_leaf);
+                    if (!placeSubsumes(existing_p, projected)) return false;
+                    if (projected.readonly_view) combined_ro.* = true;
+                    checked_any.* = true;
+                }
+            }
+        }
+        if (self.alt_places.get(inst)) |alts| {
+            for (alts.items) |ap| {
+                const projected = applyTrailingPlaceSteps(ap, in_rev_steps, in_dropped_leaf);
+                if (!placeSubsumes(existing_p, projected)) return false;
+                if (projected.readonly_view) combined_ro.* = true;
+                checked_any.* = true;
+            }
+        }
+        var has_direct_place = false;
+        if (self.ssa_places.get(inst)) |sp| {
+            const projected = applyTrailingPlaceSteps(sp, in_rev_steps, in_dropped_leaf);
+            if (!placeSubsumes(existing_p, projected)) return false;
+            if (projected.readonly_view) combined_ro.* = true;
+            checked_any.* = true;
+            has_direct_place = true;
+        }
+        if (self.spilled_ssas.get(inst)) |spill_slot| {
+            if (self.slot_places.get(spill_slot)) |sp| {
+                const projected = applyTrailingPlaceSteps(sp, in_rev_steps, in_dropped_leaf);
+                if (!placeSubsumes(existing_p, projected)) return false;
+                if (projected.readonly_view) combined_ro.* = true;
+                checked_any.* = true;
+                has_direct_place = true;
+            }
+        }
+
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        const idx = @backingInt(inst);
+        const tag = tags[idx];
+
+        var next_steps: [64]PlaceStep = undefined;
+        var next_len: u8 = @intCast(@min(in_rev_steps.len, next_steps.len));
+        @memcpy(next_steps[0..next_len], in_rev_steps[0..next_len]);
+        var next_dropped = in_dropped_leaf or (in_rev_steps.len > next_steps.len);
+
+        switch (tag) {
+            .alloc => {
+                // Reached a local `.alloc` without passing through `.load` (e.g. `&local_p`,
+                // `&local_t`, `&local_mv`): a stack address is never `.param(k)`-rooted.
+                return false;
+            },
+            .arg => {
+                const pid = self.param_insts.get(inst) orelse return false;
+                var base: Place = .{ .root = .{ .param = pid } };
+                if (self.isConstPtrToViewOrOwner(self.air.typeOfIndex(inst, ip)) or
+                    (pid == 0 and self.param0_is_ro_iface_default))
+                {
+                    base.readonly_view = true;
+                }
+                const projected = applyTrailingPlaceSteps(base, next_steps[0..next_len], next_dropped);
+                if (!placeSubsumes(existing_p, projected)) return false;
+                if (projected.readonly_view) combined_ro.* = true;
+                checked_any.* = true;
+                return true;
+            },
+            .load => {
+                const op = datas[idx].ty_op.operand;
+                if (self.isConstPtrToViewOrOwner(self.air.typeOfIndex(inst, ip)) or
+                    (self.isConstPtrToViewOrOwner(self.air.typeOf(op, ip)) and !self.isLocalAllocPtrCast(op)))
+                {
+                    combined_ro.* = true;
+                }
+                // Check whether `op` directly addresses a local `.alloc` slot (via pointer
+                // casts or field/element/payload projections). If so, validate `slot_places[slot]`
+                // and `alt_places[slot]` (plus any peeled intermediate `alt_places`) with all
+                // peeled + trailing steps applied; otherwise recurse into `op`.
+                var peel_steps: [64]PlaceStep = next_steps;
+                var peel_len: u8 = next_len;
+                var peel_dropped: bool = next_dropped;
+                var cur_op_opt = op.toIndex();
+                var local_slot: ?Air.Inst.Index = null;
+                var peel_ro = false;
+                for (0..32) |_| {
+                    const cur_op = cur_op_opt orelse break;
+                    if (self.unknown_origin_insts.contains(cur_op)) return false;
+                    if (self.hasAggElemPlacesForInst(cur_op)) return false;
+                    if (self.alt_places.get(cur_op)) |alts| {
+                        for (alts.items) |ap| {
+                            var projected = applyTrailingPlaceSteps(ap, peel_steps[0..peel_len], peel_dropped);
+                            if (peel_ro) projected.readonly_view = true;
+                            if (!placeSubsumes(existing_p, projected)) return false;
+                            if (projected.readonly_view) combined_ro.* = true;
+                            checked_any.* = true;
+                        }
+                    }
+                    const cidx = @backingInt(cur_op);
+                    switch (tags[cidx]) {
+                        .alloc => {
+                            local_slot = cur_op;
+                            break;
+                        },
+                        .ptr_cast => {
+                            if (self.isConstPtrToViewOrOwner(self.air.typeOfIndex(cur_op, ip)) and
+                                !self.isLocalAllocPtrCast(cur_op.toRef()))
+                            {
+                                peel_ro = true;
+                            }
+                            cur_op_opt = datas[cidx].ty_op.operand.toIndex();
+                        },
+                        .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
+                            const fi: u32 = switch (ft) {
+                                .struct_field_ptr_index_0 => 0,
+                                .struct_field_ptr_index_1 => 1,
+                                .struct_field_ptr_index_2 => 2,
+                                .struct_field_ptr_index_3 => 3,
+                                else => unreachable,
+                            };
+                            pushRevPlaceStep(&peel_steps, &peel_len, &peel_dropped, .{ .field = fi });
+                            cur_op_opt = datas[cidx].ty_op.operand.toIndex();
+                        },
+                        .struct_field_ptr => {
+                            const sf = self.air.extraData(Air.StructField, datas[cidx].ty_pl.payload).data;
+                            pushRevPlaceStep(&peel_steps, &peel_len, &peel_dropped, .{ .field = sf.field_index });
+                            cur_op_opt = sf.struct_operand.toIndex();
+                        },
+                        .optional_payload_ptr, .optional_payload_ptr_set => {
+                            pushRevPlaceStep(&peel_steps, &peel_len, &peel_dropped, .opt_payload);
+                            cur_op_opt = datas[cidx].ty_op.operand.toIndex();
+                        },
+                        .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
+                            pushRevPlaceStep(&peel_steps, &peel_len, &peel_dropped, .err_payload);
+                            cur_op_opt = datas[cidx].ty_op.operand.toIndex();
+                        },
+                        .slice_elem_ptr, .ptr_elem_ptr => {
+                            const b = self.air.extraData(Air.Bin, datas[cidx].ty_pl.payload).data;
+                            const step: PlaceStep = if (constU64(b.rhs, ip)) |u| .{ .elem_const = u } else .elem_dyn;
+                            pushRevPlaceStep(&peel_steps, &peel_len, &peel_dropped, step);
+                            cur_op_opt = b.lhs.toIndex();
+                        },
+                        .try_ptr, .try_ptr_cold => {
+                            cur_op_opt = self.air.unwrapTryPtr(cur_op).error_union_ptr.toIndex();
+                        },
+                        else => break,
+                    }
+                } else {
+                    return false;
+                }
+                if (local_slot) |slot| {
+                    var slot_had_origin = false;
+                    if (self.slot_places.get(slot)) |sp| {
+                        var projected = applyTrailingPlaceSteps(sp, peel_steps[0..peel_len], peel_dropped);
+                        if (peel_ro) projected.readonly_view = true;
+                        if (!placeSubsumes(existing_p, projected)) return false;
+                        if (projected.readonly_view) combined_ro.* = true;
+                        checked_any.* = true;
+                        slot_had_origin = true;
+                    }
+                    if (self.alt_places.get(slot)) |alts| {
+                        for (alts.items) |ap| {
+                            var projected = applyTrailingPlaceSteps(ap, peel_steps[0..peel_len], peel_dropped);
+                            if (peel_ro) projected.readonly_view = true;
+                            if (!placeSubsumes(existing_p, projected)) return false;
+                            if (projected.readonly_view) combined_ro.* = true;
+                            checked_any.* = true;
+                            slot_had_origin = true;
+                        }
+                    }
+                    return slot_had_origin;
+                }
+                return self.validateCursorRhsOriginsRec(op, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
+                const fi: u32 = switch (ft) {
+                    .struct_field_ptr_index_0 => 0,
+                    .struct_field_ptr_index_1 => 1,
+                    .struct_field_ptr_index_2 => 2,
+                    .struct_field_ptr_index_3 => 3,
+                    else => unreachable,
+                };
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, .{ .field = fi });
+                return self.validateCursorRhsOriginsRec(datas[idx].ty_op.operand, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .struct_field_ptr, .agg_field_val => {
+                const sf = self.air.extraData(Air.StructField, datas[idx].ty_pl.payload).data;
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, .{ .field = sf.field_index });
+                return self.validateCursorRhsOriginsRec(sf.struct_operand, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .slice_elem_ptr, .ptr_elem_ptr => {
+                const b = self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data;
+                const step: PlaceStep = if (constU64(b.rhs, ip)) |u| .{ .elem_const = u } else .elem_dyn;
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, step);
+                return self.validateCursorRhsOriginsRec(b.lhs, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .array_elem_val, .slice_elem_val, .ptr_elem_val => {
+                const step: PlaceStep = if (constU64(datas[idx].bin_op.rhs, ip)) |u| .{ .elem_const = u } else .elem_dyn;
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, step);
+                return self.validateCursorRhsOriginsRec(datas[idx].bin_op.lhs, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .optional_payload_ptr, .optional_payload_ptr_set, .optional_payload => {
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, .opt_payload);
+                return self.validateCursorRhsOriginsRec(datas[idx].ty_op.operand, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_payload => {
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, .err_payload);
+                return self.validateCursorRhsOriginsRec(datas[idx].ty_op.operand, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .ptr_cast, .slice_ptr, .array_to_slice, .wrap_optional, .wrap_errunion_payload, .error_cast, .splat => {
+                if (tag == .ptr_cast and self.isConstPtrToViewOrOwner(self.air.typeOfIndex(inst, ip)) and
+                    !self.isLocalAllocPtrCast(inst.toRef()))
+                {
+                    combined_ro.* = true;
+                }
+                return self.validateCursorRhsOriginsRec(datas[idx].ty_op.operand, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .slice => {
+                const b = self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data;
+                const step: PlaceStep = if (constU64(b.rhs, ip)) |l|
+                    .{ .slice_range = .{ .start = 0, .end = l } }
+                else
+                    .elem_dyn;
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, step);
+                return self.validateCursorRhsOriginsRec(b.lhs, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .ptr_add => {
+                const b = self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data;
+                const step: PlaceStep = if (constU64(b.rhs, ip)) |start|
+                    .{ .slice_range = .{ .start = start, .end = null } }
+                else
+                    .elem_dyn;
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, step);
+                return self.validateCursorRhsOriginsRec(b.lhs, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .ptr_sub => {
+                const b = self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data;
+                pushRevPlaceStep(&next_steps, &next_len, &next_dropped, .elem_dyn);
+                return self.validateCursorRhsOriginsRec(b.lhs, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .@"try", .try_cold => {
+                return self.validateCursorRhsOriginsRec(self.air.unwrapTry(inst).error_union, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .try_ptr, .try_ptr_cold => {
+                return self.validateCursorRhsOriginsRec(self.air.unwrapTryPtr(inst).error_union_ptr, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref);
+            },
+            .select => {
+                const b = self.air.extraData(Air.Bin, datas[idx].pl_op.payload).data;
+                if (!self.validateCursorRhsOriginsRec(b.lhs, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref)) return false;
+                if (!self.validateCursorRhsOriginsRec(b.rhs, existing_p, next_steps[0..next_len], next_dropped, depth + 1, combined_ro, checked_any, saw_null_ref)) return false;
+                return true;
+            },
+            .aggregate_init => {
+                const ty = self.air.typeOfIndex(inst, ip);
+                const len: usize = @intCast(ty.arrayLen(self.zcu));
+                const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[datas[idx].ty_pl.payload..][0..len]);
+                for (elems) |el| {
+                    const el_ty = self.air.typeOf(el, ip);
+                    if (classifyType(el_ty, self.zcu) == .value) continue;
+                    var el_checked = false;
+                    var el_null = false;
+                    if (!self.validateCursorRhsOriginsRec(el, existing_p, &.{}, false, depth + 1, combined_ro, &el_checked, &el_null)) return false;
+                    if (!el_checked and !el_null) return false;
+                    if (el_checked) checked_any.* = true;
+                    if (el_null) saw_null_ref.* = true;
+                }
+                return true;
+            },
+            .union_init => {
+                const ui = self.air.extraData(Air.UnionInit, datas[idx].ty_pl.payload).data;
+                const init_ty = self.air.typeOf(ui.init, ip);
+                if (classifyType(init_ty, self.zcu) == .value) return true;
+                var init_checked = false;
+                var init_null = false;
+                if (!self.validateCursorRhsOriginsRec(ui.init, existing_p, &.{}, false, depth + 1, combined_ro, &init_checked, &init_null)) return false;
+                if (!init_checked and !init_null) return false;
+                if (init_checked) checked_any.* = true;
+                if (init_null) saw_null_ref.* = true;
+                return true;
+            },
+            .call, .call_always_tail, .call_never_tail, .call_never_inline, .block, .dbg_inline_block, .loop, .cond_br, .switch_br, .loop_switch_br => {
+                const has_alt = if (self.alt_places.get(inst)) |alts| alts.items.len > 0 else false;
+                return has_direct_place or has_alt;
+            },
+            else => return false,
+        }
+    }
+
+    /// Validates whether a whole-slot reassignment of an already-initialized ref/view
+    /// variable `alloc_inst` to `rhs` is a sound same-parameter cursor advance (e.g.
+    /// linked-list / tree traversal `while (cur.?.parent()) |p| { cur = p; }` or
+    /// `cur = null;`).
+    ///
+    /// Why: Cursor loops over a single borrowed parameter never mix lifetimes, never
+    /// introduce stack-local escapes, and never escape `alloc_inst`'s existing borrow
+    /// footprint on `param(k)` as long as `existing_p` strictly subsumes every origin of
+    /// `rhs` (preventing loop-carried field-retargeting alias bypasses) and `readonly_view`
+    /// remains invariant across loop iterations.
+    ///
+    /// How: Requires `!has_partial_write`, no unknown/split-aggregate origins on either
+    /// side, an existing non-truncated `.param(k)` `slot_places[alloc_inst]` subsuming
+    /// all `alt_places[alloc_inst]` and allocator origins, and `rhs` being either a
+    /// comptime `null` optional literal or recursively verified by
+    /// `validateCursorRhsOriginsRec` without flipping `readonly_view` from `false` to `true`.
+    fn trySameParamCursorReassign(
+        self: *CoreChecker,
+        alloc_inst: Air.Inst.Index,
+        alloc_elem: Type,
+        rhs: Air.Inst.Ref,
+        has_partial_write: bool,
+    ) Zcu.SemaError!bool {
+        if (has_partial_write) return false;
+        if (self.unknown_origin_insts.contains(alloc_inst)) return false;
+        if (self.hasAggElemPlacesForInst(alloc_inst)) return false;
+
+        const existing_p = self.slot_places.get(alloc_inst) orelse return false;
+        if (existing_p.root != .param or existing_p.truncated) return false;
+        const param_id = existing_p.root.param;
+
+        if (self.alt_places.get(alloc_inst)) |alts| {
+            for (alts.items) |ap| {
+                if (!placeSubsumes(existing_p, ap)) return false;
+            }
+        }
+        if (self.allocator_origins.get(alloc_inst)) |ao| {
+            if (ao.root != .param or ao.root.param != param_id) return false;
+        }
+        if (self.allocator_alt_origins.get(alloc_inst)) |aos| {
+            for (aos.items) |ao| {
+                if (ao.root != .param or ao.root.param != param_id) return false;
+            }
+        }
+
+        if (self.isUndefRef(rhs)) return false;
+
+        var rhs_aos: std.ArrayListUnmanaged(Place) = .empty;
+        defer rhs_aos.deinit(self.zcu.gpa);
+        try self.collectAllocatorOriginsRec(rhs, &rhs_aos, 0);
+        for (rhs_aos.items) |ao| {
+            if (ao.root != .param or ao.root.param != param_id) return false;
+        }
+
+        // Comptime `null` terminates the cursor without losing its `.param(k)` provenance.
+        if (self.isNullOptionalRef(rhs)) {
+            try self.slot_all_static.put(self.zcu.gpa, alloc_inst, false);
+            return true;
+        }
+
+        var combined_ro = existing_p.readonly_view or self.isConstPtrToViewOrOwner(alloc_elem);
+        var checked_any = false;
+        var saw_null_ref = false;
+        if (!self.validateCursorRhsOriginsRec(rhs, existing_p, &.{}, false, 0, &combined_ro, &checked_any, &saw_null_ref)) {
+            return false;
+        }
+        if (!checked_any and !saw_null_ref) return false;
+        // Reject any transition that would flip `readonly_view` from `false` to `true`
+        // so `slot_places[alloc_inst].readonly_view` stays invariant across single-pass loops.
+        if (combined_ro and !existing_p.readonly_view) return false;
+
+        try self.slot_all_static.put(self.zcu.gpa, alloc_inst, false);
+        return true;
     }
 
     /// Returns true iff `agg` is `std.zest.Uring.uninit` (`initialized == false`),
@@ -7374,7 +7833,14 @@ const CoreChecker = struct {
                     }
                 },
             }
-            if (p.readonly_view and ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu)) {
+            const ret_is_const_owner_ptr = blk_rco: {
+                const ru = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
+                if (ZestCommon.isPoisonOrNone(ru) or ru.zigTypeTag(self.zcu) != .pointer) break :blk_rco false;
+                const pinfo = ru.ptrInfo(self.zcu);
+                if (!pinfo.flags.is_const or pinfo.flags.size != .one) break :blk_rco false;
+                break :blk_rco isHeapOwnerType(.fromInterned(pinfo.child), self.zcu);
+            };
+            if (p.readonly_view and !ret_is_const_owner_ptr and ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu)) {
                 return self.fail("zest.core.const_interior_mut: cannot return mutable ref/view '{f}' from *const view/owner", .{ret_ty.fmt(self.zcu)});
             }
         }
@@ -7689,6 +8155,28 @@ const CoreChecker = struct {
                         }
                     }
                 }
+                if (ZestCommon.isStdZestRc(ret_unwrapped_for_policy, self.zcu) and
+                    ZestCommon.fqnMatchesPrefix(fqn, "zest.Rc(") and
+                    std.mem.eql(u8, callee_name, "fromRc") and
+                    arg_refs.len >= 1)
+                {
+                    if (extractRcChildType(ret_unwrapped_for_policy, self.zcu)) |rc_child| {
+                        if (self.zcu.isInterfaceType(rc_child)) {
+                            const src_rc_ty = self.air.typeOf(arg_refs[0], ip);
+                            const concrete_ty = extractRcChildType(src_rc_ty, self.zcu) orelse src_rc_ty;
+                            const vu = classifyType(concrete_ty, self.zcu);
+                            const ok = (vu == .value or (vu == .owner and isBoxInterfaceSafeOwnerType(concrete_ty, self.zcu))) and
+                                !ZestCommon.typeCanContainScope(concrete_ty, self.zcu, 0);
+                            if (!ok) {
+                                return self.fail("zest.core.type_wall: std.zest.Rc({f}).fromRc cannot wrap borrowed/non-movable type '{f}' ({s})", .{
+                                    rc_child.fmt(self.zcu),
+                                    concrete_ty.fmt(self.zcu),
+                                    universeDisplayName(vu),
+                                });
+                            }
+                        }
+                    }
+                }
                 if (ZestCommon.isStdZestOwnedSlice(ret_unwrapped_for_policy, self.zcu) and
                     containerHasOwnerElements(ret_unwrapped_for_policy, self.zcu) and
                     ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice("))
@@ -7775,7 +8263,8 @@ const CoreChecker = struct {
                             !std.mem.eql(u8, callee_name, "get") and
                             !std.mem.eql(u8, callee_name, "getMut") and
                             !std.mem.eql(u8, callee_name, "strongCount") and
-                            !std.mem.eql(u8, callee_name, "identity"))
+                            !std.mem.eql(u8, callee_name, "identity") and
+                            !std.mem.eql(u8, callee_name, "fromRc"))
                         {
                             return self.fail("zest.core.unsupported_op: Rc.{s} is not allowed on Owner-payload Rc '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
                         }
@@ -9410,6 +9899,9 @@ const CoreChecker = struct {
                     //   concurrent mutation of `buf` is still rejected as `alias_conflict`.
                     // - `*const` / `readonly_view` receivers never yield a mutable borrow.
                     const ret_unwrapped = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
+                    if (self.isConstPtrToViewOrOwner(ret_unwrapped)) {
+                        rp.readonly_view = true;
+                    }
                     const is_io_reader_fixed = is_std and
                         std.mem.eql(u8, callee_name, "fixed") and
                         ZestCommon.isIoReaderType(ret_unwrapped, self.zcu);
@@ -9717,7 +10209,13 @@ const CoreChecker = struct {
             if (rp_raw.readonly_view and !rp_raw.transitive_ro_backing and method.is_mut) {
                 return self.fail("zest.core.const_interior_mut: cannot call mutating interface method '{s}' on *const view", .{method_name});
             }
-            if (rp_raw.root == .alloc and rp_raw.len == 0) {
+            const is_whole_slot_iface = rp_raw.root == .alloc and !rp_raw.truncated and blk_wsi: {
+                for (rp_raw.steps[0..rp_raw.len]) |step| {
+                    if (step != .opt_payload and step != .err_payload) break :blk_wsi false;
+                }
+                break :blk_wsi true;
+            };
+            if (is_whole_slot_iface) {
                 const slot = rp_raw.root.alloc;
                 if (self.unknown_origin_insts.contains(slot)) recv_has_unknown = true;
                 var slot_has_backing = false;
@@ -9991,6 +10489,9 @@ const CoreChecker = struct {
                     }
                 }
                 rp.holder = inst;
+                if (self.isConstPtrToViewOrOwner(ret_ty)) {
+                    rp.readonly_view = true;
+                }
                 rp.is_mut = ret_is_mut_capable and !rp.readonly_view;
                 if (oi == 0 and !self.ssa_places.contains(inst)) {
                     try self.ssa_places.put(gpa, inst, rp);
@@ -10217,197 +10718,208 @@ const CoreChecker = struct {
                                         break;
                                     }
                                 }
+                                var same_param_cursor_reassigned = false;
                                 if (prev >= 1 or has_partial_write) {
-                                    return self.fail("zest.core.reassigned_ref: cannot reassign ref/view variable of type '{f}' (track a mutable index 'var pos: usize = 0' and slice 'buf[pos..]' instead)", .{alloc_elem.fmt(self.zcu)});
-                                }
-                                if (!self.isUndefRef(data.bin_op.rhs)) {
-                                    try self.alloc_writes.put(self.zcu.gpa, alloc_inst, prev + 1);
-                                    const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
-                                    if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
-                                        if (!rhs_static) sas.* = false;
+                                    if (prev >= 1 and try self.trySameParamCursorReassign(alloc_inst, alloc_elem, data.bin_op.rhs, has_partial_write)) {
+                                        try self.alloc_writes.put(self.zcu.gpa, alloc_inst, prev + 1);
+                                        same_param_cursor_reassigned = true;
                                     } else {
-                                        try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
+                                        return self.fail("zest.core.reassigned_ref: cannot reassign ref/view variable of type '{f}' (track a mutable index 'var pos: usize = 0' and slice 'buf[pos..]' instead)", .{alloc_elem.fmt(self.zcu)});
                                     }
                                 }
-                                if (data.bin_op.rhs.toIndex()) |ri| {
-                                    try self.copyAltPlacesToInst(ri, alloc_inst);
-                                    try self.copyAggElemPlaces(ri, alloc_inst);
-                                    try self.attachTransitiveRoCursorBackingsFromAltPlaces(ri, alloc_inst, false);
-                                }
-                                if (self.resolvePlace(data.bin_op.rhs)) |src_p| {
-                                    var bp = src_p;
-                                    var unwrapped_orig_alloc: ?Air.Inst.Index = null;
-                                    if (bp.root == .alloc) {
-                                        const orig_alloc = bp.root.alloc;
-                                        if (self.slot_places.get(orig_alloc)) |underlying| {
-                                            const orig_ty = self.air.typeOfIndex(orig_alloc, ip).childType(self.zcu);
-                                            if (self.isReadOnlyViewCursorType(orig_ty)) {
-                                                // Whenever `bp` targets a local read-only-borrowed View cursor
-                                                // (`?*SpanReader`, `?*usize = &sr.pos`, `Holder{ .r = &sr }`,
-                                                // `[1]Reader`, `const iface: Reader = &sr`, unions, etc.), ALWAYS
-                                                // keep `Place(orig_alloc)` as primary so UAF returns and cursor
-                                                // aliasing are caught, while attaching `orig_alloc`'s backing
-                                                // places as transitive read-only backings so the underlying
-                                                // slice/container stays immutable and cannot be freed.
-                                                try self.attachTransitiveRoCursorBackings(orig_alloc, alloc_inst, false);
-                                            } else {
-                                                // Unwrapping through `slot_places[orig_alloc]` replaces
-                                                // `Place(orig_alloc)` with its first backing place; also
-                                                // propagate `alt_places` and `unknown_origin_insts` from
-                                                // `orig_alloc` so conditional backing buffers (e.g. a
-                                                // conditional `Channel` stored inside a wrapper struct)
-                                                // are never dropped.
-                                                unwrapped_orig_alloc = orig_alloc;
-                                                const was_ro = bp.readonly_view;
-                                                bp = underlying;
-                                                bp.readonly_view = bp.readonly_view or was_ro;
-                                                try self.copyAltPlacesToInst(orig_alloc, alloc_inst);
+                                if (same_param_cursor_reassigned) {
+                                    // Existing `.param(k)` slot place and active borrows already cover
+                                    // `alloc_inst`'s lifetime and aliasing; skip first-write setup.
+                                } else {
+                                    if (!self.isUndefRef(data.bin_op.rhs)) {
+                                        try self.alloc_writes.put(self.zcu.gpa, alloc_inst, prev + 1);
+                                        const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
+                                        if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
+                                            if (!rhs_static) sas.* = false;
+                                        } else {
+                                            try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
+                                        }
+                                    }
+                                    if (data.bin_op.rhs.toIndex()) |ri| {
+                                        try self.copyAltPlacesToInst(ri, alloc_inst);
+                                        try self.copyAggElemPlaces(ri, alloc_inst);
+                                        try self.attachTransitiveRoCursorBackingsFromAltPlaces(ri, alloc_inst, false);
+                                    }
+                                    if (self.resolvePlace(data.bin_op.rhs)) |src_p| {
+                                        var bp = src_p;
+                                        var unwrapped_orig_alloc: ?Air.Inst.Index = null;
+                                        if (bp.root == .alloc) {
+                                            const orig_alloc = bp.root.alloc;
+                                            if (self.slot_places.get(orig_alloc)) |underlying| {
+                                                const orig_ty = self.air.typeOfIndex(orig_alloc, ip).childType(self.zcu);
+                                                if (self.isReadOnlyViewCursorType(orig_ty)) {
+                                                    // Whenever `bp` targets a local read-only-borrowed View cursor
+                                                    // (`?*SpanReader`, `?*usize = &sr.pos`, `Holder{ .r = &sr }`,
+                                                    // `[1]Reader`, `const iface: Reader = &sr`, unions, etc.), ALWAYS
+                                                    // keep `Place(orig_alloc)` as primary so UAF returns and cursor
+                                                    // aliasing are caught, while attaching `orig_alloc`'s backing
+                                                    // places as transitive read-only backings so the underlying
+                                                    // slice/container stays immutable and cannot be freed.
+                                                    try self.attachTransitiveRoCursorBackings(orig_alloc, alloc_inst, false);
+                                                } else {
+                                                    // Unwrapping through `slot_places[orig_alloc]` replaces
+                                                    // `Place(orig_alloc)` with its first backing place; also
+                                                    // propagate `alt_places` and `unknown_origin_insts` from
+                                                    // `orig_alloc` so conditional backing buffers (e.g. a
+                                                    // conditional `Channel` stored inside a wrapper struct)
+                                                    // are never dropped.
+                                                    unwrapped_orig_alloc = orig_alloc;
+                                                    const was_ro = bp.readonly_view;
+                                                    bp = underlying;
+                                                    bp.readonly_view = bp.readonly_view or was_ro;
+                                                    try self.copyAltPlacesToInst(orig_alloc, alloc_inst);
+                                                }
                                             }
                                         }
-                                    }
-                                    if (self.isConstPtrToViewOrOwner(alloc_elem)) {
-                                        bp.readonly_view = true;
-                                    }
-                                    const rhs_inst = data.bin_op.rhs.toIndex();
-                                    // Parameter spill slots hold the incoming arg itself, not a distinct borrow.
-                                    const is_arg_spill = !self.named_allocs.contains(alloc_inst) and
-                                        rhs_inst != null and
-                                        tags[@backingInt(rhs_inst.?)] == .arg;
-                                    const is_unnamed_spill = !self.named_allocs.contains(alloc_inst) and
-                                        rhs_inst != null and
-                                        tags[@backingInt(rhs_inst.?)] != .alloc and
-                                        tags[@backingInt(rhs_inst.?)] != .load;
-                                    const existing_spill_place = if (is_unnamed_spill)
-                                        self.ssa_places.get(rhs_inst.?) orelse
-                                            (if (self.spilled_ssas.get(rhs_inst.?)) |ps| self.slot_places.get(ps) else null)
-                                    else
-                                        null;
-                                    var unwrapped_holder: ?Air.Inst.Index = null;
-                                    var unwrapped_exp_inst: Air.Inst.Index = alloc_inst;
-                                    if (is_arg_spill) {
-                                        bp.holder = alloc_inst;
-                                        try self.putSlotPlacePreservingPrev(alloc_inst, bp);
-                                        if (!self.spilled_ssas.contains(rhs_inst.?)) {
-                                            try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
+                                        if (self.isConstPtrToViewOrOwner(alloc_elem)) {
+                                            bp.readonly_view = true;
                                         }
-                                    } else if (existing_spill_place) |sp| {
-                                        const reuse_holder = sp.holder orelse rhs_inst.?;
-                                        if (reuse_holder != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
-                                            try self.borrow_parent.put(self.zcu.gpa, alloc_inst, reuse_holder);
-                                        }
-                                        unwrapped_holder = reuse_holder;
-                                        unwrapped_exp_inst = alloc_inst;
-                                        bp.holder = reuse_holder;
-                                        try self.putSlotPlacePreservingPrev(alloc_inst, bp);
-                                        if (self.countBorrowsForHolder(rhs_inst.?) > 1) {
-                                            const slot_exp = self.last_use.get(alloc_inst) orelse 0;
-                                            for (self.active_borrows.items) |*b| {
-                                                if (b.holder == rhs_inst.? and b.named_borrow == null and !b.is_reservation) {
-                                                    b.holder = reuse_holder;
-                                                    if (slot_exp > b.expires_at) {
-                                                        b.expires_at = slot_exp;
-                                                        b.exp_inst = if (alloc_inst != reuse_holder) alloc_inst else null;
-                                                    } else if (rhs_inst.? != reuse_holder and b.exp_inst == null) {
-                                                        b.exp_inst = rhs_inst.?;
+                                        const rhs_inst = data.bin_op.rhs.toIndex();
+                                        // Parameter spill slots hold the incoming arg itself, not a distinct borrow.
+                                        const is_arg_spill = !self.named_allocs.contains(alloc_inst) and
+                                            rhs_inst != null and
+                                            tags[@backingInt(rhs_inst.?)] == .arg;
+                                        const is_unnamed_spill = !self.named_allocs.contains(alloc_inst) and
+                                            rhs_inst != null and
+                                            tags[@backingInt(rhs_inst.?)] != .alloc and
+                                            tags[@backingInt(rhs_inst.?)] != .load;
+                                        const existing_spill_place = if (is_unnamed_spill)
+                                            self.ssa_places.get(rhs_inst.?) orelse
+                                                (if (self.spilled_ssas.get(rhs_inst.?)) |ps| self.slot_places.get(ps) else null)
+                                        else
+                                            null;
+                                        var unwrapped_holder: ?Air.Inst.Index = null;
+                                        var unwrapped_exp_inst: Air.Inst.Index = alloc_inst;
+                                        if (is_arg_spill) {
+                                            bp.holder = alloc_inst;
+                                            try self.putSlotPlacePreservingPrev(alloc_inst, bp);
+                                            if (!self.spilled_ssas.contains(rhs_inst.?)) {
+                                                try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
+                                            }
+                                        } else if (existing_spill_place) |sp| {
+                                            const reuse_holder = sp.holder orelse rhs_inst.?;
+                                            if (reuse_holder != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
+                                                try self.borrow_parent.put(self.zcu.gpa, alloc_inst, reuse_holder);
+                                            }
+                                            unwrapped_holder = reuse_holder;
+                                            unwrapped_exp_inst = alloc_inst;
+                                            bp.holder = reuse_holder;
+                                            try self.putSlotPlacePreservingPrev(alloc_inst, bp);
+                                            if (self.countBorrowsForHolder(rhs_inst.?) > 1) {
+                                                const slot_exp = self.last_use.get(alloc_inst) orelse 0;
+                                                for (self.active_borrows.items) |*b| {
+                                                    if (b.holder == rhs_inst.? and b.named_borrow == null and !b.is_reservation) {
+                                                        b.holder = reuse_holder;
+                                                        if (slot_exp > b.expires_at) {
+                                                            b.expires_at = slot_exp;
+                                                            b.exp_inst = if (alloc_inst != reuse_holder) alloc_inst else null;
+                                                        } else if (rhs_inst.? != reuse_holder and b.exp_inst == null) {
+                                                            b.exp_inst = rhs_inst.?;
+                                                        }
                                                     }
                                                 }
+                                            } else {
+                                                try self.recordBorrowExp(reuse_holder, alloc_inst, bp);
                                             }
                                         } else {
-                                            try self.recordBorrowExp(reuse_holder, alloc_inst, bp);
-                                        }
-                                    } else {
-                                        const prev_holder = bp.holder;
-                                        const transferred = if (rhs_inst) |ri| self.transferBorrowsToSlot(ri, alloc_inst) else false;
-                                        if (transferred) {
-                                            if (rhs_inst) |ri| {
-                                                if (self.borrow_parent.get(ri)) |rp_parent| {
-                                                    if (rp_parent != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
-                                                        try self.borrow_parent.put(self.zcu.gpa, alloc_inst, rp_parent);
-                                                    }
-                                                }
-                                            }
-                                        } else if (prev_holder) |ph| {
-                                            if (ph != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
-                                                try self.borrow_parent.put(self.zcu.gpa, alloc_inst, ph);
-                                            }
-                                        }
-                                        bp.holder = alloc_inst;
-                                        try self.putSlotPlacePreservingPrev(alloc_inst, bp);
-                                        const slot_exp = self.last_use.get(alloc_inst) orelse 0;
-                                        const rhs_exp = if (is_unnamed_spill) (self.last_use.get(rhs_inst.?) orelse 0) else 0;
-                                        unwrapped_holder = alloc_inst;
-                                        unwrapped_exp_inst = if (rhs_exp > slot_exp) rhs_inst.? else alloc_inst;
-                                        if (!transferred) {
-                                            if (rhs_exp > slot_exp) {
-                                                try self.recordBorrowExp(alloc_inst, rhs_inst.?, bp);
-                                            } else {
-                                                try self.recordBorrow(alloc_inst, bp);
-                                                if (is_unnamed_spill and rhs_inst.? != alloc_inst and self.active_borrows.items.len > 0) {
-                                                    const last_b = &self.active_borrows.items[self.active_borrows.items.len - 1];
-                                                    if (last_b.holder == alloc_inst and last_b.exp_inst == null) {
-                                                        last_b.exp_inst = rhs_inst.?;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (is_unnamed_spill and !self.spilled_ssas.contains(rhs_inst.?)) {
-                                            try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
-                                        }
-                                    }
-                                    if (!is_arg_spill) {
-                                        try self.ensureActiveBorrowsForAltPlaces(alloc_inst);
-                                    }
-                                    // When `src_p` unwrapped through `slot_places[orig_alloc]`, also
-                                    // record active borrows on `bp` and every copied `alt_place` of
-                                    // `orig_alloc` onto `unwrapped_holder` (even when `transferred`
-                                    // moved the outer wrapper's borrow of `orig_alloc`), so both
-                                    // sequential mutations and spawned tasks retain every backing target.
-                                    if (unwrapped_orig_alloc) |orig_alloc| {
-                                        if (unwrapped_holder) |eff_holder| {
-                                            const eff_exp = self.last_use.get(unwrapped_exp_inst) orelse 0;
-                                            var extra_borrows: std.ArrayListUnmanaged(Place) = .empty;
-                                            defer extra_borrows.deinit(self.zcu.gpa);
-                                            try self.appendUniquePlace(&extra_borrows, bp);
-                                            if (self.alt_places.get(orig_alloc)) |orig_alts| {
-                                                for (orig_alts.items) |oa| {
-                                                    var copy_oa = oa;
-                                                    copy_oa.readonly_view = copy_oa.readonly_view or bp.readonly_view;
-                                                    try self.appendUniquePlace(&extra_borrows, copy_oa);
-                                                }
-                                            }
-                                            for (extra_borrows.items) |eb| {
-                                                var eb_p = eb;
-                                                eb_p.holder = eff_holder;
-                                                var has_b = false;
-                                                for (self.active_borrows.items) |*b| {
-                                                    if (b.holder == eff_holder and b.named_borrow == null and !b.is_reservation and Place.eql(b.place, eb_p)) {
-                                                        if (eff_exp > b.expires_at) {
-                                                            b.expires_at = eff_exp;
-                                                            b.exp_inst = if (unwrapped_exp_inst != eff_holder) unwrapped_exp_inst else null;
+                                            const prev_holder = bp.holder;
+                                            const transferred = if (rhs_inst) |ri| self.transferBorrowsToSlot(ri, alloc_inst) else false;
+                                            if (transferred) {
+                                                if (rhs_inst) |ri| {
+                                                    if (self.borrow_parent.get(ri)) |rp_parent| {
+                                                        if (rp_parent != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
+                                                            try self.borrow_parent.put(self.zcu.gpa, alloc_inst, rp_parent);
                                                         }
-                                                        has_b = true;
-                                                        break;
                                                     }
                                                 }
-                                                if (!has_b) try self.recordBorrowExp(eff_holder, unwrapped_exp_inst, eb_p);
+                                            } else if (prev_holder) |ph| {
+                                                if (ph != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
+                                                    try self.borrow_parent.put(self.zcu.gpa, alloc_inst, ph);
+                                                }
+                                            }
+                                            bp.holder = alloc_inst;
+                                            try self.putSlotPlacePreservingPrev(alloc_inst, bp);
+                                            const slot_exp = self.last_use.get(alloc_inst) orelse 0;
+                                            const rhs_exp = if (is_unnamed_spill) (self.last_use.get(rhs_inst.?) orelse 0) else 0;
+                                            unwrapped_holder = alloc_inst;
+                                            unwrapped_exp_inst = if (rhs_exp > slot_exp) rhs_inst.? else alloc_inst;
+                                            if (!transferred) {
+                                                if (rhs_exp > slot_exp) {
+                                                    try self.recordBorrowExp(alloc_inst, rhs_inst.?, bp);
+                                                } else {
+                                                    try self.recordBorrow(alloc_inst, bp);
+                                                    if (is_unnamed_spill and rhs_inst.? != alloc_inst and self.active_borrows.items.len > 0) {
+                                                        const last_b = &self.active_borrows.items[self.active_borrows.items.len - 1];
+                                                        if (last_b.holder == alloc_inst and last_b.exp_inst == null) {
+                                                            last_b.exp_inst = rhs_inst.?;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (is_unnamed_spill and !self.spilled_ssas.contains(rhs_inst.?)) {
+                                                try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
                                             }
                                         }
-                                    }
-                                } else if (data.bin_op.rhs.toIndex()) |ri| {
-                                    // When a multi-origin ref/view SSA (e.g. a `.block` merging two
-                                    // distinct param pointers `if (cond) sim1 else sim2` whose
-                                    // single `resolvePlace` is null and whose origins live in
-                                    // `alt_places`) is spilled to an unnamed stack slot, transfer
-                                    // its borrows AND record `ri` in `spilled_ssas`. Without the
-                                    // `spilled_ssas` entry, a subsequent `dbg_var_val(ri, ...)`
-                                    // re-checks `ri`'s `alt_places` against the transferred borrows
-                                    // owned by `alloc_inst` and emits a false self-conflict.
-                                    _ = self.transferBorrowsToSlot(ri, alloc_inst);
-                                    const is_unnamed_spill = !self.named_allocs.contains(alloc_inst) and
-                                        tags[@backingInt(ri)] != .alloc and
-                                        tags[@backingInt(ri)] != .load;
-                                    if (is_unnamed_spill and !self.spilled_ssas.contains(ri)) {
-                                        try self.spilled_ssas.put(self.zcu.gpa, ri, alloc_inst);
+                                        if (!is_arg_spill) {
+                                            try self.ensureActiveBorrowsForAltPlaces(alloc_inst);
+                                        }
+                                        // When `src_p` unwrapped through `slot_places[orig_alloc]`, also
+                                        // record active borrows on `bp` and every copied `alt_place` of
+                                        // `orig_alloc` onto `unwrapped_holder` (even when `transferred`
+                                        // moved the outer wrapper's borrow of `orig_alloc`), so both
+                                        // sequential mutations and spawned tasks retain every backing target.
+                                        if (unwrapped_orig_alloc) |orig_alloc| {
+                                            if (unwrapped_holder) |eff_holder| {
+                                                const eff_exp = self.last_use.get(unwrapped_exp_inst) orelse 0;
+                                                var extra_borrows: std.ArrayListUnmanaged(Place) = .empty;
+                                                defer extra_borrows.deinit(self.zcu.gpa);
+                                                try self.appendUniquePlace(&extra_borrows, bp);
+                                                if (self.alt_places.get(orig_alloc)) |orig_alts| {
+                                                    for (orig_alts.items) |oa| {
+                                                        var copy_oa = oa;
+                                                        copy_oa.readonly_view = copy_oa.readonly_view or bp.readonly_view;
+                                                        try self.appendUniquePlace(&extra_borrows, copy_oa);
+                                                    }
+                                                }
+                                                for (extra_borrows.items) |eb| {
+                                                    var eb_p = eb;
+                                                    eb_p.holder = eff_holder;
+                                                    var has_b = false;
+                                                    for (self.active_borrows.items) |*b| {
+                                                        if (b.holder == eff_holder and b.named_borrow == null and !b.is_reservation and Place.eql(b.place, eb_p)) {
+                                                            if (eff_exp > b.expires_at) {
+                                                                b.expires_at = eff_exp;
+                                                                b.exp_inst = if (unwrapped_exp_inst != eff_holder) unwrapped_exp_inst else null;
+                                                            }
+                                                            has_b = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (!has_b) try self.recordBorrowExp(eff_holder, unwrapped_exp_inst, eb_p);
+                                                }
+                                            }
+                                        }
+                                    } else if (data.bin_op.rhs.toIndex()) |ri| {
+                                        // When a multi-origin ref/view SSA (e.g. a `.block` merging two
+                                        // distinct param pointers `if (cond) sim1 else sim2` whose
+                                        // single `resolvePlace` is null and whose origins live in
+                                        // `alt_places`) is spilled to an unnamed stack slot, transfer
+                                        // its borrows AND record `ri` in `spilled_ssas`. Without the
+                                        // `spilled_ssas` entry, a subsequent `dbg_var_val(ri, ...)`
+                                        // re-checks `ri`'s `alt_places` against the transferred borrows
+                                        // owned by `alloc_inst` and emits a false self-conflict.
+                                        _ = self.transferBorrowsToSlot(ri, alloc_inst);
+                                        const is_unnamed_spill = !self.named_allocs.contains(alloc_inst) and
+                                            tags[@backingInt(ri)] != .alloc and
+                                            tags[@backingInt(ri)] != .load;
+                                        if (is_unnamed_spill and !self.spilled_ssas.contains(ri)) {
+                                            try self.spilled_ssas.put(self.zcu.gpa, ri, alloc_inst);
+                                        }
                                     }
                                 }
                             } else if ((u == .ref or u == .view) and dst_ptr.toIndex() != alloc_inst and

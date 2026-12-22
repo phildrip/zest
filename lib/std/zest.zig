@@ -1640,6 +1640,70 @@ pub fn Box(comptime T: type) type {
     };
 }
 
+/// Shared reference-count control block header for both concrete `std.zest.Rc(T)` and
+/// polymorphic interface `std.zest.Rc(I)`.
+///
+/// Why: Storing `strong`, `data_ptr`, and the concrete `destroy` callback directly in
+/// the heap control block enables zero-copy, zero-reallocation `Rc(I).fromRc(Rc(Concrete))`
+/// and `rc_sub.upcast(Super)` while keeping `Rc(T)` at 8 bytes and `Rc(I)` at 16 bytes
+/// (removing the extra `RcVTable` pointer indirection).
+///
+/// How: `Rc(T)` allocates `Block = struct { header: RcHeader, value: T }` and holds
+/// `ctrl: ?*Block`. `Rc(I)` holds `ctrl: ?*RcHeader` and `iface_vtable: *const I.VTable`.
+/// Both concrete and interface `deinit` decrement `strong` and invoke `destroy(hdr, alloc)`
+/// on the final drop, so mixed clones of `Rc(Concrete)`, `Rc(Sub)`, and `Rc(Super)` may
+/// be dropped in any order.
+const RcHeader = struct {
+    strong: usize,
+    data_ptr: *anyopaque,
+    destroy: *const fn (*RcHeader, std.mem.Allocator) void,
+};
+
+/// Tears down a heap-stored `Rc` payload `Concrete` inside `Block.destroyBlock` before
+/// freeing the control block.
+///
+/// Why: Because a concrete `Rc(Concrete)` can be cloned and converted into `Rc(I)` via
+/// `Rc(I).fromRc` (and subsequently upcast via `rc_sub.upcast(Super)`), concrete and
+/// interface handles share one `RcHeader.destroy` callback. User containers declaring a
+/// valid 1-arg `deinit` (`fn (Self) void`, or `fn (*Self) void` for non-owning `Value`
+/// types) run their `deinit` hook cleanly; stdlib owners and types without a 1-arg
+/// `deinit` fall back to recursive `deinitOwned`.
+fn destroyRcPayload(comptime Concrete: type, ptr: *Concrete, alloc: std.mem.Allocator) void {
+    const is_std_owner = comptime (isStdZestBoxType(Concrete) or
+        isStdZestRcType(Concrete) or
+        isStdZestOwnedSliceType(Concrete) or
+        isStdZestSlotMapType(Concrete) or
+        isStdZestArenaType(Concrete) or
+        isStdArrayListUnmanaged(Concrete) or
+        isStdArrayListManaged(Concrete) or
+        isStdHashMapLike(Concrete));
+    if (comptime is_std_owner) {
+        deinitOwned(Concrete, ptr, alloc);
+        return;
+    }
+    const cinfo = @typeInfo(Concrete);
+    const is_container = comptime (cinfo == .@"struct" or cinfo == .@"union" or cinfo == .@"enum" or cinfo == .@"opaque");
+    if (comptime is_container and @hasDecl(Concrete, "deinit")) {
+        const deinit_info = @typeInfo(@TypeOf(@field(Concrete, "deinit")));
+        if (comptime deinit_info == .@"fn") {
+            const fn_info = deinit_info.@"fn";
+            if (comptime !fn_info.is_generic and !fn_info.attrs.varargs and
+                fn_info.param_types.len == 1 and fn_info.return_type == void)
+            {
+                if (comptime fn_info.param_types[0] == Concrete) {
+                    Concrete.deinit(ptr.*);
+                    return;
+                }
+                if (comptime !typeRequiresOwnedDeinit(Concrete) and fn_info.param_types[0] == *Concrete) {
+                    ptr.deinit();
+                    return;
+                }
+            }
+        }
+    }
+    deinitOwned(Concrete, ptr, alloc);
+}
+
 /// Single-threaded, affine reference-counted heap owner (`Owner` universe) for both
 /// concrete types `Rc(T)` and Core `.zest` structural interfaces `Rc(I)`.
 ///
@@ -1650,8 +1714,10 @@ pub fn Box(comptime T: type) type {
 /// How:
 /// - **Non-Send:** uses a non-atomic `strong: usize` counter and is statically rejected
 ///   across `Scope.spawn` / `TaskGroup` / `Channel` / `Mutex` boundaries by Core `.zest`.
-/// - **Single allocation:** stores `strong` inline alongside `value` (8-byte handle for
-///   `Rc(T)`; 16-byte `{ ctrl, vtable }` handle with inline `ConcreteBlock` for `Rc(I)`).
+/// - **Unified single allocation:** both `Rc(T)` and `Rc(I)` allocate the same inline
+///   `Block = struct { header: RcHeader, value: Concrete }` (8-byte handle for `Rc(T)`;
+///   16-byte `{ ctrl, iface_vtable }` handle for `Rc(I)`), enabling zero-copy
+///   `Rc(I).fromRc(Rc(Concrete))` and O(1) `rc_sub.upcast(Super)`.
 /// - **Aliasing soundness:** shared reads (`get`, read-only `view`, `as`) are always valid;
 ///   exclusive mutation (`getMut`, mutable `viewMut`, `asMut`) succeeds ONLY when
 ///   `strong == 1` and borrows `self` mutably so no clone can be created while live.
@@ -1663,26 +1729,12 @@ pub fn Rc(comptime T: type) type {
             /// Interface type owned on the heap by this `Rc`.
             pub const Child = T;
 
-            const RcIfaceHeader = struct {
-                strong: usize,
-                data_ptr: *anyopaque,
-            };
+            ctrl: ?*RcHeader,
+            iface_vtable: *const T.VTable,
 
-            const RcVTable = struct {
-                iface_vtable: *const T.VTable,
-                destroy: *const fn (*RcIfaceHeader, std.mem.Allocator) void,
-            };
-
-            ctrl: ?*RcIfaceHeader,
-            vtable: *const RcVTable,
-
-            /// Allocates a single inline control+value block for concrete `value`
-            /// implementing `T` with `strong = 1`.
-            ///
-            /// Enforces the exact same `T.assertImpl(Concrete)` and 1-arg `deinit`
-            /// ownership rules as `std.zest.Box(I).init`.
-            pub fn init(alloc: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!Self {
-                const Concrete = @TypeOf(value);
+            /// Validates at comptime that `Concrete` satisfies interface `T` and conforms
+            /// to `Rc(T)`'s 1-arg ownership teardown contract (identical to `Box(I)`).
+            fn validateRcConcrete(comptime Concrete: type) void {
                 comptime {
                     T.assertImpl(Concrete);
                     const cinfo = @typeInfo(Concrete);
@@ -1701,7 +1753,8 @@ pub fn Rc(comptime T: type) type {
                         }
                         const fn_info = deinit_info.@"fn";
                         const allow_ptr_deinit = Concrete == Arena;
-                        const valid_param = fn_info.param_types.len == 1 and
+                        const valid_param = !fn_info.is_generic and !fn_info.attrs.varargs and
+                            fn_info.param_types.len == 1 and
                             (fn_info.param_types[0] == Concrete or (allow_ptr_deinit and fn_info.param_types[0] == *Concrete));
                         if (!valid_param or fn_info.return_type != void) {
                             @compileError("std.zest.Rc(" ++ @typeName(T) ++ "): concrete type '" ++ @typeName(Concrete) ++ "' owns heap resources and must define a consuming 1-arg 'fn deinit(Self) void' (pointer-taking 'fn (*Self) void' and allocator-taking 'deinit' are rejected)");
@@ -1712,7 +1765,8 @@ pub fn Rc(comptime T: type) type {
                             @compileError("std.zest.Rc(" ++ @typeName(T) ++ "): concrete type '" ++ @typeName(Concrete) ++ "' decl 'deinit' must be 'fn (*Self) void' or 'fn (Self) void'");
                         }
                         const fn_info = deinit_info.@"fn";
-                        if (fn_info.param_types.len != 1 or
+                        if (fn_info.is_generic or fn_info.attrs.varargs or
+                            fn_info.param_types.len != 1 or
                             (fn_info.param_types[0] != *Concrete and fn_info.param_types[0] != Concrete) or
                             fn_info.return_type != void)
                         {
@@ -1720,42 +1774,71 @@ pub fn Rc(comptime T: type) type {
                         }
                     }
                 }
+            }
 
-                const ConcreteBlock = struct {
-                    header: RcIfaceHeader,
-                    value: Concrete,
-                };
+            /// Allocates a single inline control+value block for concrete `value`
+            /// implementing `T` with `strong = 1`.
+            ///
+            /// Enforces the exact same `T.assertImpl(Concrete)` and 1-arg `deinit`
+            /// ownership rules as `std.zest.Box(I).init`.
+            pub fn init(alloc: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!Self {
+                const Concrete = @TypeOf(value);
+                comptime validateRcConcrete(Concrete);
+                const concrete_rc = try Rc(Concrete).init(alloc, value);
+                return fromRc(concrete_rc);
+            }
 
-                const Holder = struct {
-                    fn destroy(hdr: *RcIfaceHeader, rc_alloc: std.mem.Allocator) void {
-                        const blk: *ConcreteBlock = @alignCast(@fieldParentPtr("header", hdr));
-                        const cinfo = @typeInfo(Concrete);
-                        if (comptime (cinfo == .@"struct" or cinfo == .@"union" or cinfo == .@"enum" or cinfo == .@"opaque") and @hasDecl(Concrete, "deinit")) {
-                            const fn_info = @typeInfo(@TypeOf(@field(Concrete, "deinit"))).@"fn";
-                            if (comptime fn_info.param_types[0] == Concrete) {
-                                Concrete.deinit(blk.value);
-                            } else {
-                                blk.value.deinit();
-                            }
-                        }
-                        rc_alloc.destroy(blk);
+            /// Transfers ownership of a concrete `std.zest.Rc(Concrete)` directly into a
+            /// 16-byte `std.zest.Rc(T)` with zero copies and zero heap reallocation.
+            ///
+            /// Why: Factories and builders commonly allocate `Rc(Concrete)`, initialize it
+            /// via `getMut()` (or retain a typed clone), and expose a polymorphic `Rc(I)`
+            /// handle without copying or reallocating the reference-counted object.
+            ///
+            /// How: Consumes `rc` by value (enforcing Core `.zest` affine move semantics
+            /// and propagating `rc`'s allocator origin), validates `T.assertImpl(Concrete)`
+            /// and `Rc(T)`'s 1-arg `deinit` contract at comptime, and reuses `&blk.header`
+            /// paired with the canonical static `T.vtableFor(Concrete)`.
+            pub fn fromRc(rc: anytype) Self {
+                const RcType = @TypeOf(rc);
+                comptime {
+                    if (!isStdZestRcType(RcType)) {
+                        @compileError("std.zest.Rc(" ++ @typeName(T) ++ ").fromRc: expected concrete 'std.zest.Rc(Concrete)', found '" ++ @typeName(RcType) ++ "'");
                     }
+                    if (@hasDecl(RcType.Child, "__zest_is_interface")) {
+                        @compileError("std.zest.Rc(" ++ @typeName(T) ++ ").fromRc: cannot convert interface Rc '" ++ @typeName(RcType) ++ "' (use 'rc.upcast(" ++ @typeName(T) ++ ")' for embedded super-interfaces)");
+                    }
+                    validateRcConcrete(RcType.Child);
+                }
 
-                    const vtable: RcVTable = .{
-                        .iface_vtable = T.vtableFor(Concrete),
-                        .destroy = &destroy,
-                    };
-                };
-
-                const blk = try alloc.create(ConcreteBlock);
-                blk.value = value;
-                blk.header = .{
-                    .strong = 1,
-                    .data_ptr = @ptrCast(&blk.value),
-                };
+                const blk = rc.ctrl orelse @panic("std.zest.Rc(" ++ @typeName(T) ++ ").fromRc: empty or already-moved Rc");
                 return .{
                     .ctrl = &blk.header,
-                    .vtable = &Holder.vtable,
+                    .iface_vtable = T.vtableFor(RcType.Child),
+                };
+            }
+
+            /// Upcasts this polymorphic `Rc(T)` to an embedded super-interface `Rc(Super)`
+            /// in O(1) with zero allocation and zero copies.
+            ///
+            /// Why: Enables polymorphic hierarchies (`Rc(Element)` -> `Rc(Node)`) to share
+            /// one reference-counted heap block across base and derived containers without
+            /// wrapper allocations.
+            ///
+            /// How: Consumes `self` by value, reuses the exact same `*RcHeader` (whose
+            /// `destroy` callback still tears down the original `Concrete` type), and loads
+            /// the canonical embedded `*const Super.VTable` via `interface.upcastVTable` so
+            /// `as(Concrete)` / `asMut(Concrete)` remain exact on the returned `Rc(Super)`.
+            pub fn upcast(self: Self, comptime Super: type) Rc(Super) {
+                comptime {
+                    if (!@hasDecl(Super, "__zest_is_interface")) {
+                        @compileError("std.zest.Rc(" ++ @typeName(T) ++ ").upcast: target type '" ++ @typeName(Super) ++ "' is not a Core .zest interface");
+                    }
+                }
+                const hdr = self.ctrl orelse @panic("std.zest.Rc(" ++ @typeName(T) ++ ").upcast: empty or already-moved Rc");
+                return .{
+                    .ctrl = hdr,
+                    .iface_vtable = interface.upcastVTable(T, Super, self.iface_vtable),
                 };
             }
 
@@ -1767,7 +1850,7 @@ pub fn Rc(comptime T: type) type {
                 hdr.strong += 1;
                 return .{
                     .ctrl = hdr,
-                    .vtable = self.vtable,
+                    .iface_vtable = self.iface_vtable,
                 };
             }
 
@@ -1780,7 +1863,7 @@ pub fn Rc(comptime T: type) type {
                 assert(hdr.strong > 0);
                 hdr.strong -= 1;
                 if (hdr.strong == 0) {
-                    self.vtable.destroy(hdr, alloc);
+                    hdr.destroy(hdr, alloc);
                 }
             }
 
@@ -1793,7 +1876,7 @@ pub fn Rc(comptime T: type) type {
                     }
                 }
                 const hdr = self.ctrl orelse @panic("std.zest.Rc: use after deinit");
-                return interface.make(T, hdr.data_ptr, self.vtable.iface_vtable);
+                return interface.make(T, hdr.data_ptr, self.iface_vtable);
             }
 
             /// Borrows a mutable View-universe interface `T` ONLY when `strongCount() == 1`,
@@ -1807,14 +1890,14 @@ pub fn Rc(comptime T: type) type {
                 }
                 const hdr = self.ctrl orelse @panic("std.zest.Rc: use after deinit");
                 if (hdr.strong != 1) return null;
-                return interface.make(T, hdr.data_ptr, self.vtable.iface_vtable);
+                return interface.make(T, hdr.data_ptr, self.iface_vtable);
             }
 
             /// Zero-cost shared downcast to `?*const Concrete` via canonical VTable equality.
             /// Safe even when `strongCount() > 1` and even for mutable interfaces.
             pub fn as(self: *const Self, comptime Concrete: type) ?*const Concrete {
                 const hdr = self.ctrl orelse @panic("std.zest.Rc: use after deinit");
-                if (self.vtable.iface_vtable != T.vtableFor(Concrete)) return null;
+                if (self.iface_vtable != T.vtableFor(Concrete)) return null;
                 return @as(*const Concrete, @ptrCast(@alignCast(hdr.data_ptr)));
             }
 
@@ -1823,7 +1906,7 @@ pub fn Rc(comptime T: type) type {
             pub fn asMut(self: *Self, comptime Concrete: type) ?*Concrete {
                 const hdr = self.ctrl orelse @panic("std.zest.Rc: use after deinit");
                 if (hdr.strong != 1) return null;
-                if (self.vtable.iface_vtable != T.vtableFor(Concrete)) return null;
+                if (self.iface_vtable != T.vtableFor(Concrete)) return null;
                 return @as(*Concrete, @ptrCast(@alignCast(hdr.data_ptr)));
             }
 
@@ -1849,19 +1932,27 @@ pub fn Rc(comptime T: type) type {
         pub const Child = T;
 
         const Block = struct {
-            strong: usize,
+            header: RcHeader,
             value: T,
         };
 
         ctrl: ?*Block,
 
-        /// Allocates heap storage for `value` with `strong = 1`.
+        fn destroyBlock(hdr: *RcHeader, rc_alloc: std.mem.Allocator) void {
+            const blk: *Block = @alignCast(@fieldParentPtr("header", hdr));
+            destroyRcPayload(T, &blk.value, rc_alloc);
+            rc_alloc.destroy(blk);
+        }
+
+        /// Allocates heap storage for `value` with `strong = 1` using the unified `RcHeader`.
         /// On `error.OutOfMemory`, `value` is NOT destroyed (caller retains ownership).
         pub fn init(alloc: std.mem.Allocator, value: T) std.mem.Allocator.Error!Self {
             const blk = try alloc.create(Block);
-            blk.* = .{
+            blk.value = value;
+            blk.header = .{
                 .strong = 1,
-                .value = value,
+                .data_ptr = @ptrCast(&blk.value),
+                .destroy = &destroyBlock,
             };
             return .{ .ctrl = blk };
         }
@@ -1870,22 +1961,21 @@ pub fn Rc(comptime T: type) type {
         /// affine `Rc(T)` handle sharing the same heap allocation.
         pub fn clone(self: *const Self) Self {
             const blk = self.ctrl orelse @panic("std.zest.Rc: clone after deinit");
-            if (blk.strong == std.math.maxInt(usize)) @panic("std.zest.Rc: reference count overflow");
-            blk.strong += 1;
+            if (blk.header.strong == std.math.maxInt(usize)) @panic("std.zest.Rc: reference count overflow");
+            blk.header.strong += 1;
             return .{ .ctrl = blk };
         }
 
-        /// Decrements the strong reference count; when it reaches `0`, recursively destroys
-        /// `value` via `deinitOwned` and frees the control block using `alloc`.
+        /// Decrements the strong reference count; when it reaches `0`, invokes the
+        /// unified `RcHeader.destroy` callback to tear down `value` and free the block.
         /// Panics on double-free.
         pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
             const blk = self.ctrl orelse @panic("std.zest.Rc: double-free");
             self.ctrl = null;
-            assert(blk.strong > 0);
-            blk.strong -= 1;
-            if (blk.strong == 0) {
-                deinitOwned(T, &blk.value, alloc);
-                alloc.destroy(blk);
+            assert(blk.header.strong > 0);
+            blk.header.strong -= 1;
+            if (blk.header.strong == 0) {
+                blk.header.destroy(&blk.header, alloc);
             }
         }
 
@@ -1899,21 +1989,21 @@ pub fn Rc(comptime T: type) type {
         /// else `null` (Rust `Rc::get_mut` soundness).
         pub fn getMut(self: *Self) ?*T {
             const blk = self.ctrl orelse @panic("std.zest.Rc: use after deinit");
-            if (blk.strong != 1) return null;
+            if (blk.header.strong != 1) return null;
             return &blk.value;
         }
 
         /// Returns the current strong reference count (`0` if already deinited).
         pub fn strongCount(self: *const Self) usize {
             const blk = self.ctrl orelse return 0;
-            return blk.strong;
+            return blk.header.strong;
         }
 
         /// Returns the non-dereferenceable `Identity` of the underlying heap object
         /// (matching `std.zest.identityOf(self.get())`).
         pub fn identity(self: *const Self) Identity {
             const blk = self.ctrl orelse return .{ .raw = 0 };
-            return .{ .raw = @as(u64, @intFromPtr(&blk.value)) };
+            return .{ .raw = @as(u64, @intFromPtr(blk.header.data_ptr)) };
         }
     };
 }

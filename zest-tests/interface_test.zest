@@ -1684,3 +1684,479 @@ test "round 5A feature 2: zero-reallocation std.zest.Box(I).fromBox(Box(Concrete
         try std.testing.expectEqual(@as(i64, 77), bi.view().get());
     }
 }
+
+// ---------------------------------------------------------------------------
+// 19. Round 6A Feature 1: Unified `RcHeader`, Zero-Copy `Rc(I).fromRc` & `rc_sub.upcast(Super)`
+// ---------------------------------------------------------------------------
+
+const RoNodeBase = interface {
+    fn tag(self: *const Self) u32;
+};
+
+const MutNodeSub = interface {
+    RoNodeBase;
+    fn bump(self: *Self, delta: u32) void;
+};
+
+const TrackedRcNode = struct {
+    id: u32,
+
+    pub fn tag(self: *const TrackedRcNode) u32 {
+        return self.id;
+    }
+
+    pub fn bump(self: *TrackedRcNode, delta: u32) void {
+        self.id += delta;
+    }
+
+    pub fn deinit(self: *TrackedRcNode) void {
+        _ = self;
+        _ = g_ptr_deinit_count.fetchAdd(1, .monotonic);
+    }
+};
+
+const ArenaRcNode = struct {
+    id: u32,
+    arena: std.zest.Arena,
+
+    pub fn tag(self: *const ArenaRcNode) u32 {
+        return self.id;
+    }
+
+    pub fn bump(self: *ArenaRcNode, delta: u32) void {
+        self.id += delta;
+    }
+
+    pub fn deinit(self: ArenaRcNode) void {
+        var r = self;
+        r.arena.deinit();
+        _ = g_ptr_deinit_count.fetchAdd(1, .monotonic);
+    }
+};
+
+fn convertRcParam(rc: std.zest.Rc(MemCounter)) std.zest.Rc(Counter) {
+    std.mem.doNotOptimizeAway(rc.get().value);
+    return std.zest.Rc(Counter).fromRc(rc);
+}
+
+test "round 6A feature 1: unified RcHeader, zero-copy Rc(I).fromRc and rc_sub.upcast(Super)" {
+    const alloc = std.testing.allocator;
+
+    // Layout sizes preserved: 8 bytes for Rc(Concrete), 16 bytes for Rc(I).
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(std.zest.Rc(MemCounter)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(Counter)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(ReadWriteCloser)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(RoNodeBase)));
+
+    // 1. Zero-copy Rc(Counter).fromRc(Rc(MemCounter)) + shared concrete/interface clones.
+    {
+        var rc_c = try std.zest.Rc(MemCounter).init(alloc, .{ .value = 10 });
+        rc_c.getMut().?.value = 42;
+        const id_c = rc_c.identity();
+
+        var rc_c_clone = rc_c.clone();
+        defer rc_c_clone.deinit(alloc);
+        const strong_before = rc_c.strongCount();
+
+        {
+            var rc_i = std.zest.Rc(Counter).fromRc(rc_c);
+            defer rc_i.deinit(alloc);
+
+            try std.testing.expectEqual(@as(usize, 2), strong_before);
+            try std.testing.expect(std.zest.Identity.eql(id_c, rc_i.identity()));
+            try std.testing.expectEqual(@as(usize, 2), rc_i.strongCount());
+            try std.testing.expectEqual(@as(usize, 2), rc_c_clone.strongCount());
+            // strong == 2 -> exclusive viewMut/getMut return null, shared as/get work.
+            try std.testing.expect(rc_i.viewMut() == null);
+            try std.testing.expect(rc_c_clone.getMut() == null);
+            try std.testing.expectEqual(@as(i64, 42), rc_i.as(MemCounter).?.value);
+            try std.testing.expect(rc_i.as(StepCounter) == null);
+        }
+
+        // Interface handle dropped -> concrete clone drops back to strong == 1!
+        try std.testing.expectEqual(@as(usize, 1), rc_c_clone.strongCount());
+        rc_c_clone.getMut().?.value = 99;
+        try std.testing.expectEqual(@as(i64, 99), rc_c_clone.get().value);
+    }
+
+    // 2. Zero-sized concrete type Rc(SpanishGreeter) -> Rc(Greeter).fromRc.
+    {
+        const rc_s = try std.zest.Rc(SpanishGreeter).init(alloc, .{});
+        const id_s = rc_s.identity();
+        var rc_g = std.zest.Rc(Greeter).fromRc(rc_s);
+        defer rc_g.deinit(alloc);
+        try std.testing.expect(std.zest.Identity.eql(id_s, rc_g.identity()));
+        try std.testing.expectEqualStrings("hola", rc_g.view().greet());
+        try std.testing.expect(rc_g.as(SpanishGreeter) != null);
+    }
+
+    // 3. By-value Rc(Concrete) param inspected via rc.get() then converted via Rc(I).fromRc.
+    {
+        const rc_c = try std.zest.Rc(MemCounter).init(alloc, .{ .value = 77 });
+        const id_before = rc_c.identity();
+        var rc_i = convertRcParam(rc_c);
+        defer rc_i.deinit(alloc);
+        try std.testing.expect(std.zest.Identity.eql(id_before, rc_i.identity()));
+        try std.testing.expectEqual(@as(i64, 77), rc_i.as(MemCounter).?.value);
+    }
+
+    // 4. Arena-owning concrete struct (consuming `fn deinit(Self) void`):
+    //    Rc(ArenaRcNode) -> Rc(MutNodeSub).fromRc -> upcast(RoNodeBase), zero leaks, 1 destructor call!
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            const rc_concrete = blk: {
+                var node: ArenaRcNode = .{ .id = 5, .arena = std.zest.Arena.init(alloc) };
+                errdefer node.deinit();
+                _ = try node.arena.dupe(u8, "rc-fromRc-upcast-arena");
+                break :blk try std.zest.Rc(ArenaRcNode).init(alloc, node);
+            };
+            const id_orig = rc_concrete.identity();
+
+            var rc_sub = std.zest.Rc(MutNodeSub).fromRc(rc_concrete);
+            const id_sub = rc_sub.identity();
+            rc_sub.viewMut().?.bump(7);
+
+            // Clone before upcasting so a mutable sub-handle and read-only super-handle coexist!
+            var rc_sub_clone = rc_sub.clone();
+            defer rc_sub_clone.deinit(alloc);
+            {
+                var rc_super = rc_sub.upcast(RoNodeBase);
+                defer rc_super.deinit(alloc);
+
+                try std.testing.expect(std.zest.Identity.eql(id_orig, id_sub));
+                try std.testing.expect(std.zest.Identity.eql(id_orig, rc_super.identity()));
+                try std.testing.expectEqual(@as(usize, 2), rc_super.strongCount());
+                try std.testing.expectEqual(@as(usize, 2), rc_sub_clone.strongCount());
+
+                // Read-only super view works even while strong == 2; mutable sub viewMut is null!
+                try std.testing.expectEqual(@as(u32, 12), rc_super.view().tag());
+                try std.testing.expect(rc_sub_clone.viewMut() == null);
+                try std.testing.expect(rc_sub_clone.asMut(ArenaRcNode) == null);
+
+                // Downcast on upcasted Rc(Super) matches exact concrete type & field value!
+                const super_as = rc_super.as(ArenaRcNode) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(u32, 12), super_as.id);
+                try std.testing.expect(rc_super.as(TrackedRcNode) == null);
+                try std.testing.expect(rc_super.view().as(ArenaRcNode) != null);
+            }
+
+            // Super handle dropped -> destructor MUST NOT fire yet; sub clone regains strong == 1!
+            try std.testing.expectEqual(before, g_ptr_deinit_count.load(.monotonic));
+            try std.testing.expectEqual(@as(usize, 1), rc_sub_clone.strongCount());
+            rc_sub_clone.viewMut().?.bump(3);
+            try std.testing.expectEqual(@as(u32, 15), rc_sub_clone.as(ArenaRcNode).?.id);
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 5. Diamond + transitive upcast: Rc(Pipe) -> Rc(ReadWriteCloser) -> upcast(Reader) & upcast(Closer),
+    //    verifying exact VTable identity for `as(Pipe)` / `asMut(Pipe)` and polymorphic dispatch.
+    {
+        var rc_pipe = try std.zest.Rc(Pipe).init(alloc, .{});
+        const id_pipe = rc_pipe.identity();
+        var rc_rwc = std.zest.Rc(ReadWriteCloser).fromRc(rc_pipe);
+        rc_rwc.viewMut().?.writeByte('X');
+        rc_rwc.viewMut().?.writeByte('Y');
+
+        // Clone and upcast one to transitive super `Reader`, the other to transitive super `Closer`.
+        var rc_rwc2 = rc_rwc.clone();
+        var rc_reader = rc_rwc.upcast(Reader);
+        defer rc_reader.deinit(alloc);
+        {
+            var rc_closer = rc_rwc2.upcast(Closer);
+            defer rc_closer.deinit(alloc);
+
+            try std.testing.expect(std.zest.Identity.eql(id_pipe, rc_reader.identity()));
+            try std.testing.expect(std.zest.Identity.eql(id_pipe, rc_closer.identity()));
+            try std.testing.expectEqual(@as(usize, 2), rc_reader.strongCount());
+            try std.testing.expectEqual(@as(usize, 2), rc_reader.as(Pipe).?.len());
+            try std.testing.expect(rc_closer.as(Pipe) != null);
+        }
+
+        // rc_closer dropped so rc_reader has strong == 1, then dispatch mutably + asMut!
+        try std.testing.expectEqual(@as(usize, 1), rc_reader.strongCount());
+        try std.testing.expectEqual(@as(?u8, 'X'), rc_reader.viewMut().?.readByte());
+        try std.testing.expectEqual(@as(?u8, 'Y'), rc_reader.viewMut().?.readByte());
+        try std.testing.expectEqual(@as(?u8, null), rc_reader.viewMut().?.readByte());
+        const pm = rc_reader.asMut(Pipe) orelse return error.TestUnexpectedResult;
+        pm.writeByte('Z');
+        try std.testing.expectEqual(@as(?u8, 'Z'), rc_reader.viewMut().?.readByte());
+    }
+
+    // 6. TrackedRcNode (1-arg `fn (*Self) void` deinit) via Rc(TrackedRcNode) -> fromRc -> upcast -> final drop.
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            const rc_t = try std.zest.Rc(TrackedRcNode).init(alloc, .{ .id = 33 });
+            const rc_sub = std.zest.Rc(MutNodeSub).fromRc(rc_t);
+            var rc_sup = rc_sub.upcast(RoNodeBase);
+            defer rc_sup.deinit(alloc);
+            try std.testing.expectEqual(@as(u32, 33), rc_sup.view().tag());
+            try std.testing.expectEqual(@as(u32, 33), rc_sup.as(TrackedRcNode).?.id);
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Round 6A Feature 2: Sound Same-Parameter Cursor Traversal
+// ---------------------------------------------------------------------------
+
+const XmlTreeNode = interface {
+    fn parent(self: *const Self) ?XmlTreeNode;
+    fn tag(self: *const Self) u32;
+
+    pub fn getRoot(self: Self) ?XmlTreeNode {
+        var cur: ?XmlTreeNode = self;
+        while (cur.?.parent()) |p| {
+            cur = p;
+        }
+        return cur;
+    }
+};
+
+const MutXmlTreeNode = interface {
+    fn parent(self: *Self) ?MutXmlTreeNode;
+    fn bump(self: *Self) void;
+    fn tag(self: *const Self) u32;
+
+    pub fn bumpToRoot(self: Self) ?MutXmlTreeNode {
+        var cur: ?MutXmlTreeNode = self;
+        while (cur) |n| {
+            n.bump();
+            if (n.parent()) |p| {
+                cur = p;
+            } else {
+                return cur;
+            }
+        }
+        return cur;
+    }
+};
+
+const ChainNode = struct {
+    id: u32,
+    up: ?std.zest.Box(ChainNode) = null,
+
+    pub fn parent(self: *const ChainNode) ?XmlTreeNode {
+        if (self.up) |*p| return p.get();
+        return null;
+    }
+
+    pub fn tag(self: *const ChainNode) u32 {
+        return self.id;
+    }
+};
+
+const MutChainNode = struct {
+    id: u32,
+    up: ?std.zest.Box(MutChainNode) = null,
+
+    pub fn parent(self: *MutChainNode) ?MutXmlTreeNode {
+        if (self.up) |*p| return p.getMut();
+        return null;
+    }
+
+    pub fn bump(self: *MutChainNode) void {
+        self.id += 1;
+    }
+
+    pub fn tag(self: *const MutChainNode) u32 {
+        return self.id;
+    }
+};
+
+const LinkedItem = struct {
+    val: i32,
+    next: ?std.zest.Box(LinkedItem) = null,
+};
+
+const TreeBranch = struct {
+    val: i32,
+    left: ?std.zest.Box(TreeBranch) = null,
+    right: ?std.zest.Box(TreeBranch) = null,
+};
+
+fn findLinkedTail(head: *const LinkedItem) ?*const LinkedItem {
+    var cur: ?*const LinkedItem = head;
+    while (cur) |n| {
+        if (n.next) |*nxt| {
+            cur = nxt.get();
+        } else {
+            return n;
+        }
+    }
+    return cur;
+}
+
+fn findOrResetNull(head: *const LinkedItem, target: i32) ?*const LinkedItem {
+    var cur: ?*const LinkedItem = head;
+    while (cur) |n| {
+        if (n.val == target) return n;
+        if (n.next) |*nxt| {
+            cur = nxt.get();
+        } else {
+            cur = null;
+        }
+    }
+    cur = null;
+    return cur;
+}
+
+fn walkFromNextField(head: *const LinkedItem) ?*const LinkedItem {
+    const start: *const LinkedItem = if (head.next) |*nxt| nxt.get() else return null;
+    var cur: ?*const LinkedItem = start;
+    while (cur) |n| {
+        if (n.next) |*nxt| {
+            cur = nxt.get();
+        } else {
+            return n;
+        }
+    }
+    return cur;
+}
+
+fn incrementMutList(head: *LinkedItem) void {
+    var cur: ?*LinkedItem = head;
+    while (cur) |n| {
+        n.val += 10;
+        if (n.next) |*nxt| {
+            cur = nxt.getMut();
+        } else {
+            cur = null;
+        }
+    }
+}
+
+fn descendTree(root: *const TreeBranch, target: i32) ?*const TreeBranch {
+    var cur: ?*const TreeBranch = root;
+    while (cur) |n| {
+        if (n.val == target) return n;
+        cur = if (target < n.val)
+            (if (n.left) |*l| l.get() else null)
+        else
+            (if (n.right) |*r| r.get() else null);
+    }
+    return cur;
+}
+
+test "round 6A feature 2: sound same-parameter cursor traversal (interface GetRoot, linked lists, null reset, tree walk)" {
+    const alloc = std.testing.allocator;
+
+    // 1. Read-only interface `GetRoot` loop (`var cur: ?XmlTreeNode = self; while (cur.?.parent()) |p| { cur = p; }`).
+    {
+        var leaf = blk: {
+            const root = try std.zest.Box(ChainNode).init(alloc, .{ .id = 100 });
+            const mid = mid_blk: {
+                var mid_val: ChainNode = .{ .id = 200, .up = root };
+                errdefer std.zest.deinitOwned(ChainNode, &mid_val, alloc);
+                break :mid_blk try std.zest.Box(ChainNode).init(alloc, mid_val);
+            };
+            var leaf_val: ChainNode = .{ .id = 300, .up = mid };
+            errdefer std.zest.deinitOwned(ChainNode, &leaf_val, alloc);
+            break :blk try std.zest.Box(ChainNode).init(alloc, leaf_val);
+        };
+        defer leaf.deinit(alloc);
+        const view: XmlTreeNode = leaf.get();
+        const found = view.getRoot() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 100), found.tag());
+        try std.testing.expect(found.as(ChainNode) != null);
+    }
+
+    // 2. Mutable interface `bumpToRoot` loop.
+    {
+        var leaf = blk: {
+            const root = try std.zest.Box(MutChainNode).init(alloc, .{ .id = 10 });
+            const mid = mid_blk: {
+                var mid_val: MutChainNode = .{ .id = 20, .up = root };
+                errdefer std.zest.deinitOwned(MutChainNode, &mid_val, alloc);
+                break :mid_blk try std.zest.Box(MutChainNode).init(alloc, mid_val);
+            };
+            var leaf_val: MutChainNode = .{ .id = 30, .up = mid };
+            errdefer std.zest.deinitOwned(MutChainNode, &leaf_val, alloc);
+            break :blk try std.zest.Box(MutChainNode).init(alloc, leaf_val);
+        };
+        defer leaf.deinit(alloc);
+        {
+            const view: MutXmlTreeNode = leaf.getMut();
+            const found = view.bumpToRoot() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u32, 11), found.tag());
+        }
+        try std.testing.expectEqual(@as(u32, 31), leaf.get().id);
+        try std.testing.expectEqual(@as(u32, 21), leaf.get().up.?.get().id);
+        try std.testing.expectEqual(@as(u32, 11), leaf.get().up.?.get().up.?.get().id);
+    }
+
+    // 3. Linked-list walk (`?*const LinkedItem`), null reset, and sub-field start.
+    {
+        var list = blk: {
+            const n3 = try std.zest.Box(LinkedItem).init(alloc, .{ .val = 30 });
+            const n2 = n2_blk: {
+                var n2_val: LinkedItem = .{ .val = 20, .next = n3 };
+                errdefer std.zest.deinitOwned(LinkedItem, &n2_val, alloc);
+                break :n2_blk try std.zest.Box(LinkedItem).init(alloc, n2_val);
+            };
+            var n1_val: LinkedItem = .{ .val = 10, .next = n2 };
+            errdefer std.zest.deinitOwned(LinkedItem, &n1_val, alloc);
+            break :blk try std.zest.Box(LinkedItem).init(alloc, n1_val);
+        };
+        defer list.deinit(alloc);
+        try std.testing.expectEqual(@as(i32, 30), findLinkedTail(list.get()).?.val);
+        try std.testing.expectEqual(@as(i32, 20), findOrResetNull(list.get(), 20).?.val);
+        try std.testing.expect(findOrResetNull(list.get(), 999) == null);
+        try std.testing.expectEqual(@as(i32, 30), walkFromNextField(list.get()).?.val);
+
+        // 4. Mutable linked-list walk (`?*LinkedItem`).
+        incrementMutList(list.getMut());
+        try std.testing.expectEqual(@as(i32, 20), list.get().val);
+        try std.testing.expectEqual(@as(i32, 30), list.get().next.?.get().val);
+        try std.testing.expectEqual(@as(i32, 40), list.get().next.?.get().next.?.get().val);
+    }
+
+    // 5. Conditional same-parameter tree descent (`cur = if (...) l.get() else r.get()`).
+    {
+        var tree = blk: {
+            const l_and_r = lr_blk: {
+                var l = try std.zest.Box(TreeBranch).init(alloc, .{ .val = 5 });
+                errdefer l.deinit(alloc);
+                const r = try std.zest.Box(TreeBranch).init(alloc, .{ .val = 15 });
+                break :lr_blk TreeBranch{ .val = 10, .left = l, .right = r };
+            };
+            var root_val = l_and_r;
+            errdefer std.zest.deinitOwned(TreeBranch, &root_val, alloc);
+            break :blk try std.zest.Box(TreeBranch).init(alloc, root_val);
+        };
+        defer tree.deinit(alloc);
+        try std.testing.expectEqual(@as(i32, 5), descendTree(tree.get(), 5).?.val);
+        try std.testing.expectEqual(@as(i32, 15), descendTree(tree.get(), 15).?.val);
+        try std.testing.expect(descendTree(tree.get(), 99) == null);
+    }
+
+    // 6. Interface method returning `?*const Owner` (`?*const LinkedItem`) yields a shared
+    //    `readonly_view` borrow so two concurrent calls on a mutable interface handle succeed.
+    {
+        const LinkedHolder = interface {
+            fn getNode(self: *const Self) ?*const LinkedItem;
+            fn bump(self: *Self) void;
+        };
+        const HolderImpl = struct {
+            head: LinkedItem,
+            pub fn getNode(self: *const @This()) ?*const LinkedItem {
+                return &self.head;
+            }
+            pub fn bump(self: *@This()) void {
+                self.head.val += 1;
+            }
+        };
+        const tail = try std.zest.Box(LinkedItem).init(alloc, .{ .val = 1 });
+        var h_impl: HolderImpl = .{ .head = .{ .val = 21, .next = tail } };
+        defer std.zest.deinitOwned(HolderImpl, &h_impl, alloc);
+        const h: LinkedHolder = &h_impl;
+        const a = h.getNode();
+        const b = h.getNode();
+        try std.testing.expectEqual(@as(i32, 42), a.?.val + b.?.val);
+        h.bump();
+        try std.testing.expectEqual(@as(i32, 22), h.getNode().?.val);
+    }
+}
