@@ -3665,10 +3665,26 @@ fn domLca(cfg: *const Cfg, a_in: BlockId, b_in: BlockId) BlockId {
     return a;
 }
 
+/// Returns true iff `candidate` is `.none` (outside all loops), equals `descendant`,
+/// or is an enclosing ancestor loop of `descendant`. Used by `sinkPureInsts` so pure
+/// instructions can sink OUT of inner loops into enclosing/exit blocks (strictly reducing
+/// execution frequency) without ever sinking into a deeper or unrelated sibling loop.
+fn isSameOrAncestorLoop(cfg: *const Cfg, candidate: cfg_mod.LoopId, descendant: cfg_mod.LoopId) bool {
+    if (candidate == .none or candidate == descendant) return true;
+    var cur = descendant;
+    while (cur != .none) {
+        if (cur == candidate) return true;
+        cur = cfg.loops[cur.index()].parent;
+    }
+    return false;
+}
+
 /// Target-independent pure-instruction sinking: moves pure, non-trapping
-/// computations down to the dominator-tree LCA of all their uses when that
-/// LCA stays in the exact same innermost loop (`block_loop` unchanged).
-/// Shortens live ranges across calls/diamonds without ever increasing execution count.
+/// computations down to the dominator-tree LCA of all their uses (walking up
+/// `idom` if the LCA lies inside a deeper or sibling loop) as long as the
+/// destination stays in the same or an enclosing/outer loop (`isSameOrAncestorLoop`).
+/// Shortens live ranges across calls/diamonds and sinks loop-exit-only address
+/// computations out of inner loops without ever increasing execution count.
 pub fn sinkPureInsts(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
     if (cfg.rpo.len <= 1 or cfg.is_irreducible) return 0;
     const num_insts = func.insts.items.len;
@@ -3708,10 +3724,18 @@ pub fn sinkPureInsts(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Err
                 ii -= 1;
                 const iid = func.blockConst(def_bb).insts.items[ii];
                 if (!isSinkablePureOp(func.instConst(iid).op)) continue;
-                const target_bb = lca[iid.index()];
+                var target_bb = lca[iid.index()];
                 if (target_bb == .none or target_bb == def_bb) continue;
                 if (!cfg.strictlyDominates(def_bb, target_bb)) continue;
-                if (cfg.block_loop[target_bb.index()] != def_loop) continue;
+                // Walk up `idom` if `target_bb` lies in a deeper or unrelated sibling loop:
+                // this sinks `L1`-defined values used only in sibling `L2` to `L2`'s preheader
+                // while never undoing LICM (never sinking into a loop not enclosing `def_bb`).
+                while (target_bb != def_bb and !isSameOrAncestorLoop(cfg, cfg.block_loop[target_bb.index()], def_loop)) {
+                    target_bb = cfg.idom[target_bb.index()];
+                    if (target_bb == .none) break;
+                }
+                if (target_bb == .none or target_bb == def_bb) continue;
+                if (!cfg.strictlyDominates(def_bb, target_bb)) continue;
 
                 _ = func.blockPtr(def_bb).insts.orderedRemove(ii);
                 try func.blockPtr(target_bb).insts.insert(gpa, 0, iid);
@@ -4168,9 +4192,37 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             const defs_slice = hdr_defs[0..total_hdr_defs];
 
             // Classify uses of header-defined values in all reachable blocks `u != hdr`.
+            // Allow promoting header defs to `exit_bb` params whenever ALL predecessors of `exit_bb`
+            // belong to this loop (either `hdr` or in-loop blocks dominated by `body_bb`, such as
+            // early `break` exits in 2-exit loops like Mandelbrot and insertion sort).
             var needs_body_param: [32]bool = @splat(false);
             var needs_exit_param: [32]bool = @splat(false);
-            const exit_single_pred = exit_bb.index() != 0 and cfg.preds(exit_bb).len == 1;
+            var exit_loop_only = exit_bb.index() != 0 and cfg.preds(exit_bb).len >= 1 and cfg.dominates(hdr, exit_bb);
+            var exit_has_body_preds = false;
+            if (exit_loop_only) {
+                for (cfg.preds(exit_bb)) |ep| {
+                    if (!in_loop[ep.index()]) {
+                        exit_loop_only = false;
+                        break;
+                    }
+                    if (ep != hdr) {
+                        exit_has_body_preds = true;
+                        if (!cfg.dominates(body_bb, ep)) {
+                            exit_loop_only = false;
+                            break;
+                        }
+                        const ep_tid = func.blockConst(ep).terminator() orelse {
+                            exit_loop_only = false;
+                            break;
+                        };
+                        const ep_op = func.instConst(ep_tid).op;
+                        if (ep_op != .jmp and ep_op != .br_if) {
+                            exit_loop_only = false;
+                            break;
+                        }
+                    }
+                }
+            }
             var escape_ok = true;
 
             const EscapeScanner = struct {
@@ -4199,7 +4251,7 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             for (cfg.rpo) |u| {
                 if (u == hdr) continue;
                 const in_body_dom = in_loop[u.index()] or cfg.dominates(body_bb, u);
-                const in_exit_dom = !in_body_dom and exit_single_pred and cfg.dominates(exit_bb, u);
+                const in_exit_dom = !in_body_dom and exit_loop_only and cfg.dominates(exit_bb, u);
                 var scanner: EscapeScanner = .{
                     .defs = defs_slice,
                     .in_body_dom = in_body_dom,
@@ -4215,6 +4267,15 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
                 if (!escape_ok) break;
             }
             if (!escape_ok) continue;
+
+            // If `exit_bb` also has early-exit predecessors inside `L \ {hdr}`, any header def
+            // promoted to an `exit_bb` parameter must also be forwarded through `body_bb` so
+            // those early-exit edges can pass `body_param_ids[di]` into `exit_bb`.
+            if (exit_has_body_preds) {
+                for (0..total_hdr_defs) |di| {
+                    if (needs_exit_param[di]) needs_body_param[di] = true;
+                }
+            }
 
             // Sanity-check incoming jump arities on `pre_bb` and every latch.
             const pre_args = if (pre_is_br_if) blk: {
@@ -4285,10 +4346,68 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
                         for (func.blockConst(u).insts.items) |iid| {
                             simplify_cfg.rewriteOperands(func, iid, body_repl);
                         }
-                    } else if (!in_body_dom and exit_single_pred and cfg.dominates(exit_bb, u) and any_exit_rewrites) {
+                    } else if (!in_body_dom and exit_loop_only and cfg.dominates(exit_bb, u) and any_exit_rewrites) {
                         for (func.blockConst(u).insts.items) |iid| {
                             simplify_cfg.rewriteOperands(func, iid, exit_repl);
                         }
+                    }
+                }
+            }
+
+            // Append promoted `exit_bb` arguments (`body_param_ids[di]`) to every in-loop
+            // early-exit predecessor `ep != hdr` targeting `exit_bb` (done AFTER rewriting
+            // `L \ {hdr}` so existing edge args already reference `body_bb`'s params).
+            if (any_exit_rewrites and exit_has_body_preds) {
+                const exit_preds = cfg.preds(exit_bb);
+                for (exit_preds, 0..) |ep, epi| {
+                    if (ep == hdr) continue;
+                    var dup = false;
+                    for (exit_preds[0..epi]) |prev| {
+                        if (prev == ep) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    const ep_tid = func.blockConst(ep).terminator().?;
+                    const ep_op = func.instConst(ep_tid).op;
+                    switch (ep_op) {
+                        .jmp => {
+                            if (func.instConst(ep_tid).data.jmp.target == exit_bb) {
+                                tmp_exit_args.clearRetainingCapacity();
+                                try tmp_exit_args.appendSlice(gpa, func.extraInsts(func.instConst(ep_tid).data.jmp.args));
+                                for (0..total_hdr_defs) |di| {
+                                    if (needs_exit_param[di]) try tmp_exit_args.append(gpa, body_param_ids[di]);
+                                }
+                                const new_range = try func.addInstList(gpa, tmp_exit_args.items);
+                                func.instPtr(ep_tid).data.jmp.args = new_range;
+                            }
+                        },
+                        .br_if => {
+                            const payload_idx = func.instConst(ep_tid).data.br_if.payload;
+                            const ep_br = func.getBrIf(payload_idx);
+                            if (ep_br.then_bb == exit_bb) {
+                                tmp_exit_args.clearRetainingCapacity();
+                                try tmp_exit_args.appendSlice(gpa, func.extraInsts(ep_br.then_args));
+                                for (0..total_hdr_defs) |di| {
+                                    if (needs_exit_param[di]) try tmp_exit_args.append(gpa, body_param_ids[di]);
+                                }
+                                const new_range = try func.addInstList(gpa, tmp_exit_args.items);
+                                func.extra.items[payload_idx + 1] = new_range.start;
+                                func.extra.items[payload_idx + 2] = new_range.len;
+                            }
+                            if (ep_br.else_bb == exit_bb) {
+                                tmp_exit_args.clearRetainingCapacity();
+                                try tmp_exit_args.appendSlice(gpa, func.extraInsts(ep_br.else_args));
+                                for (0..total_hdr_defs) |di| {
+                                    if (needs_exit_param[di]) try tmp_exit_args.append(gpa, body_param_ids[di]);
+                                }
+                                const new_range = try func.addInstList(gpa, tmp_exit_args.items);
+                                func.extra.items[payload_idx + 4] = new_range.start;
+                                func.extra.items[payload_idx + 5] = new_range.len;
+                            }
+                        },
+                        else => unreachable,
                     }
                 }
             }

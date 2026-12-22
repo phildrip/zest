@@ -396,10 +396,17 @@ pub fn tryGenerateX86_64(
     const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
     if (vec_stats.changedAny()) {
         post_licm_changed = true;
-        const scfg_v = try simplify_cfg.run(gpa, &ssa_func);
-        _ = scfg_v;
+        _ = try simplify_cfg.run(gpa, &ssa_func);
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        const gvn_v = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_v.changedAny()) {
+            const scfg_v2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_v2.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+        }
     }
 
     if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
@@ -786,6 +793,13 @@ pub fn tryGenerateAarch64(
             middle_end_changed = true;
             _ = try simplify_cfg.run(gpa, &ssa_func);
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            const gvn_v = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_v.changedAny()) {
+                const scfg_v2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_v2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
         }
 
         if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {

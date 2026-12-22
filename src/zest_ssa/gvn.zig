@@ -784,6 +784,13 @@ const GvnCtx = struct {
                 },
                 .store => {
                     const st = inst.data.store;
+                    // Unsafe non-volatile, non-atomic stores of `.undef` have no observable
+                    // effect (safe `.store_safe` already lowered `.undef` to `0xaa` poison).
+                    if (!st.flags.is_volatile and !st.flags.is_atomic and self.func.instConst(st.val).op == .undef) {
+                        self.removed.items[iid.index()] = true;
+                        self.stats.dce_removed += 1;
+                        continue;
+                    }
                     if (st.flags.is_volatile or st.flags.is_atomic) {
                         recent_len = 0;
                     } else {
@@ -1361,6 +1368,21 @@ const GvnCtx = struct {
                     return null;
                 }
             },
+            .vinsert => {
+                // Inserting exact bit-zero (`0` or `+0.0`, NOT `-0.0` whose sign bit is set)
+                // into an all-zero vector `vzero` is an identity operation. Collapses multi-lane
+                // zero-accumulator prologues (e.g. `dot_f64` SLP pack) to a single `vzero`.
+                const vec_id = inst.data.vinsert.vec;
+                const val_id = inst.data.vinsert.val;
+                if (self.func.instConst(vec_id).op == .vzero) {
+                    const val_i = self.func.instConst(val_id);
+                    const is_bit_zero = switch (val_i.op) {
+                        .iconst, .fconst => val_i.data.imm64 == 0,
+                        else => false,
+                    };
+                    if (is_bit_zero) return vec_id;
+                }
+            },
             .select => {
                 const c_id = inst.data.select.cond;
                 const t_id = inst.data.select.t;
@@ -1853,8 +1875,9 @@ fn isDeadInBoundsStackLoad(func: *const Func, inst: *const Inst) bool {
 }
 
 /// Replaces any `.ptr` block parameter `p_i` of block `B` where EVERY incoming edge
-/// passes `ptr_add(inv_base, arg_j)` (or self-passes `(p_i, p_j)`) for the same
-/// strictly-dominating `inv_base` and same integer block parameter `p_j` of `B`.
+/// passes `ptr_add(inv_base, arg_j)` or `ptr_add(inv_base, shl(arg_j, k))` (`1 <= k <= 3`)
+/// (or self-passes `(p_i, p_j)`) for the same strictly-dominating `inv_base`, same shift `k`,
+/// and same integer block parameter `p_j` of `B`.
 fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Allocator.Error!void {
     if (cfg.rpo.len <= 1 or cfg.is_irreducible) return;
 
@@ -1910,13 +1933,16 @@ fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats
 
             var matched_base: InstId = .none;
             var matched_pj: ?usize = null;
+            var matched_shift: u8 = 0;
 
             for (0..param_count) |pj| {
                 if (pj == pi) continue;
                 const jid = func.blockConst(bb).params.items[pj];
-                if (!func.instConst(jid).ty.isInt()) continue;
+                const jty = func.instConst(jid).ty;
+                if (!jty.isInt()) continue;
 
                 var common_base: InstId = .none;
+                var common_shift: ?u8 = null;
                 var saw_non_self = false;
                 var all_match = true;
                 for (edge_ranges.items) |er| {
@@ -1930,7 +1956,26 @@ fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats
                     if (arg_p == pid and arg_j == jid) continue;
 
                     const pa = func.instConst(arg_p);
-                    if (pa.op != .ptr_add or pa.data.bin.b != arg_j) {
+                    if (pa.op != .ptr_add) {
+                        all_match = false;
+                        break;
+                    }
+                    var edge_shift: u8 = 0;
+                    if (pa.data.bin.b == arg_j) {
+                        edge_shift = 0;
+                    } else if (jty == func.target.ptrIntType()) {
+                        const sh = func.instConst(pa.data.bin.b);
+                        if (sh.op != .shl or sh.ty != jty or sh.data.bin.a != arg_j) {
+                            all_match = false;
+                            break;
+                        }
+                        const sh_c = func.instConst(sh.data.bin.b);
+                        if (sh_c.op != .iconst or sh_c.data.imm64 < 1 or sh_c.data.imm64 > 3) {
+                            all_match = false;
+                            break;
+                        }
+                        edge_shift = @intCast(sh_c.data.imm64);
+                    } else {
                         all_match = false;
                         break;
                     }
@@ -1942,7 +1987,8 @@ fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats
                     }
                     if (common_base == .none) {
                         common_base = base;
-                    } else if (common_base != base) {
+                        common_shift = edge_shift;
+                    } else if (common_base != base or common_shift.? != edge_shift) {
                         all_match = false;
                         break;
                     }
@@ -1951,18 +1997,36 @@ fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats
                 if (all_match and saw_non_self and common_base != .none) {
                     matched_base = common_base;
                     matched_pj = pj;
+                    matched_shift = common_shift.?;
                     break;
                 }
             }
 
             if (matched_pj) |pj| {
                 const jid = func.blockConst(bb).params.items[pj];
-                const new_ptr = try func.appendInst(gpa, bb, .ptr_add, .ptr, .{
-                    .bin = .{ .a = matched_base, .b = jid },
-                });
-                // Move `new_ptr` to the start of `bb.insts` so it dominates all insts in `bb`.
-                _ = func.blockPtr(bb).insts.pop();
-                try func.blockPtr(bb).insts.insert(gpa, 0, new_ptr);
+                const new_ptr: InstId = if (matched_shift == 0) blk: {
+                    const np = try func.appendInst(gpa, bb, .ptr_add, .ptr, .{
+                        .bin = .{ .a = matched_base, .b = jid },
+                    });
+                    // Move `new_ptr` to the start of `bb.insts` so it dominates all insts in `bb`.
+                    _ = func.blockPtr(bb).insts.pop();
+                    try func.blockPtr(bb).insts.insert(gpa, 0, np);
+                    break :blk np;
+                } else blk: {
+                    const pit = func.target.ptrIntType();
+                    const sh_c = try func.addIconst(gpa, bb, pit, matched_shift);
+                    const sh_id = try func.appendInst(gpa, bb, .shl, pit, .{
+                        .bin = .{ .a = jid, .b = sh_c },
+                    });
+                    const np = try func.appendInst(gpa, bb, .ptr_add, .ptr, .{
+                        .bin = .{ .a = matched_base, .b = sh_id },
+                    });
+                    // Move `[sh_c, sh_id, np]` to the start of `bb.insts` preserving def-use order.
+                    const blk_insts = &func.blockPtr(bb).insts;
+                    blk_insts.items.len -= 3;
+                    try blk_insts.insertSlice(gpa, 0, &.{ sh_c, sh_id, np });
+                    break :blk np;
+                };
 
                 const rep = try gpa.alloc(InstId, func.insts.items.len);
                 defer gpa.free(rep);

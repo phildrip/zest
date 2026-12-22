@@ -37,6 +37,7 @@ pub const Stats = struct {
     blocks_removed: u32 = 0,
     params_removed: u32 = 0,
     if_converted: u32 = 0,
+    returns_merged: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
         return self.branches_folded > 0 or
@@ -46,7 +47,8 @@ pub const Stats = struct {
             self.blocks_merged > 0 or
             self.blocks_removed > 0 or
             self.params_removed > 0 or
-            self.if_converted > 0;
+            self.if_converted > 0 or
+            self.returns_merged > 0;
     }
 };
 
@@ -101,6 +103,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try foldRangeCheckBranches(gpa, func, &stats)) round_changed = true;
         if (try foldOrChainToBitmaskBranches(gpa, func, &stats)) round_changed = true;
         if (try foldValueRangeAndBitmask(gpa, func, &stats)) round_changed = true;
+        if (try tailMergeIdenticalReturnBlocks(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
         if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
         if (try mergeLinearBlocks(gpa, func, &stats)) round_changed = true;
@@ -3451,4 +3454,196 @@ pub fn lowerConstEqlBytesCalls(gpa: Allocator, func: *Func) Allocator.Error!usiz
         }
     }
     return lowered;
+}
+
+const TailRetKey = struct {
+    kind: enum(u8) { void_ret, iconst, fconst, vzero },
+    ty: ScalarType = .void,
+    imm64: u64 = 0,
+};
+
+const TailRetInfo = struct {
+    key: TailRetKey,
+    /// True when the block's return value requires no external non-`bb0` definition
+    /// (i.e. `ret void`, `ret` of a `bb0`-defined constant, or local `[const; ret const]`),
+    /// so ANY predecessor in the function can safely jump to this block without violating SSA.
+    self_contained: bool,
+};
+
+fn classifyTrivialRetBlock(func: *const Func, bb: BlockId) ?TailRetInfo {
+    const blk = func.blockConst(bb);
+    if (blk.params.items.len != 0) return null;
+    if (blk.insts.items.len == 1) {
+        const term = func.instConst(blk.insts.items[0]);
+        if (term.op != .ret) return null;
+        const vals = func.extraInsts(term.data.ret.vals);
+        if (vals.len == 0) {
+            return .{ .key = .{ .kind = .void_ret }, .self_contained = true };
+        }
+        if (vals.len == 1) {
+            const vi = func.instConst(vals[0]);
+            const sc = vi.block == BlockId.fromIndex(0);
+            return switch (vi.op) {
+                .iconst => .{ .key = .{ .kind = .iconst, .ty = vi.ty, .imm64 = vi.data.imm64 }, .self_contained = sc },
+                .fconst => .{ .key = .{ .kind = .fconst, .ty = vi.ty, .imm64 = vi.data.imm64 }, .self_contained = sc },
+                .vzero => .{ .key = .{ .kind = .vzero, .ty = vi.ty }, .self_contained = sc },
+                else => null,
+            };
+        }
+        return null;
+    }
+    if (blk.insts.items.len == 2) {
+        const cid = blk.insts.items[0];
+        const term = func.instConst(blk.insts.items[1]);
+        if (term.op != .ret) return null;
+        const vals = func.extraInsts(term.data.ret.vals);
+        if (vals.len != 1 or vals[0] != cid) return null;
+        const ci = func.instConst(cid);
+        return switch (ci.op) {
+            .iconst => .{ .key = .{ .kind = .iconst, .ty = ci.ty, .imm64 = ci.data.imm64 }, .self_contained = true },
+            .fconst => .{ .key = .{ .kind = .fconst, .ty = ci.ty, .imm64 = ci.data.imm64 }, .self_contained = true },
+            .vzero => .{ .key = .{ .kind = .vzero, .ty = ci.ty }, .self_contained = true },
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// Tail-merges identical parameterless `ret void` or `ret <const>` blocks (e.g.
+/// early-error `return 0` blocks in parsers/validators like `validateUtf8Count`)
+/// into a single self-contained canonical return block, shrinking code size and
+/// improving I-cache density.
+///
+/// Soundness: if the chosen canonical block referenced a constant defined in a
+/// non-entry block (not `bb0`), a local clone of that constant is materialized
+/// inside the canonical block before redirecting any predecessors, guaranteeing
+/// strict SSA dominance regardless of which predecessors now branch to it.
+fn tailMergeIdenticalReturnBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks <= 2) return false;
+
+    const Group = struct {
+        canon_bb: BlockId,
+        self_contained: bool,
+        count: u32,
+    };
+
+    var groups: std.AutoHashMapUnmanaged(TailRetKey, Group) = .empty;
+    defer groups.deinit(gpa);
+
+    const blk_keys = try gpa.alloc(?TailRetKey, num_blocks);
+    defer gpa.free(blk_keys);
+    @memset(blk_keys, null);
+
+    var any_mergeable = false;
+    for (1..num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const info = classifyTrivialRetBlock(func, bb) orelse continue;
+        blk_keys[bi] = info.key;
+        const gop = try groups.getOrPut(gpa, info.key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .canon_bb = bb,
+                .self_contained = info.self_contained,
+                .count = 1,
+            };
+        } else {
+            gop.value_ptr.count += 1;
+            if (!gop.value_ptr.self_contained and info.self_contained) {
+                gop.value_ptr.canon_bb = bb;
+                gop.value_ptr.self_contained = true;
+            }
+            any_mergeable = true;
+        }
+    }
+    if (!any_mergeable) return false;
+
+    // Ensure every multi-block canonical target is self-contained before redirecting edges.
+    var it = groups.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.count < 2 or entry.value_ptr.self_contained) continue;
+        const canon_bb = entry.value_ptr.canon_bb;
+        const key = entry.key_ptr.*;
+        const local_c: InstId = switch (key.kind) {
+            .iconst => try func.addIconst(gpa, canon_bb, key.ty, key.imm64),
+            .fconst => try func.appendInst(gpa, canon_bb, .fconst, key.ty, .{ .imm64 = key.imm64 }),
+            .vzero => try func.appendInst(gpa, canon_bb, .vzero, key.ty, .{ .none = {} }),
+            .void_ret => unreachable,
+        };
+        // Move `local_c` before the terminating `ret` and update `ret`'s operand to `local_c`.
+        const cblk = func.blockPtr(canon_bb);
+        const ret_id = cblk.insts.items[0];
+        cblk.insts.items[0] = local_c;
+        cblk.insts.items[1] = ret_id;
+        const new_vals = try func.addInstList(gpa, &.{local_c});
+        func.instPtr(ret_id).data.ret.vals = new_vals;
+        entry.value_ptr.self_contained = true;
+    }
+
+    const redirect = try gpa.alloc(BlockId, num_blocks);
+    defer gpa.free(redirect);
+    @memset(redirect, .none);
+    for (1..num_blocks) |bi| {
+        const key = blk_keys[bi] orelse continue;
+        const g = groups.get(key).?;
+        if (g.count >= 2 and g.canon_bb.index() != bi) {
+            redirect[bi] = g.canon_bb;
+        }
+    }
+
+    var changed = false;
+    for (0..num_blocks) |bi| {
+        const blk = func.blockConst(BlockId.fromIndex(@intCast(bi)));
+        if (blk.insts.items.len == 0) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instConst(term_id);
+        switch (term.op) {
+            .jmp => {
+                const dst = redirect[term.data.jmp.target.index()];
+                if (dst != .none) {
+                    func.instPtr(term_id).data.jmp.target = dst;
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+            },
+            .br_if => {
+                const payload = term.data.br_if.payload;
+                const br = func.getBrIf(payload);
+                const then_dst = redirect[br.then_bb.index()];
+                if (then_dst != .none) {
+                    func.extra.items[payload + 0] = @backingInt(then_dst);
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+                const else_dst = redirect[br.else_bb.index()];
+                if (else_dst != .none) {
+                    func.extra.items[payload + 3] = @backingInt(else_dst);
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+            },
+            .br_table => {
+                const payload = term.data.br_table.payload;
+                const view = func.getBrTable(payload);
+                const def_dst = redirect[view.default_bb.index()];
+                if (def_dst != .none) {
+                    func.extra.items[payload + 0] = @backingInt(def_dst);
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+                for (0..view.case_count) |ci| {
+                    const base = payload + 4 + ci * 7;
+                    const c_bb: BlockId = @fromBackingInt(func.extra.items[base + 4]);
+                    const c_dst = redirect[c_bb.index()];
+                    if (c_dst != .none) {
+                        func.extra.items[base + 4] = @backingInt(c_dst);
+                        stats.returns_merged += 1;
+                        changed = true;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return changed;
 }

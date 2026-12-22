@@ -5041,3 +5041,88 @@ test "perf-hillclimb Rank 4: br_table uses leal for load-zext u8 and preserves m
         try testing.expect(saw_rr_movzx_r10d);
     }
 }
+
+test "phase2 rank7: Emit.isReachableWithinTail distinguishes real loops and br_table cycles from cold-branch merges" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const Emit = @import("../../../codegen/x86_64/Emit.zig");
+
+    const nop_inst: Mir.Inst = .{ .tag = .nop, .ops = .none, .data = .{ .none = .{ .fixes = ._ } } };
+    const ret_inst: Mir.Inst = .{ .tag = .ret, .ops = .none, .data = .{ .none = .{ .fixes = ._ } } };
+    const mkJmp = struct {
+        fn f(target: Mir.Inst.Index) Mir.Inst {
+            return .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = ._mp, .inst = target } } };
+        }
+    }.f;
+    const mkJcc = struct {
+        fn f(target: Mir.Inst.Index) Mir.Inst {
+            return .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = ._b, .inst = target } } };
+        }
+    }.f;
+
+    var work: std.ArrayListUnmanaged(Mir.Inst.Index) = .empty;
+    defer work.deinit(gpa);
+
+    // 1. Cold out-of-line branch inside an outer loop:
+    //    0: outer loop header (nop)
+    //    1: jb 5 (cold swap arm)
+    //    2: merge block (nop)  <-- targeted by backward `jmp 2` at index 6!
+    //    3: jb 0 (real outer loop backedge!)
+    //    4: ret
+    //    5: cold arm (nop)
+    //    6: jmp 2 (backward jump to merge block!)
+    {
+        var insts: std.MultiArrayList(Mir.Inst) = .empty;
+        defer insts.deinit(gpa);
+        for ([_]Mir.Inst{
+            nop_inst, // 0: outer loop header
+            mkJcc(5), // 1: branch to cold arm
+            nop_inst, // 2: straight-line merge block
+            mkJcc(0), // 3: real outer loop backedge
+            ret_inst, // 4: exit
+            nop_inst, // 5: cold arm
+            mkJmp(2), // 6: backward rejoin to merge block
+        }) |mi| try insts.append(gpa, mi);
+        const mir: Mir = .{
+            .instructions = insts.slice(),
+            .extra = &.{},
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = &.{},
+            .frame_locs = .empty,
+        };
+        var visited: [7]u32 = @splat(0);
+        // Real outer loop header (3 -> 0) MUST be recognized!
+        try testing.expect(try Emit.isReachableWithinTail(mir, 0, 3, &visited, 1, &work, gpa));
+        // Cold-branch merge (6 -> 2) MUST NOT be marked as a loop header!
+        try testing.expect(!try Emit.isReachableWithinTail(mir, 2, 6, &visited, 2, &work, gpa));
+    }
+
+    // 2. Round 1 Finding 2: `br_table` dispatch loop where table entry points directly to
+    //    `target_i = jmp start_r` (so `resolveJumpTarget(entry)` follows past `target_i` to `start_r`).
+    //    0: dispatch header (nop)
+    //    1: jmp %rax (indirect switch jump via table [2, 3])
+    //    2: ret
+    //    3: jmp 0 (backedge!)
+    {
+        var insts: std.MultiArrayList(Mir.Inst) = .empty;
+        defer insts.deinit(gpa);
+        for ([_]Mir.Inst{
+            nop_inst, // 0: dispatch header
+            .{ .tag = .j, .ops = .r, .data = .{ .r = .{ .fixes = ._mp, .r1 = .rax } } }, // 1: indirect jump
+            ret_inst, // 2: exit arm
+            mkJmp(0), // 3: backedge arm
+        }) |mi| try insts.append(gpa, mi);
+        const tbl = [_]Mir.Inst.Index{ 2, 3 };
+        const mir: Mir = .{
+            .instructions = insts.slice(),
+            .extra = &.{},
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = &tbl,
+            .frame_locs = .empty,
+        };
+        var visited: [4]u32 = @splat(0);
+        try testing.expect(try Emit.isReachableWithinTail(mir, 0, 3, &visited, 1, &work, gpa));
+    }
+}

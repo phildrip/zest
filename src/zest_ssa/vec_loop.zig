@@ -2036,6 +2036,123 @@ fn vectorizeSlpLoop(
     const orig_exit_args = try gpa.dupe(InstId, func.extraInsts(orig_exit_range));
     defer gpa.free(orig_exit_args);
 
+    // Fast single-IV path for `.iv_plus_k_ule_limit` (`while (i + K <= limit)`):
+    // Guard `K <= limit <= M - K` (single unsigned check `(limit -% K) <= M - 2*K`) AND
+    // `init_iv <= limit - K` once in `entry_bb`, then run a single-IV bottom-tested
+    // `vec_body` comparing `v_iv_next <= limit_adj`!
+    //
+    // Why this is both faster and 100% wraparound-sound:
+    // - Eliminates the 2nd live induction variable `i + K`, the 3-move swap cycle on the
+    //   backedge, and the extra unconditional `jmp` (e.g. `dot_f64` shrinks to 6 insns/iter!).
+    // - Whenever `limit < K`, `init_iv > limit - K`, or `limit > M - K` (wrapping edge case),
+    //   `entry_bb` jumps directly to `m.header` (preserving exact original semantics for all
+    //   2^W inputs and avoiding `vzero`/`vzeroupper` when `limit < K`).
+    // - On exit from `vec_body`, `v_iv_next` satisfies `limit - K < v_iv_next <= limit <= M - K`,
+    //   so `unpack_bb -> m.header(unpacked)` exits `m.header` on the very first check and keeps
+    //   `m.header` dominating `live_exit_bb` (zero rewriting of `orig_hdr_params` needed).
+    if (m.slp_bound_mode == .iv_plus_k_ule_limit) {
+        const entry_bb = try func.addBlock(gpa);
+        var entry_params: [1 + MAX_SLP_LANES]InstId = undefined;
+        for (0..num_hdr_params) |pi| {
+            entry_params[pi] = try func.addBlockParam(gpa, entry_bb, hdr_param_tys[pi]);
+        }
+        redirectOutsidePreds(func, m.header, m.body, entry_bb);
+
+        const c_step = try func.addIconst(gpa, entry_bb, ptr_int_ty, m.slp_count);
+        const limit_val: InstId = if (m.limit_in_header_const) |imm|
+            try func.addIconst(gpa, entry_bb, ptr_int_ty, imm)
+        else
+            m.limit_id;
+        const limit_adj = try func.appendInst(gpa, entry_bb, .sub, ptr_int_ty, .{
+            .bin = .{ .a = limit_val, .b = c_step },
+        });
+        const max_u: u64 = if (ptr_int_ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const c_max_adj = try func.addIconst(gpa, entry_bb, ptr_int_ty, max_u - 2 * @as(u64, m.slp_count));
+        const in_range = try func.appendInst(gpa, entry_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = .ule, .a = limit_adj, .b = c_max_adj },
+        });
+        const init_iv = entry_params[m.iv_param_idx];
+        const has_trip = try func.appendInst(gpa, entry_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = .ule, .a = init_iv, .b = limit_adj },
+        });
+        const can_vec = try func.appendInst(gpa, entry_bb, .bit_and, .i1, .{
+            .bin = .{ .a = in_range, .b = has_trip },
+        });
+
+        const pack_bb = try func.addBlock(gpa);
+        const vec_body = try func.addBlock(gpa);
+        const unpack_bb = try func.addBlock(gpa);
+        _ = try func.addBrIf(gpa, entry_bb, can_vec, pack_bb, &.{}, m.header, entry_params[0..num_hdr_params]);
+
+        var splat_cache: SplatCache = .empty;
+        defer splat_cache.deinit(gpa);
+        try collectSplats(gpa, func, pack_bb, &splat_cache, m, m.slp_lanes[0].rhs_expr, vec_ty, vec_cfg);
+
+        var v_inits: [4]InstId = undefined;
+        for (0..num_vecs) |g| {
+            var acc_v = try func.appendInst(gpa, pack_bb, .vzero, vec_ty, .{ .none = {} });
+            for (0..lanes) |l| {
+                const lane_info = m.slp_lanes[g * lanes + l];
+                const init_scalar = entry_params[lane_info.param_idx];
+                acc_v = try func.appendInst(gpa, pack_bb, .vinsert, vec_ty, .{
+                    .vinsert = .{ .elem = m.vec_elem, .lane = @intCast(l), .vec = acc_v, .val = init_scalar },
+                });
+            }
+            v_inits[g] = acc_v;
+        }
+
+        const v_iv = try func.addBlockParam(gpa, vec_body, ptr_int_ty);
+        var v_acc_params: [4]InstId = undefined;
+        for (0..num_vecs) |g| {
+            v_acc_params[g] = try func.addBlockParam(gpa, vec_body, vec_ty);
+        }
+
+        var addr_cache: LoopAddrCache = .{ .v_iv = v_iv, .ptr_int_ty = ptr_int_ty };
+        defer addr_cache.deinit(gpa);
+
+        var v_acc_nexts: [4]InstId = undefined;
+        for (0..num_vecs) |g| {
+            const vrhs = try emitVecExpr(gpa, func, pack_bb, vec_body, m, m.slp_lanes[0].rhs_expr, vec_ty, lanes, vec_cfg, &splat_cache, &addr_cache, @intCast(g));
+            v_acc_nexts[g] = try func.appendInst(gpa, vec_body, .vbin, vec_ty, .{
+                .vbin = .{ .op = m.slp_vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[g], .b = vrhs },
+            });
+        }
+        const v_iv_next = try func.appendInst(gpa, vec_body, .add, ptr_int_ty, .{
+            .bin = .{ .a = v_iv, .b = c_step },
+        });
+        const more = try func.appendInst(gpa, vec_body, .icmp, .i1, .{
+            .icmp = .{ .cond = .ule, .a = v_iv_next, .b = limit_adj },
+        });
+
+        var next_args: [5]InstId = undefined;
+        next_args[0] = v_iv_next;
+        for (0..num_vecs) |g| next_args[1 + g] = v_acc_nexts[g];
+        _ = try func.addBrIf(gpa, vec_body, more, vec_body, next_args[0 .. 1 + num_vecs], unpack_bb, next_args[0 .. 1 + num_vecs]);
+
+        var pack_args: [5]InstId = undefined;
+        pack_args[0] = init_iv;
+        for (0..num_vecs) |g| pack_args[1 + g] = v_inits[g];
+        _ = try func.addJmp(gpa, pack_bb, vec_body, pack_args[0 .. 1 + num_vecs]);
+
+        const out_iv = try func.addBlockParam(gpa, unpack_bb, ptr_int_ty);
+        var out_accs: [4]InstId = undefined;
+        for (0..num_vecs) |g| {
+            out_accs[g] = try func.addBlockParam(gpa, unpack_bb, vec_ty);
+        }
+        var unpacked: [1 + MAX_SLP_LANES]InstId = undefined;
+        unpacked[m.iv_param_idx] = out_iv;
+        for (0..num_vecs) |g| {
+            for (0..lanes) |l| {
+                const lane_info = m.slp_lanes[g * lanes + l];
+                unpacked[lane_info.param_idx] = try func.appendInst(gpa, unpack_bb, .vextract, m.elem_ty, .{
+                    .vextract = .{ .elem = m.vec_elem, .lane = @intCast(l), .a = out_accs[g] },
+                });
+            }
+        }
+        _ = try func.addJmp(gpa, unpack_bb, m.header, unpacked[0..num_hdr_params]);
+        return;
+    }
+
     // 1. `pack_bb`: receive original header params, pack K scalars into `num_vecs` vector accumulators,
     //    and hoist all loop-invariant scalar broadcasts.
     const pack_bb = try func.addBlock(gpa);
@@ -2078,21 +2195,11 @@ fn vectorizeSlpLoop(
         v_acc_params[g] = try func.addBlockParam(gpa, vec_hdr, vec_ty);
     }
 
-    // Build `vec_hdr` condition matching the exact original trip condition!
-    var v_iv_next_hdr: InstId = .none;
-    const hdr_cond: InstId = switch (m.slp_bound_mode) {
-        .iv_ult_limit => try func.appendInst(gpa, vec_hdr, .icmp, .i1, .{
-            .icmp = .{ .cond = .ult, .a = v_iv, .b = limit_val },
-        }),
-        .iv_plus_k_ule_limit => blk: {
-            v_iv_next_hdr = try func.appendInst(gpa, vec_hdr, .add, ptr_int_ty, .{
-                .bin = .{ .a = v_iv, .b = c_step },
-            });
-            break :blk try func.appendInst(gpa, vec_hdr, .icmp, .i1, .{
-                .icmp = .{ .cond = .ule, .a = v_iv_next_hdr, .b = limit_val },
-            });
-        },
-    };
+    // Build `vec_hdr` condition for `.iv_ult_limit` (`.iv_plus_k_ule_limit` returned above).
+    assert(m.slp_bound_mode == .iv_ult_limit);
+    const hdr_cond = try func.appendInst(gpa, vec_hdr, .icmp, .i1, .{
+        .icmp = .{ .cond = .ult, .a = v_iv, .b = limit_val },
+    });
     _ = try func.addBrIf(gpa, vec_hdr, hdr_cond, vec_body, &.{}, unpack_bb, &.{});
 
     // 3. `vec_body`: execute lane-parallel vector updates for each vector group `0..num_vecs-1`.
@@ -2106,10 +2213,7 @@ fn vectorizeSlpLoop(
             .vbin = .{ .op = m.slp_vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[g], .b = vrhs },
         });
     }
-    const v_iv_next = if (v_iv_next_hdr != .none)
-        v_iv_next_hdr
-    else
-        try func.appendInst(gpa, vec_body, .add, ptr_int_ty, .{ .bin = .{ .a = v_iv, .b = c_step } });
+    const v_iv_next = try func.appendInst(gpa, vec_body, .add, ptr_int_ty, .{ .bin = .{ .a = v_iv, .b = c_step } });
 
     var back_args: [5]InstId = undefined;
     back_args[0] = v_iv_next;
