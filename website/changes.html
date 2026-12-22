@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changes &amp; Roadmap — Zest</title>
-  <meta name="description" content="What Zest changes from Zig, what is still rough, and the roadmap from v0.1.1 to v1.0.">
+  <meta name="description" content="What Zest changes from Zig, what is still rough, and the roadmap from v0.1.2 to v1.0.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.1</span>
+          <span class="brand-ver">v0.1.2</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -53,7 +53,7 @@
             <thead>
               <tr>
                 <th>Area</th>
-                <th>Zest <code>v0.1.1</code></th>
+                <th>Zest <code>v0.1.2</code></th>
               </tr>
             </thead>
             <tbody>
@@ -94,12 +94,12 @@
       <li><strong>Code size (<code>.text</code>, compiled machine-code size on disk):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
       <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>, source-text lexing):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
       <li><strong>Interfaces:</strong> Go-style <code>interface</code> dynamic dispatch for <code>View</code> and <code>Box</code> is designed, not yet landed.</li>
-      <li><strong>GPU backends:</strong> Experimental <code>std.zest.gpu</code> (SPIR-V 1.6, bare-metal AMD <code>/dev/kfd</code> <code>gfx90c</code>, <code>SimGpu</code>, and <code>std.zest.gpu.trace</code>) ships as a <code>v0.1.1</code> preview; NVIDIA PTX and Apple Metal backends are planned.</li>
+      <li><strong>GPU backends:</strong> Experimental <code>std.zest.gpu</code> (SPIR-V 1.6, bare-metal AMD <code>/dev/kfd</code> <code>gfx90c</code>, <code>SimGpu</code>, and <code>std.zest.gpu.trace</code>) ships as a <code>v0.1.2</code> preview; NVIDIA PTX and Apple Metal backends are planned.</li>
     </ul>
 
     <h2>Roadmap</h2>
 
-    <h3><code>v0.1.1</code> &mdash; Public Alpha <span class="badge badge-pass">Released</span></h3>
+    <h3><code>v0.1.2</code> &mdash; Public Alpha <span class="badge badge-pass">Released</span></h3>
     <ul>
       <li>Compile-time memory safety in <code>.zest</code> files with a strict <code>.zest</code> / <code>.zig</code> boundary.</li>
       <li>Native <code>ZestSSA</code> backend on Linux <code>x86_64</code>/<code>aarch64</code> (AVX2 &amp; NEON auto-vectorization), Windows <code>x86_64</code>, and macOS <code>aarch64</code>.</li>
@@ -130,7 +130,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.1 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.1.2 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

@@ -34,6 +34,8 @@ pub fn build(b: *std.Build) void {
         "benchmarks.html",
         "changes.html",
         "install.html",
+        "install.sh",
+        "install.ps1",
         "style.css",
         "zest.js",
         "wasm/zest_demo.zest",

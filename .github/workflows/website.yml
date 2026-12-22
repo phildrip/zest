@@ -27,9 +27,9 @@ jobs:
     name: Build & Verify Website
     runs-on: ubuntu-latest
     env:
-      ZEST_VERSION: "0.1.1"
-      ZEST_RELEASE_TAG: "zest-0.1.1"
-      ZEST_SHA256: "1122cfc9982116d6357f057d60be15060d3f3e3ca8f1d65b0a5e77858fdc7bef"
+      ZEST_VERSION: "0.1.2"
+      ZEST_RELEASE_TAG: "zest-0.1.2"
+      ZEST_SHA256: "34ebf8d16b4c7e2dbbc4c9207a82c987bb04c098b0365d917d295e55dc2be9b1"
       ZEST_JOBS: "4"
     steps:
       - name: Checkout repository
@@ -56,13 +56,51 @@ jobs:
           zest build -j"${ZEST_JOBS}" test
           zest build -j"${ZEST_JOBS}"
 
-      - name: Verify JS, WASM exports, HTML structure, and zero external URLs
+      - name: Verify JS, WASM exports, HTML structure, installers, and zero external URLs
         run: |
           node --check website/zest-out/site/zest.js
-          if grep -rnE "https?://" website/zest-out/site/ --exclude="*.wasm" --exclude="*.woff2"; then
-            echo "ERROR: external URL found in built site"
-            exit 1
-          fi
+          python3 -c '
+          import os, re
+          site = "website/zest-out/site"
+          tag_url_re = re.compile(r"<[^>]*https?://", re.IGNORECASE)
+          proto_rel_re = re.compile(r"(?:src|href|action|poster|srcset)\s*=\s*[\"\x27]?\s*//", re.IGNORECASE)
+          any_url_re = re.compile(r"https?://[^\s\"\x27<>`)]+")
+          allowed_install_url_re = re.compile(r"^https://zestlang\.org/install\.(?:sh|ps1)$")
+          scanned = 0
+          for root, _, files in os.walk(site):
+              for fname in sorted(files):
+                  if fname.endswith((".wasm", ".woff2")) or fname in ("install.sh", "install.ps1"):
+                      continue
+                  path = os.path.join(root, fname)
+                  rel = os.path.relpath(path, site)
+                  text = open(path).read()
+                  scanned += 1
+                  m_tag = tag_url_re.search(text)
+                  assert not m_tag, f"{rel}: forbidden external URL in HTML tag: {m_tag.group(0)}"
+                  m_proto = proto_rel_re.search(text)
+                  assert not m_proto, f"{rel}: forbidden protocol-relative URL: {m_proto.group(0)}"
+                  for u in any_url_re.findall(text):
+                      assert rel == "install.html" and allowed_install_url_re.match(u), f"{rel}: unexpected URL {u}"
+          assert scanned > 0, "no files scanned in built site"
+          print(f"Zero external URLs check OK ({scanned} files scanned)")
+          '
+          sh -n website/zest-out/site/install.sh
+          bash -n website/zest-out/site/install.sh
+          python3 -c '
+          import os, re
+          ver = os.environ["ZEST_VERSION"]
+          base = "https://github.com/phildrip/zest/releases/download"
+          sh_text = open("website/zest-out/site/install.sh").read()
+          ps_text = open("website/zest-out/site/install.ps1").read()
+          assert f"DEFAULT_ZEST_VERSION=\"{ver}\"" in sh_text, "install.sh: pinned ZEST_VERSION mismatch"
+          assert f"'\''{ver}'\''" in ps_text, "install.ps1: pinned ZEST_VERSION mismatch"
+          for name, txt in (("install.sh", sh_text), ("install.ps1", ps_text)):
+              urls = re.findall(r"https?://[A-Za-z0-9][^\s\"'\''<>`)]*", txt)
+              assert urls, f"{name}: no URLs found"
+              for u in urls:
+                  assert u.startswith(base) or u.startswith("https://zestlang.org/install."), f"{name}: unexpected URL {u}"
+          print("Installer scripts check OK")
+          '
           node -e '
             const fs = require("fs");
             (async () => {
