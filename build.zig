@@ -11,7 +11,7 @@ const DevEnv = @import("src/dev.zig").Env;
 const zest_version_util = @import("src/zest_version.zig");
 
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 17, .patch = 1 };
-const zest_version: std.SemanticVersion = .{ .major = 0, .minor = 2, .patch = 0 };
+const zest_version: std.SemanticVersion = .{ .major = 0, .minor = 3, .patch = 0 };
 const stack_size = 46 * 1024 * 1024;
 
 const IoMode = enum { threaded, evented };
