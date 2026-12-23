@@ -393,6 +393,16 @@ fn fileExists(io: Io, path: []const u8) bool {
     return fileExistsInDir(io, Io.Dir.cwd(), path);
 }
 
+/// Reads the Linux kernel release string via `uname(2)` rather than
+/// `/proc/sys/kernel/osrelease` because procfs reports `st_size == 0`, causing
+/// size-guided reads like `readFileAlloc` to return an empty slice.
+pub fn readLinuxKernelRelease(arena: Allocator) ?[]const u8 {
+    const uts = std.posix.uname();
+    const trimmed = mem.trim(u8, mem.sliceTo(&uts.release, 0), " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return arena.dupe(u8, trimmed) catch null;
+}
+
 /// Returns the native async I/O backend name expected for the compile-time target OS.
 fn platformAsyncIoBackend() []const u8 {
     return switch (builtin.os.tag) {
@@ -453,10 +463,9 @@ pub fn collectReport(
     var async_status: Status = .ok;
 
     if (builtin.os.tag == .linux) {
-        if (Io.Dir.cwd().readFileAlloc(io, "/proc/sys/kernel/osrelease", arena, .limited(256))) |raw| {
-            const trimmed = mem.trim(u8, raw, " \t\r\n");
-            kernel_release = trimmed;
-            kernel_ver = parseKernelVersion(trimmed);
+        if (readLinuxKernelRelease(arena)) |rel| {
+            kernel_release = rel;
+            kernel_ver = parseKernelVersion(rel);
             if (kernel_ver) |kv| {
                 const rec = isIoUringRecommended(kv);
                 io_uring_rec = rec;
@@ -464,7 +473,7 @@ pub fn collectReport(
             } else {
                 async_status = .warn;
             }
-        } else |_| {
+        } else {
             async_status = .warn;
         }
     }
@@ -575,14 +584,15 @@ pub fn renderTextReport(report: DoctorReport, writer: *Io.Writer) !void {
 
     // 2. Native Async I/O
     if (report.async_io.kernel_release) |rel| {
-        const note = if (report.async_io.io_uring_recommended == true)
+        const display_rel = if (rel.len > 0) rel else "unknown";
+        const note = if (rel.len > 0 and report.async_io.io_uring_recommended == true)
             "5.19+ recommended"
         else
             "Linux 5.19+ recommended for io_uring";
         try writer.print("{s:<6} Native Async I/O: {s} (kernel {s}; {s})\n", .{
             report.async_io.status.tag(),
             report.async_io.backend,
-            rel,
+            display_rel,
             note,
         });
     } else {
@@ -1114,4 +1124,65 @@ test "renderJsonReport and renderTextReport handle null optionals and unhealthy 
     try testing.expect(root.get("async_io").?.object.get("kernel_release").? == .null);
     try testing.expect(root.get("cache").?.object.get("path").? == .null);
     try testing.expect(root.get("workspace").?.object.get("cwd").? == .null);
+}
+
+test "collectReport retrieves valid non-empty Linux kernel release" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env: process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+
+    const report = collectReport(arena, testing.io, &env, "0.3.0-dev");
+    try testing.expect(report.async_io.kernel_release != null);
+    try testing.expect(report.async_io.kernel_release.?.len > 0);
+    try testing.expect(report.async_io.kernel_version != null);
+}
+
+test "renderTextReport never prints empty kernel release string" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const empty_rel: DoctorReport = .{
+        .toolchain = .{
+            .status = .ok,
+            .zest_version = "0.3.0-dev",
+            .zig_version = "0.17.1",
+            .target = "x86_64-linux",
+            .exe_path = null,
+            .std_zest_path = "/opt/zest/lib/std/zest.zig",
+            .std_zest_ok = true,
+        },
+        .async_io = .{
+            .status = .warn,
+            .backend = "io_uring",
+            .kernel_release = "",
+            .kernel_version = null,
+            .io_uring_recommended = null,
+        },
+        .cache = .{ .status = .info, .path = null, .stats = .{} },
+        .workspace = .{
+            .status = .info,
+            .cwd = null,
+            .has_build_zig = false,
+            .zest_enabled = false,
+            .has_src_dir = false,
+            .src_stats = .{},
+        },
+        .gpu = .{
+            .status = .info,
+            .summary = "SimGpu (CPU)",
+            .kfd_present = false,
+            .drm_render_present = false,
+        },
+    };
+
+    var text_buf: Io.Writer.Allocating = .init(gpa);
+    defer text_buf.deinit();
+    try renderTextReport(empty_rel, &text_buf.writer);
+    try testing.expect(mem.indexOf(u8, text_buf.written(), "kernel ;") == null);
+    try testing.expect(mem.indexOf(u8, text_buf.written(), "kernel unknown") != null);
 }
