@@ -649,7 +649,10 @@ pub fn updateFile(
 
         var timer = comp.startTimer();
         // Any potential AST errors are converted to ZIR errors when we run AstGen/ZonGen.
-        file.tree = try Ast.parse(gpa, source, .{ .mode = file.getMode() });
+        file.tree = try Ast.parse(gpa, source, .{
+            .mode = file.getMode(),
+            .is_zest = mem.endsWith(u8, file.path.sub_path, ".zest"),
+        });
         if (timer.finish(io)) |ns_parse| {
             comp.mutex.lockUncancelable(io);
             defer comp.mutex.unlock(io);
@@ -905,6 +908,10 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
                             old_zir.getOpaqueDecl(old_inst).src_line,
                             new_zir.getOpaqueDecl(new_inst).src_line,
                         },
+                        .interface_decl => .{
+                            old_zir.getInterfaceDecl(old_inst).src_line,
+                            new_zir.getInterfaceDecl(new_inst).src_line,
+                        },
                         .reify_enum => .{
                             old_zir.extraData(Zir.Inst.ReifyEnum, old_data.extended.operand).data.src_line,
                             new_zir.extraData(Zir.Inst.ReifyEnum, new_data.extended.operand).data.src_line,
@@ -945,7 +952,7 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
             // If this is a `struct_decl` etc, we must invalidate any outdated namespace dependencies.
             const has_namespace = switch (old_tag) {
                 .extended => switch (old_data.extended.opcode) {
-                    .struct_decl, .union_decl, .opaque_decl, .enum_decl => true,
+                    .struct_decl, .union_decl, .opaque_decl, .enum_decl, .interface_decl => true,
                     else => false,
                 },
                 else => false,
@@ -4471,10 +4478,7 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     const zir = &file.zir.?;
 
     const decls = switch (container) {
-        .@"struct" => zir.getStructDecl(inst_info.inst).decls,
-        .@"union" => zir.getUnionDecl(inst_info.inst).decls,
-        .@"enum" => zir.getEnumDecl(inst_info.inst).decls,
-        .@"opaque" => zir.getOpaqueDecl(inst_info.inst).decls,
+        .@"struct", .@"union", .@"enum", .@"opaque" => zir.typeDecls(inst_info.inst),
     };
 
     try pt.scanNamespace(namespace_index, decls);

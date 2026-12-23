@@ -181,6 +181,16 @@ intern_pool: InternPool = .empty,
 /// (index 0), and non-`null` for all others.
 analysis_in_progress: std.array_hash_map.Auto(AnalUnit, ?*const DependencyReason) = .empty,
 zest_inline_cache: ZestOpt.InlineCache = .empty,
+/// Side-table mapping Core `.zest` interface struct types (`InternPool.Index`) to
+/// their resolved method list, transitive embeds, reified `VTable` type, and mutability.
+interface_types: std.AutoHashMapUnmanaged(InternPool.Index, InterfaceInfo) = .empty,
+/// Canonical static `.rodata` UAV vtable pointer cache keyed by `(iface_ty, concrete_ty)`.
+/// Guarantees exact pointer equality for `iface.as(Concrete)` across modules and after upcasts.
+interface_vtables: std.AutoHashMapUnmanaged(InterfaceVtableKey, InternPool.Index) = .empty,
+/// Provisional `I.Const` projection entries populated while `resolveInterfaceFields`
+/// is resolving `I`'s virtual method prototypes, allowing signatures such as
+/// `fn parent(self: *const Self) ?Self.Const;` to resolve without a layout cycle.
+interface_provisional_const_views: std.AutoHashMapUnmanaged(InternPool.Index, ProvisionalConstView) = .empty,
 /// The ErrorMsg memory is owned by the `AnalUnit`, using Module's general purpose allocator.
 failed_analysis: std.array_hash_map.Auto(AnalUnit, *ErrorMsg) = .empty,
 /// This `AnalUnit` failed semantic analysis because it required analysis of another `AnalUnit` which itself failed.
@@ -1169,7 +1179,10 @@ pub const File = struct {
         if (file.tree) |*tree| return tree;
 
         const source = try file.getSource(zcu);
-        file.tree = try .parse(zcu.gpa, source, .{ .mode = file.getMode() });
+        file.tree = try .parse(zcu.gpa, source, .{
+            .mode = file.getMode(),
+            .is_zest = std.mem.endsWith(u8, file.path.sub_path, ".zest"),
+        });
         return &file.tree.?;
     }
 
@@ -2412,6 +2425,7 @@ pub const LazySrcLoc = struct {
                             .union_decl => zir.getUnionDecl(resolved_ti.inst).src_node,
                             .enum_decl => zir.getEnumDecl(resolved_ti.inst).src_node,
                             .opaque_decl => zir.getOpaqueDecl(resolved_ti.inst).src_node,
+                            .interface_decl => zir.getInterfaceDecl(resolved_ti.inst).src_node,
                             .reify_enum => zir.extraData(
                                 Zir.Inst.ReifyEnum,
                                 inst.data.extended.operand,
@@ -2437,6 +2451,7 @@ pub const LazySrcLoc = struct {
                         .union_decl => zir.getUnionDecl(resolved_ti.inst).fields_baseline_src_node,
                         .enum_decl => zir.getEnumDecl(resolved_ti.inst).fields_baseline_src_node,
                         .opaque_decl => unreachable, // opaque type decls do not have fields
+                        .interface_decl => zir.getInterfaceDecl(resolved_ti.inst).src_node,
                         else => unreachable,
                     },
                     .type_decl_arg => switch (inst.data.extended.opcode) {
@@ -2941,6 +2956,16 @@ pub fn deinit(zcu: *Zcu) void {
         for (zcu.failed_types.values()) |value| value.destroy(gpa);
         zcu.analysis_in_progress.deinit(gpa);
         zcu.zest_inline_cache.deinit(gpa);
+        {
+            var it = zcu.interface_types.valueIterator();
+            while (it.next()) |info| {
+                gpa.free(info.methods);
+                gpa.free(info.embeds);
+            }
+            zcu.interface_types.deinit(gpa);
+            zcu.interface_vtables.deinit(gpa);
+            zcu.interface_provisional_const_views.deinit(gpa);
+        }
         zcu.failed_analysis.deinit(gpa);
         zcu.transitive_failed_analysis.deinit(gpa);
         zcu.dependency_loops.deinit(gpa);
@@ -3540,6 +3565,13 @@ pub fn mapOldZirToNew(
                 const old = old_zir.getOpaqueDecl(match_item.old_inst);
                 const new = new_zir.getOpaqueDecl(match_item.new_inst);
                 if (old.captures.len != new.captures.len) continue;
+            },
+            .interface_decl => {
+                const old = old_zir.getInterfaceDecl(match_item.old_inst);
+                const new = new_zir.getInterfaceDecl(match_item.new_inst);
+                if (old.captures.len != new.captures.len) continue;
+                if (old.embed_body_lens.len != new.embed_body_lens.len) continue;
+                if (old.method_names.len != new.method_names.len) continue;
             },
             else => unreachable,
         }
@@ -5589,4 +5621,140 @@ pub fn activate(zcu: *Zcu, tid: PerThread.Id) Active {
 }
 pub fn acquire(zcu: *Zcu) Active {
     return zcu.activate(.acquire(zcu.comp.io));
+}
+
+/// One flattened method slot in a Core `.zest` structural interface `VTable`.
+pub const InterfaceMethod = struct {
+    /// Interned method name.
+    name: InternPool.NullTerminatedString,
+    /// Erased vtable function type: `fn (*anyopaque / *const anyopaque, ...) Ret`.
+    vtable_fn_ty: InternPool.Index,
+    /// VTable field type: `*const fn (*anyopaque / *const anyopaque, ...) Ret`.
+    vtable_fn_ptr_ty: InternPool.Index,
+    /// True iff param 0 was `*Self` (false iff `*const Self`).
+    is_mut: bool,
+    /// True iff the interface declares a default virtual method body (`__zest_default_<name>`).
+    has_default: bool = false,
+    /// Interned private synthetic decl name on `declaring_iface` (`"__zest_default_<name>"`)
+    /// when `has_default` is true; `.empty` otherwise.
+    default_decl_name: InternPool.NullTerminatedString = .empty,
+    /// Originating interface type that declared this method (used for diamond embed
+    /// deduplication, conflict diagnostics, and looking up `default_decl_name`).
+    declaring_iface: InternPool.Index,
+};
+
+/// One transitive embedded super-interface pointer stored in a sub-interface's `VTable`,
+/// enabling O(1) upcasts that preserve exact `&VTable(Super, Concrete)` identity for `.as(Concrete)`.
+pub const InterfaceEmbed = struct {
+    /// Interned super-interface type.
+    super_ty: InternPool.Index,
+    /// Synthetic field name in `VTable` (e.g. `"__embed_0"`).
+    vtable_field_name: InternPool.NullTerminatedString,
+    /// Field index in `VTable` (`methods.len + k`).
+    vtable_field_index: u32,
+};
+
+/// Resolved metadata for a `.zest`-only Go-style structural interface type.
+/// Stored in `Zcu.interface_types` keyed by the interface struct's `InternPool.Index`.
+pub const InterfaceInfo = struct {
+    /// Reified `VTable` struct type (`InternPool.Index`).
+    vtable_ty: InternPool.Index,
+    /// True iff any direct or embedded method takes `*Self` (exclusive mutable View).
+    is_mut: bool,
+    /// When this entry is a compiler-synthesized read-only view projection `I.Const`,
+    /// holds the underlying mutable interface `I`; otherwise `.none`.
+    base_iface: InternPool.Index = .none,
+    /// Cached read-only projection `I.Const` (`I` itself when `!is_mut`, or the
+    /// synthesized const-view struct when `is_mut`; `.none` until materialized).
+    const_view: InternPool.Index = .none,
+    /// Flattened methods (own + embedded, deduplicated across diamond embeds).
+    /// Method `i` lives at field index `1 + i` of `vtable_ty`.
+    methods: []InterfaceMethod,
+    /// Transitive embedded super-interfaces (deduplicated).
+    /// Embed `k` lives at field index `1 + methods.len + k` of `vtable_ty`.
+    embeds: []InterfaceEmbed,
+};
+
+/// Cache key for canonical static `.rodata` interface VTable UAV pointers.
+pub const InterfaceVtableKey = struct {
+    iface_ty: InternPool.Index,
+    concrete_ty: InternPool.Index,
+};
+
+/// Provisional `I.Const` identity mapping active only during `resolveInterfaceFields(I)`.
+pub const ProvisionalConstView = struct {
+    const_ty: InternPool.Index,
+    base_ty: InternPool.Index,
+};
+
+/// Returns true iff `name` is a compiler-reserved or synthetic interface member
+/// name that user declarations and embedded-interface auto-forwarding must never expose.
+pub fn isReservedInterfaceMemberName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "ptr") or
+        std.mem.eql(u8, name, "vtable") or
+        std.mem.eql(u8, name, "as") or
+        std.mem.eql(u8, name, "from") or
+        std.mem.eql(u8, name, "assertImpl") or
+        std.mem.eql(u8, name, "vtableFor") or
+        std.mem.eql(u8, name, "VTable") or
+        std.mem.eql(u8, name, "Const") or
+        std.mem.eql(u8, name, "__zest_is_interface") or
+        std.mem.eql(u8, name, "__zest_is_mut") or
+        std.mem.startsWith(u8, name, "__zest_default_");
+}
+
+/// Returns the namespace owning associated declarations (`pub const`, `pub fn`, etc.)
+/// for interface `iface_ty`. Synthesized read-only projections `I.Const` delegate to
+/// their underlying mutable interface `I`'s namespace.
+pub fn interfaceDeclNamespace(zcu: *Zcu, iface_ty: Type) ?InternPool.NamespaceIndex {
+    if (zcu.interface_types.get(iface_ty.toIntern())) |info| {
+        if (info.base_iface != .none) {
+            return Type.fromInterned(info.base_iface).getNamespace(zcu).unwrap();
+        }
+    }
+    if (zcu.interface_provisional_const_views.get(iface_ty.toIntern())) |prov| {
+        return Type.fromInterned(prov.base_ty).getNamespace(zcu).unwrap();
+    }
+    return iface_ty.getNamespace(zcu).unwrap();
+}
+
+/// Returns the canonical interface type used for static VTable caching and structural
+/// implementation checks: `I` for both `I` and its read-only projection `I.Const`.
+pub fn canonicalInterfaceType(zcu: *const Zcu, iface_ty: Type) Type {
+    if (zcu.interface_types.get(iface_ty.toIntern())) |info| {
+        if (info.base_iface != .none) return .fromInterned(info.base_iface);
+    }
+    return iface_ty;
+}
+
+/// Returns true iff resolved interface `sub_ty` transitively embeds `super_ty`.
+/// Because `InterfaceInfo.embeds` already stores the transitive closure of embedded
+/// super-interfaces, this is a flat linear scan over the small `embeds` slice.
+pub fn interfaceEmbeds(zcu: *const Zcu, sub_ty: InternPool.Index, super_ty: InternPool.Index) bool {
+    const info = zcu.interface_types.get(sub_ty) orelse return false;
+    for (info.embeds) |emb| {
+        if (emb.super_ty == super_ty) return true;
+    }
+    return false;
+}
+
+/// Returns true iff `ty` is a declared Core `.zest` `interface { ... }` struct type.
+/// Works even before `ty`'s layout has been resolved by inspecting its ZIR opcode.
+pub fn isInterfaceType(zcu: *const Zcu, ty: Type) bool {
+    if (ty.toIntern() == .none) return false;
+    if (zcu.interface_types.contains(ty.toIntern())) return true;
+    if (zcu.interface_provisional_const_views.contains(ty.toIntern())) return true;
+    const ip = &zcu.intern_pool;
+    switch (ip.indexToKey(ty.toIntern())) {
+        .struct_type => {
+            const st = ip.loadStructType(ty.toIntern());
+            if (st.is_reified) return false;
+            const resolved = st.zir_index.resolveFull(ip) orelse return false;
+            const file = zcu.fileByIndex(resolved.file);
+            const zir = file.zir orelse return false;
+            const inst = zir.instructions.get(@backingInt(resolved.inst));
+            return inst.tag == .extended and inst.data.extended.opcode == .interface_decl;
+        },
+        else => return false,
+    }
 }

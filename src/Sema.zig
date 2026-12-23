@@ -37,6 +37,7 @@ const LowerZon = @import("Sema/LowerZon.zig");
 const arith = @import("Sema/arith.zig");
 const Module = @import("Module.zig");
 const ZestCheck = @import("zest_check.zig");
+const ZestCore = @import("zest_core.zig");
 
 pt: Zcu.PerThread,
 /// Alias to `zcu.gpa`.
@@ -1376,6 +1377,7 @@ fn analyzeBodyInner(
                     .enum_decl          => try sema.zirEnumDecl(          block, inst),
                     .union_decl         => try sema.zirUnionDecl(         block, inst),
                     .opaque_decl        => try sema.zirOpaqueDecl(        block, inst),
+                    .interface_decl     => try sema.zirInterfaceDecl(     block, inst),
                     .tuple_decl         => try sema.zirTupleDecl(         block, extended),
                     .this               => try sema.zirThis(              block, extended),
                     .ret_addr           => try sema.zirRetAddr(           block, extended),
@@ -4244,6 +4246,9 @@ fn zirCoercePtrElemTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileE
     const uncoerced_val = sema.resolveInst(extra.rhs);
     const maybe_wrapped_ptr_ty = try sema.resolveTypeOrPoison(block, LazySrcLoc.unneeded, extra.lhs) orelse return uncoerced_val;
     const ptr_ty = maybe_wrapped_ptr_ty.optEuBaseType(zcu);
+    if (zcu.isInterfaceType(ptr_ty)) {
+        return uncoerced_val;
+    }
     assert(ptr_ty.zigTypeTag(zcu) == .pointer); // validated by a previous instruction
     const elem_ty = ptr_ty.childType(zcu);
     switch (ptr_ty.ptrSize(zcu)) {
@@ -4342,7 +4347,8 @@ fn zirValidateRefTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     // In case of GenericPoison, we don't actually have a type, so this will be
     // treated as an untyped address-of operator.
     const ty_operand = try sema.resolveTypeOrPoison(block, src, un_tok.operand) orelse return;
-    if (ty_operand.optEuBaseType(zcu).zigTypeTag(zcu) != .pointer) {
+    const base_ty = ty_operand.optEuBaseType(zcu);
+    if (base_ty.zigTypeTag(zcu) != .pointer and !zcu.isInterfaceType(base_ty)) {
         return sema.failWithOwnedErrorMsg(block, msg: {
             const msg = try sema.errMsg(src, "expected type '{f}', found pointer", .{ty_operand.fmt(zcu)});
             errdefer msg.destroy(sema.gpa);
@@ -4375,6 +4381,9 @@ fn zirValidateArrayInitRefTy(
     const extra = sema.code.extraData(Zir.Inst.ArrayInitRefTy, pl_node.payload_index).data;
     const maybe_wrapped_ptr_ty = try sema.resolveTypeOrPoison(block, LazySrcLoc.unneeded, extra.ptr_ty) orelse return .generic_poison_type;
     const ptr_ty = maybe_wrapped_ptr_ty.optEuBaseType(zcu);
+    if (zcu.isInterfaceType(ptr_ty)) {
+        return .generic_poison_type;
+    }
     assert(ptr_ty.zigTypeTag(zcu) == .pointer); // validated by a previous instruction
     switch (zcu.intern_pool.indexToKey(ptr_ty.toIntern())) {
         .ptr_type => |ptr_type| switch (ptr_type.flags.size) {
@@ -4561,6 +4570,13 @@ fn validateStructInit(
     const gpa = comp.gpa;
     const io = comp.io;
     const ip = &zcu.intern_pool;
+
+    if (zcu.isInterfaceType(struct_ty) and block.getFileScope(zcu).mod != zcu.std_mod) {
+        return sema.fail(block, init_src, "cannot construct interface '{f}' directly with struct literal; coerce a pointer '&value' or use '{f}.from(&value)'", .{
+            struct_ty.fmt(zcu),
+            struct_ty.fmt(zcu),
+        });
+    }
 
     // Tracks whether each field was explicitly initialized.
     const found_fields = try gpa.alloc(bool, struct_ty.structFieldCount(zcu));
@@ -6252,6 +6268,20 @@ fn zirCall(
                 .no_embedded_nulls,
             );
             const field_name_src = block.src(.{ .node_offset_field_name = inst_data.src_node });
+            if (try sema.tryInterfaceSpecialCall(
+                block,
+                inst,
+                callee_src,
+                call_src,
+                field_name_src,
+                inst_data.src_node,
+                object_ptr,
+                field_name,
+                args_len,
+                @ptrCast(sema.code.extra[extra.end..]),
+            )) |special_result| {
+                return special_result;
+            }
             break :blk try sema.fieldCallBind(block, callee_src, object_ptr, field_name, field_name_src);
         },
     };
@@ -7521,6 +7551,10 @@ fn zirElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const maybe_wrapped_ptr_ty = try sema.resolveTypeOrPoison(block, LazySrcLoc.unneeded, un_node.operand) orelse return .generic_poison_type;
     const ptr_ty = maybe_wrapped_ptr_ty.optEuBaseType(zcu);
+    if (zcu.isInterfaceType(ptr_ty)) {
+        // An interface erases the concrete pointee type, so behave like `*anyopaque`.
+        return .generic_poison_type;
+    }
     assert(ptr_ty.zigTypeTag(zcu) == .pointer); // validated by a previous instruction
     const elem_ty = ptr_ty.childType(zcu);
     if (elem_ty.toIntern() == .anyopaque_type) {
@@ -12937,11 +12971,35 @@ fn zirHasDecl(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     const container_type = try sema.resolveType(block, lhs_src, extra.lhs);
     const decl_name = try sema.resolveConstStringIntern(block, rhs_src, extra.rhs, .{ .simple = .decl_name });
 
+    // Querying `"__zest_is_interface"` never demands container layout and succeeds
+    // on non-container types (returning `false`), so `std.zest.Box(T)` can branch on
+    // interfaces without triggering `@typeInfo` dependency loops on recursive structs.
+    if (decl_name.eqlSlice("__zest_is_interface", &zcu.intern_pool)) {
+        return if (zcu.isInterfaceType(container_type)) .bool_true else .bool_false;
+    }
+
     try sema.checkNamespaceType(block, lhs_src, container_type);
 
-    const namespace = container_type.getNamespace(zcu).unwrap() orelse return .bool_false;
+    if (zcu.isInterfaceType(container_type)) {
+        const ip = &zcu.intern_pool;
+        if (decl_name.eqlSlice("from", ip) or decl_name.eqlSlice("assertImpl", ip) or decl_name.eqlSlice("Const", ip)) {
+            return .bool_true;
+        }
+        if (block.getFileScope(zcu).mod == zcu.std_mod and
+            (decl_name.eqlSlice("__zest_is_mut", ip) or
+                decl_name.eqlSlice("VTable", ip) or
+                decl_name.eqlSlice("vtableFor", ip)))
+        {
+            return .bool_true;
+        }
+    }
+
+    const namespace = zcu.interfaceDeclNamespace(container_type) orelse return .bool_false;
     if (try sema.lookupInNamespace(block, namespace, decl_name)) |lookup| {
-        if (lookup.accessible == .public) {
+        return if (lookup.accessible == .public) .bool_true else .bool_false;
+    }
+    if (zcu.isInterfaceType(container_type)) {
+        if (try sema.lookupEmbeddedInterfaceDecl(block, rhs_src, container_type, decl_name, "declaration", false)) |_| {
             return .bool_true;
         }
     }
@@ -15825,7 +15883,14 @@ fn analyzeCmp(
         .{ .insts = &.{ lhs, rhs } },
         .{ .override = &.{ lhs_src, rhs_src } },
     );
-    if (!resolved_type.isSelfComparable(zcu, is_equality_cmp)) {
+    const is_iface_eq = is_equality_cmp and blk_ieq: {
+        var base_ty = resolved_type;
+        while (base_ty.zigTypeTag(zcu) == .optional) {
+            base_ty = base_ty.optionalChild(zcu);
+        }
+        break :blk_ieq zcu.isInterfaceType(base_ty);
+    };
+    if (!is_iface_eq and !resolved_type.isSelfComparable(zcu, is_equality_cmp)) {
         return sema.fail(block, src, "operator {s} not allowed for type '{f}'", .{
             compareOperatorName(op), resolved_type.fmt(zcu),
         });
@@ -15864,6 +15929,37 @@ fn cmpSelf(
     const maybe_rhs_val = sema.resolveValue(casted_rhs);
     if (maybe_lhs_val) |v| if (v.isUndef(zcu)) return .undef_bool;
     if (maybe_rhs_val) |v| if (v.isUndef(zcu)) return .undef_bool;
+
+    // Built-in identity equality (`==` / `!=`) for Core `.zest` structural interfaces
+    // and arbitrarily nested optionals thereof (`I`, `?I`, ...), lowered via
+    // `std.zest.interface.{eql,neq}` so no raw pointer ops escape into Core `.zest`
+    // and all backends work without struct-equality codegen changes.
+    {
+        var cmp_base_ty = resolved_type;
+        while (cmp_base_ty.zigTypeTag(zcu) == .optional) {
+            cmp_base_ty = cmp_base_ty.optionalChild(zcu);
+        }
+        if (zcu.isInterfaceType(cmp_base_ty)) {
+            assert(op == .eq or op == .neq);
+            const cmp_fn = try sema.getStdZestInterfaceDecl(block, src, if (op == .eq) "eql" else "neq");
+            const cmp_fn_ty = sema.typeOf(cmp_fn);
+            return try sema.analyzeCall(
+                block,
+                cmp_fn,
+                cmp_fn_ty,
+                src,
+                src,
+                .auto,
+                false,
+                .{ .resolved = .{
+                    .src = src,
+                    .args = &.{ casted_lhs, casted_rhs },
+                } },
+                null,
+                .call,
+            );
+        }
+    }
 
     const runtime_src: LazySrcLoc = src: {
         if (maybe_lhs_val) |lhs_val| {
@@ -18664,6 +18760,9 @@ fn zirStructInitEmptyResult(sema: *Sema, block: *Block, inst: Zir.Inst.Index, is
 
     const init_ty = if (is_byref) ty: {
         const ptr_ty = ty_operand.optEuBaseType(zcu);
+        if (zcu.isInterfaceType(ptr_ty)) {
+            return sema.uavRef(.empty_tuple);
+        }
         assert(ptr_ty.zigTypeTag(zcu) == .pointer); // validated by a previous instruction
         switch (ptr_ty.ptrSize(zcu)) {
             // Use a zero-length array for a slice or many-ptr result
@@ -18979,6 +19078,13 @@ fn finishStructInit(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
+
+    if (zcu.isInterfaceType(struct_ty) and block.getFileScope(zcu).mod != zcu.std_mod) {
+        return sema.fail(block, init_src, "cannot construct interface '{f}' directly with struct literal; coerce a pointer '&value' or use '{f}.from(&value)'", .{
+            struct_ty.fmt(zcu),
+            struct_ty.fmt(zcu),
+        });
+    }
 
     var root_msg: ?*Zcu.ErrorMsg = null;
     errdefer if (root_msg) |msg| msg.destroy(sema.gpa);
@@ -26525,9 +26631,45 @@ fn fieldVal(
                     return Air.internedToRef(enum_val.toIntern());
                 },
                 .@"struct", .@"opaque" => {
+                    if (zcu.isInterfaceType(child_type)) {
+                        if (field_name.eqlSlice("__zest_is_interface", ip)) {
+                            return .bool_true;
+                        }
+                        if (field_name.eqlSlice("Const", ip)) {
+                            const const_ty = try sema.getOrCreateInterfaceConstView(field_name_src, child_type);
+                            return .fromType(const_ty);
+                        }
+                        if (block.getFileScope(zcu).mod != zcu.std_mod and
+                            std.mem.startsWith(u8, field_name.toSlice(ip), "__zest_default_"))
+                        {
+                            return sema.failWithBadMemberAccess(block, child_type, field_name_src, field_name);
+                        }
+                        if (block.getFileScope(zcu).mod == zcu.std_mod) {
+                            if (field_name.eqlSlice("__zest_is_mut", ip)) {
+                                if (zcu.interface_provisional_const_views.get(child_type.toIntern())) |prov| {
+                                    return if (child_type.toIntern() == prov.const_ty) .bool_false else .bool_true;
+                                }
+                                try sema.ensureLayoutResolved(child_type, src, .type_info);
+                                const info = zcu.interface_types.get(child_type.toIntern()).?;
+                                return if (info.is_mut) .bool_true else .bool_false;
+                            }
+                            if (field_name.eqlSlice("VTable", ip)) {
+                                try sema.ensureLayoutResolved(child_type, src, .type_info);
+                                const info = zcu.interface_types.get(child_type.toIntern()).?;
+                                return .fromType(.fromInterned(info.vtable_ty));
+                            }
+                        }
+                    }
                     if (!child_type.isTuple(zcu) and child_type.toIntern() != .anyopaque_type) {
-                        if (try sema.namespaceLookupVal(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
-                            return inst;
+                        if (zcu.interfaceDeclNamespace(child_type)) |decl_ns| {
+                            if (try sema.namespaceLookupVal(block, src, decl_ns, field_name)) |inst| {
+                                return inst;
+                            }
+                        }
+                        if (zcu.isInterfaceType(child_type)) {
+                            if (try sema.lookupEmbeddedInterfaceDecl(block, field_name_src, child_type, field_name, "declaration", true)) |emb_decl| {
+                                return try sema.analyzeNavVal(block, src, emb_decl.nav);
+                            }
                         }
                     }
                     return sema.failWithBadMemberAccess(block, child_type, src, field_name);
@@ -26853,8 +26995,44 @@ fn fieldPtr(
                     return uavRef(sema, idx_val);
                 },
                 .@"struct", .@"opaque" => {
-                    if (try sema.namespaceLookupRef(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
-                        return inst;
+                    if (zcu.isInterfaceType(child_type)) {
+                        if (field_name.eqlSlice("__zest_is_interface", ip)) {
+                            return uavRef(sema, .true);
+                        }
+                        if (field_name.eqlSlice("Const", ip)) {
+                            const const_ty = try sema.getOrCreateInterfaceConstView(field_name_src, child_type);
+                            return uavRef(sema, .fromInterned(const_ty.toIntern()));
+                        }
+                        if (block.getFileScope(zcu).mod != zcu.std_mod and
+                            std.mem.startsWith(u8, field_name.toSlice(ip), "__zest_default_"))
+                        {
+                            return sema.failWithBadMemberAccess(block, child_type, field_name_src, field_name);
+                        }
+                        if (block.getFileScope(zcu).mod == zcu.std_mod) {
+                            if (field_name.eqlSlice("__zest_is_mut", ip)) {
+                                if (zcu.interface_provisional_const_views.get(child_type.toIntern())) |prov| {
+                                    return uavRef(sema, if (child_type.toIntern() == prov.const_ty) .false else .true);
+                                }
+                                try sema.ensureLayoutResolved(child_type, src, .type_info);
+                                const info = zcu.interface_types.get(child_type.toIntern()).?;
+                                return uavRef(sema, if (info.is_mut) .true else .false);
+                            }
+                            if (field_name.eqlSlice("VTable", ip)) {
+                                try sema.ensureLayoutResolved(child_type, src, .type_info);
+                                const info = zcu.interface_types.get(child_type.toIntern()).?;
+                                return uavRef(sema, .fromInterned(info.vtable_ty));
+                            }
+                        }
+                    }
+                    if (zcu.interfaceDeclNamespace(child_type)) |decl_ns| {
+                        if (try sema.namespaceLookupRef(block, src, decl_ns, field_name)) |inst| {
+                            return inst;
+                        }
+                    }
+                    if (zcu.isInterfaceType(child_type)) {
+                        if (try sema.lookupEmbeddedInterfaceDecl(block, field_name_src, child_type, field_name, "declaration", true)) |emb_decl| {
+                            return try sema.analyzeNavRef(block, src, emb_decl.nav);
+                        }
                     }
                     return sema.failWithBadMemberAccess(block, child_type, field_name_src, field_name);
                 },
@@ -26930,6 +27108,40 @@ fn fieldCallBind(
     find_field: {
         switch (concrete_ty.zigTypeTag(zcu)) {
             .@"struct" => {
+                if (zcu.interface_types.get(concrete_ty.toIntern())) |iface_info| {
+                    if (block.getFileScope(zcu).mod != zcu.std_mod and
+                        std.mem.startsWith(u8, field_name.toSlice(ip), "__zest_default_"))
+                    {
+                        return sema.fail(block, field_name_src, "no field or member function named '{f}' in '{f}'", .{
+                            field_name.fmt(ip),
+                            concrete_ty.fmt(zcu),
+                        });
+                    }
+                    for (iface_info.methods, 0..) |m, mi| {
+                        if (m.name == field_name) {
+                            if (iface_info.base_iface != .none and m.is_mut) {
+                                return sema.fail(block, field_name_src, "cannot call mutable interface method '{f}' on read-only interface '{f}'", .{
+                                    field_name.fmt(ip),
+                                    concrete_ty.fmt(zcu),
+                                });
+                            }
+                            const vtable_field_ptr = try sema.structFieldPtrByIndex(block, src, object_ptr, 1, concrete_ty);
+                            const vtable_ptr = try sema.analyzeLoad(block, src, vtable_field_ptr, src);
+                            // Field 0 of `I.VTable` is always `_tag: u64`; method thunks start at index 1.
+                            const fn_ptr_ptr = try sema.structFieldPtrByIndex(block, src, vtable_ptr, @intCast(1 + mi), .fromInterned(iface_info.vtable_ty));
+                            const fn_ptr = try sema.analyzeLoad(block, src, fn_ptr_ptr, src);
+                            const raw_ptr_field_ptr = try sema.structFieldPtrByIndex(block, src, object_ptr, 0, concrete_ty);
+                            const iface_raw_ptr = try sema.analyzeLoad(block, src, raw_ptr_field_ptr, src);
+                            return .{ .method = .{
+                                .func_inst = fn_ptr,
+                                .arg0_inst = iface_raw_ptr,
+                            } };
+                        }
+                    }
+                    // Fall through to namespace method lookup for associated `pub fn` helpers
+                    // (e.g. `pub fn writeString(self: Self, ...)`) while keeping `.ptr`/`.vtable` hidden.
+                    break :find_field;
+                }
                 if (zcu.typeToStruct(concrete_ty)) |struct_type| {
                     const field_index = struct_type.nameIndex(ip, field_name) orelse break :find_field;
                     return sema.finishFieldCallBind(block, src, ptr_ty, field_index, object_ptr);
@@ -26968,66 +27180,151 @@ fn fieldCallBind(
 
     // If we get here, we need to look for a decl in the struct type instead.
     const found_nav = found_nav: {
-        const namespace = concrete_ty.getNamespace(zcu).unwrap() orelse
+        const namespace = zcu.interfaceDeclNamespace(concrete_ty) orelse
             break :found_nav null;
-        const nav_index = try sema.namespaceLookup(block, src, namespace, field_name) orelse
-            break :found_nav null;
+        if (try sema.namespaceLookup(block, src, namespace, field_name)) |nav_index| {
+            const decl_val = try sema.analyzeNavVal(block, src, nav_index);
+            const decl_type = sema.typeOf(decl_val);
+            if (zcu.typeToFunc(decl_type)) |func_type| f: {
+                if (func_type.param_types.len == 0) break :f;
 
-        const decl_val = try sema.analyzeNavVal(block, src, nav_index);
-        const decl_type = sema.typeOf(decl_val);
-        if (zcu.typeToFunc(decl_type)) |func_type| f: {
-            if (func_type.param_types.len == 0) break :f;
-
-            const first_param_type: Type = .fromInterned(func_type.param_types.get(ip)[0]);
-            if (first_param_type.isGenericPoison() or
-                (first_param_type.zigTypeTag(zcu) == .pointer and
-                    (first_param_type.ptrSize(zcu) == .one or
-                        first_param_type.ptrSize(zcu) == .c) and
-                    first_param_type.childType(zcu).eql(concrete_ty)))
-            {
-                // Note that if the param type is generic poison, we know that it must
-                // specifically be `anytype` since it's the first parameter, meaning we
-                // can safely assume it can be a pointer.
-                // TODO: bound fn calls on rvalues should probably
-                // generate a by-value argument somehow.
-                return .{ .method = .{
-                    .func_inst = decl_val,
-                    .arg0_inst = object_ptr,
-                } };
-            } else if (first_param_type.eql(concrete_ty)) {
-                const deref = try sema.analyzeLoad(block, src, object_ptr, src);
-                return .{ .method = .{
-                    .func_inst = decl_val,
-                    .arg0_inst = deref,
-                } };
-            } else if (first_param_type.zigTypeTag(zcu) == .optional) {
-                const child = first_param_type.optionalChild(zcu);
-                if (child.eql(concrete_ty)) {
+                const first_param_type: Type = .fromInterned(func_type.param_types.get(ip)[0]);
+                if (first_param_type.isGenericPoison() or
+                    (first_param_type.zigTypeTag(zcu) == .pointer and
+                        (first_param_type.ptrSize(zcu) == .one or
+                            first_param_type.ptrSize(zcu) == .c) and
+                        first_param_type.childType(zcu).eql(concrete_ty)))
+                {
+                    // Note that if the param type is generic poison, we know that it must
+                    // specifically be `anytype` since it's the first parameter, meaning we
+                    // can safely assume it can be a pointer.
+                    // TODO: bound fn calls on rvalues should probably
+                    // generate a by-value argument somehow.
+                    return .{ .method = .{
+                        .func_inst = decl_val,
+                        .arg0_inst = object_ptr,
+                    } };
+                } else if (first_param_type.eql(concrete_ty)) {
                     const deref = try sema.analyzeLoad(block, src, object_ptr, src);
                     return .{ .method = .{
                         .func_inst = decl_val,
                         .arg0_inst = deref,
                     } };
-                } else if (child.zigTypeTag(zcu) == .pointer and
-                    child.ptrSize(zcu) == .one and
-                    child.childType(zcu).eql(concrete_ty))
+                } else if (first_param_type.zigTypeTag(zcu) == .optional) {
+                    const child = first_param_type.optionalChild(zcu);
+                    if (child.eql(concrete_ty)) {
+                        const deref = try sema.analyzeLoad(block, src, object_ptr, src);
+                        return .{ .method = .{
+                            .func_inst = decl_val,
+                            .arg0_inst = deref,
+                        } };
+                    } else if (child.zigTypeTag(zcu) == .pointer and
+                        child.ptrSize(zcu) == .one and
+                        child.childType(zcu).eql(concrete_ty))
+                    {
+                        return .{ .method = .{
+                            .func_inst = decl_val,
+                            .arg0_inst = object_ptr,
+                        } };
+                    }
+                } else if (first_param_type.zigTypeTag(zcu) == .error_union and
+                    first_param_type.errorUnionPayload(zcu).eql(concrete_ty))
                 {
+                    const deref = try sema.analyzeLoad(block, src, object_ptr, src);
                     return .{ .method = .{
                         .func_inst = decl_val,
-                        .arg0_inst = object_ptr,
+                        .arg0_inst = deref,
                     } };
+                } else if (zcu.interface_types.get(concrete_ty.toIntern())) |iface_info| {
+                    // Associated `pub fn helper(self: Self.Const, ...)` on mutable `I` called
+                    // on a mutable `I` receiver: project `I -> I.Const` in O(1).
+                    if (iface_info.is_mut and iface_info.const_view != .none) {
+                        const const_ty: Type = .fromInterned(iface_info.const_view);
+                        const bind_kind = matchInterfaceHelperReceiver(zcu, first_param_type, const_ty, false);
+                        if (bind_kind != .none) {
+                            const deref = try sema.analyzeLoad(block, src, object_ptr, src);
+                            const const_val = try sema.projectInterfaceToConst(block, src, const_ty, deref);
+                            const arg0 = switch (bind_kind) {
+                                .by_val => const_val,
+                                .by_const_ptr => try sema.analyzeRef(block, src, const_val, .none),
+                                .none => unreachable,
+                            };
+                            return .{ .method = .{
+                                .func_inst = decl_val,
+                                .arg0_inst = arg0,
+                            } };
+                        }
+                    }
+                    // Associated `pub fn mutHelper(self: Self, ...)` expecting mutable `I`
+                    // called on read-only `I.Const`: reject with a clear diagnostic.
+                    if (iface_info.base_iface != .none and
+                        paramExpectsInterface(zcu, first_param_type, .fromInterned(iface_info.base_iface)))
+                    {
+                        return sema.fail(block, field_name_src, "cannot call mutable interface method '{f}' taking '{f}' on read-only interface '{f}'", .{
+                            field_name.fmt(ip),
+                            first_param_type.fmt(zcu),
+                            concrete_ty.fmt(zcu),
+                        });
+                    }
                 }
-            } else if (first_param_type.zigTypeTag(zcu) == .error_union and
-                first_param_type.errorUnionPayload(zcu).eql(concrete_ty))
-            {
-                const deref = try sema.analyzeLoad(block, src, object_ptr, src);
-                return .{ .method = .{
-                    .func_inst = decl_val,
-                    .arg0_inst = deref,
-                } };
+            }
+            break :found_nav nav_index;
+        }
+
+        // For interfaces, auto-forward uniquely inherited `pub fn` helpers from
+        // embedded super-interfaces by O(1) upcasting the receiver to the owning Super.
+        if (zcu.isInterfaceType(concrete_ty)) {
+            if (try sema.lookupEmbeddedInterfaceDecl(block, field_name_src, concrete_ty, field_name, "method", true)) |emb_decl| {
+                const super_ty: Type = .fromInterned(emb_decl.embed.super_ty);
+                const decl_val = try sema.analyzeNavVal(block, src, emb_decl.nav);
+                const decl_type = sema.typeOf(decl_val);
+                if (zcu.typeToFunc(decl_type)) |func_type| f: {
+                    if (func_type.param_types.len == 0) break :f;
+
+                    const first_param_type: Type = .fromInterned(func_type.param_types.get(ip)[0]);
+                    var target_super_ty = super_ty;
+                    var bind_kind = matchInterfaceHelperReceiver(zcu, first_param_type, super_ty, true);
+                    if (bind_kind == .none) {
+                        if (zcu.interface_types.get(super_ty.toIntern())) |super_info| {
+                            if (super_info.is_mut and super_info.const_view != .none) {
+                                const super_const_ty: Type = .fromInterned(super_info.const_view);
+                                bind_kind = matchInterfaceHelperReceiver(zcu, first_param_type, super_const_ty, false);
+                                if (bind_kind != .none) target_super_ty = super_const_ty;
+                            } else if (super_info.base_iface != .none and
+                                paramExpectsInterface(zcu, first_param_type, .fromInterned(super_info.base_iface)))
+                            {
+                                return sema.fail(block, field_name_src, "cannot call mutable interface method '{f}' taking '{f}' on read-only interface '{f}'", .{
+                                    field_name.fmt(ip),
+                                    first_param_type.fmt(zcu),
+                                    concrete_ty.fmt(zcu),
+                                });
+                            }
+                        }
+                    }
+                    if (bind_kind != .none) {
+                        const sub_val = try sema.analyzeLoad(block, src, object_ptr, src);
+                        const upcasted_super = try sema.upcastInterface(
+                            block,
+                            src,
+                            target_super_ty,
+                            sub_val,
+                            emb_decl.embed.vtable_field_name,
+                        );
+                        const arg0 = switch (bind_kind) {
+                            .by_val => upcasted_super,
+                            .by_const_ptr => try sema.analyzeRef(block, src, upcasted_super, .none),
+                            .none => unreachable,
+                        };
+                        return .{ .method = .{
+                            .func_inst = decl_val,
+                            .arg0_inst = arg0,
+                        } };
+                    }
+                }
+                break :found_nav emb_decl.nav;
             }
         }
-        break :found_nav nav_index;
+        break :found_nav null;
     };
 
     const msg = msg: {
@@ -27153,6 +27450,13 @@ fn structFieldPtr(
     assert(struct_ty.zigTypeTag(zcu) == .@"struct");
     struct_ty.assertHasLayout(zcu);
 
+    if (zcu.interface_types.contains(struct_ty.toIntern()) and block.getFileScope(zcu).mod != zcu.std_mod) {
+        return sema.fail(block, field_name_src, "cannot access internal field '{f}' on interface '{f}'", .{
+            field_name.fmt(ip),
+            struct_ty.fmt(zcu),
+        });
+    }
+
     const field_index: u32 = if (struct_ty.isTuple(zcu)) field_index: {
         if (field_name.eqlSlice("len", ip)) {
             const len_inst = try pt.intRef(.usize, struct_ty.structFieldCount(zcu));
@@ -27215,6 +27519,13 @@ fn structFieldVal(
     assert(struct_ty.zigTypeTag(zcu) == .@"struct");
     assert(sema.typeOf(struct_byval).toIntern() == struct_ty.toIntern());
     struct_ty.assertHasLayout(zcu);
+
+    if (zcu.interface_types.contains(struct_ty.toIntern()) and block.getFileScope(zcu).mod != zcu.std_mod) {
+        return sema.fail(block, field_name_src, "cannot access internal field '{f}' on interface '{f}'", .{
+            field_name.fmt(ip),
+            struct_ty.fmt(zcu),
+        });
+    }
 
     switch (ip.indexToKey(struct_ty.toIntern())) {
         .struct_type => {
@@ -28247,8 +28558,20 @@ fn coerceExtra(
                 return sema.coerceCompatiblePtrs(block, dest_ty, inst, inst_src);
             }
 
-            // T to ?T
+            // Optional interface coercions: `?*Concrete` / `?*const Concrete` -> `?Iface`
+            // and `?SubIface` -> `?SuperIface`.
             const child_type = dest_ty.optionalChild(zcu);
+            if (inst_ty.zigTypeTag(zcu) == .optional and zcu.isInterfaceType(child_type)) {
+                return sema.coerceToOptionalInterface(block, dest_ty, dest_ty_src, child_type, inst, inst_ty, inst_src, opts) catch |err| switch (err) {
+                    error.NotCoercible => {
+                        if (!opts.report_err) return error.NotCoercible;
+                        break :optional;
+                    },
+                    else => |e| return e,
+                };
+            }
+
+            // T to ?T
             const intermediate = sema.coerceExtra(block, child_type, inst, inst_src, .{ .report_err = false }) catch |err| switch (err) {
                 error.NotCoercible => {
                     if (in_memory_result == .no_match) {
@@ -28830,6 +29153,15 @@ fn coerceExtra(
             else => {},
         },
         .@"struct" => blk: {
+            if (zcu.isInterfaceType(dest_ty)) {
+                return sema.coerceToInterface(block, dest_ty, dest_ty_src, inst, inst_ty, inst_src, opts) catch |err| switch (err) {
+                    error.NotCoercible => {
+                        if (!opts.report_err) return error.NotCoercible;
+                        break :blk;
+                    },
+                    else => |e| return e,
+                };
+            }
             if (dest_ty.isTuple(zcu) and inst_ty.isTuple(zcu)) {
                 return sema.coerceTupleToTuple(block, dest_ty, inst, inst_src) catch |err| switch (err) {
                     error.NotCoercible => break :blk,
@@ -31235,6 +31567,29 @@ fn analyzeRef(
 
     // No `requireRuntimeBlock`; it's okay to `ref` to a runtime value in a comptime context,
     // it's just that we can only use the *type* of the result, since the value is runtime-known.
+
+    // In Core Zest, taking a `*const` pointer or invoking a `*const Self` method on a
+    // runtime non-lvalue (`const` local, by-value parameter, or temporary rvalue) whose
+    // type contains `std.zest.Cell` or `std.zest.RefCell` would spill a fresh throwaway
+    // bitwise copy onto the stack per call — silently losing `Cell` writes, bypassing
+    // `RefCell` dynamic exclusivity, or causing double-free/leak on `RefCell(Owner)`.
+    // Checked here in `analyzeRef` so it holds unconditionally even under `-Dstrip=true`
+    // (where `dbg_var_ptr` is absent), while preserving `zest.core.type_wall` diagnostics
+    // for forbidden payloads (`classifyType == .forbidden`).
+    if (!block.isComptime()) {
+        const file_scope = block.getFileScope(zcu);
+        if (file_scope.isZest() and file_scope.mod != zcu.std_mod and
+            ZestCore.typeContainsInteriorCell(operand_ty, zcu) and
+            ZestCore.classifyType(operand_ty, zcu) != .forbidden)
+        {
+            return sema.fail(
+                block,
+                src,
+                "zest.core.const_interior_mut: cannot take pointer or call '*const' method on non-lvalue/const interior-mutable type '{f}' (bind to a 'var' or heap allocation like Box/Rc instead)",
+                .{operand_ty.fmt(zcu)},
+            );
+        }
+    }
 
     const mut_ptr_type = try pt.ptrType(.{
         .child = operand_ty.toIntern(),
@@ -34046,10 +34401,23 @@ fn resolvePeerTypesInner(
             for (peer_tys, 0..) |opt_ty, i| {
                 const ty = opt_ty orelse continue;
                 if (expect_ty) |expect| {
-                    if (!ty.eql(expect)) return .{ .conflict = .{
-                        .peer_idx_a = first_idx,
-                        .peer_idx_b = i,
-                    } };
+                    if (!ty.eql(expect)) {
+                        // Peer resolution between a mutable interface `I` and its read-only
+                        // projection `I.Const` widens cleanly to `I.Const`.
+                        if (zcu.interface_types.get(expect.toIntern())) |ei| {
+                            if (ei.base_iface == ty.toIntern()) continue;
+                        }
+                        if (zcu.interface_types.get(ty.toIntern())) |ti| {
+                            if (ti.base_iface == expect.toIntern()) {
+                                expect_ty = ty;
+                                continue;
+                            }
+                        }
+                        return .{ .conflict = .{
+                            .peer_idx_a = first_idx,
+                            .peer_idx_b = i,
+                        } };
+                    }
                 } else {
                     expect_ty = ty;
                     first_idx = i;
@@ -35609,6 +35977,1214 @@ fn zirStructDecl(
     };
 
     return .fromType(ty);
+}
+
+/// Lowers a `.zest`-only `interface_decl` into a normal 2-field declared `struct_type`
+/// (`{ ptr, vtable }`). Layout resolution (`type_resolution.resolveInterfaceFields`)
+/// populates its flattened methods, reified `VTable`, and `Zcu.interface_types` entry.
+fn zirInterfaceDecl(
+    sema: *Sema,
+    block: *Block,
+    inst: Zir.Inst.Index,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const ip = &zcu.intern_pool;
+
+    const tracked_inst = try block.trackZir(inst);
+
+    const src: LazySrcLoc = .{
+        .baseline = .{ .inst = tracked_inst, .node = .main },
+        .offset = .nodeOffset(.zero),
+    };
+
+    const iface_decl = sema.code.getInterfaceDecl(inst);
+    const captures = try sema.getCaptures(block, src, iface_decl.captures, iface_decl.capture_names);
+
+    const ty: Type = switch (try ip.getDeclaredStructType(gpa, io, pt.tid, .{
+        .zir_index = tracked_inst,
+        .captures = captures,
+        .fields_len = 2,
+        .layout = .auto,
+        .any_comptime_fields = false,
+        .any_field_defaults = false,
+        .any_field_aligns = false,
+        .packed_backing_mode = .auto,
+    })) {
+        .existing => |ty| .fromInterned(ty),
+        .wip => |wip| ty: {
+            errdefer wip.cancel(ip, pt.tid);
+            try sema.setTypeName(block, &wip, iface_decl.name_strategy, "interface", inst);
+            const new_namespace_index: InternPool.NamespaceIndex = try pt.createNamespace(.{
+                .parent = block.namespace.toOptional(),
+                .owner_type = wip.index,
+                .file_scope = block.getFileScopeIndex(zcu),
+                .generation = zcu.generation,
+            });
+            errdefer pt.destroyNamespace(new_namespace_index);
+            try pt.scanNamespace(new_namespace_index, iface_decl.decls);
+            if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
+            break :ty .fromInterned(wip.finish(ip, new_namespace_index));
+        },
+    };
+
+    try sema.addTypeReferenceEntry(src, ty);
+    pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
+        error.LostZirContainerDecl => unreachable,
+        else => |e| return e,
+    };
+
+    return .fromType(ty);
+}
+
+/// Resolves a public declaration from `std.zest.interface` (`makeThunk`, `make`,
+/// `upcast`, `downcast`).
+fn getStdZestInterfaceDecl(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    decl_name_slice: []const u8,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const ip = &zcu.intern_pool;
+
+    const std_file_index = zcu.module_roots.get(zcu.std_mod).?.unwrap().?;
+    try sema.declareDependency(.{ .source_file = std_file_index });
+    try pt.ensureFilePopulated(std_file_index);
+    const std_ty: Type = .fromInterned(zcu.fileRootType(std_file_index));
+
+    const zest_name = try ip.getOrPutString(gpa, io, pt.tid, "zest", .no_embedded_nulls);
+    const zest_nav = (try sema.namespaceLookup(block, src, std_ty.getNamespaceIndex(zcu), zest_name)) orelse
+        return sema.fail(block, src, "'std' missing 'zest'", .{});
+    const zest_val = try sema.analyzeNavVal(block, src, zest_nav);
+    const zest_ty = try sema.analyzeAsType(block, src, .std_lang_decl, zest_val);
+
+    const iface_name = try ip.getOrPutString(gpa, io, pt.tid, "interface", .no_embedded_nulls);
+    const iface_lookup = (try sema.lookupInNamespace(block, zest_ty.getNamespaceIndex(zcu), iface_name)) orelse
+        return sema.fail(block, src, "'std.zest' missing 'interface'", .{});
+    const iface_val = try sema.analyzeNavVal(block, src, iface_lookup.nav);
+    const iface_ty = try sema.analyzeAsType(block, src, .std_lang_decl, iface_val);
+
+    const decl_name = try ip.getOrPutString(gpa, io, pt.tid, decl_name_slice, .no_embedded_nulls);
+    const decl_nav = (try sema.namespaceLookup(block, src, iface_ty.getNamespaceIndex(zcu), decl_name)) orelse
+        return sema.fail(block, src, "'std.zest.interface' missing '{s}'", .{decl_name_slice});
+    return sema.analyzeNavVal(block, src, decl_nav);
+}
+
+/// Builds a comptime `[:0]const u8` slice value from an interned `NullTerminatedString`
+/// for passing method or embed field names to `std.zest.interface.*`.
+fn makeInterfaceNameSlice(
+    sema: *Sema,
+    name: InternPool.NullTerminatedString,
+) Allocator.Error!Air.Inst.Ref {
+    const pt = sema.pt;
+    const ip = &pt.zcu.intern_pool;
+    const name_len = name.length(ip);
+    const array_ty = try pt.intern(.{ .array_type = .{
+        .len = name_len,
+        .sentinel = .zero_u8,
+        .child = .u8_type,
+    } });
+    const slice_ip = try pt.intern(.{ .slice = .{
+        .ty = .slice_const_u8_sentinel_0_type,
+        .ptr = try pt.intern(.{ .ptr = .{
+            .ty = .manyptr_const_u8_sentinel_0_type,
+            .base_addr = .{ .uav = .{
+                .orig_ty = .slice_const_u8_sentinel_0_type,
+                .val = try pt.intern(.{ .aggregate = .{
+                    .ty = array_ty,
+                    .storage = .{ .bytes = name.toString() },
+                } }),
+            } },
+            .byte_offset = 0,
+        } }),
+        .len = (try pt.intValue(.usize, name_len)).toIntern(),
+    } });
+    return .fromIntern(slice_ip);
+}
+
+/// Returns true if a value of type `src_ty` can coerce to `dest_ty` at an interface
+/// method parameter (contravariant) or return (covariant) boundary, including error-set
+/// widening (`T` / `SubErr!T` -> `SuperErr!T`), optional wrapping, numeric widening, and
+/// in-memory pointer/slice const-widening.
+fn canCoerceInterfaceSigType(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    dest_ty: Type,
+    src_ty: Type,
+) CompileError!bool {
+    const zcu = sema.pt.zcu;
+    if (src_ty.eql(dest_ty)) return true;
+    if (src_ty.toIntern() == .noreturn_type) return true;
+
+    const dest_tag = dest_ty.zigTypeTag(zcu);
+    const src_tag = src_ty.zigTypeTag(zcu);
+
+    if (dest_tag == .error_union) {
+        const dest_payload = dest_ty.errorUnionPayload(zcu);
+        const dest_err = dest_ty.errorUnionSet(zcu);
+        if (src_tag == .error_union) {
+            const src_payload = src_ty.errorUnionPayload(zcu);
+            const src_err = src_ty.errorUnionSet(zcu);
+            const err_ok = (try sema.coerceInMemoryAllowedErrorSets(block, dest_err, src_err, src, src)) == .ok;
+            if (!err_ok) return false;
+            return sema.canCoerceInterfaceSigType(block, src, dest_payload, src_payload);
+        }
+        if (src_tag == .error_set) {
+            return (try sema.coerceInMemoryAllowedErrorSets(block, dest_err, src_ty, src, src)) == .ok;
+        }
+        return sema.canCoerceInterfaceSigType(block, src, dest_payload, src_ty);
+    }
+
+    if (dest_tag == .optional) {
+        const dest_child = dest_ty.optionalChild(zcu);
+        if (src_tag == .optional) {
+            return sema.canCoerceInterfaceSigType(block, src, dest_child, src_ty.optionalChild(zcu));
+        }
+        return sema.canCoerceInterfaceSigType(block, src, dest_child, src_ty);
+    }
+
+    if (dest_tag == .error_set and src_tag == .error_set) {
+        return (try sema.coerceInMemoryAllowedErrorSets(block, dest_ty, src_ty, src, src)) == .ok;
+    }
+
+    if (dest_tag == .int and src_tag == .int) {
+        const d_info = dest_ty.intInfo(zcu);
+        const s_info = src_ty.intInfo(zcu);
+        if (d_info.signedness == s_info.signedness) return d_info.bits >= s_info.bits;
+        if (d_info.signedness == .signed and s_info.signedness == .unsigned) return d_info.bits > s_info.bits;
+        return false;
+    }
+
+    if (dest_tag == .float and src_tag == .float) {
+        const target = zcu.getTarget();
+        return dest_ty.floatBits(target) >= src_ty.floatBits(target);
+    }
+
+    if (zcu.isInterfaceType(dest_ty) and zcu.isInterfaceType(src_ty)) {
+        try sema.ensureLayoutResolved(dest_ty, src, .type_info);
+        try sema.ensureLayoutResolved(src_ty, src, .type_info);
+        const dest_info = zcu.interface_types.get(dest_ty.toIntern()).?;
+        const src_info = zcu.interface_types.get(src_ty.toIntern()).?;
+        if (dest_info.base_iface == src_ty.toIntern()) return true;
+        const dest_base = if (dest_info.base_iface != .none) dest_info.base_iface else dest_ty.toIntern();
+        for (src_info.embeds) |emb| {
+            if (emb.super_ty == dest_ty.toIntern() or (!dest_info.is_mut and emb.super_ty == dest_base)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    return (try sema.coerceInMemoryAllowed(block, dest_ty, src_ty, false, zcu.getTarget(), src, src, null)) == .ok;
+}
+
+/// Validates that `concrete_ty` structurally satisfies all methods of `iface_ty`,
+/// including receiver pointer qualifiers/alignment, non-generic/non-variadic/non-comptime
+/// params, parameter contravariance, and return covariance/error-set widening.
+/// When `report_err` is false (probing coercion), returns `false` on mismatch instead
+/// of emitting a compile error or letting `makeThunk` hard-error.
+fn checkConcreteImplementsInterface(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    iface_ty: Type,
+    concrete_ty: Type,
+    report_err: bool,
+) CompileError!bool {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+
+    try sema.ensureLayoutResolved(iface_ty, src, .type_info);
+    const methods = zcu.interface_types.get(iface_ty.toIntern()).?.methods;
+    if (methods.len == 0) return true;
+
+    if (concrete_ty.zigTypeTag(zcu) != .@"opaque") {
+        try sema.ensureLayoutResolved(concrete_ty, src, .type_info);
+    }
+    const opt_concrete_ns = concrete_ty.getNamespace(zcu).unwrap();
+    if (opt_concrete_ns == null) {
+        var all_default = true;
+        for (methods) |m| {
+            if (!m.has_default) {
+                all_default = false;
+                break;
+            }
+        }
+        if (all_default) return true;
+        if (!report_err) return false;
+        return sema.fail(block, src, "type '{f}' does not implement interface '{f}': type has no declarations", .{
+            concrete_ty.fmt(zcu),
+            iface_ty.fmt(zcu),
+        });
+    }
+    const concrete_ns = opt_concrete_ns.?;
+
+    for (methods) |m| {
+        const pub_nav_index: ?InternPool.Nav.Index = blk_pub: {
+            const lookup = (try sema.lookupInNamespace(block, concrete_ns, m.name)) orelse break :blk_pub null;
+            if (lookup.accessible == .public) {
+                break :blk_pub lookup.nav;
+            }
+            if (!m.has_default) {
+                if (!report_err) return false;
+                return sema.fail(block, src, "type '{f}' method '{f}' must be marked 'pub' to implement interface '{f}'", .{
+                    concrete_ty.fmt(zcu),
+                    m.name.fmt(ip),
+                    iface_ty.fmt(zcu),
+                });
+            }
+            break :blk_pub null;
+        };
+        const nav_index = pub_nav_index orelse {
+            if (m.has_default) continue;
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' does not implement interface '{f}': missing method '{f}'", .{
+                concrete_ty.fmt(zcu),
+                iface_ty.fmt(zcu),
+                m.name.fmt(ip),
+            });
+        };
+        const decl_val = try sema.analyzeNavVal(block, src, nav_index);
+        const decl_ty = sema.typeOf(decl_val);
+        const func_ty = zcu.typeToFunc(decl_ty) orelse {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' does not implement interface '{f}': '{f}' is not a function", .{
+                concrete_ty.fmt(zcu),
+                iface_ty.fmt(zcu),
+                m.name.fmt(ip),
+            });
+        };
+        if (func_ty.comptime_bits != 0 or func_ty.is_var_args) {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' method '{f}' cannot have comptime or variadic parameters to implement interface '{f}'", .{
+                concrete_ty.fmt(zcu),
+                m.name.fmt(ip),
+                iface_ty.fmt(zcu),
+            });
+        }
+        const expected_fn = ip.indexToKey(m.vtable_fn_ty).func_type;
+        const expected_params = expected_fn.param_types.get(ip);
+        const actual_params = func_ty.param_types.get(ip);
+        if (actual_params.len != expected_params.len) {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' method '{f}' expects {d} parameter(s), but interface '{f}' requires {d}", .{
+                concrete_ty.fmt(zcu),
+                m.name.fmt(ip),
+                actual_params.len,
+                iface_ty.fmt(zcu),
+                expected_params.len,
+            });
+        }
+        const p0_ty: Type = .fromInterned(actual_params[0]);
+        if (p0_ty.isGenericPoison() or p0_ty.zigTypeTag(zcu) != .pointer or p0_ty.ptrSize(zcu) != .one or !p0_ty.childType(zcu).eql(concrete_ty)) {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' method '{f}' receiver must be '*{f}' or '*const {f}', found '{f}'", .{
+                concrete_ty.fmt(zcu),
+                m.name.fmt(ip),
+                concrete_ty.fmt(zcu),
+                concrete_ty.fmt(zcu),
+                p0_ty.fmt(zcu),
+            });
+        }
+        const p0_info = p0_ty.ptrInfo(zcu);
+        if (p0_info.flags.is_volatile or p0_info.flags.is_allowzero or p0_info.flags.address_space != .generic) {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' method '{f}' receiver '{f}' cannot use volatile, allowzero, or non-generic address space qualifiers", .{
+                concrete_ty.fmt(zcu),
+                m.name.fmt(ip),
+                p0_ty.fmt(zcu),
+            });
+        }
+        if (concrete_ty.zigTypeTag(zcu) != .@"opaque" and
+            p0_ty.ptrAlignment(zcu).order(concrete_ty.abiAlignment(zcu)) == .gt)
+        {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' method '{f}' receiver '{f}' requires stricter alignment than type alignment", .{
+                concrete_ty.fmt(zcu),
+                m.name.fmt(ip),
+                p0_ty.fmt(zcu),
+            });
+        }
+        if (!m.is_mut and !p0_info.flags.is_const) {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' method '{f}' takes mutable '*{f}', but interface '{f}' requires '*const Self'", .{
+                concrete_ty.fmt(zcu),
+                m.name.fmt(ip),
+                concrete_ty.fmt(zcu),
+                iface_ty.fmt(zcu),
+            });
+        }
+        for (actual_params[1..], expected_params[1..], 1..) |ap_ip, ep_ip, pi| {
+            const ap_ty: Type = .fromInterned(ap_ip);
+            const ep_ty: Type = .fromInterned(ep_ip);
+            if (ap_ty.isGenericPoison()) {
+                if (!report_err) return false;
+                return sema.fail(block, src, "type '{f}' method '{f}' parameter {d} cannot be generic to implement interface '{f}'", .{
+                    concrete_ty.fmt(zcu),
+                    m.name.fmt(ip),
+                    pi,
+                    iface_ty.fmt(zcu),
+                });
+            }
+            if (!try sema.canCoerceInterfaceSigType(block, src, ap_ty, ep_ty)) {
+                if (!report_err) return false;
+                return sema.fail(block, src, "type '{f}' method '{f}' parameter {d} has incompatible type '{f}' (interface '{f}' passes '{f}')", .{
+                    concrete_ty.fmt(zcu),
+                    m.name.fmt(ip),
+                    pi,
+                    ap_ty.fmt(zcu),
+                    iface_ty.fmt(zcu),
+                    ep_ty.fmt(zcu),
+                });
+            }
+        }
+        const actual_ret: Type = .fromInterned(func_ty.return_type);
+        const expected_ret: Type = .fromInterned(expected_fn.return_type);
+        if (actual_ret.isGenericPoison() or !try sema.canCoerceInterfaceSigType(block, src, expected_ret, actual_ret)) {
+            if (!report_err) return false;
+            return sema.fail(block, src, "type '{f}' method '{f}' return type '{f}' is incompatible with interface '{f}' return type '{f}'", .{
+                concrete_ty.fmt(zcu),
+                m.name.fmt(ip),
+                actual_ret.fmt(zcu),
+                iface_ty.fmt(zcu),
+                expected_ret.fmt(zcu),
+            });
+        }
+    }
+    return true;
+}
+
+/// Returns the canonical static `.rodata` UAV pointer `*const iface_ty.VTable` for
+/// `(iface_ty, concrete_ty)`, constructing and caching it in `zcu.interface_vtables`
+/// on first demand so pointer equality for `.as(Concrete)` is exact across modules
+/// and after upcasts.
+fn getOrCreateInterfaceVtable(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    iface_ty: Type,
+    concrete_ty: Type,
+    report_err: bool,
+) CoercionError!InternPool.Index {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+
+    try sema.ensureLayoutResolved(iface_ty, src, .type_info);
+
+    // Canonicalize `I.Const` -> `I` so both share the exact same static `.rodata`
+    // VTable UAV and pointer identity (zero duplicate vtables or thunks).
+    const canonical_iface = zcu.canonicalInterfaceType(iface_ty);
+
+    const cache_key: Zcu.InterfaceVtableKey = .{
+        .iface_ty = canonical_iface.toIntern(),
+        .concrete_ty = concrete_ty.toIntern(),
+    };
+    if (zcu.interface_vtables.get(cache_key)) |existing| {
+        return existing;
+    }
+
+    if (!try sema.checkConcreteImplementsInterface(block, src, canonical_iface, concrete_ty, report_err)) {
+        return error.NotCoercible;
+    }
+
+    // Copy slices/handles before recursive calls that may insert into maps.
+    const info = zcu.interface_types.get(canonical_iface.toIntern()).?;
+    const vtable_ty_ip = info.vtable_ty;
+    const methods = info.methods;
+    const embeds = info.embeds;
+
+    const vtable_ty: Type = .fromInterned(vtable_ty_ip);
+    try sema.ensureLayoutResolved(vtable_ty, src, .type_info);
+
+    // Field 0 is always `_tag: u64 = @backingInt(concrete_ty.toIntern())`, preventing
+    // InternPool / LLVM `unnamed_addr` / LLD ICF from ever merging VTables of distinct
+    // concrete types (even when methods have identical machine code or the interface is empty).
+    const elems_len = 1 + methods.len + embeds.len;
+    const elems = try gpa.alloc(InternPool.Index, elems_len);
+    defer gpa.free(elems);
+
+    const tag_val = try pt.intValue(.u64, @backingInt(concrete_ty.toIntern()));
+    elems[0] = tag_val.toIntern();
+
+    if (methods.len > 0) {
+        var opt_make_thunk_fn: ?Air.Inst.Ref = null;
+        var opt_make_default_thunk_fn: ?Air.Inst.Ref = null;
+        const opt_concrete_ns = concrete_ty.getNamespace(zcu).unwrap();
+
+        for (methods, 0..) |m, mi| {
+            const concrete_has_method = if (opt_concrete_ns) |cns| blk_chm: {
+                const lookup = (try sema.lookupInNamespace(block, cns, m.name)) orelse break :blk_chm false;
+                break :blk_chm lookup.accessible == .public;
+            } else false;
+
+            const thunk_ref = if (concrete_has_method) blk_concrete: {
+                const make_thunk_fn = opt_make_thunk_fn orelse blk_mt: {
+                    const f = try sema.getStdZestInterfaceDecl(block, src, "makeThunk");
+                    opt_make_thunk_fn = f;
+                    break :blk_mt f;
+                };
+                const name_slice_ref = try sema.makeInterfaceNameSlice(m.name);
+                break :blk_concrete try sema.analyzeCall(
+                    block,
+                    make_thunk_fn,
+                    sema.typeOf(make_thunk_fn),
+                    src,
+                    src,
+                    .compile_time,
+                    false,
+                    .{ .resolved = .{
+                        .src = src,
+                        .args = &.{
+                            .fromType(concrete_ty),
+                            name_slice_ref,
+                            .fromType(.fromInterned(m.vtable_fn_ptr_ty)),
+                        },
+                    } },
+                    null,
+                    .call,
+                );
+            } else blk_default: {
+                assert(m.has_default);
+                const make_default_thunk_fn = opt_make_default_thunk_fn orelse blk_mdt: {
+                    const f = try sema.getStdZestInterfaceDecl(block, src, "makeDefaultThunk");
+                    opt_make_default_thunk_fn = f;
+                    break :blk_mdt f;
+                };
+                const declaring_iface: Type = .fromInterned(m.declaring_iface);
+                const default_lookup = (try sema.lookupInNamespace(
+                    block,
+                    declaring_iface.getNamespaceIndex(zcu),
+                    m.default_decl_name,
+                )).?;
+                const default_fn_val = try sema.analyzeNavVal(block, src, default_lookup.nav);
+                break :blk_default try sema.analyzeCall(
+                    block,
+                    make_default_thunk_fn,
+                    sema.typeOf(make_default_thunk_fn),
+                    src,
+                    src,
+                    .compile_time,
+                    false,
+                    .{ .resolved = .{
+                        .src = src,
+                        .args = &.{
+                            .fromType(declaring_iface),
+                            .fromType(concrete_ty),
+                            default_fn_val,
+                            .fromType(.fromInterned(m.vtable_fn_ptr_ty)),
+                        },
+                    } },
+                    null,
+                    .call,
+                );
+            };
+            const thunk_val = (try sema.resolveDefinedValue(block, src, thunk_ref)).?;
+            elems[1 + mi] = thunk_val.toIntern();
+        }
+    }
+
+    for (embeds) |emb| {
+        const super_vtable_ptr = try sema.getOrCreateInterfaceVtable(
+            block,
+            src,
+            .fromInterned(emb.super_ty),
+            concrete_ty,
+            report_err,
+        );
+        elems[emb.vtable_field_index] = super_vtable_ptr;
+    }
+
+    const vtable_val_ip = try pt.intern(.{ .aggregate = .{
+        .ty = vtable_ty_ip,
+        .storage = .{ .elems = elems },
+    } });
+    const vtable_ptr_ty = try pt.singleConstPtrType(vtable_ty);
+    const vtable_ptr_ip = try pt.intern(.{ .ptr = .{
+        .ty = vtable_ptr_ty.toIntern(),
+        .base_addr = .{ .uav = .{
+            .val = vtable_val_ip,
+            .orig_ty = vtable_ptr_ty.toIntern(),
+        } },
+        .byte_offset = 0,
+    } });
+    try zcu.interface_vtables.put(gpa, cache_key, vtable_ptr_ip);
+    return vtable_ptr_ip;
+}
+
+/// Evaluates argument 0 of a `Zir.Inst.FieldCall` (`args_body`).
+fn resolveFieldCallSingleArg(
+    sema: *Sema,
+    block: *Block,
+    call_inst: Zir.Inst.Index,
+    call_node_offset: std.zig.Ast.Node.Offset,
+    args_len: u32,
+    args_body: []const Zir.Inst.Index,
+    comptime_only: bool,
+) CompileError!Air.Inst.Ref {
+    const arg_src = block.src(.{ .call_arg = .{
+        .call_node_offset = call_node_offset,
+        .arg_index = 0,
+    } });
+    if (args_len != 1) {
+        return sema.fail(block, block.nodeOffset(call_node_offset), "expected 1 argument, found {d}", .{args_len});
+    }
+    const parent_comptime = block.comptime_reason;
+    defer block.comptime_reason = parent_comptime;
+    if (comptime_only and !block.isComptime()) {
+        block.comptime_reason = .{ .reason = .{
+            .src = arg_src,
+            .r = .{ .simple = .fn_param_types },
+        } };
+    }
+    const start = args_len;
+    const end = @backingInt(args_body[0]);
+    const arg_body = args_body[start..end];
+    sema.inst_map.putAssumeCapacity(call_inst, Air.internedToRef(Type.generic_poison.toIntern()));
+    return sema.resolveInlineBody(block, arg_body, call_inst);
+}
+
+/// Intercepts interface type-level calls (`I.from(&x)`, `I.assertImpl(T)`,
+/// `I.vtableFor(T)`) and value-level safe downcasts (`iface.as(Concrete)`).
+/// Returns `null` if this field call is a normal method or function call.
+fn tryInterfaceSpecialCall(
+    sema: *Sema,
+    block: *Block,
+    call_inst: Zir.Inst.Index,
+    callee_src: LazySrcLoc,
+    call_src: LazySrcLoc,
+    field_name_src: LazySrcLoc,
+    call_node_offset: std.zig.Ast.Node.Offset,
+    object_ptr: Air.Inst.Ref,
+    field_name: InternPool.NullTerminatedString,
+    args_len: u32,
+    args_body: []const Zir.Inst.Index,
+) CompileError!?Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+
+    const raw_ptr_ty = sema.typeOf(object_ptr);
+    if (raw_ptr_ty.zigTypeTag(zcu) != .pointer or (raw_ptr_ty.ptrSize(zcu) != .one and raw_ptr_ty.ptrSize(zcu) != .c)) {
+        return null;
+    }
+    const inner_ty = raw_ptr_ty.childType(zcu);
+
+    // 1. Type-level calls: `I.from(&x)`, `I.assertImpl(T)`, `I.vtableFor(T)`.
+    if (inner_ty.zigTypeTag(zcu) == .type) {
+        const ty_ref = try sema.analyzeLoad(block, callee_src, object_ptr, callee_src);
+        const ty_val = (try sema.resolveDefinedValue(block, callee_src, ty_ref)) orelse return null;
+        const iface_ty = ty_val.toType();
+        if (!zcu.isInterfaceType(iface_ty)) return null;
+
+        if (field_name.eqlSlice("from", ip)) {
+            const arg0 = try sema.resolveFieldCallSingleArg(block, call_inst, call_node_offset, args_len, args_body, false);
+            const arg0_src = block.src(.{ .call_arg = .{ .call_node_offset = call_node_offset, .arg_index = 0 } });
+            return try sema.coerce(block, iface_ty, arg0, arg0_src);
+        }
+        if (field_name.eqlSlice("assertImpl", ip)) {
+            const arg0 = try sema.resolveFieldCallSingleArg(block, call_inst, call_node_offset, args_len, args_body, true);
+            const arg0_src = block.src(.{ .call_arg = .{ .call_node_offset = call_node_offset, .arg_index = 0 } });
+            const concrete_ty = try sema.analyzeAsType(block, arg0_src, .fn_param_types, arg0);
+            _ = sema.getOrCreateInterfaceVtable(block, call_src, iface_ty, concrete_ty, true) catch |err| switch (err) {
+                error.NotCoercible => unreachable,
+                else => |e| return e,
+            };
+            return .void_value;
+        }
+        if (field_name.eqlSlice("vtableFor", ip)) {
+            if (block.getFileScope(zcu).mod != zcu.std_mod) {
+                return null;
+            }
+            const arg0 = try sema.resolveFieldCallSingleArg(block, call_inst, call_node_offset, args_len, args_body, true);
+            const arg0_src = block.src(.{ .call_arg = .{ .call_node_offset = call_node_offset, .arg_index = 0 } });
+            const concrete_ty = try sema.analyzeAsType(block, arg0_src, .fn_param_types, arg0);
+            const vtable_ptr_ip = sema.getOrCreateInterfaceVtable(block, call_src, iface_ty, concrete_ty, true) catch |err| switch (err) {
+                error.NotCoercible => unreachable,
+                else => |e| return e,
+            };
+            return Air.internedToRef(vtable_ptr_ip);
+        }
+        return null;
+    }
+
+    // 2. Value-level safe downcast: `iface.as(Concrete)`.
+    if (field_name.eqlSlice("as", ip)) {
+        const is_double_ptr = inner_ty.zigTypeTag(zcu) == .pointer and inner_ty.ptrSize(zcu) == .one;
+        const concrete_lhs_ty = if (is_double_ptr) inner_ty.childType(zcu) else inner_ty;
+        if (!zcu.isInterfaceType(concrete_lhs_ty)) return null;
+
+        try sema.ensureLayoutResolved(concrete_lhs_ty, callee_src, .ptr_access);
+        const arg0 = try sema.resolveFieldCallSingleArg(block, call_inst, call_node_offset, args_len, args_body, true);
+        const arg0_src = block.src(.{ .call_arg = .{ .call_node_offset = call_node_offset, .arg_index = 0 } });
+        const target_concrete_ty = try sema.analyzeAsType(block, arg0_src, .fn_param_types, arg0);
+
+        const expected_vtable_ip = sema.getOrCreateInterfaceVtable(block, field_name_src, concrete_lhs_ty, target_concrete_ty, true) catch |err| switch (err) {
+            error.NotCoercible => unreachable,
+            else => |e| return e,
+        };
+
+        const iface_ptr = if (is_double_ptr)
+            try sema.analyzeLoad(block, callee_src, object_ptr, callee_src)
+        else
+            object_ptr;
+        const iface_val = try sema.analyzeLoad(block, callee_src, iface_ptr, callee_src);
+
+        const downcast_fn = try sema.getStdZestInterfaceDecl(block, call_src, "downcast");
+        const downcast_fn_ty = sema.typeOf(downcast_fn);
+        return try sema.analyzeCall(
+            block,
+            downcast_fn,
+            downcast_fn_ty,
+            call_src,
+            call_src,
+            .auto,
+            false,
+            .{ .resolved = .{
+                .src = call_src,
+                .args = &.{
+                    .fromType(concrete_lhs_ty),
+                    .fromType(target_concrete_ty),
+                    iface_val,
+                    Air.internedToRef(expected_vtable_ip),
+                },
+            } },
+            null,
+            .call,
+        );
+    }
+
+    return null;
+}
+
+/// Result of resolving an auto-forwarded `pub` declaration from a transitive
+/// embedded super-interface.
+const EmbeddedInterfaceDecl = struct {
+    embed: Zcu.InterfaceEmbed,
+    nav: InternPool.Nav.Index,
+};
+
+/// Searches `iface_ty`'s transitive embedded super-interfaces for a unique `pub`
+/// declaration named `decl_name` (ignoring private decls, reserved/synthetic names,
+/// and names shadowed by `iface_ty`'s own virtual methods).
+///
+/// Why: Sub-interfaces embedding a super-interface inherit its virtual methods, and
+/// should also inherit its associated `pub const` types/constants and `pub fn` helpers
+/// without forcing manual forwarding boilerplate on every sub-interface.
+///
+/// How: Deduplicates identical `Nav.Index` entries across diamond embeddings and applies
+/// DAG dominance filtering (if matching super-interface B embeds matching super-interface A,
+/// B's declaration shadows A's). If multiple unrelated super-interfaces remain, either
+/// reports a compile error with notes (`report_ambiguity == true`) or returns `null`
+/// (for `@hasDecl`).
+fn lookupEmbeddedInterfaceDecl(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    iface_ty: Type,
+    decl_name: InternPool.NullTerminatedString,
+    kind_label: []const u8,
+    report_ambiguity: bool,
+) CompileError!?EmbeddedInterfaceDecl {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = sema.gpa;
+
+    if (Zcu.isReservedInterfaceMemberName(decl_name.toSlice(ip))) return null;
+
+    try sema.ensureLayoutResolved(iface_ty, src, .type_info);
+    const iface_info = zcu.interface_types.get(iface_ty.toIntern()) orelse return null;
+    if (iface_info.embeds.len == 0) return null;
+
+    // A virtual method on `iface_ty` shadows any non-virtual embedded decl of the same name.
+    for (iface_info.methods) |m| {
+        if (m.name == decl_name) return null;
+    }
+
+    // Copy slice header (backed by zcu.gpa allocation, stable across lookupInNamespace).
+    const embeds = iface_info.embeds;
+
+    var matches: std.ArrayListUnmanaged(EmbeddedInterfaceDecl) = .empty;
+    defer matches.deinit(gpa);
+
+    for (embeds) |emb| {
+        const super_ty: Type = .fromInterned(emb.super_ty);
+        const super_ns = zcu.interfaceDeclNamespace(super_ty) orelse continue;
+        const lookup = try sema.lookupInNamespace(block, super_ns, decl_name) orelse continue;
+        // Forward strictly `pub` declarations (never private helpers or `__zest_default_*`,
+        // even when declared in the same file).
+        if (lookup.accessible != .public) continue;
+        var already = false;
+        for (matches.items) |prev| {
+            if (prev.nav == lookup.nav) {
+                already = true;
+                break;
+            }
+        }
+        if (!already) {
+            try matches.append(gpa, .{ .embed = emb, .nav = lookup.nav });
+        }
+    }
+
+    if (matches.items.len == 0) return null;
+    if (matches.items.len == 1) return matches.items[0];
+
+    // Dominance filter: if a more-derived embedded super-interface overrides an ancestor's
+    // declaration, the descendant embeds the ancestor and shadows it cleanly.
+    var winners: std.ArrayListUnmanaged(EmbeddedInterfaceDecl) = .empty;
+    defer winners.deinit(gpa);
+    for (matches.items, 0..) |cand, i| {
+        var dominated = false;
+        for (matches.items, 0..) |other, j| {
+            if (i == j) continue;
+            if (zcu.interfaceEmbeds(other.embed.super_ty, cand.embed.super_ty)) {
+                dominated = true;
+                break;
+            }
+        }
+        if (!dominated) {
+            try winners.append(gpa, cand);
+        }
+    }
+
+    if (winners.items.len == 1) return winners.items[0];
+    if (!report_ambiguity) return null;
+
+    const msg = msg: {
+        const msg = try sema.errMsg(src, "ambiguous embedded interface {s} '{f}' inherited from multiple interfaces in '{f}'", .{
+            kind_label,
+            decl_name.fmt(ip),
+            iface_ty.fmt(zcu),
+        });
+        errdefer msg.destroy(gpa);
+        for (winners.items) |w| {
+            try sema.errNote(zcu.navSrcLoc(w.nav), msg, "inherited from '{f}' here", .{
+                Type.fromInterned(w.embed.super_ty).fmt(zcu),
+            });
+        }
+        break :msg msg;
+    };
+    return sema.failWithOwnedErrorMsg(block, msg);
+}
+
+const InterfaceMethodBindKind = enum { none, by_val, by_const_ptr };
+
+/// Matches an interface associated helper's first parameter type against `target_ty`,
+/// supporting value (`T`), optional (`?T`), error union (`E!T`), and shared pointer
+/// (`*const T`, `?*const T`) receivers.
+fn matchInterfaceHelperReceiver(
+    zcu: *const Zcu,
+    first_param_type: Type,
+    target_ty: Type,
+    allow_anytype: bool,
+) InterfaceMethodBindKind {
+    if (allow_anytype and first_param_type.isGenericPoison()) return .by_val;
+    if (first_param_type.eql(target_ty)) return .by_val;
+    if (first_param_type.zigTypeTag(zcu) == .pointer and
+        (first_param_type.ptrSize(zcu) == .one or first_param_type.ptrSize(zcu) == .c) and
+        first_param_type.ptrInfo(zcu).flags.is_const and
+        first_param_type.childType(zcu).eql(target_ty))
+    {
+        return .by_const_ptr;
+    }
+    if (first_param_type.zigTypeTag(zcu) == .optional) {
+        const child = first_param_type.optionalChild(zcu);
+        if (child.eql(target_ty)) return .by_val;
+        if (child.zigTypeTag(zcu) == .pointer and
+            child.ptrSize(zcu) == .one and
+            child.ptrInfo(zcu).flags.is_const and
+            child.childType(zcu).eql(target_ty))
+        {
+            return .by_const_ptr;
+        }
+    }
+    if (first_param_type.zigTypeTag(zcu) == .error_union and
+        first_param_type.errorUnionPayload(zcu).eql(target_ty))
+    {
+        return .by_val;
+    }
+    return .none;
+}
+
+/// Returns true iff `param_ty` expects interface `target_ty` (by value, pointer, optional,
+/// or error union), used to give a crisp error when calling a mutable helper on `I.Const`.
+fn paramExpectsInterface(zcu: *const Zcu, param_ty: Type, target_ty: Type) bool {
+    if (param_ty.eql(target_ty)) return true;
+    if (param_ty.zigTypeTag(zcu) == .pointer and
+        (param_ty.ptrSize(zcu) == .one or param_ty.ptrSize(zcu) == .c) and
+        param_ty.childType(zcu).eql(target_ty))
+    {
+        return true;
+    }
+    if (param_ty.zigTypeTag(zcu) == .optional) {
+        const child = param_ty.optionalChild(zcu);
+        if (child.eql(target_ty)) return true;
+        if (child.zigTypeTag(zcu) == .pointer and child.ptrSize(zcu) == .one and child.childType(zcu).eql(target_ty)) {
+            return true;
+        }
+    }
+    if (param_ty.zigTypeTag(zcu) == .error_union and
+        param_ty.errorUnionPayload(zcu).eql(target_ty))
+    {
+        return true;
+    }
+    return false;
+}
+
+/// Returns the compiler-synthesized read-only view projection `I.Const` for interface `iface_ty`.
+///
+/// Why: Real-world interfaces mix `*const Self` read methods and `*Self` write methods.
+/// `I.Const` provides a zero-cost read-only View sharing `I`'s exact canonical `I.VTable`
+/// (zero duplicate vtables or thunks) so `*const Box(I)`, shared `Rc(I)` (`strongCount() > 1`),
+/// `&const_concrete`, and virtual methods returning `?Self.Const` all work safely.
+///
+/// How: Checks `zcu.interface_provisional_const_views` first so `Self.Const` (and associated
+/// aliases like `pub const MyConst = Self.Const;`) can be referenced directly inside `I`'s own
+/// virtual method signatures without a circular layout dependency. Otherwise ensures `I`'s
+/// layout is resolved (which populates `info.const_view` — `I` itself when `!I.is_mut`, or
+/// the 2-field `{ ptr: *const anyopaque, vtable: *const I.VTable }` reified projection).
+fn getOrCreateInterfaceConstView(
+    sema: *Sema,
+    src: LazySrcLoc,
+    iface_ty: Type,
+) CompileError!Type {
+    const zcu = sema.pt.zcu;
+    if (zcu.interface_provisional_const_views.get(iface_ty.toIntern())) |prov| {
+        return .fromInterned(prov.const_ty);
+    }
+    try sema.ensureLayoutResolved(iface_ty, src, .type_info);
+    const info = zcu.interface_types.get(iface_ty.toIntern()).?;
+    assert(info.const_view != .none);
+    return .fromInterned(info.const_view);
+}
+
+/// Emits an O(1) `std.zest.interface.toConst(const_ty, iface_val)` projection,
+/// preserving exact `(ptr, vtable)` identity and Core `.zest` borrow/constness tracking.
+fn projectInterfaceToConst(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    const_ty: Type,
+    iface_val: Air.Inst.Ref,
+) CompileError!Air.Inst.Ref {
+    const to_const_fn = try sema.getStdZestInterfaceDecl(block, src, "toConst");
+    const to_const_fn_ty = sema.typeOf(to_const_fn);
+    return try sema.analyzeCall(
+        block,
+        to_const_fn,
+        to_const_fn_ty,
+        src,
+        src,
+        .auto,
+        false,
+        .{ .resolved = .{
+            .src = src,
+            .args = &.{
+                .fromType(const_ty),
+                iface_val,
+            },
+        } },
+        null,
+        .call,
+    );
+}
+
+/// Emits an O(1) `std.zest.interface.upcast(super_ty, sub_val, vtable_field_name)` call,
+/// preserving exact `&VTable(Super, Concrete)` identity and Core `.zest` borrow/constness tracking.
+fn upcastInterface(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    super_ty: Type,
+    sub_val: Air.Inst.Ref,
+    vtable_field_name: InternPool.NullTerminatedString,
+) CompileError!Air.Inst.Ref {
+    const upcast_fn = try sema.getStdZestInterfaceDecl(block, src, "upcast");
+    const upcast_fn_ty = sema.typeOf(upcast_fn);
+    const field_slice_ref = try sema.makeInterfaceNameSlice(vtable_field_name);
+    return try sema.analyzeCall(
+        block,
+        upcast_fn,
+        upcast_fn_ty,
+        src,
+        src,
+        .auto,
+        false,
+        .{ .resolved = .{
+            .src = src,
+            .args = &.{
+                .fromType(super_ty),
+                sub_val,
+                field_slice_ref,
+            },
+        } },
+        null,
+        .call,
+    );
+}
+
+/// Handles implicit coercions to an interface type `dest_ty`:
+/// - `I` -> `I.Const` (O(1) read-only projection preserving `(ptr, vtable)`)
+/// - `Sub` -> `Super`, `Sub.Const` -> `Super.Const`, `Sub` -> `Super.Const` (O(1) upcast)
+/// - `&concrete` (`*Concrete` / `*const Concrete`) -> `I` / `I.Const` (pointer-only, const-checked)
+/// - Rejects by-value `Concrete -> I` with a clear diagnostic note.
+fn coerceToInterface(
+    sema: *Sema,
+    block: *Block,
+    dest_ty: Type,
+    dest_ty_src: LazySrcLoc,
+    inst: Air.Inst.Ref,
+    inst_ty: Type,
+    inst_src: LazySrcLoc,
+    opts: CoerceOpts,
+) CoercionError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+
+    try sema.ensureLayoutResolved(dest_ty, dest_ty_src, .coerce);
+    const dest_info = zcu.interface_types.get(dest_ty.toIntern()).?;
+    const dest_is_mut = dest_info.is_mut;
+    const dest_base_ty = if (dest_info.base_iface != .none) dest_info.base_iface else dest_ty.toIntern();
+
+    // 1. Interface-to-interface projection (`I -> I.Const`) and embedded upcasts
+    //    (`Sub -> Super`, `Sub.Const -> Super.Const`, `Sub -> Super.Const`).
+    if (zcu.isInterfaceType(inst_ty)) {
+        try sema.ensureLayoutResolved(inst_ty, inst_src, .coerce);
+        if (dest_info.base_iface == inst_ty.toIntern()) {
+            return try sema.projectInterfaceToConst(block, inst_src, dest_ty, inst);
+        }
+        const sub_embeds = zcu.interface_types.get(inst_ty.toIntern()).?.embeds;
+        for (sub_embeds) |emb| {
+            if (emb.super_ty == dest_ty.toIntern() or (!dest_is_mut and emb.super_ty == dest_base_ty)) {
+                return try sema.upcastInterface(block, inst_src, dest_ty, inst, emb.vtable_field_name);
+            }
+        }
+        return error.NotCoercible;
+    }
+
+    // 2. Single-item pointer `&concrete` -> interface `I`.
+    if (inst_ty.isSinglePointer(zcu)) {
+        const ptr_info = inst_ty.ptrInfo(zcu);
+        if (ptr_info.flags.is_volatile or ptr_info.flags.is_allowzero or ptr_info.flags.address_space != .generic) {
+            if (!opts.report_err) return error.NotCoercible;
+            return sema.fail(block, inst_src, "cannot coerce '{f}' to interface '{f}' (volatile, allowzero, and non-generic address space pointers cannot coerce to interfaces)", .{
+                inst_ty.fmt(zcu),
+                dest_ty.fmt(zcu),
+            });
+        }
+        if (dest_is_mut and ptr_info.flags.is_const) {
+            if (!opts.report_err) return error.NotCoercible;
+            return sema.fail(block, inst_src, "cannot coerce '{f}' to mutable interface '{f}' (mutable interface requires a non-const pointer)", .{
+                inst_ty.fmt(zcu),
+                dest_ty.fmt(zcu),
+            });
+        }
+        const concrete_ty = inst_ty.childType(zcu);
+        if (concrete_ty.zigTypeTag(zcu) != .@"opaque") {
+            try sema.ensureLayoutResolved(concrete_ty, inst_src, .coerce);
+            if (inst_ty.ptrAlignment(zcu).order(concrete_ty.abiAlignment(zcu)) == .lt) {
+                if (!opts.report_err) return error.NotCoercible;
+                return sema.fail(block, inst_src, "cannot coerce under-aligned pointer '{f}' to interface '{f}' (requires at least type alignment of '{f}')", .{
+                    inst_ty.fmt(zcu),
+                    dest_ty.fmt(zcu),
+                    concrete_ty.fmt(zcu),
+                });
+            }
+        }
+        const vtable_ptr_ip = try sema.getOrCreateInterfaceVtable(block, inst_src, dest_ty, concrete_ty, opts.report_err);
+        // When coercing a mutable pointer `*T` to a read-only interface, widen it to
+        // `*const T` before calling `makeComptime` so AIR accurately reflects the shared
+        // read-only borrow (allowing `*const View` and simultaneous shared views of a `var`).
+        var coerced_ptr = inst;
+        if (!dest_is_mut and !ptr_info.flags.is_const) {
+            var const_ptr_info = ptr_info;
+            const_ptr_info.flags.is_const = true;
+            const const_ptr_ty = try pt.ptrType(const_ptr_info);
+            coerced_ptr = try sema.coerce(block, const_ptr_ty, inst, inst_src);
+        }
+        const make_fn = try sema.getStdZestInterfaceDecl(block, inst_src, "makeComptime");
+        const make_fn_ty = sema.typeOf(make_fn);
+        return try sema.analyzeCall(
+            block,
+            make_fn,
+            make_fn_ty,
+            inst_src,
+            inst_src,
+            .auto,
+            false,
+            .{ .resolved = .{
+                .src = inst_src,
+                .args = &.{
+                    .fromType(dest_ty),
+                    coerced_ptr,
+                    Air.internedToRef(vtable_ptr_ip),
+                },
+            } },
+            null,
+            .call,
+        );
+    }
+
+    // 3. Reject by-value coercion with an explicit helpful note.
+    if (!opts.report_err) return error.NotCoercible;
+    const msg = msg: {
+        const msg = try sema.typeMismatchErrMsg(inst_src, dest_ty, inst_ty);
+        errdefer msg.destroy(sema.gpa);
+        try sema.errNote(inst_src, msg, "interface coercion requires a pointer '&value'", .{});
+        break :msg msg;
+    };
+    return sema.failWithOwnedErrorMsg(block, msg);
+}
+
+/// Handles implicit optional coercions to `?Iface`:
+/// - `?*Concrete` / `?*const Concrete` -> `?Iface` (validating qualifiers, constness,
+///   alignment, and structural satisfaction even when `inst` is comptime `null`)
+/// - `?SubIface` -> `?SuperIface` (O(1) embedded super-interface upcast preserving VTable identity)
+fn coerceToOptionalInterface(
+    sema: *Sema,
+    block: *Block,
+    dest_ty: Type,
+    dest_ty_src: LazySrcLoc,
+    dest_iface_ty: Type,
+    inst: Air.Inst.Ref,
+    inst_ty: Type,
+    inst_src: LazySrcLoc,
+    opts: CoerceOpts,
+) CoercionError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+
+    try sema.ensureLayoutResolved(dest_iface_ty, dest_ty_src, .coerce);
+    const dest_info = zcu.interface_types.get(dest_iface_ty.toIntern()).?;
+    const dest_is_mut = dest_info.is_mut;
+    const dest_base_ty = if (dest_info.base_iface != .none) dest_info.base_iface else dest_iface_ty.toIntern();
+    const src_child_ty = inst_ty.optionalChild(zcu);
+
+    // 1. `?I -> ?I.Const` projection and `?Sub -> ?Super` / `?Sub.Const -> ?Super.Const` /
+    //    `?Sub -> ?Super.Const` embedded upcast.
+    if (zcu.isInterfaceType(src_child_ty)) {
+        try sema.ensureLayoutResolved(src_child_ty, inst_src, .coerce);
+        if (dest_info.base_iface == src_child_ty.toIntern()) {
+            const to_const_opt_fn = try sema.getStdZestInterfaceDecl(block, inst_src, "toConstOpt");
+            return try sema.analyzeCall(
+                block,
+                to_const_opt_fn,
+                sema.typeOf(to_const_opt_fn),
+                inst_src,
+                inst_src,
+                .auto,
+                false,
+                .{ .resolved = .{
+                    .src = inst_src,
+                    .args = &.{
+                        .fromType(dest_iface_ty),
+                        inst,
+                    },
+                } },
+                null,
+                .call,
+            );
+        }
+        const sub_embeds = zcu.interface_types.get(src_child_ty.toIntern()).?.embeds;
+        for (sub_embeds) |emb| {
+            if (emb.super_ty == dest_iface_ty.toIntern() or (!dest_is_mut and emb.super_ty == dest_base_ty)) {
+                const upcast_opt_fn = try sema.getStdZestInterfaceDecl(block, inst_src, "upcastOpt");
+                const field_slice_ref = try sema.makeInterfaceNameSlice(emb.vtable_field_name);
+                return try sema.analyzeCall(
+                    block,
+                    upcast_opt_fn,
+                    sema.typeOf(upcast_opt_fn),
+                    inst_src,
+                    inst_src,
+                    .auto,
+                    false,
+                    .{ .resolved = .{
+                        .src = inst_src,
+                        .args = &.{
+                            .fromType(dest_iface_ty),
+                            inst,
+                            field_slice_ref,
+                        },
+                    } },
+                    null,
+                    .call,
+                );
+            }
+        }
+        return error.NotCoercible;
+    }
+
+    // 2. `?*Concrete` / `?*const Concrete` -> `?Iface`.
+    if (src_child_ty.isSinglePointer(zcu)) {
+        const ptr_info = src_child_ty.ptrInfo(zcu);
+        if (ptr_info.flags.is_volatile or ptr_info.flags.is_allowzero or ptr_info.flags.address_space != .generic) {
+            if (!opts.report_err) return error.NotCoercible;
+            return sema.fail(block, inst_src, "cannot coerce '{f}' to optional interface '{f}' (volatile, allowzero, and non-generic address space pointers cannot coerce to interfaces)", .{
+                inst_ty.fmt(zcu),
+                dest_ty.fmt(zcu),
+            });
+        }
+        if (dest_is_mut and ptr_info.flags.is_const) {
+            if (!opts.report_err) return error.NotCoercible;
+            return sema.fail(block, inst_src, "cannot coerce '{f}' to optional mutable interface '{f}' (mutable interface requires a non-const pointer)", .{
+                inst_ty.fmt(zcu),
+                dest_ty.fmt(zcu),
+            });
+        }
+        const concrete_ty = src_child_ty.childType(zcu);
+        if (concrete_ty.zigTypeTag(zcu) != .@"opaque") {
+            try sema.ensureLayoutResolved(concrete_ty, inst_src, .coerce);
+            if (src_child_ty.ptrAlignment(zcu).order(concrete_ty.abiAlignment(zcu)) == .lt) {
+                if (!opts.report_err) return error.NotCoercible;
+                return sema.fail(block, inst_src, "cannot coerce under-aligned optional pointer '{f}' to optional interface '{f}' (requires at least type alignment of '{f}')", .{
+                    inst_ty.fmt(zcu),
+                    dest_ty.fmt(zcu),
+                    concrete_ty.fmt(zcu),
+                });
+            }
+        }
+        const vtable_ptr_ip = try sema.getOrCreateInterfaceVtable(block, inst_src, dest_iface_ty, concrete_ty, opts.report_err);
+        var coerced_opt_ptr = inst;
+        if (!dest_is_mut and !ptr_info.flags.is_const) {
+            var const_ptr_info = ptr_info;
+            const_ptr_info.flags.is_const = true;
+            const const_ptr_ty = try pt.ptrType(const_ptr_info);
+            const const_opt_ptr_ty = try pt.optionalType(const_ptr_ty.toIntern());
+            coerced_opt_ptr = try sema.coerce(block, const_opt_ptr_ty, inst, inst_src);
+        }
+        const make_opt_fn = try sema.getStdZestInterfaceDecl(block, inst_src, "makeComptimeOpt");
+        return try sema.analyzeCall(
+            block,
+            make_opt_fn,
+            sema.typeOf(make_opt_fn),
+            inst_src,
+            inst_src,
+            .auto,
+            false,
+            .{ .resolved = .{
+                .src = inst_src,
+                .args = &.{
+                    .fromType(dest_iface_ty),
+                    coerced_opt_ptr,
+                    Air.internedToRef(vtable_ptr_ip),
+                },
+            } },
+            null,
+            .call,
+        );
+    }
+
+    return error.NotCoercible;
 }
 fn zirUnionDecl(
     sema: *Sema,

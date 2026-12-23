@@ -1941,6 +1941,13 @@ pub const Inst = struct {
         /// `operand` is payload index to `OpaqueDecl`.
         /// `small` is `OpaqueDecl.Small`.
         opaque_decl,
+        /// A `.zest`-only Go-style structural interface type definition.
+        /// Contains captures, embedded super-interface type bodies, and method
+        /// prototype bodies. Lowered in Sema to a 2-field `{ ptr, vtable }` struct
+        /// registered in `Zcu.interface_types`.
+        /// `operand` is payload index to `InterfaceDecl`.
+        /// `small` is `InterfaceDecl.Small`.
+        interface_decl,
         /// A tuple type. Note that tuples are not namespace/container types.
         /// `operand` is payload index to `TupleDecl`.
         /// `small` is `fields_len: u16`.
@@ -3778,6 +3785,39 @@ pub const Inst = struct {
     };
 
     /// Trailing:
+    /// 0. captures_len: u32, // if has_captures_len
+    /// 1. embeds_len: u32, // if has_embeds_len
+    /// 2. methods_len: u32, // if has_methods_len
+    /// 3. capture: Capture, // for every captures_len
+    /// 4. capture_name: NullTerminatedString, // for every captures_len
+    /// 5. embed_body_len: u32, // for every embeds_len
+    /// 6. method_name: NullTerminatedString, // for every methods_len
+    /// 7. method_body_len: u32, // for every methods_len
+    /// 8. embed_bodies: [sum(embed_body_len)]Inst.Index
+    /// 9. method_bodies: [sum(method_body_len)]Inst.Index
+    pub const InterfaceDecl = struct {
+        src_line: u32,
+        src_column: u32,
+        /// This node provides a new absolute baseline node for all instructions within this interface.
+        src_node: Ast.Node.Index,
+        /// Hash of interface members for incremental invalidation.
+        fields_hash_0: u32,
+        fields_hash_1: u32,
+        fields_hash_2: u32,
+        fields_hash_3: u32,
+
+        pub const Small = packed struct(u16) {
+            has_captures_len: bool,
+            has_decls_len: bool,
+            has_embeds_len: bool,
+            has_methods_len: bool,
+            any_default_methods: bool,
+            name_strategy: NameStrategy,
+            _: u9 = 0,
+        };
+    };
+
+    /// Trailing:
     /// 1. fields: { // for every `fields_len` (stored in `extended.small`)
     ///        type: Inst.Ref,
     ///        init: Inst.Ref, // `.none` for non-`comptime` fields
@@ -4122,6 +4162,17 @@ pub fn findTrackableFields(
             }
         },
         .opaque_decl => {},
+        .interface_decl => {
+            const iface_decl = zir.getInterfaceDecl(type_decl_inst);
+            var embed_it = iface_decl.iterateEmbeds();
+            while (embed_it.next()) |emb| {
+                try zir.findTrackableBody(gpa, contents, &found_defers, emb.body);
+            }
+            var method_it = iface_decl.iterateMethods();
+            while (method_it.next()) |m| {
+                try zir.findTrackableBody(gpa, contents, &found_defers, m.body);
+            }
+        },
         else => unreachable,
     }
 }
@@ -4462,6 +4513,7 @@ fn findTrackableInner(
                 .union_decl,
                 .enum_decl,
                 .opaque_decl,
+                .interface_decl,
                 => return contents.type_decls.append(gpa, inst),
             }
         },
@@ -4975,6 +5027,15 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?std.zig.SrcHash {
                 extra.fields_hash_3,
             });
         },
+        .interface_decl => {
+            const extra = zir.extraData(Inst.InterfaceDecl, extended.operand).data;
+            return @bitCast([4]u32{
+                extra.fields_hash_0,
+                extra.fields_hash_1,
+                extra.fields_hash_2,
+                extra.fields_hash_3,
+            });
+        },
         else => return null,
     }
 }
@@ -5244,6 +5305,7 @@ pub fn assertTrackable(zir: Zir, inst_idx: Zir.Inst.Index) void {
             .union_decl,
             .enum_decl,
             .opaque_decl,
+            .interface_decl,
             .reify_enum,
             .reify_struct,
             .reify_union,
@@ -5263,6 +5325,7 @@ pub fn typeDecls(zir: Zir, type_decl: Inst.Index) []const Zir.Inst.Index {
         .union_decl => zir.getUnionDecl(type_decl).decls,
         .enum_decl => zir.getEnumDecl(type_decl).decls,
         .opaque_decl => zir.getOpaqueDecl(type_decl).decls,
+        .interface_decl => zir.getInterfaceDecl(type_decl).decls,
         else => unreachable,
     };
 }
@@ -5753,4 +5816,162 @@ pub const UnwrappedOpaqueDecl = struct {
     captures: []const Inst.Capture,
     capture_names: []const NullTerminatedString,
     decls: []const Inst.Index,
+};
+
+pub fn getInterfaceDecl(zir: *const Zir, interface_decl: Inst.Index) UnwrappedInterfaceDecl {
+    const inst_data = zir.instructions.get(@backingInt(interface_decl));
+    assert(inst_data.tag == .extended);
+    assert(inst_data.data.extended.opcode == .interface_decl);
+    const small: Inst.InterfaceDecl.Small = @bitCast(inst_data.data.extended.small);
+    const extra = zir.extraData(Inst.InterfaceDecl, inst_data.data.extended.operand);
+    var extra_index = extra.end;
+    const captures_len: u32 = if (small.has_captures_len) blk: {
+        const v = zir.extra[extra_index];
+        extra_index += 1;
+        break :blk v;
+    } else 0;
+    const decls_len: u32 = if (small.has_decls_len) blk: {
+        const v = zir.extra[extra_index];
+        extra_index += 1;
+        break :blk v;
+    } else 0;
+    const embeds_len: u32 = if (small.has_embeds_len) blk: {
+        const v = zir.extra[extra_index];
+        extra_index += 1;
+        break :blk v;
+    } else 0;
+    const methods_len: u32 = if (small.has_methods_len) blk: {
+        const v = zir.extra[extra_index];
+        extra_index += 1;
+        break :blk v;
+    } else 0;
+    const captures: []const Inst.Capture = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    extra_index += captures_len;
+    const capture_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    extra_index += captures_len;
+    const decls: []const Inst.Index = @ptrCast(zir.extra[extra_index..][0..decls_len]);
+    extra_index += decls_len;
+    const embed_body_lens: []const u32 = zir.extra[extra_index..][0..embeds_len];
+    extra_index += embeds_len;
+    const method_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..methods_len]);
+    extra_index += methods_len;
+    const method_body_lens: []const u32 = zir.extra[extra_index..][0..methods_len];
+    extra_index += methods_len;
+    const method_has_default_bits: ?[]const u32 = if (small.any_default_methods) blk: {
+        const bit_words = (methods_len + 31) / 32;
+        const bits = zir.extra[extra_index..][0..bit_words];
+        extra_index += bit_words;
+        break :blk bits;
+    } else null;
+    const bodies_start = extra_index;
+    return .{
+        .src_line = extra.data.src_line,
+        .src_column = extra.data.src_column,
+        .src_node = extra.data.src_node,
+        .name_strategy = small.name_strategy,
+        .captures = captures,
+        .capture_names = capture_names,
+        .decls = decls,
+        .embed_body_lens = embed_body_lens,
+        .method_names = method_names,
+        .method_body_lens = method_body_lens,
+        .method_has_default_bits = method_has_default_bits,
+        .bodies_overlong = @ptrCast(zir.extra[bodies_start..]),
+    };
+}
+
+pub const UnwrappedInterfaceDecl = struct {
+    src_line: u32,
+    src_column: u32,
+    src_node: Ast.Node.Index,
+    name_strategy: Inst.NameStrategy,
+    captures: []const Inst.Capture,
+    capture_names: []const NullTerminatedString,
+    decls: []const Inst.Index,
+    embed_body_lens: []const u32,
+    method_names: []const NullTerminatedString,
+    method_body_lens: []const u32,
+    method_has_default_bits: ?[]const u32,
+    /// Flat slice starting at the first embed body followed by all method bodies.
+    bodies_overlong: []const Inst.Index,
+
+    pub fn embedBodiesOffset(self: UnwrappedInterfaceDecl) usize {
+        var total: usize = 0;
+        for (self.embed_body_lens) |l| total += l;
+        return total;
+    }
+
+    pub const EmbedIterator = struct {
+        body_lens: []const u32,
+        bodies_overlong: []const Inst.Index,
+        idx: u32 = 0,
+        body_offset: usize = 0,
+
+        pub const Embed = struct {
+            idx: u32,
+            body: []const Inst.Index,
+        };
+
+        pub fn next(it: *EmbedIterator) ?Embed {
+            if (it.idx >= it.body_lens.len) return null;
+            const i = it.idx;
+            const len = it.body_lens[i];
+            const body = it.bodies_overlong[it.body_offset..][0..len];
+            it.body_offset += len;
+            it.idx += 1;
+            return .{ .idx = i, .body = body };
+        }
+    };
+
+    pub const MethodIterator = struct {
+        names: []const NullTerminatedString,
+        body_lens: []const u32,
+        has_default_bits: ?[]const u32,
+        bodies_overlong: []const Inst.Index,
+        idx: u32 = 0,
+        body_offset: usize,
+
+        pub const Method = struct {
+            idx: u32,
+            name: NullTerminatedString,
+            body: []const Inst.Index,
+            has_default: bool,
+        };
+
+        pub fn next(it: *MethodIterator) ?Method {
+            if (it.idx >= it.names.len) return null;
+            const i = it.idx;
+            const len = it.body_lens[i];
+            const body = it.bodies_overlong[it.body_offset..][0..len];
+            it.body_offset += len;
+            it.idx += 1;
+            const has_default = if (it.has_default_bits) |bits|
+                (bits[i / 32] & (@as(u32, 1) << @intCast(i % 32))) != 0
+            else
+                false;
+            return .{
+                .idx = i,
+                .name = it.names[i],
+                .body = body,
+                .has_default = has_default,
+            };
+        }
+    };
+
+    pub fn iterateEmbeds(self: UnwrappedInterfaceDecl) EmbedIterator {
+        return .{
+            .body_lens = self.embed_body_lens,
+            .bodies_overlong = self.bodies_overlong,
+        };
+    }
+
+    pub fn iterateMethods(self: UnwrappedInterfaceDecl) MethodIterator {
+        return .{
+            .names = self.method_names,
+            .body_lens = self.method_body_lens,
+            .has_default_bits = self.method_has_default_bits,
+            .bodies_overlong = self.bodies_overlong,
+            .body_offset = self.embedBodiesOffset(),
+        };
+    }
 };

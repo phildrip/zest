@@ -140,6 +140,7 @@ fn renderMembers(r: *Render, members: []const Ast.Node.Index) Error!void {
 const Container = enum {
     @"enum",
     tuple,
+    interface,
     other,
 };
 
@@ -299,10 +300,16 @@ fn renderMember(
         .container_field,
         => return renderContainerField(r, container, tree.fullContainerField(decl).?, space),
 
-        .@"comptime" => return renderExpression(r, decl, space),
+        .@"comptime" => if (container == .interface and tree.tokenTag(tree.lastToken(decl) + 1) == .semicolon) {
+            try renderExpression(r, decl, .none);
+            return renderToken(r, tree.lastToken(decl) + 1, space); // semicolon
+        } else return renderExpression(r, decl, space),
 
         .root => unreachable,
-        else => unreachable,
+        else => if (container == .interface) {
+            try renderExpression(r, decl, .none);
+            return renderToken(r, tree.lastToken(decl) + 1, space); // semicolon
+        } else unreachable,
     }
 }
 
@@ -1570,7 +1577,7 @@ fn renderContainerField(
     if (container != .tuple) field.convertToNonTupleLike(&tree);
     const quote: QuoteBehavior = switch (container) {
         .@"enum" => .eagerly_unquote_except_underscore,
-        .tuple, .other => .eagerly_unquote,
+        .tuple, .interface, .other => .eagerly_unquote,
     };
 
     if (field.comptime_token) |t| {
@@ -2514,6 +2521,7 @@ fn renderContainerDecl(
         .keyword_struct => for (container_decl.ast.members) |member| {
             if (tree.fullContainerField(member)) |field| if (!field.ast.tuple_like) break .other;
         } else .tuple,
+        .identifier => .interface,
         else => .other,
     };
 

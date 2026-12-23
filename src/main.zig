@@ -5760,7 +5760,8 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
         break :mode .zig;
     };
 
-    const tree = try Ast.parse(arena, source, .{ .mode = mode });
+    const is_zest = if (zig_source_path) |path| mem.endsWith(u8, path, ".zest") else false;
+    const tree = try Ast.parse(arena, source, .{ .mode = mode, .is_zest = is_zest });
 
     var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout_bw = &stdout_writer.interface;

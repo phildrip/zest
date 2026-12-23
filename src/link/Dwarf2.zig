@@ -2947,7 +2947,16 @@ fn updateConstInner(
                 try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
                 try dwarf.strx(di_nw, name_nav.name.toSlice(ip));
             } else {
-                const decl = zf.zir.?.getStructDecl(src_inst.inst);
+                const src_line, const src_column = blk_sl: {
+                    const zir = &zf.zir.?;
+                    const inst = zir.instructions.get(@backingInt(src_inst.inst));
+                    if (inst.tag == .extended and inst.data.extended.opcode == .interface_decl) {
+                        const decl = zir.getInterfaceDecl(src_inst.inst);
+                        break :blk_sl .{ decl.src_line, decl.src_column };
+                    }
+                    const decl = zir.getStructDecl(src_inst.inst);
+                    break :blk_sl .{ decl.src_line, decl.src_column };
+                };
                 const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
                     ip.namespacePtr(loaded_struct.namespace).parent.unwrap().?,
                 ).owner_type);
@@ -2959,8 +2968,8 @@ fn updateConstInner(
                     .@"packed" => .type_decl_packed_struct,
                 });
                 try dwarf.secOffset(di_nw, parent_ni, 0);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
+                try di_w.writeInt(u32, src_line + 1, dwarf.endian);
+                try di_w.writeUleb128(src_column + 1);
                 try dwarf.strx(di_nw, loaded_struct.name.toSlice(ip));
             }
             switch (loaded_struct.layout) {
@@ -3906,6 +3915,10 @@ fn updateConstIncompleteInner(
                                 const decl = zir.getStructDecl(src_inst.inst);
                                 break :src_loc .{ decl.src_line, decl.src_column };
                             },
+                            .interface_decl => {
+                                const decl = zir.getInterfaceDecl(src_inst.inst);
+                                break :src_loc .{ decl.src_line, decl.src_column };
+                            },
                             .reify_struct => {
                                 const decl = zir.extraData(
                                     std.zig.Zir.Inst.ReifyStruct,
@@ -4196,6 +4209,10 @@ fn genDeclInner(
                             else => unreachable,
                             .struct_decl => {
                                 const decl = zir.getStructDecl(src_inst.inst);
+                                break :decl .{ decl.src_line, decl.src_column, decl.capture_names };
+                            },
+                            .interface_decl => {
+                                const decl = zir.getInterfaceDecl(src_inst.inst);
                                 break :decl .{ decl.src_line, decl.src_column, decl.capture_names };
                             },
                             .reify_struct => {

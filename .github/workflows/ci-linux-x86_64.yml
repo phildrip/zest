@@ -62,7 +62,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout -k 2s 900s zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          ZIG_LIB_DIR="${PWD}/lib" timeout -k 2s 900s zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 

@@ -3990,6 +3990,7 @@ fn fnDecl(
     decl_node: Ast.Node.Index,
     body_node: Ast.Node.OptionalIndex,
     fn_proto: Ast.full.FnProto,
+    interface_default_decl_name: ?Zir.NullTerminatedString,
 ) InnerError!void {
     const tree = astgen.tree;
 
@@ -4113,7 +4114,7 @@ fn fnDecl(
     if (!is_extern) {
         // We include a function *value*, not a type.
         astgen.restoreSourceCursor(saved_cursor);
-        try astgen.fnDeclInner(&value_gz, &value_gz.base, decl_inst, decl_node, body_node.unwrap().?, fn_proto);
+        try astgen.fnDeclInner(&value_gz, &value_gz.base, decl_inst, decl_node, body_node.unwrap().?, fn_proto, interface_default_decl_name != null);
     }
 
     // *Now* we can incorporate the full source code into the hasher.
@@ -4127,8 +4128,8 @@ fn fnDecl(
         .src_column = decl_column,
 
         .kind = .@"const",
-        .name = try astgen.identAsString(fn_name_token),
-        .is_pub = is_pub,
+        .name = interface_default_decl_name orelse try astgen.identAsString(fn_name_token),
+        .is_pub = if (interface_default_decl_name != null) false else is_pub,
         .is_threadlocal = false,
         .linkage = if (is_extern) .@"extern" else if (is_export) .@"export" else .normal,
         .lib_name = lib_name,
@@ -4149,6 +4150,7 @@ fn fnDeclInner(
     decl_node: Ast.Node.Index,
     body_node: Ast.Node.Index,
     fn_proto: Ast.full.FnProto,
+    is_interface_default: bool,
 ) InnerError!void {
     const tree = astgen.tree;
 
@@ -4247,7 +4249,14 @@ fn fnDeclInner(
                 any_param_used = false; // we will check this later
                 var param_gz = decl_gz.makeSubBlock(scope);
                 defer param_gz.unstack();
-                const param_type = try fullBodyExpr(&param_gz, params_scope, coerced_type_ri, param_type_node, .normal);
+                // For a default virtual method body (`__zest_default_<name>`), param 0
+                // was written as `*Self` or `*const Self` for prototype/mutability matching,
+                // but inside the default body `self` has the interface View type `Self`
+                // (`@This()`) so `self.otherMethod()` dispatches polymorphically.
+                const param_type = if (is_interface_default and param_type_i == 0)
+                    try param_gz.addNodeExtended(.this, param_type_node)
+                else
+                    try fullBodyExpr(&param_gz, params_scope, coerced_type_ri, param_type_node, .normal);
                 const param_inst_expected: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len + 1));
                 _ = try param_gz.addBreakWithSrcNode(.break_inline, param_inst_expected, param_type, param_type_node);
                 const param_type_is_generic = any_param_used;
@@ -5626,8 +5635,375 @@ fn containerDecl(
             block_scope.unstack();
             return rvalue(gz, ri, decl_inst.toRef(), node);
         },
+        .identifier => {
+            assert(mem.eql(u8, tree.tokenSlice(container_decl.ast.main_token), "interface"));
+            const result = try interfaceDecl(gz, scope, node, container_decl, name_strat);
+            return rvalue(gz, ri, result, node);
+        },
         else => unreachable,
     }
+}
+
+const InterfaceMemberKind = enum {
+    /// `[pub] fn name(self: *Self / *const Self, ...) Ret;` (pure virtual vtable slot).
+    required_method,
+    /// Non-`pub` `fn name(self: *Self / *const Self, ...) Ret { ... }` (vtable slot + synthetic `__zest_default_<name>` decl).
+    default_method,
+    /// `pub const`, `const`, `pub fn ... { ... }`, or `comptime { ... }` (namespace decl, not a vtable slot).
+    assoc_decl,
+    /// Embedded super-interface type expression (`Reader;`, `Iterator(u8);`).
+    embed,
+};
+
+fn isReservedInterfaceMemberName(name: []const u8) bool {
+    return mem.eql(u8, name, "ptr") or
+        mem.eql(u8, name, "vtable") or
+        mem.eql(u8, name, "as") or
+        mem.eql(u8, name, "from") or
+        mem.eql(u8, name, "assertImpl") or
+        mem.eql(u8, name, "vtableFor") or
+        mem.eql(u8, name, "VTable") or
+        mem.eql(u8, name, "Const") or
+        mem.eql(u8, name, "__zest_is_interface") or
+        mem.eql(u8, name, "__zest_is_mut") or
+        mem.startsWith(u8, name, "__zest_default_");
+}
+
+fn classifyInterfaceMember(tree: *const Ast, member_node: Ast.Node.Index) InterfaceMemberKind {
+    return switch (tree.nodeTag(member_node)) {
+        .fn_proto, .fn_proto_multi, .fn_proto_one, .fn_proto_simple => .required_method,
+        .fn_decl => blk: {
+            var buf: [1]Ast.Node.Index = undefined;
+            const full = tree.fullFnProto(&buf, member_node).?;
+            break :blk if (full.visib_token != null) .assoc_decl else .default_method;
+        },
+        .global_var_decl,
+        .local_var_decl,
+        .simple_var_decl,
+        .aligned_var_decl,
+        => .assoc_decl,
+        .@"comptime" => if (tree.tokenTag(tree.nodeMainToken(member_node) + 1) == .l_brace) .assoc_decl else .embed,
+        else => .embed,
+    };
+}
+
+/// Lowers a `.zest`-only `interface { ... }` container declaration into a ZIR
+/// `extended.interface_decl` instruction with captured outer comptime locals,
+/// associated namespace declarations (`pub const`/`const`/`pub fn`/`comptime` and
+/// synthetic private `__zest_default_<name>` helpers for default virtual methods),
+/// embedded super-interface type bodies, and virtual method prototype bodies.
+///
+/// `Scope.Namespace.is_interface` binds `Self` to `extended.this` (`@This()`)
+/// directly inside the interface for method prototypes, default bodies, and
+/// associated declarations without clashing with outer `Self` declarations.
+fn interfaceDecl(
+    gz: *GenZir,
+    scope: *Scope,
+    node: Ast.Node.Index,
+    container_decl: Ast.full.ContainerDecl,
+    name_strat: Zir.Inst.NameStrategy,
+) InnerError!Zir.Inst.Ref {
+    const astgen = gz.astgen;
+    const gpa = astgen.gpa;
+    const tree = astgen.tree;
+
+    if (container_decl.layout_token) |layout_token| {
+        return astgen.failTok(layout_token, "interfaces do not support 'packed' or 'extern'", .{});
+    }
+
+    astgen.advanceSourceCursorToNode(node);
+
+    const decl_inst = try gz.reserveInstructionIndex();
+    const src_line = astgen.source_line;
+    const src_column = astgen.source_column;
+    const saved_cursor = astgen.saveSourceCursor();
+
+    var decls_len: u32 = 0;
+    var embeds_len: u32 = 0;
+    var methods_len: u32 = 0;
+    var any_default_methods = false;
+    for (container_decl.ast.members) |member_node| {
+        switch (classifyInterfaceMember(tree, member_node)) {
+            .required_method => methods_len += 1,
+            .default_method => {
+                methods_len += 1;
+                decls_len += 1;
+                any_default_methods = true;
+            },
+            .assoc_decl => decls_len += 1,
+            .embed => embeds_len += 1,
+        }
+    }
+
+    if (decls_len == 0 and embeds_len == 0 and methods_len == 0) {
+        try gz.setInterface(decl_inst, .{
+            .src_line = src_line,
+            .src_column = src_column,
+            .src_node = node,
+            .name_strat = name_strat,
+            .decls_len = 0,
+            .embeds_len = 0,
+            .methods_len = 0,
+            .any_default_methods = false,
+            .fields_hash = @splat(0),
+            .captures = &.{},
+            .capture_names = &.{},
+            .remaining = &.{},
+        });
+        return decl_inst.toRef();
+    }
+
+    var namespace: Scope.Namespace = .{
+        .parent = scope,
+        .node = node,
+        .inst = decl_inst,
+        .declaring_gz = gz,
+        .maybe_generic = astgen.within_fn,
+        .is_interface = true,
+    };
+    defer namespace.deinit(gpa);
+
+    // Pre-scan associated declarations and validate interface member constraints
+    // (`var` forbidden, duplicate names across associated decls & virtual methods).
+    {
+        var seen_names: std.AutoHashMapUnmanaged(Zir.NullTerminatedString, Ast.Node.Index) = .empty;
+        defer seen_names.deinit(gpa);
+
+        for (container_decl.ast.members) |member_node| {
+            switch (classifyInterfaceMember(tree, member_node)) {
+                .embed => continue,
+                .assoc_decl => switch (tree.nodeTag(member_node)) {
+                    .global_var_decl,
+                    .local_var_decl,
+                    .simple_var_decl,
+                    .aligned_var_decl,
+                    => {
+                        const full = tree.fullVarDecl(member_node).?;
+                        if (tree.tokenTag(full.ast.mut_token) == .keyword_var) {
+                            return astgen.failTok(full.ast.mut_token, "interfaces cannot contain 'var' declarations; only 'const' declarations, methods, and embedded interfaces are allowed", .{});
+                        }
+                        if (full.extern_export_token) |tok| {
+                            return astgen.failTok(tok, "interface declarations cannot be 'extern' or 'export'", .{});
+                        }
+                        const name_tok = full.ast.mut_token + 1;
+                        const name_str = try astgen.identAsString(name_tok);
+                        const name_slice = mem.sliceTo(astgen.nullTerminatedString(name_str), 0);
+                        if (isReservedInterfaceMemberName(name_slice)) {
+                            return astgen.failTok(name_tok, "interface declaration name '{s}' is reserved", .{name_slice});
+                        }
+                        const gop = try seen_names.getOrPut(gpa, name_str);
+                        if (gop.found_existing) {
+                            return astgen.failNodeNotes(member_node, "redeclaration of '{s}'", .{tree.tokenSlice(name_tok)}, &.{
+                                try astgen.errNoteNode(gop.value_ptr.*, "other declaration here", .{}),
+                            });
+                        }
+                        gop.value_ptr.* = member_node;
+                        try namespace.decls.put(gpa, name_str, member_node);
+                    },
+                    .fn_decl => {
+                        var buf: [1]Ast.Node.Index = undefined;
+                        const full = tree.fullFnProto(&buf, member_node).?;
+                        const name_tok = full.name_token orelse {
+                            return astgen.failNode(member_node, "missing function name", .{});
+                        };
+                        if (full.extern_export_inline_token) |tok| {
+                            switch (tree.tokenTag(tok)) {
+                                .keyword_extern, .keyword_export => return astgen.failTok(tok, "interface functions cannot be 'extern' or 'export'", .{}),
+                                else => {},
+                            }
+                        }
+                        const name_str = try astgen.identAsString(name_tok);
+                        const name_slice = mem.sliceTo(astgen.nullTerminatedString(name_str), 0);
+                        if (isReservedInterfaceMemberName(name_slice)) {
+                            return astgen.failTok(name_tok, "interface declaration name '{s}' is reserved", .{name_slice});
+                        }
+                        const gop = try seen_names.getOrPut(gpa, name_str);
+                        if (gop.found_existing) {
+                            return astgen.failNodeNotes(member_node, "redeclaration of '{s}'", .{tree.tokenSlice(name_tok)}, &.{
+                                try astgen.errNoteNode(gop.value_ptr.*, "other declaration here", .{}),
+                            });
+                        }
+                        gop.value_ptr.* = member_node;
+                        try namespace.decls.put(gpa, name_str, member_node);
+                    },
+                    .@"comptime" => {},
+                    else => unreachable,
+                },
+                .required_method, .default_method => {
+                    var buf: [1]Ast.Node.Index = undefined;
+                    const full = tree.fullFnProto(&buf, member_node).?;
+                    const name_tok = full.name_token orelse {
+                        return astgen.failNode(member_node, "interface method must have a name", .{});
+                    };
+                    if (full.extern_export_inline_token) |tok| {
+                        return astgen.failTok(tok, "interface virtual methods cannot be 'extern', 'export', 'inline', or 'noinline'", .{});
+                    }
+                    const name_str = try astgen.identAsString(name_tok);
+                    const name_slice = mem.sliceTo(astgen.nullTerminatedString(name_str), 0);
+                    if (isReservedInterfaceMemberName(name_slice)) {
+                        return astgen.failTok(name_tok, "interface method name '{s}' is reserved", .{name_slice});
+                    }
+                    const gop = try seen_names.getOrPut(gpa, name_str);
+                    if (gop.found_existing) {
+                        return astgen.failNodeNotes(member_node, "redeclaration of '{s}'", .{tree.tokenSlice(name_tok)}, &.{
+                            try astgen.errNoteNode(gop.value_ptr.*, "other declaration here", .{}),
+                        });
+                    }
+                    gop.value_ptr.* = member_node;
+                },
+            }
+        }
+    }
+
+    var block_scope: GenZir = .{
+        .parent = &namespace.base,
+        .src_baseline = node,
+        .decl_line = gz.decl_line,
+        .astgen = astgen,
+        .is_comptime = true,
+        .instructions = gz.instructions,
+        .instructions_top = gz.instructions.items.len,
+    };
+    defer block_scope.unstack();
+
+    var scratch: Scratch = .init(astgen);
+    defer scratch.reset();
+
+    var wip_decls: WipDecls = try .init(&scratch, decls_len);
+    const embed_body_lens = try scratch.addSlice(embeds_len);
+    const method_names = try scratch.addSlice(methods_len);
+    const method_body_lens = try scratch.addSlice(methods_len);
+    const method_has_default_bits = if (any_default_methods) blk: {
+        const s = try scratch.addSlice((methods_len + 31) / 32);
+        @memset(s.get(astgen), 0);
+        break :blk s;
+    } else null;
+
+    // Pass 1: lower associated namespace declarations (`pub const`, `const`, `pub fn`,
+    // `comptime { ... }`) AND synthetic private `__zest_default_<name>` helpers for
+    // default virtual methods.
+    for (container_decl.ast.members) |member_node| {
+        switch (classifyInterfaceMember(tree, member_node)) {
+            .assoc_decl => {
+                _ = try containerMember(&block_scope, &namespace.base, &wip_decls, member_node);
+            },
+            .default_method => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const full = tree.fullFnProto(&buf, member_node).?;
+                const body = tree.nodeData(member_node).node_and_node[1].toOptional();
+                const name_tok = full.name_token.?;
+                const method_name_str = try astgen.identAsString(name_tok);
+                const method_name_slice = mem.sliceTo(astgen.nullTerminatedString(method_name_str), 0);
+                const default_name_buf = try std.fmt.allocPrint(astgen.arena, "__zest_default_{s}", .{method_name_slice});
+                const default_name_str = try astgen.addSliceAsString(default_name_buf);
+
+                const prev_decl_index = wip_decls.index;
+                astgen.fnDecl(&block_scope, &namespace.base, &wip_decls, member_node, body, full, default_name_str) catch |err| switch (err) {
+                    error.OutOfMemory => |e| return e,
+                    error.AnalysisFail => {
+                        wip_decls.index = prev_decl_index;
+                        try addFailedDeclaration(
+                            &wip_decls,
+                            &block_scope,
+                            .@"const",
+                            default_name_str,
+                            full.ast.proto_node,
+                            false,
+                        );
+                    },
+                };
+            },
+            .required_method, .embed => {},
+        }
+    }
+    wip_decls.finish();
+
+    const old_hasher = astgen.src_hasher;
+    defer astgen.src_hasher = old_hasher;
+    astgen.src_hasher = .init(.{});
+
+    // Pass 2: lower embedded super-interface type expressions so their bodies appear
+    // contiguously before all method prototype bodies.
+    astgen.restoreSourceCursor(saved_cursor);
+    var next_embed_idx: u32 = 0;
+    for (container_decl.ast.members) |member_node| {
+        if (classifyInterfaceMember(tree, member_node) != .embed) continue;
+        astgen.src_hasher.update(tree.getNodeSource(member_node));
+        const embed_ref = try typeExpr(&block_scope, &namespace.base, member_node);
+        if (!block_scope.endsWithNoReturn()) {
+            _ = try block_scope.addBreak(.break_inline, decl_inst, embed_ref);
+        }
+        const body_len = try scratch.appendBodyWithFixups(block_scope.instructionsSlice());
+        embed_body_lens.get(astgen)[next_embed_idx] = body_len;
+        block_scope.instructions.items.len = block_scope.instructions_top;
+        next_embed_idx += 1;
+    }
+
+    // Pass 3: lower virtual method prototypes (both required and default) with `Self`
+    // resolved via `namespace.is_interface`.
+    astgen.restoreSourceCursor(saved_cursor);
+    var next_method_idx: u32 = 0;
+    for (container_decl.ast.members) |member_node| {
+        const kind = classifyInterfaceMember(tree, member_node);
+        if (kind != .required_method and kind != .default_method) continue;
+        astgen.src_hasher.update(tree.getNodeSource(member_node));
+
+        var buf: [1]Ast.Node.Index = undefined;
+        const fn_proto = tree.fullFnProto(&buf, member_node).?;
+        const name_tok = fn_proto.name_token.?;
+        if (fn_proto.ast.align_expr.unwrap()) |align_expr| {
+            return astgen.failNode(align_expr, "interface method cannot have an alignment", .{});
+        }
+        if (fn_proto.ast.addrspace_expr.unwrap()) |addrspace_expr| {
+            return astgen.failNode(addrspace_expr, "interface method cannot have an addrspace", .{});
+        }
+        if (fn_proto.ast.section_expr.unwrap()) |section_expr| {
+            return astgen.failNode(section_expr, "interface method cannot have a linksection", .{});
+        }
+        const return_type = fn_proto.ast.return_type.unwrap().?;
+        const maybe_bang = tree.firstToken(return_type) - 1;
+        if (tree.tokenTag(maybe_bang) == .bang) {
+            return astgen.failTok(maybe_bang, "interface methods require an explicit error set like 'anyerror!T' or 'MyError!T'", .{});
+        }
+
+        const method_name_str = try astgen.identAsString(name_tok);
+        method_names.get(astgen)[next_method_idx] = @backingInt(method_name_str);
+        if (kind == .default_method) {
+            const bits = method_has_default_bits.?.get(astgen);
+            bits[next_method_idx / 32] |= @as(u32, 1) << @intCast(next_method_idx % 32);
+        }
+
+        const proto_node = fn_proto.ast.proto_node;
+        const fn_ty_ref = try fnProtoExprInner(&block_scope, &namespace.base, .{ .rl = .none }, proto_node, fn_proto, false);
+        if (!block_scope.endsWithNoReturn()) {
+            _ = try block_scope.addBreak(.break_inline, decl_inst, fn_ty_ref);
+        }
+        const body_len = try scratch.appendBodyWithFixups(block_scope.instructionsSlice());
+        method_body_lens.get(astgen)[next_method_idx] = body_len;
+        block_scope.instructions.items.len = block_scope.instructions_top;
+        next_method_idx += 1;
+    }
+
+    var fields_hash: std.zig.SrcHash = undefined;
+    astgen.src_hasher.final(&fields_hash);
+
+    try gz.setInterface(decl_inst, .{
+        .src_line = src_line,
+        .src_column = src_column,
+        .src_node = node,
+        .name_strat = name_strat,
+        .decls_len = decls_len,
+        .embeds_len = embeds_len,
+        .methods_len = methods_len,
+        .any_default_methods = any_default_methods,
+        .fields_hash = fields_hash,
+        .captures = namespace.captures.keys(),
+        .capture_names = namespace.captures.values(),
+        .remaining = scratch.all().get(astgen),
+    });
+
+    block_scope.unstack();
+    return decl_inst.toRef();
 }
 
 const ContainerMemberResult = union(enum) { decl, field: Ast.full.ContainerField };
@@ -5661,7 +6037,7 @@ fn containerMember(
                 .none;
 
             const prev_decl_index = wip_decls.index;
-            astgen.fnDecl(gz, scope, wip_decls, member_node, body, full) catch |err| switch (err) {
+            astgen.fnDecl(gz, scope, wip_decls, member_node, body, full, null) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
                 error.AnalysisFail => {
                     wip_decls.index = prev_decl_index;
@@ -8318,6 +8694,11 @@ fn localVarRef(
                 found_already = i;
                 found_needs_tunnel = ns.maybe_generic;
                 found_namespaces_out = num_namespaces_out;
+            } else if (ns.is_interface and num_namespaces_out == 0 and found_already == null and
+                mem.eql(u8, mem.sliceTo(astgen.nullTerminatedString(name_str_index), 0), "Self"))
+            {
+                const this_inst = try gz.addNodeExtended(.this, ident);
+                return rvalueNoCoercePreRef(gz, ri, this_inst, ident);
             }
             num_namespaces_out += 1;
             capturing_namespace = ns;
@@ -11048,6 +11429,27 @@ fn identAsString(astgen: *AstGen, ident_token: Ast.TokenIndex) !Zir.NullTerminat
     }
 }
 
+fn addSliceAsString(astgen: *AstGen, slice: []const u8) !Zir.NullTerminatedString {
+    const gpa = astgen.gpa;
+    const string_bytes = &astgen.string_bytes;
+    const str_index: u32 = @intCast(string_bytes.items.len);
+    try string_bytes.appendSlice(gpa, slice);
+    const key: []const u8 = string_bytes.items[str_index..];
+    const gop = try astgen.string_table.getOrPutContextAdapted(gpa, key, StringIndexAdapter{
+        .bytes = string_bytes,
+    }, StringIndexContext{
+        .bytes = string_bytes,
+    });
+    if (gop.found_existing) {
+        string_bytes.shrinkRetainingCapacity(str_index);
+        return @fromBackingInt(@intCast(gop.key_ptr.*));
+    } else {
+        gop.key_ptr.* = str_index;
+        try string_bytes.append(gpa, 0);
+        return @fromBackingInt(@intCast(str_index));
+    }
+}
+
 const IndexSlice = struct { index: Zir.NullTerminatedString, len: u32 };
 
 fn strLitAsString(astgen: *AstGen, str_lit_token: Ast.TokenIndex) !IndexSlice {
@@ -11265,6 +11667,7 @@ const Scope = struct {
         node: Ast.Node.Index,
         inst: Zir.Inst.Index,
         maybe_generic: bool,
+        is_interface: bool = false,
 
         /// The astgen scope containing this namespace.
         /// Only valid during astgen.
@@ -12743,6 +13146,69 @@ const GenZir = struct {
                 .small = @bitCast(Zir.Inst.OpaqueDecl.Small{
                     .has_captures_len = captures_len != 0,
                     .has_decls_len = args.decls_len != 0,
+                    .name_strategy = args.name_strat,
+                }),
+                .operand = payload_index,
+            } },
+        });
+    }
+
+    fn setInterface(gz: *GenZir, inst: Zir.Inst.Index, args: struct {
+        src_line: u32,
+        src_column: u32,
+        src_node: Ast.Node.Index,
+        name_strat: Zir.Inst.NameStrategy,
+        decls_len: u32,
+        embeds_len: u32,
+        methods_len: u32,
+        any_default_methods: bool,
+        fields_hash: std.zig.SrcHash,
+        captures: []const Zir.Inst.Capture,
+        capture_names: []const Zir.NullTerminatedString,
+        remaining: []const u32,
+    }) !void {
+        const astgen = gz.astgen;
+        const gpa = astgen.gpa;
+
+        assert(args.src_node != .root);
+
+        const captures_len: u32 = @intCast(args.captures.len);
+        assert(args.capture_names.len == captures_len);
+
+        const fields_hash_u32: [4]u32 = @bitCast(args.fields_hash);
+
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.InterfaceDecl).@"struct".field_names.len +
+            4 + // `captures_len`, `decls_len`, `embeds_len`, `methods_len`
+            captures_len * 2 + // `capture`, `capture_name`
+            args.remaining.len);
+
+        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.InterfaceDecl{
+            .src_line = args.src_line,
+            .src_column = args.src_column,
+            .src_node = args.src_node,
+            .fields_hash_0 = fields_hash_u32[0],
+            .fields_hash_1 = fields_hash_u32[1],
+            .fields_hash_2 = fields_hash_u32[2],
+            .fields_hash_3 = fields_hash_u32[3],
+        });
+        if (captures_len != 0) astgen.extra.appendAssumeCapacity(captures_len);
+        if (args.decls_len != 0) astgen.extra.appendAssumeCapacity(args.decls_len);
+        if (args.embeds_len != 0) astgen.extra.appendAssumeCapacity(args.embeds_len);
+        if (args.methods_len != 0) astgen.extra.appendAssumeCapacity(args.methods_len);
+        astgen.extra.appendSliceAssumeCapacity(@ptrCast(args.captures));
+        astgen.extra.appendSliceAssumeCapacity(@ptrCast(args.capture_names));
+        astgen.extra.appendSliceAssumeCapacity(args.remaining);
+
+        astgen.instructions.set(@backingInt(inst), .{
+            .tag = .extended,
+            .data = .{ .extended = .{
+                .opcode = .interface_decl,
+                .small = @bitCast(Zir.Inst.InterfaceDecl.Small{
+                    .has_captures_len = captures_len != 0,
+                    .has_decls_len = args.decls_len != 0,
+                    .has_embeds_len = args.embeds_len != 0,
+                    .has_methods_len = args.methods_len != 0,
+                    .any_default_methods = args.any_default_methods,
                     .name_strategy = args.name_strat,
                 }),
                 .operand = payload_index,

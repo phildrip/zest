@@ -95,7 +95,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
+          $env:ZIG_LIB_DIR = Join-Path (Get-Location).Path "lib"
           zest.exe build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseFast" -Dstrip "-Duse-llvm=false" -Dno-langref
+          Remove-Item Env:ZIG_LIB_DIR
           .\zest-out\bin\zest.exe version
           .\zest-out\bin\zest.exe env
 

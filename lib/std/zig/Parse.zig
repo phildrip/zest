@@ -24,6 +24,19 @@ nodes: Ast.NodeList,
 extra_data: std.ArrayList(u32),
 scratch: std.ArrayList(Node.Index),
 recover: bool,
+is_zest: bool = false,
+
+fn isInterfaceIdent(p: *const Parse, token_index: TokenIndex) bool {
+    const start = p.tokenStart(token_index);
+    const rest = p.source[start..];
+    if (!std.mem.startsWith(u8, rest, "interface")) return false;
+    if (rest.len == "interface".len) return true;
+    const next_c = rest["interface".len];
+    return !((next_c >= 'a' and next_c <= 'z') or
+        (next_c >= 'A' and next_c <= 'Z') or
+        (next_c >= '0' and next_c <= '9') or
+        next_c == '_');
+}
 
 fn tokenTag(p: *const Parse, token_index: TokenIndex) Token.Tag {
     return p.tokens.items(.tag)[token_index];
@@ -2298,6 +2311,19 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                     .data = undefined,
                 }),
             },
+            .l_brace => {
+                // Strictly `.zest`-only contextual `interface { ... }` declaration.
+                // Never treats `interface` as a global keyword so `.zig` code and
+                // `const interface = ...` / `reader.interface.read(...)` stay valid.
+                if (p.is_zest and p.isInterfaceIdent(p.tok_i)) {
+                    return try p.expectInterfaceDecl();
+                }
+                return try p.addNode(.{
+                    .tag = .identifier,
+                    .main_token = p.nextToken(),
+                    .data = undefined,
+                });
+            },
             else => return try p.addNode(.{
                 .tag = .identifier,
                 .main_token = p.nextToken(),
@@ -3155,6 +3181,160 @@ fn parseCStyleContainer(p: *Parse) Error!bool {
     _ = try p.expectToken(.r_brace);
     try p.expectSemicolon(.expected_semi_after_decl, true);
     return true;
+}
+
+/// Parses a `.zest`-only Go-style structural interface declaration:
+/// `interface { fn name(self: *Self, ...) Ret; EmbeddedInterface; }`.
+///
+/// Reuses `.container_decl` / `.container_decl_two` (with `_trailing` when the
+/// final member is semicolon-terminated) and `main_token = interface_ident_tok`
+/// so `Ast.fullContainerDecl`, `Ast.lastToken`, `AstRlAnnotate`, and `Ast.Render`
+/// work uniformly without adding a new AST node tag.
+fn expectInterfaceDecl(p: *Parse) Error!Node.Index {
+    const main_token = p.assertToken(.identifier);
+    _ = try p.expectToken(.l_brace);
+    const members = try p.parseInterfaceMembers();
+    _ = try p.expectToken(.r_brace);
+    if (members.len <= 2) {
+        return try p.addNode(.{
+            .tag = switch (members.trailing) {
+                true => .container_decl_two_trailing,
+                false => .container_decl_two,
+            },
+            .main_token = main_token,
+            .data = members.data,
+        });
+    } else {
+        const span = try members.toSpan(p);
+        return try p.addNode(.{
+            .tag = switch (members.trailing) {
+                true => .container_decl_trailing,
+                false => .container_decl,
+            },
+            .main_token = main_token,
+            .data = .{ .extra_range = span },
+        });
+    }
+}
+
+/// Parses members of a `.zest`-only `interface { ... }` block:
+/// - Required pure virtual method prototypes (`[pub] fn name(self: *Self, ...) Ret;`)
+/// - Default virtual methods (`fn name(self: *Self / *const Self, ...) Ret { ... }`)
+/// - Associated declarations (`pub const`, `const`, `pub fn ... { ... }`, `comptime { ... }`)
+/// - Embedded super-interface type expressions (`Reader;`, `mod.Writer;`, `Iterator(u8);`)
+///
+/// Non-const `var` declarations are parsed here so AstGen can report a clear
+/// semantic error forbidding mutable fields/vars inside interfaces.
+fn parseInterfaceMembers(p: *Parse) Error!Members {
+    const scratch_top = p.scratch.items.len;
+    defer p.scratch.shrinkRetainingCapacity(scratch_top);
+
+    while (p.eatToken(.container_doc_comment)) |_| {}
+
+    var trailing = false;
+    while (true) {
+        const doc_comment = try p.eatDocComments();
+        const start_tok = p.tok_i;
+        switch (p.tokenTag(p.tok_i)) {
+            .eof, .r_brace => {
+                if (doc_comment) |tok| {
+                    try p.warnMsg(.{
+                        .tag = .unattached_doc_comment,
+                        .token = tok,
+                    });
+                }
+                break;
+            },
+            .keyword_comptime => {
+                if (p.tokenTag(p.tok_i + 1) == .l_brace) {
+                    if (doc_comment) |some| {
+                        try p.warnMsg(.{ .tag = .comptime_doc_comment, .token = some });
+                    }
+                    const comptime_token = p.nextToken();
+                    const opt_block = p.parseBlock() catch |err| switch (err) {
+                        error.OutOfMemory => |e| return e,
+                        error.ParseError => blk: {
+                            if (p.tok_i == start_tok) _ = p.nextToken();
+                            p.findNextContainerMember();
+                            break :blk null;
+                        },
+                    };
+                    if (opt_block) |block| {
+                        const comptime_node = try p.addNode(.{
+                            .tag = .@"comptime",
+                            .main_token = comptime_token,
+                            .data = .{ .node = block },
+                        });
+                        try p.scratch.append(p.gpa, comptime_node);
+                    }
+                    trailing = false;
+                } else {
+                    const embed_expr = p.expectTypeExpr() catch |err| switch (err) {
+                        error.OutOfMemory => |e| return e,
+                        error.ParseError => {
+                            if (p.tok_i == start_tok) _ = p.nextToken();
+                            p.findNextContainerMember();
+                            continue;
+                        },
+                    };
+                    try p.expectSemicolon(.expected_semi_after_decl, true);
+                    trailing = p.tokenTag(p.tok_i - 1) == .semicolon;
+                    try p.scratch.append(p.gpa, embed_expr);
+                }
+            },
+            .keyword_pub,
+            .keyword_const,
+            .keyword_var,
+            .keyword_threadlocal,
+            .keyword_export,
+            .keyword_extern,
+            .keyword_inline,
+            .keyword_noinline,
+            .keyword_fn,
+            => |t| {
+                p.tok_i += @intFromBool(t == .keyword_pub);
+                const opt_top_level_decl = try p.expectTopLevelDeclRecoverable();
+                if (opt_top_level_decl) |top_level_decl| {
+                    try p.scratch.append(p.gpa, top_level_decl);
+                    trailing = p.tokenTag(p.tok_i - 1) == .semicolon;
+                } else {
+                    if (p.tok_i == start_tok) _ = p.nextToken();
+                    trailing = false;
+                }
+            },
+            else => {
+                const embed_expr = p.expectTypeExpr() catch |err| switch (err) {
+                    error.OutOfMemory => |e| return e,
+                    error.ParseError => {
+                        if (p.tok_i == start_tok) _ = p.nextToken();
+                        p.findNextContainerMember();
+                        continue;
+                    },
+                };
+                try p.expectSemicolon(.expected_semi_after_decl, true);
+                trailing = p.tokenTag(p.tok_i - 1) == .semicolon;
+                try p.scratch.append(p.gpa, embed_expr);
+            },
+        }
+    }
+
+    const items = p.scratch.items[scratch_top..];
+    if (items.len <= 2) {
+        return Members{
+            .len = items.len,
+            .data = .{ .opt_node_and_opt_node = .{
+                if (items.len >= 1) items[0].toOptional() else .none,
+                if (items.len >= 2) items[1].toOptional() else .none,
+            } },
+            .trailing = trailing,
+        };
+    } else {
+        return Members{
+            .len = items.len,
+            .data = .{ .extra_range = try p.listToSpan(items) },
+            .trailing = trailing,
+        };
+    }
 }
 
 /// Holds temporary data until we are ready to construct the full ContainerDecl AST node.

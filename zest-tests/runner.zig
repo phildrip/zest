@@ -2734,16 +2734,17 @@ fn infraFzestDiagUxTypeWallHints(_: mem.Allocator, arena: mem.Allocator, io: Io,
         try assertContains(d.message, "integer index handles", "tw_cycle");
     }
 
-    // 2. Mutable pointer to View struct -> names offending View/Ref field & suggests '*const View'.
+    // 2. Mutable pointer to mutable-interior View struct -> names offending View/Ref field & suggests '*const View'.
     {
         const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "tw_mut_view.zig",
             \\const Cursor = struct {
             \\    pos: usize,
-            \\    buf: []const u8,
+            \\    buf: []u8,
             \\};
             \\fn advance(c: *Cursor) usize { return c.pos; }
             \\pub fn main() void {
-            \\    var c: Cursor = .{ .pos = 0, .buf = "abc" };
+            \\    var data = [_]u8{ 'a', 'b', 'c' };
+            \\    var c: Cursor = .{ .pos = 0, .buf = &data };
             \\    _ = advance(&c);
             \\}
             \\
@@ -2751,7 +2752,7 @@ fn infraFzestDiagUxTypeWallHints(_: mem.Allocator, arena: mem.Allocator, io: Io,
         const d = try findDiagWithPrefix(rep, "zest.core.type_wall:");
         try assertContains(d.message, "mutable pointer to View struct", "tw_mut_view");
         try assertContains(d.message, "field 'buf'", "tw_mut_view");
-        try assertContains(d.message, "[]const u8", "tw_mut_view");
+        try assertContains(d.message, "[]u8", "tw_mut_view");
         try assertContains(d.message, "'*const View'", "tw_mut_view");
     }
 

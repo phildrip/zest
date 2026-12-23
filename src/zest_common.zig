@@ -182,6 +182,19 @@ pub fn fqnMatchesPrefix(fqn: []const u8, prefix: []const u8) bool {
         });
 }
 
+/// Matches `fqn` against generic `prefix` (ending with `(`) ONLY on the outermost type
+/// name (up through the first `(` in `fqn`), so nested generic type arguments such as
+/// `zest.Rc(zest.RefCell(T))`, `zest.Weak(zest.RefCell(T))`, or `zest.RefCell(zest.Weak(T))`
+/// can never falsely match an inner type's prefix.
+pub fn fqnOuterMatchesPrefix(fqn: []const u8, prefix: []const u8) bool {
+    const first_paren = std.mem.indexOfScalar(u8, fqn, '(') orelse return false;
+    const head = fqn[0 .. first_paren + 1];
+    return std.mem.eql(u8, head, prefix) or
+        (head.len > prefix.len and
+            head[head.len - prefix.len - 1] == '.' and
+            std.mem.endsWith(u8, head, prefix));
+}
+
 /// Returns the fully-qualified name of `ty` if it is a concrete struct type.
 pub fn structFqn(ty: Type, zcu: *const Zcu) ?[]const u8 {
     if (isPoisonOrNone(ty)) return null;
@@ -433,6 +446,7 @@ pub fn typeCanContainPtrOrSlice(ty: Type, zcu: *const Zcu, depth: u8, opts: PtrC
         },
         .array, .vector => return typeCanContainPtrOrSlice(u.childType(zcu), zcu, depth + 1, opts),
         .@"struct" => {
+            if (zcu.isInterfaceType(u)) return true;
             if (u.isTuple(zcu)) {
                 const tuple = ip.indexToKey(u.toIntern()).tuple_type;
                 for (tuple.types.get(ip)) |fty_ip| {
@@ -615,6 +629,12 @@ pub fn typeCanContainMutablePtrOrSlice(ty: Type, zcu: *const Zcu) bool {
             },
             .@"struct" => {
                 if (isIoType(u, zcu)) continue;
+                if (isStdZestCell(u, zcu) or isStdZestRefCell(u, zcu) or isStdZestRefCellGuard(u, zcu)) continue;
+                if (zcu.interface_types.get(u.toIntern())) |iface_info| {
+                    if (iface_info.is_mut) return true;
+                    continue;
+                }
+                if (zcu.isInterfaceType(u)) return true;
                 if (u.isTuple(zcu)) {
                     const tuple = ip.indexToKey(u.toIntern()).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {
@@ -790,23 +810,82 @@ pub fn isStdZestFuture(ty: Type, zcu: *Zcu) bool {
 }
 
 /// Returns true if `ty` is `std.zest.Box(...)`.
-/// Uses trailing `)` check so unrelated nested helper structs cannot match.
+/// Uses outermost-prefix + trailing `)` check so nested generic arguments or inner helper
+/// structs cannot match.
 pub fn isStdZestBox(ty: Type, zcu: *Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
-    if (!isStdZestStructType(u, zcu, "zest.Box(", .{ .unwrap_opt_err = false })) return false;
-    const ip = &zcu.intern_pool;
-    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
-    return std.mem.endsWith(u8, fqn, ")");
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.Box(") and std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.Rc(...)`.
+/// Uses outermost-prefix + trailing `)` check so nested generic arguments (e.g.
+/// `RefCell(Rc(T))`) or inner helper structs cannot match.
+pub fn isStdZestRc(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.Rc(") and std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.Weak(...)`.
+/// Uses outermost-prefix + trailing `)` check so nested generic arguments or inner helper
+/// structs cannot match.
+pub fn isStdZestWeak(ty: Type, zcu: *const Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.Weak(") and std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.Cell(...)`.
+/// Uses outermost-prefix + trailing `)` check so nested generic arguments or inner helper
+/// structs cannot match.
+pub fn isStdZestCell(ty: Type, zcu: *const Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.Cell(") and std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.RefCell(...)` (excluding its nested `.Ref` / `.RefMut` guards).
+pub fn isStdZestRefCell(ty: Type, zcu: *const Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.RefCell(") and std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.RefCell(...).Ref` (shared dynamic borrow guard).
+pub fn isStdZestRefCellRef(ty: Type, zcu: *const Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.RefCell(") and std.mem.endsWith(u8, fqn, ").Ref");
+}
+
+/// Returns true if `ty` is `std.zest.RefCell(...).RefMut` (exclusive mutable dynamic borrow guard).
+pub fn isStdZestRefCellRefMut(ty: Type, zcu: *const Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.RefCell(") and std.mem.endsWith(u8, fqn, ").RefMut");
+}
+
+/// Returns true if `ty` is either `std.zest.RefCell(...).Ref` or `std.zest.RefCell(...).RefMut`.
+pub fn isStdZestRefCellGuard(ty: Type, zcu: *const Zcu) bool {
+    return isStdZestRefCellRef(ty, zcu) or isStdZestRefCellRefMut(ty, zcu);
 }
 
 /// Returns true if `ty` is `std.zest.OwnedSlice(...)`.
-/// Uses trailing `)` check so unrelated nested helper structs cannot match.
+/// Uses outermost-prefix + trailing `)` check so nested generic arguments or inner helper
+/// structs cannot match.
 pub fn isStdZestOwnedSlice(ty: Type, zcu: *Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
-    if (!isStdZestStructType(u, zcu, "zest.OwnedSlice(", .{ .unwrap_opt_err = false })) return false;
-    const ip = &zcu.intern_pool;
-    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
-    return std.mem.endsWith(u8, fqn, ")");
+    if (!isTypeInStdMod(u, zcu)) return false;
+    const fqn = structFqn(u, zcu) orelse return false;
+    return fqnOuterMatchesPrefix(fqn, "zest.OwnedSlice(") and std.mem.endsWith(u8, fqn, ")");
 }
 
 /// Returns true if `ty` is `std.zest.SlotMap(...)`.
@@ -929,13 +1008,43 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
             .error_union => walker.push(gpa, cur.errorUnionPayload(zcu).toIntern()) catch return true,
             .array, .vector => walker.push(gpa, cur.childType(zcu).toIntern()) catch return true,
             .@"struct" => {
+                if (zcu.isInterfaceType(cur)) continue;
                 if (isStdZestScope(cur, zcu) or isAnyTaskGroupType(cur, zcu) or isAnyFutureType(cur, zcu)) return true;
+                if (isStdZestBox(cur, zcu) or isStdZestRc(cur, zcu) or isStdZestWeak(cur, zcu) or isStdZestRefCell(cur, zcu)) {
+                    const st_br = ip.loadStructType(cur_ip);
+                    // `Box(T)`, `Rc(T)`, `Weak(T)`, and `RefCell(T)` capture their element type
+                    // `T` as a comptime type capture, and interface `Box(I)` / `Rc(I)` / `Weak(I)`
+                    // statically reject any Scope/TaskGroup/Future concrete payload in
+                    // `init`/`fromBox`/`fromRc`/`fromWeak`. Inspect `T` directly so internal
+                    // `*anyopaque` fields never falsely mark safe owners as Scope-containing.
+                    var found_child: ?InternPool.Index = null;
+                    for (st_br.captures.get(ip)) |cap| {
+                        switch (cap.unwrap()) {
+                            .@"comptime" => |ci| {
+                                if (ci != .none and ip.typeOf(ci) == .type_type) {
+                                    found_child = ci;
+                                    break;
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                    if (found_child) |child_ip| {
+                        const child_ty: Type = .fromInterned(child_ip);
+                        if (zcu.isInterfaceType(child_ty)) continue;
+                        walker.push(gpa, child_ip) catch return true;
+                        continue;
+                    }
+                    return true;
+                }
                 if (isMemAllocatorType(cur, zcu) or
                     isIoType(cur, zcu) or
                     isStdZestSimIo(cur, zcu) or
                     isStdZestUring(cur, zcu) or
                     isStdZestProvidedPacket(cur, zcu) or
-                    isStdZestArena(cur, zcu))
+                    isStdZestArena(cur, zcu) or
+                    isStdZestCell(cur, zcu) or
+                    isStdZestRefCellGuard(cur, zcu))
                 {
                     continue;
                 }
@@ -1036,6 +1145,13 @@ pub fn isDeeplyInteriorImmutable(zcu: *Zcu, ty: Type, depth: u8) bool {
             if (isStdZestMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
             if (isStdZestAsyncMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
             if (isStdZestChannel(ty, zcu, .{ .unwrap_opt_err = false })) return false;
+            if (isStdZestRc(ty, zcu)) return false;
+            if (isStdZestWeak(ty, zcu)) return false;
+            if (isStdZestCell(ty, zcu)) return false;
+            if (isStdZestRefCell(ty, zcu)) return false;
+            if (isStdZestRefCellGuard(ty, zcu)) return false;
+            if (zcu.interface_types.get(ty.toIntern())) |iface_info| return !iface_info.is_mut;
+            if (zcu.isInterfaceType(ty)) return false;
             if (ty.isTuple(zcu)) {
                 const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
                 for (tuple.types.get(ip)) |fty_ip| {

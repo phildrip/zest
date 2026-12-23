@@ -312,7 +312,10 @@ fn fmtPathFile(
         break :mode .zig;
     };
 
-    var tree = try std.zig.Ast.parse(gpa, source_code, .{ .mode = mode });
+    var tree = try std.zig.Ast.parse(gpa, source_code, .{
+        .mode = mode,
+        .is_zest = mem.endsWith(u8, sub_path, ".zest"),
+    });
     defer tree.deinit(gpa);
 
     if (tree.errors.len != 0) {

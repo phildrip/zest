@@ -778,7 +778,10 @@ fn nodeByteSpan(tree: *const Ast, node: Ast.Node.Index) struct { start: usize, e
 /// Returns an empty slice when `source` has no syntax errors.
 pub fn collectSyntaxDiagnostics(gpa: Allocator, uri: []const u8, source: [:0]const u8) ![]Diagnostic {
     const mode: Ast.Mode = if (mem.endsWith(u8, uri, ".zon")) .zon else .zig;
-    var tree = try Ast.parse(gpa, source, .{ .mode = mode });
+    var tree = try Ast.parse(gpa, source, .{
+        .mode = mode,
+        .is_zest = mem.endsWith(u8, uri, ".zest"),
+    });
     defer tree.deinit(gpa);
 
     if (tree.errors.len == 0) return &.{};
@@ -821,7 +824,10 @@ pub fn collectSyntaxDiagnostics(gpa: Allocator, uri: []const u8, source: [:0]con
 /// (returns empty slice) if the file contains syntax errors or is already canonical.
 pub fn formatDocument(gpa: Allocator, uri: []const u8, source: [:0]const u8) ![]TextEdit {
     const mode: Ast.Mode = if (mem.endsWith(u8, uri, ".zon")) .zon else .zig;
-    var tree = try Ast.parse(gpa, source, .{ .mode = mode });
+    var tree = try Ast.parse(gpa, source, .{
+        .mode = mode,
+        .is_zest = mem.endsWith(u8, uri, ".zest"),
+    });
     defer tree.deinit(gpa);
 
     if (tree.errors.len > 0) return &.{};
@@ -848,7 +854,11 @@ pub fn formatDocument(gpa: Allocator, uri: []const u8, source: [:0]const u8) ![]
 /// Collects hierarchical `DocumentSymbol` entries (top-level and nested functions,
 /// structs/enums/unions, constants/vars, fields, and `test` blocks) from `source`.
 pub fn collectDocumentSymbols(gpa: Allocator, source: [:0]const u8) ![]DocumentSymbol {
-    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    return collectDocumentSymbolsEx(gpa, source, false);
+}
+
+pub fn collectDocumentSymbolsEx(gpa: Allocator, source: [:0]const u8, is_zest: bool) ![]DocumentSymbol {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig, .is_zest = is_zest });
     defer tree.deinit(gpa);
 
     var out: std.ArrayList(DocumentSymbol) = .empty;
@@ -1332,7 +1342,11 @@ fn extractDocComments(gpa: Allocator, tree: *const Ast, first_tok: Ast.TokenInde
 /// attached `///` doc comments, and Core `.zest` ownership classification (`Owner`,
 /// `Linear`, `View`, `Value`).
 pub fn hoverAtPosition(gpa: Allocator, source: [:0]const u8, pos: Position) !?HoverResult {
-    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    return hoverAtPositionEx(gpa, source, pos, false);
+}
+
+pub fn hoverAtPositionEx(gpa: Allocator, source: [:0]const u8, pos: Position, is_zest: bool) !?HoverResult {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig, .is_zest = is_zest });
     defer tree.deinit(gpa);
 
     const offset = positionToByteOffset(source, pos);
@@ -1386,7 +1400,11 @@ pub fn hoverAtPosition(gpa: Allocator, source: [:0]const u8, pos: Position) !?Ho
 /// local `const`/`var` bindings, function parameters, container members, and
 /// top-level declarations.
 pub fn definitionAtPosition(gpa: Allocator, source: [:0]const u8, pos: Position) !?Range {
-    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    return definitionAtPositionEx(gpa, source, pos, false);
+}
+
+pub fn definitionAtPositionEx(gpa: Allocator, source: [:0]const u8, pos: Position, is_zest: bool) !?Range {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig, .is_zest = is_zest });
     defer tree.deinit(gpa);
 
     const offset = positionToByteOffset(source, pos);
@@ -1845,7 +1863,10 @@ pub fn codeActionsAtRange(
     range: Range,
     diagnostics: []const Diagnostic,
 ) ![]CodeAction {
-    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    var tree = try Ast.parse(gpa, source, .{
+        .mode = .zig,
+        .is_zest = mem.endsWith(u8, uri, ".zest"),
+    });
     defer tree.deinit(gpa);
 
     var actions: std.ArrayList(CodeAction) = .empty;
@@ -2418,7 +2439,7 @@ pub const Server = struct {
             return;
         };
 
-        const symbols = try collectDocumentSymbols(self.gpa, doc.source);
+        const symbols = try collectDocumentSymbolsEx(self.gpa, doc.source, mem.endsWith(u8, uri, ".zest"));
         defer freeDocumentSymbols(self.gpa, symbols);
 
         var buf: Io.Writer.Allocating = .init(self.gpa);
@@ -2462,7 +2483,7 @@ pub const Server = struct {
             return;
         };
 
-        const maybe_hover = try hoverAtPosition(self.gpa, doc.source, pos);
+        const maybe_hover = try hoverAtPositionEx(self.gpa, doc.source, pos, mem.endsWith(u8, uri, ".zest"));
         if (maybe_hover == null) {
             try self.sendNullResult(writer, id);
             return;
@@ -2517,7 +2538,7 @@ pub const Server = struct {
             return;
         };
 
-        const maybe_range = try definitionAtPosition(self.gpa, doc.source, pos);
+        const maybe_range = try definitionAtPositionEx(self.gpa, doc.source, pos, mem.endsWith(u8, uri, ".zest"));
         if (maybe_range == null) {
             try self.sendNullResult(writer, id);
             return;

@@ -1,0 +1,3062 @@
+const std = @import("std");
+
+// ---------------------------------------------------------------------------
+// 1. Read-only & mutable interfaces, implicit coercion, from/@as/assertImpl/?I
+// ---------------------------------------------------------------------------
+
+const Greeter = interface {
+    fn greet(self: *const Self) []const u8;
+};
+
+const Counter = interface {
+    fn get(self: *const Self) i64;
+    pub fn add(self: *Self, delta: i64) void;
+};
+
+const EnglishGreeter = struct {
+    prefix: []const u8,
+
+    pub fn greet(self: *const EnglishGreeter) []const u8 {
+        return self.prefix;
+    }
+};
+
+const SpanishGreeter = struct {
+    pub fn greet(self: *const SpanishGreeter) []const u8 {
+        _ = self;
+        return "hola";
+    }
+};
+
+const MemCounter = struct {
+    value: i64,
+
+    pub fn get(self: *const MemCounter) i64 {
+        return self.value;
+    }
+
+    pub fn add(self: *MemCounter, delta: i64) void {
+        self.value += delta;
+    }
+};
+
+const StepCounter = struct {
+    value: i64,
+    step: i64,
+
+    pub fn get(self: *const StepCounter) i64 {
+        return self.value;
+    }
+
+    pub fn add(self: *StepCounter, delta: i64) void {
+        self.value += delta * self.step;
+    }
+};
+
+comptime {
+    Greeter.assertImpl(EnglishGreeter);
+    Greeter.assertImpl(SpanishGreeter);
+    Counter.assertImpl(MemCounter);
+    Counter.assertImpl(StepCounter);
+}
+
+fn callGreet(g: Greeter) []const u8 {
+    return g.greet();
+}
+
+fn bumpCounter(c: Counter, amount: i64) i64 {
+    c.add(amount);
+    return c.get();
+}
+
+fn maybeGreet(opt: ?Greeter) []const u8 {
+    if (opt) |g| return g.greet();
+    return "none";
+}
+
+test "read-only and mutable interfaces: coercion, from, @as, ?I, and contextual keyword" {
+    // Contextual keyword hygiene: `interface` remains a valid identifier/field in `.zest`.
+    const interface = 42;
+    try std.testing.expectEqual(@as(i32, 42), interface);
+
+    const Holder = struct {
+        const Inner = struct {
+            v: u32,
+            pub fn read(self: *const Inner) u32 {
+                return self.v;
+            }
+        };
+        interface: Inner,
+    };
+    const h: Holder = .{ .interface = .{ .v = 99 } };
+    try std.testing.expectEqual(@as(u32, 99), h.interface.read());
+
+    // Read-only interface accepts both `*const T` and `*T`.
+    const eg: EnglishGreeter = .{ .prefix = "hello" };
+    var sg: SpanishGreeter = .{};
+    try std.testing.expectEqualStrings("hello", callGreet(&eg));
+    try std.testing.expectEqualStrings("hola", callGreet(&sg));
+
+    const g1 = Greeter.from(&eg);
+    const g2 = @as(Greeter, &sg);
+    try std.testing.expectEqualStrings("hello", g1.greet());
+    try std.testing.expectEqualStrings("hola", g2.greet());
+
+    // Optional coercion `&concrete -> ?I` and `null -> ?I`.
+    try std.testing.expectEqualStrings("hello", maybeGreet(&eg));
+    try std.testing.expectEqualStrings("none", maybeGreet(null));
+
+    // Mutable interface dispatch.
+    var mc: MemCounter = .{ .value = 10 };
+    var sc: StepCounter = .{ .value = 5, .step = 3 };
+    try std.testing.expectEqual(@as(i64, 17), bumpCounter(&mc, 7));
+    try std.testing.expectEqual(@as(i64, 17), mc.value);
+    try std.testing.expectEqual(@as(i64, 17), bumpCounter(&sc, 4));
+    try std.testing.expectEqual(@as(i64, 17), sc.value);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Safe zero-cost downcasting (.as(Concrete))
+// ---------------------------------------------------------------------------
+
+test "safe zero-cost downcasting: hit and miss on mutable and read-only interfaces" {
+    var mc: MemCounter = .{ .value = 100 };
+    const c: Counter = &mc;
+
+    try std.testing.expect(c.as(StepCounter) == null);
+    const hit = c.as(MemCounter) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 100), hit.value);
+    hit.value = 250;
+    try std.testing.expectEqual(@as(i64, 250), mc.value);
+
+    const eg: EnglishGreeter = .{ .prefix = "hi" };
+    const g: Greeter = &eg;
+    try std.testing.expect(g.as(SpanishGreeter) == null);
+    const g_hit = g.as(EnglishGreeter) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("hi", g_hit.prefix);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Interface embedding, diamond embedding, flattened dispatch, upcast + .as
+// ---------------------------------------------------------------------------
+
+const Closer = interface {
+    fn close(self: *Self) void;
+};
+
+const Reader = interface {
+    fn readByte(self: *Self) ?u8;
+};
+
+const Writer = interface {
+    fn writeByte(self: *Self, b: u8) void;
+};
+
+const ReadCloser = interface {
+    Reader;
+    Closer;
+};
+
+const WriteCloser = interface {
+    Writer;
+    Closer;
+};
+
+const ReadWriteCloser = interface {
+    ReadCloser;
+    WriteCloser;
+    fn len(self: *const Self) usize;
+};
+
+const Pipe = struct {
+    buf: [8]u8 = @splat(0),
+    rpos: usize = 0,
+    wpos: usize = 0,
+    closed: bool = false,
+
+    pub fn readByte(self: *Pipe) ?u8 {
+        if (self.rpos >= self.wpos) return null;
+        const b = self.buf[self.rpos];
+        self.rpos += 1;
+        return b;
+    }
+
+    pub fn writeByte(self: *Pipe, b: u8) void {
+        if (self.wpos < self.buf.len) {
+            self.buf[self.wpos] = b;
+            self.wpos += 1;
+        }
+    }
+
+    pub fn close(self: *Pipe) void {
+        self.closed = true;
+    }
+
+    pub fn len(self: *const Pipe) usize {
+        return self.wpos - self.rpos;
+    }
+};
+
+fn takeReader(r: Reader) ?u8 {
+    return r.readByte();
+}
+
+fn takeCloserAndCheckPipe(c: Closer) bool {
+    c.close();
+    return c.as(Pipe) != null;
+}
+
+fn takeOptReader(r: ?Reader) ?u8 {
+    if (r) |rd| return rd.readByte();
+    return null;
+}
+
+test "embedding, diamond deduplication, flattened dispatch, and upcast identity" {
+    comptime ReadWriteCloser.assertImpl(Pipe);
+
+    var pipe: Pipe = .{};
+    {
+        const rwc: ReadWriteCloser = &pipe;
+        rwc.writeByte('A');
+        rwc.writeByte('B');
+        try std.testing.expectEqual(@as(usize, 2), rwc.len());
+
+        // Implicit upcast ReadWriteCloser -> Reader (transitive through ReadCloser).
+        try std.testing.expectEqual(@as(?u8, 'A'), takeReader(rwc));
+        // Optional upcast ReadWriteCloser -> ?Reader.
+        try std.testing.expectEqual(@as(?u8, 'B'), takeOptReader(rwc));
+        try std.testing.expectEqual(@as(?u8, null), rwc.readByte());
+
+        // Implicit upcast ReadWriteCloser -> Closer preserves exact &VTable(Closer, Pipe) for .as(Pipe)!
+        try std.testing.expect(takeCloserAndCheckPipe(rwc));
+    }
+    try std.testing.expect(pipe.closed);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Explicit error sets with subset widening (infallible + SubErr -> SuperErr/anyerror)
+// ---------------------------------------------------------------------------
+
+const SubErr = error{NotFound};
+const SuperErr = error{ NotFound, IoFailed };
+
+const Store = interface {
+    fn get(self: *const Self, key: u32) SuperErr!?u32;
+    fn put(self: *Self, key: u32, val: u32) anyerror!void;
+};
+
+const InfallibleStore = struct {
+    last_key: u32 = 0,
+    last_val: u32 = 0,
+    has_val: bool = false,
+
+    // Infallible return widens cleanly to `SuperErr!?u32`.
+    pub fn get(self: *const InfallibleStore, key: u32) ?u32 {
+        if (self.has_val and self.last_key == key) return self.last_val;
+        return null;
+    }
+
+    // Infallible return widens cleanly to `anyerror!void`.
+    pub fn put(self: *InfallibleStore, key: u32, val: u32) void {
+        self.last_key = key;
+        self.last_val = val;
+        self.has_val = true;
+    }
+};
+
+const NarrowErrStore = struct {
+    stored_key: u32 = 0,
+    stored_val: u32 = 0,
+
+    // Narrow `SubErr!?u32` widens cleanly to `SuperErr!?u32`.
+    pub fn get(self: *const NarrowErrStore, key: u32) SubErr!?u32 {
+        if (key == 0) return error.NotFound;
+        if (key == self.stored_key) return self.stored_val;
+        return null;
+    }
+
+    // Narrow `SubErr!void` widens cleanly to `anyerror!void`.
+    pub fn put(self: *NarrowErrStore, key: u32, val: u32) SubErr!void {
+        if (key == 0) return error.NotFound;
+        self.stored_key = key;
+        self.stored_val = val;
+    }
+};
+
+test "explicit error-set subset widening" {
+    var inf: InfallibleStore = .{};
+    {
+        const s: Store = &inf;
+        try s.put(7, 77);
+        try std.testing.expectEqual(@as(?u32, 77), try s.get(7));
+        try std.testing.expectEqual(@as(?u32, null), try s.get(8));
+    }
+
+    var narrow: NarrowErrStore = .{};
+    {
+        const s: Store = &narrow;
+        try std.testing.expectError(error.NotFound, s.put(0, 1));
+        try s.put(3, 33);
+        try std.testing.expectEqual(@as(?u32, 33), try s.get(3));
+        try std.testing.expectError(error.NotFound, s.get(0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Generic interfaces
+// ---------------------------------------------------------------------------
+
+fn Iterator(comptime T: type) type {
+    return interface {
+        fn next(self: *Self) ?T;
+    };
+}
+
+const RangeIter = struct {
+    cur: u32,
+    end: u32,
+
+    pub fn next(self: *RangeIter) ?u32 {
+        if (self.cur >= self.end) return null;
+        const v = self.cur;
+        self.cur += 1;
+        return v;
+    }
+};
+
+fn sumIter(it: Iterator(u32)) u32 {
+    var total: u32 = 0;
+    while (it.next()) |v| total += v;
+    return total;
+}
+
+test "generic interface Iterator(T)" {
+    var r: RangeIter = .{ .cur = 1, .end = 5 };
+    try std.testing.expectEqual(@as(u32, 10), sumIter(&r));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Empty marker interface
+// ---------------------------------------------------------------------------
+
+const Any = interface {};
+
+const Alpha = struct { x: u32 };
+const Beta = struct { y: u32 };
+
+test "empty marker interface distinguishes concrete types via .as" {
+    const a: Alpha = .{ .x = 11 };
+    const b: Beta = .{ .y = 22 };
+
+    const any_a: Any = &a;
+    const any_b: Any = &b;
+
+    try std.testing.expect(any_a.as(Beta) == null);
+    try std.testing.expect(any_b.as(Alpha) == null);
+    const pa = any_a.as(Alpha) orelse return error.TestUnexpectedResult;
+    const pb = any_b.as(Beta) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 11), pa.x);
+    try std.testing.expectEqual(@as(u32, 22), pb.y);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Owned std.zest.Box(I): deinit hook, struct field, ArrayList(Box(I))
+// ---------------------------------------------------------------------------
+
+const Resource = struct {
+    id: u32,
+    arena: std.zest.Arena,
+
+    pub fn get(self: *const Resource) i64 {
+        return @intCast(self.id);
+    }
+
+    pub fn add(self: *Resource, delta: i64) void {
+        self.id = @intCast(@as(i64, @intCast(self.id)) + delta);
+    }
+
+    pub fn deinit(self: Resource) void {
+        var r = self;
+        r.arena.deinit();
+    }
+};
+
+var g_ptr_deinit_count: std.atomic.Value(u32) = .init(0);
+
+const TrackedCounter = struct {
+    value: i64,
+
+    pub fn get(self: *const TrackedCounter) i64 {
+        return self.value;
+    }
+
+    pub fn add(self: *TrackedCounter, delta: i64) void {
+        self.value += delta;
+    }
+
+    pub fn deinit(self: *TrackedCounter) void {
+        _ = self;
+        _ = g_ptr_deinit_count.fetchAdd(1, .monotonic);
+    }
+};
+
+const Service = struct {
+    counter: std.zest.Box(Counter),
+
+    pub fn inc(self: *Service, delta: i64) i64 {
+        const v = self.counter.view();
+        v.add(delta);
+        return v.get();
+    }
+
+    pub fn deinit(self: Service, alloc: std.mem.Allocator) void {
+        var s = self;
+        s.counter.deinit(alloc);
+    }
+};
+
+test "std.zest.Box(I): heap ownership, T.deinit hook, struct field, and ArrayList(Box(I))" {
+    const alloc = std.testing.allocator;
+
+    // Box(I) size is 16 bytes (2 pointers, no stored allocator).
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Box(Counter)));
+
+    // 1a. Direct Box(Counter) with 1-arg `fn (*Self) void` deinit hook.
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            var b = try std.zest.Box(Counter).init(alloc, TrackedCounter{ .value = 10 });
+            defer b.deinit(alloc);
+            const v = b.view();
+            v.add(5);
+            try std.testing.expectEqual(@as(i64, 15), v.get());
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 1b. Direct Box(Counter) with Core `.zest` consuming `fn (Self) void` deinit owning an Arena.
+    {
+        var b = blk: {
+            var res: Resource = .{ .id = 5, .arena = std.zest.Arena.init(alloc) };
+            errdefer res.deinit();
+            _ = try res.arena.dupe(u8, "owned-by-boxed-concrete");
+            break :blk try std.zest.Box(Counter).init(alloc, res);
+        };
+        defer b.deinit(alloc);
+
+        {
+            const v = b.view();
+            v.add(3);
+            try std.testing.expectEqual(@as(i64, 8), v.get());
+        }
+        const ptr = b.as(Resource) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 8), ptr.id);
+        try std.testing.expect(b.as(MemCounter) == null);
+    }
+
+    // 2. Struct storing `Box(Counter)` as a field (dependency inversion!).
+    {
+        var svc: Service = .{
+            .counter = try std.zest.Box(Counter).init(alloc, StepCounter{ .value = 1, .step = 5 }),
+        };
+        defer svc.deinit(alloc);
+        try std.testing.expectEqual(@as(i64, 16), svc.inc(3));
+    }
+
+    // 3. Heterogeneous `ArrayList(Box(Counter))` cleaned up via `deinitOwnedList`.
+    {
+        var list: std.ArrayList(std.zest.Box(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+
+        {
+            var item = try std.zest.Box(Counter).init(alloc, MemCounter{ .value = 10 });
+            errdefer item.deinit(alloc);
+            try list.append(alloc, item);
+        }
+        {
+            var item = try std.zest.Box(Counter).init(alloc, StepCounter{ .value = 2, .step = 4 });
+            errdefer item.deinit(alloc);
+            try list.append(alloc, item);
+        }
+
+        var sum: i64 = 0;
+        for (list.items) |*item| {
+            const v = item.view();
+            v.add(3);
+            sum += v.get();
+        }
+        // MemCounter: 10 + 3 = 13; StepCounter: 2 + 3*4 = 14; total = 27.
+        try std.testing.expectEqual(@as(i64, 27), sum);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Round 2 regressions: non-empty VTable `_tag` uniqueness (#2),
+//    &rvalue / &.{} / &.{...} coercion (#8), devirtualized comptime dispatch (#9a),
+//    and simultaneous read-only views of a mutable `var` (#9b)
+// ---------------------------------------------------------------------------
+
+const IdenticalA = struct {
+    x: i64,
+    pub fn get(self: *const IdenticalA) i64 {
+        return self.x;
+    }
+    pub fn add(self: *IdenticalA, delta: i64) void {
+        self.x += delta;
+    }
+};
+
+const IdenticalB = struct {
+    x: i64,
+    pub fn get(self: *const IdenticalB) i64 {
+        return self.x;
+    }
+    pub fn add(self: *IdenticalB, delta: i64) void {
+        self.x += delta;
+    }
+};
+
+test "round 2 regressions: unique VTable tag, &rvalue/&.{} coercion, devirt const dispatch, shared var views" {
+    // #2: Structurally identical concrete types must never share a VTable under ICF/unnamed_addr.
+    var a: IdenticalA = .{ .x = 11 };
+    var b: IdenticalB = .{ .x = 22 };
+    const ca: Counter = &a;
+    const cb: Counter = &b;
+    try std.testing.expect(ca.as(IdenticalA) != null);
+    try std.testing.expect(ca.as(IdenticalB) == null);
+    try std.testing.expect(cb.as(IdenticalB) != null);
+    try std.testing.expect(cb.as(IdenticalA) == null);
+
+    // #8: &rvalue, &.{} and &.{ ... } coercions to interfaces must not assert in Sema.
+    const rv_greeter: Greeter = &EnglishGreeter{ .prefix = "rvalue" };
+    try std.testing.expectEqualStrings("rvalue", rv_greeter.greet());
+    const empty_any: Any = &.{};
+    try std.testing.expect(empty_any.as(IdenticalA) == null);
+    const arr_any: Any = &.{ @as(u32, 1), @as(u32, 2) };
+    try std.testing.expect(arr_any.as(IdenticalA) == null);
+
+    // #9a: Devirtualized comptime-known const receiver passes Core `.zest`.
+    const const_eg: EnglishGreeter = .{ .prefix = "devirt-ok" };
+    const devirt_g: Greeter = &const_eg;
+    try std.testing.expectEqualStrings("devirt-ok", devirt_g.greet());
+
+    // #9b: Multiple simultaneous read-only interface views of a mutable `var` coexist
+    // (both View concrete types and Value concrete types mutated after views end).
+    var mut_eg: EnglishGreeter = .{ .prefix = "shared-var" };
+    {
+        const v1: Greeter = &mut_eg;
+        const v2: Greeter = &mut_eg;
+        try std.testing.expectEqualStrings("shared-var", v1.greet());
+        try std.testing.expectEqualStrings("shared-var", v2.greet());
+    }
+    const ReadOnlyCounter = interface {
+        fn get(self: *const Self) i64;
+    };
+    var mut_mc: MemCounter = .{ .value = 40 };
+    {
+        const r1: ReadOnlyCounter = &mut_mc;
+        const r2: ReadOnlyCounter = &mut_mc;
+        try std.testing.expectEqual(@as(i64, 80), r1.get() + r2.get());
+    }
+    mut_mc.value = 99;
+    try std.testing.expectEqual(@as(i64, 99), mut_mc.value);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Round 3A Feature 1: Associated declarations (`pub const`, `const`, `pub fn`)
+// ---------------------------------------------------------------------------
+
+const Stream = interface {
+    pub const Mode = enum { text, binary };
+    pub const State = struct {
+        mode: Mode,
+        written: usize,
+    };
+    pub const MAGIC: u32 = 0x5A45_5354;
+    const internal_bonus: usize = 1;
+
+    fn writeBlock(self: *Self, bytes: []const u8) usize;
+    fn getCount(self: *const Self) usize;
+
+    pub fn makeInitialState(mode: Mode) State {
+        return .{ .mode = mode, .written = 0 };
+    }
+
+    pub fn writeString(self: Self, s: []const u8) usize {
+        return self.writeBlock(s) + internal_bonus;
+    }
+
+    pub fn isNonEmpty(self: Self) bool {
+        return self.getCount() > 0;
+    }
+};
+
+const MemStream = struct {
+    total: usize = 0,
+
+    pub fn writeBlock(self: *MemStream, bytes: []const u8) usize {
+        self.total += bytes.len;
+        return bytes.len;
+    }
+
+    pub fn getCount(self: *const MemStream) usize {
+        return self.total;
+    }
+};
+
+fn GenericBoxed(comptime T: type) type {
+    return interface {
+        pub const Elem = T;
+        pub const DEFAULT_TAG: u32 = 7;
+
+        fn get(self: *const Self) T;
+
+        pub fn getTwice(self: Self) [2]T {
+            const v = self.get();
+            return .{ v, v };
+        }
+
+        pub fn peekPtr(self: *const Self) T {
+            return self.get();
+        }
+    };
+}
+
+const U32Holder = struct {
+    val: u32,
+    pub fn get(self: *const U32Holder) u32 {
+        return self.val;
+    }
+};
+
+test "round 3A feature 1: associated pub const/const and pub fn helpers inside interface" {
+    try std.testing.expectEqual(@as(u32, 0x5A45_5354), Stream.MAGIC);
+    const st = Stream.makeInitialState(.binary);
+    try std.testing.expectEqual(Stream.Mode.binary, st.mode);
+    try std.testing.expectEqual(@as(usize, 0), st.written);
+    try std.testing.expect(@hasDecl(Stream, "Mode"));
+    try std.testing.expect(@hasDecl(Stream, "writeString"));
+
+    var ms: MemStream = .{};
+    const s: Stream = &ms;
+    try std.testing.expect(!s.isNonEmpty());
+    // Non-virtual `pub fn writeString(self: Self, ...)` dispatches polymorphically via `self.writeBlock(...)`.
+    try std.testing.expectEqual(@as(usize, 6), s.writeString("hello"));
+    try std.testing.expect(s.isNonEmpty());
+    try std.testing.expectEqual(@as(usize, 5), s.getCount());
+
+    // Generic interface with associated const + helper method.
+    const G = GenericBoxed(u32);
+    try std.testing.expect(G.Elem == u32);
+    try std.testing.expectEqual(@as(u32, 7), G.DEFAULT_TAG);
+    const h: U32Holder = .{ .val = 19 };
+    const gi: G = &h;
+    const pair = gi.getTwice();
+    try std.testing.expectEqual(@as(u32, 19), pair[0]);
+    try std.testing.expectEqual(@as(u32, 19), pair[1]);
+    try std.testing.expectEqual(@as(u32, 19), gi.peekPtr());
+}
+
+// ---------------------------------------------------------------------------
+// 10. Round 3A Feature 2: Default virtual methods (direct, mutual, embedded, Box)
+// ---------------------------------------------------------------------------
+
+const BaseDriver = interface {
+    fn getType(self: *const Self) u32;
+
+    fn getScale(self: *const Self) u32 {
+        return self.getType() * 2;
+    }
+
+    fn getClipWidth(self: *const Self) u32 {
+        return self.getScale() + 10;
+    }
+};
+
+const SubDriver = interface {
+    BaseDriver;
+    fn getHeight(self: *const Self) u32;
+
+    fn getArea(self: *const Self) u32 {
+        return self.getClipWidth() * self.getHeight();
+    }
+};
+
+const MutDriver = interface {
+    fn getVal(self: *const Self) i32;
+    fn setVal(self: *Self, v: i32) void;
+
+    fn readPlusOne(self: *const Self) i32 {
+        return self.getVal() + 1;
+    }
+
+    fn resetAndAdd(self: *Self, delta: i32) i32 {
+        self.setVal(0);
+        self.setVal(delta);
+        return self.readPlusOne();
+    }
+};
+
+const MinimalDriver = struct {
+    kind: u32,
+    h: u32,
+
+    pub fn getType(self: *const MinimalDriver) u32 {
+        return self.kind;
+    }
+
+    pub fn getHeight(self: *const MinimalDriver) u32 {
+        return self.h;
+    }
+};
+
+const CustomScaleDriver = struct {
+    kind: u32,
+    h: u32,
+
+    pub fn getType(self: *const CustomScaleDriver) u32 {
+        return self.kind;
+    }
+
+    pub fn getScale(self: *const CustomScaleDriver) u32 {
+        return self.kind * 10;
+    }
+
+    pub fn getHeight(self: *const CustomScaleDriver) u32 {
+        return self.h;
+    }
+};
+
+const SimpleMutDriver = struct {
+    val: i32,
+
+    pub fn getVal(self: *const SimpleMutDriver) i32 {
+        return self.val;
+    }
+
+    pub fn setVal(self: *SimpleMutDriver, v: i32) void {
+        self.val = v;
+    }
+};
+
+test "round 3A feature 2: default virtual methods, overrides, mutual calls, embedding, and Box" {
+    comptime BaseDriver.assertImpl(MinimalDriver);
+    comptime SubDriver.assertImpl(MinimalDriver);
+    comptime SubDriver.assertImpl(CustomScaleDriver);
+    comptime MutDriver.assertImpl(SimpleMutDriver);
+
+    // MinimalDriver omits getScale, getClipWidth, getArea -> all dispatch to defaults.
+    const min: MinimalDriver = .{ .kind = 4, .h = 5 };
+    const sub_min: SubDriver = &min;
+    try std.testing.expectEqual(@as(u32, 8), sub_min.getScale());
+    try std.testing.expectEqual(@as(u32, 18), sub_min.getClipWidth());
+    try std.testing.expectEqual(@as(u32, 90), sub_min.getArea());
+    // Upcast SubDriver -> BaseDriver also uses BaseDriver's defaults cleanly.
+    const base_min: BaseDriver = sub_min;
+    try std.testing.expectEqual(@as(u32, 18), base_min.getClipWidth());
+
+    // CustomScaleDriver overrides getScale; default getClipWidth dispatches polymorphically to override!
+    const cust: CustomScaleDriver = .{ .kind = 4, .h = 3 };
+    const sub_cust: SubDriver = &cust;
+    try std.testing.expectEqual(@as(u32, 40), sub_cust.getScale());
+    try std.testing.expectEqual(@as(u32, 50), sub_cust.getClipWidth());
+    try std.testing.expectEqual(@as(u32, 150), sub_cust.getArea());
+    const base_cust: BaseDriver = sub_cust;
+    try std.testing.expectEqual(@as(u32, 50), base_cust.getClipWidth());
+
+    // Mutable interface with both `*const Self` and `*Self` default virtual methods.
+    var smd: SimpleMutDriver = .{ .val = 99 };
+    const md: MutDriver = &smd;
+    try std.testing.expectEqual(@as(i32, 100), md.readPlusOne());
+    try std.testing.expectEqual(@as(i32, 43), md.resetAndAdd(42));
+    try std.testing.expectEqual(@as(i32, 42), smd.val);
+
+    // Box(I) works seamlessly with concrete types relying on default virtual methods.
+    const alloc = std.testing.allocator;
+    var boxed = try std.zest.Box(SubDriver).init(alloc, MinimalDriver{ .kind = 3, .h = 2 });
+    defer boxed.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 32), boxed.view().getArea());
+}
+
+// ---------------------------------------------------------------------------
+// 11. Round 3A Feature 3: Optional interface coercions (`?*Concrete -> ?I`, `?Sub -> ?Super`)
+// ---------------------------------------------------------------------------
+
+fn acceptOptGreeter(g: ?Greeter) []const u8 {
+    if (g) |v| return v.greet();
+    return "null";
+}
+
+fn acceptOptCounter(c: ?Counter, delta: i64) ?i64 {
+    if (c) |v| {
+        v.add(delta);
+        return v.get();
+    }
+    return null;
+}
+
+fn acceptOptCloser(c: ?Closer) bool {
+    if (c) |cl| {
+        cl.close();
+        return cl.as(Pipe) != null;
+    }
+    return false;
+}
+
+test "round 3A feature 3: optional coercions ?*Concrete -> ?I and ?Sub -> ?Super" {
+    const eg: EnglishGreeter = .{ .prefix = "opt-hi" };
+    const p_const: ?*const EnglishGreeter = &eg;
+    const p_const_null: ?*const EnglishGreeter = null;
+    try std.testing.expectEqualStrings("opt-hi", acceptOptGreeter(p_const));
+    try std.testing.expectEqualStrings("null", acceptOptGreeter(p_const_null));
+
+    var mc: MemCounter = .{ .value = 20 };
+    const p_mut: ?*MemCounter = &mc;
+    const p_mut_null: ?*MemCounter = null;
+    try std.testing.expectEqual(@as(?i64, 25), acceptOptCounter(p_mut, 5));
+    try std.testing.expectEqual(@as(i64, 25), mc.value);
+    try std.testing.expectEqual(@as(?i64, null), acceptOptCounter(p_mut_null, 5));
+
+    // Runtime (non-comptime) optional coercions: `?*Concrete -> ?I` and `?Sub -> ?Super`.
+    var rt_true = true;
+    var rt_false = false;
+    _ = .{ &rt_true, &rt_false };
+    const rt_p_some: ?*const EnglishGreeter = if (rt_true) &eg else null;
+    const rt_p_none: ?*const EnglishGreeter = if (rt_false) &eg else null;
+    try std.testing.expectEqualStrings("opt-hi", acceptOptGreeter(rt_p_some));
+    try std.testing.expectEqualStrings("null", acceptOptGreeter(rt_p_none));
+
+    // `?SubIface -> ?SuperIface` preserves VTable identity for `.as(Concrete)` and handles null.
+    var pipe: Pipe = .{};
+    {
+        const opt_rwc: ?ReadWriteCloser = if (rt_true) &pipe else null;
+        try std.testing.expect(acceptOptCloser(opt_rwc));
+    }
+    const opt_rwc_null: ?ReadWriteCloser = if (rt_false) &pipe else null;
+    try std.testing.expect(!acceptOptCloser(opt_rwc_null));
+    try std.testing.expect(pipe.closed);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Round 3A Feature 4: Safe interface equality (`==`/`!=`) & `interfaceEql`/`interfaceHash`
+// ---------------------------------------------------------------------------
+
+const OuterWithInner = struct {
+    inner: Alpha,
+    extra: u32,
+};
+
+test "round 3A feature 4: safe interface == / !=, ?I == ?I, interfaceEql, and interfaceHash" {
+    var eg1: EnglishGreeter = .{ .prefix = "same" };
+    var eg2: EnglishGreeter = .{ .prefix = "same" };
+    const g1a: Greeter = &eg1;
+    const g1b: Greeter = &eg1;
+    const g2: Greeter = &eg2;
+
+    // Same address + same vtable => equal; different instances => not equal.
+    try std.testing.expect(g1a == g1b);
+    try std.testing.expect(!(g1a != g1b));
+    try std.testing.expect(g1a != g2);
+    try std.testing.expect(!(g1a == g2));
+    try std.testing.expect(std.zest.interfaceEql(g1a, g1b));
+    try std.testing.expect(!std.zest.interfaceEql(g1a, g2));
+
+    // Same address (offset 0 field) but different concrete type (different vtable) => NOT equal!
+    const owi: OuterWithInner = .{ .inner = .{ .x = 1 }, .extra = 2 };
+    const any_outer: Any = &owi;
+    const any_inner: Any = &owi.inner;
+    try std.testing.expect(any_outer != any_inner);
+    try std.testing.expect(!std.zest.interfaceEql(any_outer, any_inner));
+
+    // Mutable interface self-equality (`c == c`) and distinct instances.
+    var mc1: MemCounter = .{ .value = 1 };
+    var mc2: MemCounter = .{ .value = 1 };
+    const c1: Counter = &mc1;
+    const c2: Counter = &mc2;
+    try std.testing.expect(c1 == c1);
+    try std.testing.expect(c1 != c2);
+
+    // Runtime (non-comptime) optional equality: `?I == ?I`, `?I != ?I`, `?I == null`, `?I == I`.
+    var rt_t = true;
+    var rt_f = false;
+    _ = .{ &rt_t, &rt_f };
+    const og1: ?Greeter = if (rt_t) g1a else null;
+    const og1b: ?Greeter = if (rt_t) g1b else null;
+    const og2: ?Greeter = if (rt_t) g2 else null;
+    const og_null: ?Greeter = if (rt_f) g1a else null;
+    try std.testing.expect(og1 == og1b);
+    try std.testing.expect(og1 == g1a);
+    try std.testing.expect(og1 != og_null);
+    try std.testing.expect(og_null == null);
+    try std.testing.expect(std.zest.interfaceEql(og1, og1b));
+    try std.testing.expect(!std.zest.interfaceEql(og1, og_null));
+    try std.testing.expect(og1 != og2);
+    const og_null2: ?Greeter = if (rt_f) g2 else null;
+    try std.testing.expect(og_null2 == og_null);
+
+    // Upcast `Sub -> Super` preserves exact VTable identity so `@as(BaseDriver, sub) == base`.
+    const min: MinimalDriver = .{ .kind = 4, .h = 5 };
+    const sub: SubDriver = &min;
+    const base: BaseDriver = sub;
+    try std.testing.expect(@as(BaseDriver, sub) == base);
+    try std.testing.expect(std.zest.interfaceEql(@as(BaseDriver, sub), base));
+
+    // Safe hashing via `std.zest.interfaceHash` (no raw ptr casts in Core `.zest`).
+    var h1 = std.hash.Wyhash.init(0);
+    var h2 = std.hash.Wyhash.init(0);
+    var h3 = std.hash.Wyhash.init(0);
+    std.zest.interfaceHash(&h1, g1a);
+    std.zest.interfaceHash(&h2, g1b);
+    std.zest.interfaceHash(&h3, g2);
+    try std.testing.expectEqual(h1.final(), h2.final());
+    try std.testing.expect(h1.final() != h3.final());
+
+    // Optional hashing: null vs non-null produce distinct hashes.
+    var ho1 = std.hash.Wyhash.init(0);
+    var ho2 = std.hash.Wyhash.init(0);
+    const opt_some: ?Greeter = g1a;
+    const opt_none: ?Greeter = null;
+    std.zest.interfaceHash(&ho1, opt_some);
+    std.zest.interfaceHash(&ho2, opt_none);
+    try std.testing.expect(ho1.final() != ho2.final());
+}
+
+// ---------------------------------------------------------------------------
+// 13. Round 3A Adversarial Review Regressions (#3, #5, #6)
+// ---------------------------------------------------------------------------
+
+// #3: Private (non-`pub`) helper on `Concrete` matching a default virtual method name
+// must be ignored file-independently so the interface default thunk is used.
+const PrivateHelperDriver = struct {
+    kind: u32,
+
+    pub fn getType(self: *const PrivateHelperDriver) u32 {
+        return self.kind;
+    }
+
+    // Intentionally private (not `pub`): must NOT override `BaseDriver.getScale`!
+    fn getScale(self: *const PrivateHelperDriver) u32 {
+        return self.kind * 999;
+    }
+};
+
+// #5: Top-level function named `__zest_default_<ro_method>` taking a mutable interface
+// must NOT be misclassified as an interface's private read-only default method.
+fn __zest_default_getVal(d: MutDriver) i32 {
+    d.setVal(77);
+    return d.getVal();
+}
+
+// #6: `comptime { ... }` is an associated comptime decl, while a labeled block
+// `blk: { break :blk Super; };` is an embedded super-interface expression.
+const ComptimeBlockEmbed = interface {
+    comptime {
+        if (@sizeOf(u32) != 4) unreachable;
+    }
+    blk: {
+        break :blk BaseDriver;
+    };
+    fn getExtra(self: *const Self) u32;
+};
+
+const ExtraDriver = struct {
+    kind: u32,
+    extra: u32,
+
+    pub fn getType(self: *const ExtraDriver) u32 {
+        return self.kind;
+    }
+
+    pub fn getExtra(self: *const ExtraDriver) u32 {
+        return self.extra;
+    }
+};
+
+test "round 3A adversarial regressions: private helper ignored for default (#3), top-level __zest_default_ (#5), comptime blk embed (#6)" {
+    // #3: Private `getScale` on `PrivateHelperDriver` is ignored; default `getType() * 2` runs.
+    const ph: PrivateHelperDriver = .{ .kind = 6 };
+    const bd: BaseDriver = &ph;
+    try std.testing.expectEqual(@as(u32, 12), bd.getScale());
+    try std.testing.expectEqual(@as(u32, 22), bd.getClipWidth());
+
+    // #5: Top-level `fn __zest_default_getVal(d: MutDriver)` can mutate `d` normally.
+    var smd: SimpleMutDriver = .{ .val = 1 };
+    const md: MutDriver = &smd;
+    try std.testing.expectEqual(@as(i32, 77), __zest_default_getVal(md));
+    try std.testing.expectEqual(@as(i32, 77), smd.val);
+
+    // #6: `comptime blk: { break :blk BaseDriver; };` embeds `BaseDriver` cleanly.
+    const ed: ExtraDriver = .{ .kind = 5, .extra = 9 };
+    const cbe: ComptimeBlockEmbed = &ed;
+    try std.testing.expectEqual(@as(u32, 20), cbe.getClipWidth());
+    try std.testing.expectEqual(@as(u32, 9), cbe.getExtra());
+    const up: BaseDriver = cbe;
+    try std.testing.expectEqual(@as(u32, 20), up.getClipWidth());
+}
+
+// ---------------------------------------------------------------------------
+// 14. Round 4A Feature 1: `std.zest.Identity` & `std.zest.identityOf`
+// ---------------------------------------------------------------------------
+
+const Identifiable = interface {
+    fn tag(self: *const Self) u32;
+    fn mutate(self: *Self) void;
+
+    // Default `*const Self` method calling `identityOf(self)` on a mutable interface.
+    fn cacheKey(self: *const Self) std.zest.Identity {
+        return std.zest.identityOf(self);
+    }
+};
+
+const CacheNode = struct {
+    t: u32,
+    pub fn tag(self: *const CacheNode) u32 {
+        return self.t;
+    }
+    pub fn mutate(self: *CacheNode) void {
+        self.t += 1;
+    }
+};
+
+test "round 4A feature 1: std.zest.Identity & identityOf on pointers, optionals, interfaces, and visited HashMap" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(std.zest.Identity));
+
+    var n1: CacheNode = .{ .t = 1 };
+    var n2: CacheNode = .{ .t = 2 };
+
+    // Single pointers (`*T`, `*const T`) and optional pointers (`?*T`, `?*const T`).
+    const id_mut1 = std.zest.identityOf(&n1);
+    const id_const1 = std.zest.identityOf(@as(*const CacheNode, &n1));
+    const id_mut2 = std.zest.identityOf(&n2);
+    try std.testing.expect(std.zest.Identity.eql(id_mut1, id_const1));
+    try std.testing.expectEqual(id_mut1.hash(), id_const1.hash());
+    try std.testing.expect(!std.zest.Identity.eql(id_mut1, id_mut2));
+
+    var rt_true = true;
+    var rt_false = false;
+    _ = .{ &rt_true, &rt_false };
+    const opt_some: ?*const CacheNode = if (rt_true) &n1 else null;
+    const opt_null: ?*const CacheNode = if (rt_false) &n1 else null;
+    try std.testing.expect(std.zest.Identity.eql(id_const1, std.zest.identityOf(opt_some)));
+    try std.testing.expectEqual(@as(u64, 0), std.zest.identityOf(opt_null).raw);
+
+    // Interface (`I` and `?I`) and calling `identityOf(self)` inside `*const Self` default method.
+    {
+        const iface_n1: Identifiable = &n1;
+        const id_i1 = std.zest.identityOf(iface_n1);
+        const id_default = iface_n1.cacheKey();
+        try std.testing.expect(std.zest.Identity.eql(id_const1, id_i1));
+        try std.testing.expect(std.zest.Identity.eql(id_const1, id_default));
+        iface_n1.mutate();
+        {
+            const oi1: ?Identifiable = if (rt_true) iface_n1 else null;
+            try std.testing.expect(std.zest.Identity.eql(id_const1, std.zest.identityOf(oi1)));
+        }
+    }
+    {
+        const oi_null: ?Identifiable = if (rt_false) &n1 else null;
+        try std.testing.expectEqual(@as(u64, 0), std.zest.identityOf(oi_null).raw);
+    }
+    try std.testing.expectEqual(@as(u32, 2), n1.t);
+
+    // Upcast `SubDriver -> BaseDriver` preserves object identity.
+    const min: MinimalDriver = .{ .kind = 3, .h = 4 };
+    const sub: SubDriver = &min;
+    const base: BaseDriver = sub;
+    try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(&min), std.zest.identityOf(sub)));
+    try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(sub), std.zest.identityOf(base)));
+
+    // Visited-node cycle-detection set using `AutoHashMapUnmanaged(std.zest.Identity, void)` (zero raw ptrs!).
+    var visited: std.AutoHashMapUnmanaged(std.zest.Identity, void) = .empty;
+    defer visited.deinit(alloc);
+    try visited.put(alloc, std.zest.identityOf(&n1), {});
+    try visited.put(alloc, std.zest.identityOf(&n2), {});
+    try std.testing.expect(visited.contains(std.zest.identityOf(@as(*const CacheNode, &n1))));
+    try std.testing.expect(visited.contains(std.zest.identityOf(@as(*const CacheNode, &n2))));
+    try std.testing.expectEqual(@as(u32, 2), visited.count());
+}
+
+// ---------------------------------------------------------------------------
+// 15. Round 4A Feature 2: `std.zest.Rc(T)` & `std.zest.Rc(I)`
+// ---------------------------------------------------------------------------
+
+const RcNode = struct {
+    val: u32,
+    next: ?std.zest.Rc(RcNode),
+};
+
+const RcService = struct {
+    counter: std.zest.Rc(Counter),
+
+    pub fn deinit(self: RcService, alloc: std.mem.Allocator) void {
+        var s = self;
+        s.counter.deinit(alloc);
+    }
+};
+
+test "round 4A feature 2: std.zest.Rc(T) and std.zest.Rc(I) shared ownership, getMut/viewMut, as/asMut, and containers" {
+    const alloc = std.testing.allocator;
+
+    // Layout sizes: 8 bytes for concrete Rc(T), 16 bytes for interface Rc(I).
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(std.zest.Rc(u64)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(Counter)));
+
+    // 1. Concrete `Rc(u64)`: init, clone, strongCount, get, getMut, identity.
+    {
+        var r1 = try std.zest.Rc(u64).init(alloc, 42);
+        defer r1.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), r1.strongCount());
+        try std.testing.expectEqual(@as(u64, 42), r1.get().*);
+        try std.testing.expect(std.zest.Identity.eql(r1.identity(), std.zest.identityOf(r1.get())));
+
+        // Exclusive mutation succeeds when strongCount == 1.
+        const pm1 = r1.getMut() orelse return error.TestUnexpectedResult;
+        pm1.* = 100;
+        try std.testing.expectEqual(@as(u64, 100), r1.get().*);
+
+        {
+            var r2 = r1.clone();
+            defer r2.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 2), r1.strongCount());
+            try std.testing.expectEqual(@as(usize, 2), r2.strongCount());
+            try std.testing.expect(std.zest.Identity.eql(r1.identity(), r2.identity()));
+            // Shared reads work; getMut returns null while strong > 1!
+            try std.testing.expectEqual(@as(u64, 100), r2.get().*);
+            try std.testing.expect(r1.getMut() == null);
+            try std.testing.expect(r2.getMut() == null);
+        }
+        // Back to strong == 1 -> getMut succeeds again!
+        try std.testing.expectEqual(@as(usize, 1), r1.strongCount());
+        const pm2 = r1.getMut() orelse return error.TestUnexpectedResult;
+        pm2.* = 200;
+        try std.testing.expectEqual(@as(u64, 200), r1.get().*);
+    }
+
+    // 2. Recursive `Rc(RcNode)` + `Rc(Box(u32))` recursive teardown via `deinitOwned` (0 leaks!).
+    {
+        var head = blk: {
+            const tail = try std.zest.Rc(RcNode).init(alloc, .{ .val = 2, .next = null });
+            var node: RcNode = .{ .val = 1, .next = tail };
+            errdefer std.zest.deinitOwned(RcNode, &node, alloc);
+            break :blk try std.zest.Rc(RcNode).init(alloc, node);
+        };
+        defer head.deinit(alloc);
+        var head_clone = head.clone();
+        defer head_clone.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 1), head.get().val);
+        try std.testing.expectEqual(@as(u32, 2), head_clone.get().next.?.get().val);
+    }
+
+    // 3. Read-only interface `Rc(Greeter)` (including zero-sized `SpanishGreeter`): view() works while strong > 1!
+    {
+        const ValueGreeter = struct {
+            code: u32,
+            pub fn greet(self: *const @This()) []const u8 {
+                return if (self.code == 1) "rc-hello" else "cached";
+            }
+        };
+        var rg1 = try std.zest.Rc(Greeter).init(alloc, ValueGreeter{ .code = 1 });
+        defer rg1.deinit(alloc);
+        var rg2 = rg1.clone();
+        defer rg2.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), rg1.strongCount());
+        try std.testing.expectEqualStrings("rc-hello", rg1.view().greet());
+        try std.testing.expectEqualStrings("rc-hello", rg2.view().greet());
+        try std.testing.expect(std.zest.Identity.eql(rg1.identity(), std.zest.identityOf(rg1.view())));
+        try std.testing.expect(rg1.as(ValueGreeter) != null);
+        try std.testing.expect(rg1.as(SpanishGreeter) == null);
+        try std.testing.expect(rg1.asMut(ValueGreeter) == null);
+
+        // Zero-sized concrete type in `Rc(Greeter)` allocates distinct control blocks.
+        var zs1 = try std.zest.Rc(Greeter).init(alloc, SpanishGreeter{});
+        defer zs1.deinit(alloc);
+        var zs2 = try std.zest.Rc(Greeter).init(alloc, SpanishGreeter{});
+        defer zs2.deinit(alloc);
+        try std.testing.expectEqualStrings("hola", zs1.view().greet());
+        try std.testing.expect(!std.zest.Identity.eql(zs1.identity(), zs2.identity()));
+    }
+
+    // 4. Mutable interface `Rc(Counter)`: `deinit` hook fires ONLY on final drop; `viewMut` / `asMut` require strong == 1!
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            var rc1 = try std.zest.Rc(Counter).init(alloc, TrackedCounter{ .value = 10 });
+            defer rc1.deinit(alloc);
+
+            // strong == 1: viewMut and asMut succeed!
+            if (rc1.viewMut()) |v| {
+                v.add(5);
+                try std.testing.expectEqual(@as(i64, 15), v.get());
+            } else return error.TestUnexpectedResult;
+
+            {
+                var rc2 = rc1.clone();
+                defer rc2.deinit(alloc);
+                try std.testing.expectEqual(@as(usize, 2), rc1.strongCount());
+                // strong > 1: viewMut/asMut return null, while shared `as` and `identity` still work!
+                try std.testing.expect(rc1.viewMut() == null);
+                try std.testing.expect(rc2.viewMut() == null);
+                try std.testing.expect(rc1.asMut(TrackedCounter) == null);
+                const ro_ptr = rc2.as(TrackedCounter) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(i64, 15), ro_ptr.value);
+                try std.testing.expect(std.zest.Identity.eql(rc1.identity(), std.zest.identityOf(ro_ptr)));
+            }
+            // rc2 dropped -> destructor MUST NOT have fired yet!
+            try std.testing.expectEqual(before, g_ptr_deinit_count.load(.monotonic));
+            try std.testing.expectEqual(@as(usize, 1), rc1.strongCount());
+            const mut_ptr = rc1.asMut(TrackedCounter) orelse return error.TestUnexpectedResult;
+            mut_ptr.value = 30;
+        }
+        // Final drop -> destructor fired exactly once!
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 5. `Rc(Counter)` wrapping owned `Resource` (consuming `fn deinit(Self) void` with Arena).
+    {
+        var r = blk: {
+            var res: Resource = .{ .id = 9, .arena = std.zest.Arena.init(alloc) };
+            errdefer res.deinit();
+            _ = try res.arena.dupe(u8, "rc-owned-arena");
+            break :blk try std.zest.Rc(Counter).init(alloc, res);
+        };
+        defer r.deinit(alloc);
+        var r2 = r.clone();
+        defer r2.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 9), r2.as(Resource).?.id);
+    }
+
+    // 6. Struct field + `ArrayList(Rc(Counter))` + `AutoHashMapUnmanaged(Identity, Rc(Greeter))`.
+    {
+        var svc: RcService = .{
+            .counter = try std.zest.Rc(Counter).init(alloc, MemCounter{ .value = 7 }),
+        };
+        defer svc.deinit(alloc);
+
+        var list: std.ArrayList(std.zest.Rc(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        {
+            var c_clone = svc.counter.clone();
+            errdefer c_clone.deinit(alloc);
+            try list.append(alloc, c_clone);
+        }
+        {
+            var fresh = try std.zest.Rc(Counter).init(alloc, StepCounter{ .value = 2, .step = 5 });
+            errdefer fresh.deinit(alloc);
+            try list.append(alloc, fresh);
+        }
+        try std.testing.expectEqual(@as(usize, 2), svc.counter.strongCount());
+        try std.testing.expect(list.items[0].viewMut() == null);
+        if (list.items[1].viewMut()) |v| {
+            v.add(3);
+            try std.testing.expectEqual(@as(i64, 17), v.get());
+        } else return error.TestUnexpectedResult;
+
+        var cache: std.AutoHashMapUnmanaged(std.zest.Identity, std.zest.Rc(Greeter)) = .empty;
+        defer std.zest.deinitOwnedMap(&cache, alloc);
+        {
+            const CachedGreeter = struct {
+                pub fn greet(self: *const @This()) []const u8 {
+                    _ = self;
+                    return "cached";
+                }
+            };
+            const key = blk: {
+                var g = try std.zest.Rc(Greeter).init(alloc, CachedGreeter{});
+                errdefer g.deinit(alloc);
+                const k = g.identity();
+                try cache.putNoClobber(alloc, k, g);
+                break :blk k;
+            };
+            try std.testing.expectEqualStrings("cached", cache.getPtr(key).?.view().greet());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Round 4A Feature 3: Safe `*View` for Read-Only-Borrowed Cursor Structs
+// ---------------------------------------------------------------------------
+
+const SpanReader = struct {
+    span: []const u8,
+    pos: usize = 0,
+
+    pub fn readByte(self: *SpanReader) ?u8 {
+        if (self.pos >= self.span.len) return null;
+        const b = self.span[self.pos];
+        self.pos += 1;
+        return b;
+    }
+
+    pub fn skip(self: *SpanReader, n: usize) void {
+        const clamped = @min(n, self.span.len);
+        self.span = self.span[clamped..];
+    }
+
+    pub fn clear(self: *SpanReader) void {
+        self.span = "";
+        self.pos = 0;
+    }
+
+    pub fn remaining(self: *const SpanReader) usize {
+        return self.span.len - self.pos;
+    }
+};
+
+test "round 4A feature 3: safe *View read-only cursor structs, re-slicing, and mutable interface impl" {
+    comptime Reader.assertImpl(SpanReader);
+
+    var backing = [_]u8{ 'Z', 'E', 'S', 'T' };
+    {
+        // Two independent SpanReaders over the same backing slice can coexist and mutate their own cursors!
+        var r1: SpanReader = .{ .span = &backing };
+        var r2: SpanReader = .{ .span = &backing };
+
+        try std.testing.expectEqual(@as(?u8, 'Z'), r1.readByte());
+        try std.testing.expectEqual(@as(?u8, 'Z'), r2.readByte());
+        try std.testing.expectEqual(@as(usize, 3), r1.remaining());
+
+        // Self-derived re-slice `self.span = self.span[n..]` and static literal `self.span = ""`.
+        r2.skip(2);
+        try std.testing.expectEqual(@as(?u8, 'T'), r2.readByte());
+        r2.clear();
+        try std.testing.expectEqual(@as(?u8, null), r2.readByte());
+
+        // Both cursors can simultaneously implement a mutable `Reader` interface!
+        const iface1: Reader = &r1;
+        const iface2: Reader = &r2;
+        try std.testing.expectEqual(@as(?u8, 'E'), iface1.readByte());
+        try std.testing.expectEqual(@as(?u8, null), iface2.readByte());
+
+        // Round 4A Review #3 regressions: passing `Reader` over `SpanReader` to helpers,
+        // simultaneous `readTwo(iface1, iface2)` over shared `backing`, downcasting `.as(SpanReader)`
+        // and calling `p.readByte()`, and upcasting `SubReader -> Reader`!
+        const Helpers = struct {
+            const SubReader = interface {
+                Reader;
+                fn remaining(self: *const Self) usize;
+            };
+            fn consume(r: Reader) ?u8 {
+                return r.readByte();
+            }
+            fn readTwo(a: Reader, b: Reader) [2]?u8 {
+                return .{ a.readByte(), b.readByte() };
+            }
+        };
+        const pair = Helpers.readTwo(iface1, iface2);
+        try std.testing.expectEqual(@as(?u8, 'S'), pair[0]);
+        try std.testing.expectEqual(@as(?u8, null), pair[1]);
+        if (iface1.as(SpanReader)) |p| {
+            try std.testing.expectEqual(@as(?u8, 'T'), p.readByte());
+            try std.testing.expectEqual(@as(?u8, null), p.readByte());
+        } else return error.TestUnexpectedResult;
+
+        var r3: SpanReader = .{ .span = &backing };
+        const sub: Helpers.SubReader = &r3;
+        try std.testing.expectEqual(@as(usize, 4), sub.remaining());
+        const up: Reader = sub;
+        try std.testing.expectEqual(@as(?u8, 'Z'), Helpers.consume(up));
+    }
+    // After cursors go out of scope, `backing` is mutable again.
+    backing[0] = 'X';
+    try std.testing.expectEqual(@as(u8, 'X'), backing[0]);
+}
+
+// ---------------------------------------------------------------------------
+// 17. Round 5A Feature 1: Auto-forwarding of embedded interface pub fn & pub const
+// ---------------------------------------------------------------------------
+
+const BaseWriteStream = interface {
+    pub const Status = enum { ok, full };
+    pub const MAGIC: u32 = 0x5A57_5254;
+    const private_secret: u32 = 99;
+
+    fn writeBlock(self: *Self, bytes: []const u8) usize;
+    fn bytesWritten(self: *const Self) usize;
+
+    pub fn makeStatus(written: usize) Status {
+        return if (written > 0) .ok else .full;
+    }
+
+    pub fn writeString(self: Self, s: []const u8) usize {
+        return self.writeBlock(s);
+    }
+
+    pub fn peekWritten(self: Self) usize {
+        return self.bytesWritten();
+    }
+};
+
+const ArchiveWriteStream = interface {
+    BaseWriteStream;
+    fn currentOffset(self: *const Self) usize;
+};
+
+const MemArchiveStream = struct {
+    written: usize = 0,
+
+    pub fn writeBlock(self: *MemArchiveStream, bytes: []const u8) usize {
+        self.written += bytes.len;
+        return bytes.len;
+    }
+
+    pub fn bytesWritten(self: *const MemArchiveStream) usize {
+        return self.written;
+    }
+
+    pub fn currentOffset(self: *const MemArchiveStream) usize {
+        return self.written;
+    }
+};
+
+const DiamondRoot = interface {
+    pub const ROOT_TAG: u32 = 77;
+    fn getSeed(self: *const Self) u32;
+    pub fn rootHelper(self: Self) u32 {
+        return self.getSeed() + ROOT_TAG;
+    }
+};
+
+const DiamondLeft = interface {
+    DiamondRoot;
+    fn leftVal(self: *const Self) u32;
+};
+
+const DiamondRight = interface {
+    DiamondRoot;
+    fn rightVal(self: *const Self) u32;
+};
+
+const DiamondLeaf = interface {
+    DiamondLeft;
+    DiamondRight;
+};
+
+const ShadowMid = interface {
+    DiamondRoot;
+    pub const ROOT_TAG: u32 = 88;
+    pub fn rootHelper(self: Self) u32 {
+        return self.getSeed() + ROOT_TAG;
+    }
+};
+
+const ShadowLeaf = interface {
+    ShadowMid;
+    fn extra(self: *const Self) u32;
+};
+
+const PrivateShadowSub = interface {
+    DiamondRoot;
+    const ROOT_TAG: u32 = 999;
+};
+
+const DiamondImpl = struct {
+    seed: u32,
+    pub fn getSeed(self: *const DiamondImpl) u32 {
+        return self.seed;
+    }
+    pub fn leftVal(self: *const DiamondImpl) u32 {
+        return self.seed + 1;
+    }
+    pub fn rightVal(self: *const DiamondImpl) u32 {
+        return self.seed + 2;
+    }
+    pub fn extra(self: *const DiamondImpl) u32 {
+        return self.seed + 3;
+    }
+};
+
+const RoHelperBase = interface {
+    fn getTag(self: *const Self) u32;
+    pub fn doubledTag(self: Self) u32 {
+        return self.getTag() * 2;
+    }
+    pub fn peekConstPtr(self: *const Self) u32 {
+        return self.getTag();
+    }
+};
+
+const MutHelperSub = interface {
+    RoHelperBase;
+    fn bumpTag(self: *Self) void;
+    fn readDoubled(self: *const Self) u32 {
+        return self.doubledTag();
+    }
+};
+
+const TagNode = struct {
+    t: u32,
+    pub fn getTag(self: *const TagNode) u32 {
+        return self.t;
+    }
+    pub fn bumpTag(self: *TagNode) void {
+        self.t += 1;
+    }
+};
+
+const SubGenericU32 = interface {
+    GenericBoxed(u32);
+    fn tag(self: *const Self) u32 {
+        return self.get() + 1;
+    }
+};
+
+test "round 5A feature 1: embedded interface auto-forwarding of pub fn helpers & pub const decls" {
+    // Type-level auto-forwarding: pub const types/values and static pub fn helpers.
+    try std.testing.expectEqual(@as(u32, 0x5A57_5254), ArchiveWriteStream.MAGIC);
+    try std.testing.expectEqual(ArchiveWriteStream.Status.ok, ArchiveWriteStream.makeStatus(4));
+    try std.testing.expectEqual(ArchiveWriteStream.Status.full, ArchiveWriteStream.makeStatus(0));
+    try std.testing.expect(@hasDecl(ArchiveWriteStream, "Status"));
+    try std.testing.expect(@hasDecl(ArchiveWriteStream, "writeString"));
+    try std.testing.expect(!@hasDecl(ArchiveWriteStream, "private_secret"));
+
+    // Value-level auto-forwarding (`self: Self` helpers) + explicit type call.
+    var mas: MemArchiveStream = .{};
+    const arch: ArchiveWriteStream = &mas;
+    try std.testing.expectEqual(@as(usize, 5), arch.writeString("hello"));
+    try std.testing.expectEqual(@as(usize, 6), ArchiveWriteStream.writeString(arch, " world"));
+    try std.testing.expectEqual(@as(usize, 11), arch.peekWritten());
+    try std.testing.expectEqual(@as(usize, 11), arch.currentOffset());
+
+    // Diamond embedding deduplicates identical Nav.Index cleanly with no ambiguity.
+    const di: DiamondImpl = .{ .seed = 10 };
+    const leaf: DiamondLeaf = &di;
+    try std.testing.expectEqual(@as(u32, 77), DiamondLeaf.ROOT_TAG);
+    try std.testing.expectEqual(@as(u32, 87), leaf.rootHelper());
+
+    // Direct override on ShadowMid shadows DiamondRoot and dominates it transitively in ShadowLeaf.
+    const sm: ShadowMid = &di;
+    try std.testing.expectEqual(@as(u32, 88), ShadowMid.ROOT_TAG);
+    try std.testing.expectEqual(@as(u32, 98), sm.rootHelper());
+    const sl: ShadowLeaf = &di;
+    try std.testing.expectEqual(@as(u32, 88), ShadowLeaf.ROOT_TAG);
+    try std.testing.expectEqual(@as(u32, 98), sl.rootHelper());
+    // Private decl on Sub shadowing Super's pub decl must make @hasDecl return false.
+    try std.testing.expect(!@hasDecl(PrivateShadowSub, "ROOT_TAG"));
+    try std.testing.expect(@hasDecl(PrivateShadowSub, "rootHelper"));
+
+    // Mutable Sub embedding read-only Super: calling Super.doubledTag() directly,
+    // calling `self: *const Self` helper on read-only Super, AND from `*const Self` default method!
+    var tn: TagNode = .{ .t = 6 };
+    const msub: MutHelperSub = &tn;
+    try std.testing.expectEqual(@as(u32, 12), msub.readDoubled());
+    try std.testing.expectEqual(@as(u32, 6), msub.peekConstPtr());
+    msub.bumpTag();
+    try std.testing.expectEqual(@as(u32, 14), msub.doubledTag());
+    try std.testing.expectEqual(@as(u32, 14), msub.readDoubled());
+    try std.testing.expectEqual(@as(u32, 7), msub.peekConstPtr());
+
+    // Generic embedded interface auto-forwarding (`GenericBoxed(u32)` -> `SubGenericU32`).
+    try std.testing.expect(SubGenericU32.Elem == u32);
+    try std.testing.expectEqual(@as(u32, 7), SubGenericU32.DEFAULT_TAG);
+    const holder: U32Holder = .{ .val = 21 };
+    const sg: SubGenericU32 = &holder;
+    const pair = sg.getTwice();
+    try std.testing.expectEqual(@as(u32, 21), pair[0]);
+    try std.testing.expectEqual(@as(u32, 21), pair[1]);
+    try std.testing.expectEqual(@as(u32, 21), sg.peekPtr());
+    try std.testing.expectEqual(@as(u32, 22), sg.tag());
+}
+
+// ---------------------------------------------------------------------------
+// 18. Round 5A Feature 2: Zero-reallocation `std.zest.Box(I).fromBox(Box(T))`
+// ---------------------------------------------------------------------------
+
+fn makeCounterFactory(
+    alloc: std.mem.Allocator,
+    initial: i64,
+    fail_init: bool,
+) std.mem.Allocator.Error!?std.zest.Box(Counter) {
+    var concrete = try std.zest.Box(MemCounter).init(alloc, .{ .value = initial });
+    concrete.getMut().value += 10;
+    if (fail_init) {
+        concrete.deinit(alloc);
+        return null;
+    }
+    return std.zest.Box(Counter).fromBox(concrete);
+}
+
+fn convertBoxParam(b: std.zest.Box(MemCounter)) std.zest.Box(Counter) {
+    std.mem.doNotOptimizeAway(b.get().value);
+    return std.zest.Box(Counter).fromBox(b);
+}
+
+test "round 5A feature 2: zero-reallocation std.zest.Box(I).fromBox(Box(Concrete))" {
+    const alloc = std.testing.allocator;
+
+    // 1. Concrete Box(MemCounter) -> Box(Counter): verify ZERO reallocation (exact same heap address!).
+    {
+        var b = try std.zest.Box(MemCounter).init(alloc, .{ .value = 1 });
+        b.getMut().value = 42;
+        const addr_before = std.zest.identityOf(b.get());
+
+        var bi = std.zest.Box(Counter).fromBox(b);
+        defer bi.deinit(alloc);
+
+        const addr_after = std.zest.identityOf(bi.view());
+        try std.testing.expect(std.zest.Identity.eql(addr_before, addr_after));
+        try std.testing.expectEqual(@as(i64, 42), bi.view().get());
+        bi.view().add(8);
+        try std.testing.expectEqual(@as(i64, 50), bi.view().get());
+        const hit = bi.as(MemCounter) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i64, 50), hit.value);
+        try std.testing.expect(bi.as(StepCounter) == null);
+    }
+
+    // 2. Zero-sized concrete type `Box(SpanishGreeter)` -> `Box(Greeter)`.
+    {
+        const b = try std.zest.Box(SpanishGreeter).init(alloc, .{});
+        var bi = std.zest.Box(Greeter).fromBox(b);
+        defer bi.deinit(alloc);
+        try std.testing.expectEqualStrings("hola", bi.view().greet());
+        try std.testing.expect(bi.as(SpanishGreeter) != null);
+    }
+
+    // 3. Concrete type with 1-arg `fn (*Self) void` deinit hook fires exactly once on `bi.deinit(alloc)`.
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            const b = try std.zest.Box(TrackedCounter).init(alloc, .{ .value = 7 });
+            var bi = std.zest.Box(Counter).fromBox(b);
+            defer bi.deinit(alloc);
+            bi.view().add(3);
+            try std.testing.expectEqual(@as(i64, 10), bi.view().get());
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 4. `Arena`-owning concrete type (`Resource` with consuming `fn deinit(self: Self) void`):
+    //    exact same heap address, zero copies, 0 leaks under `std.testing.allocator`!
+    {
+        const b_res = blk: {
+            var res: Resource = .{ .id = 5, .arena = std.zest.Arena.init(alloc) };
+            errdefer res.deinit();
+            _ = try res.arena.dupe(u8, "fromBox-owned-arena");
+            break :blk try std.zest.Box(Resource).init(alloc, res);
+        };
+        const res_addr = std.zest.identityOf(b_res.get());
+        var bi_res = std.zest.Box(Counter).fromBox(b_res);
+        defer bi_res.deinit(alloc);
+
+        try std.testing.expect(std.zest.Identity.eql(res_addr, std.zest.identityOf(bi_res.view())));
+        bi_res.view().add(7);
+        try std.testing.expectEqual(@as(i64, 12), bi_res.view().get());
+    }
+
+    // 5. Polymorphic factory returning `!?Box(I)` (early fail vs success) + `ArrayList(Box(I))`.
+    {
+        if (try makeCounterFactory(alloc, 5, true)) |c_unexp| {
+            var c = c_unexp;
+            c.deinit(alloc);
+            return error.TestUnexpectedResult;
+        }
+
+        var list: std.ArrayList(std.zest.Box(Counter)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        {
+            var c1 = (try makeCounterFactory(alloc, 5, false)) orelse return error.TestUnexpectedResult;
+            errdefer c1.deinit(alloc);
+            try list.append(alloc, c1);
+        }
+        {
+            const b2 = try std.zest.Box(StepCounter).init(alloc, .{ .value = 3, .step = 4 });
+            var c2 = std.zest.Box(Counter).fromBox(b2);
+            errdefer c2.deinit(alloc);
+            try list.append(alloc, c2);
+        }
+        var sum: i64 = 0;
+        for (list.items) |*item| {
+            const v = item.view();
+            v.add(2);
+            sum += v.get();
+        }
+        // MemCounter: (5 + 10) + 2 = 17; StepCounter: 3 + 2*4 = 11; total = 28.
+        try std.testing.expectEqual(@as(i64, 28), sum);
+    }
+
+    // 6. By-value `Box(Concrete)` param: inspect via `b.get()` then move via `Box(I).fromBox(b)`.
+    {
+        const b = try std.zest.Box(MemCounter).init(alloc, .{ .value = 77 });
+        const addr_before = std.zest.identityOf(b.get());
+        var bi = convertBoxParam(b);
+        defer bi.deinit(alloc);
+        try std.testing.expect(std.zest.Identity.eql(addr_before, std.zest.identityOf(bi.view())));
+        try std.testing.expectEqual(@as(i64, 77), bi.view().get());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. Round 6A Feature 1: Unified `RcHeader`, Zero-Copy `Rc(I).fromRc` & `rc_sub.upcast(Super)`
+// ---------------------------------------------------------------------------
+
+const RoNodeBase = interface {
+    fn tag(self: *const Self) u32;
+};
+
+const MutNodeSub = interface {
+    RoNodeBase;
+    fn bump(self: *Self, delta: u32) void;
+};
+
+const TrackedRcNode = struct {
+    id: u32,
+
+    pub fn tag(self: *const TrackedRcNode) u32 {
+        return self.id;
+    }
+
+    pub fn bump(self: *TrackedRcNode, delta: u32) void {
+        self.id += delta;
+    }
+
+    pub fn deinit(self: *TrackedRcNode) void {
+        _ = self;
+        _ = g_ptr_deinit_count.fetchAdd(1, .monotonic);
+    }
+};
+
+const ArenaRcNode = struct {
+    id: u32,
+    arena: std.zest.Arena,
+
+    pub fn tag(self: *const ArenaRcNode) u32 {
+        return self.id;
+    }
+
+    pub fn bump(self: *ArenaRcNode, delta: u32) void {
+        self.id += delta;
+    }
+
+    pub fn deinit(self: ArenaRcNode) void {
+        var r = self;
+        r.arena.deinit();
+        _ = g_ptr_deinit_count.fetchAdd(1, .monotonic);
+    }
+};
+
+fn convertRcParam(rc: std.zest.Rc(MemCounter)) std.zest.Rc(Counter) {
+    std.mem.doNotOptimizeAway(rc.get().value);
+    return std.zest.Rc(Counter).fromRc(rc);
+}
+
+test "round 6A feature 1: unified RcHeader, zero-copy Rc(I).fromRc and rc_sub.upcast(Super)" {
+    const alloc = std.testing.allocator;
+
+    // Layout sizes preserved: 8 bytes for Rc(Concrete), 16 bytes for Rc(I).
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(std.zest.Rc(MemCounter)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(Counter)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(ReadWriteCloser)));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(std.zest.Rc(RoNodeBase)));
+
+    // 1. Zero-copy Rc(Counter).fromRc(Rc(MemCounter)) + shared concrete/interface clones.
+    {
+        var rc_c = try std.zest.Rc(MemCounter).init(alloc, .{ .value = 10 });
+        rc_c.getMut().?.value = 42;
+        const id_c = rc_c.identity();
+
+        var rc_c_clone = rc_c.clone();
+        defer rc_c_clone.deinit(alloc);
+        const strong_before = rc_c.strongCount();
+
+        {
+            var rc_i = std.zest.Rc(Counter).fromRc(rc_c);
+            defer rc_i.deinit(alloc);
+
+            try std.testing.expectEqual(@as(usize, 2), strong_before);
+            try std.testing.expect(std.zest.Identity.eql(id_c, rc_i.identity()));
+            try std.testing.expectEqual(@as(usize, 2), rc_i.strongCount());
+            try std.testing.expectEqual(@as(usize, 2), rc_c_clone.strongCount());
+            // strong == 2 -> exclusive viewMut/getMut return null, shared as/get work.
+            try std.testing.expect(rc_i.viewMut() == null);
+            try std.testing.expect(rc_c_clone.getMut() == null);
+            try std.testing.expectEqual(@as(i64, 42), rc_i.as(MemCounter).?.value);
+            try std.testing.expect(rc_i.as(StepCounter) == null);
+        }
+
+        // Interface handle dropped -> concrete clone drops back to strong == 1!
+        try std.testing.expectEqual(@as(usize, 1), rc_c_clone.strongCount());
+        rc_c_clone.getMut().?.value = 99;
+        try std.testing.expectEqual(@as(i64, 99), rc_c_clone.get().value);
+    }
+
+    // 2. Zero-sized concrete type Rc(SpanishGreeter) -> Rc(Greeter).fromRc.
+    {
+        const rc_s = try std.zest.Rc(SpanishGreeter).init(alloc, .{});
+        const id_s = rc_s.identity();
+        var rc_g = std.zest.Rc(Greeter).fromRc(rc_s);
+        defer rc_g.deinit(alloc);
+        try std.testing.expect(std.zest.Identity.eql(id_s, rc_g.identity()));
+        try std.testing.expectEqualStrings("hola", rc_g.view().greet());
+        try std.testing.expect(rc_g.as(SpanishGreeter) != null);
+    }
+
+    // 3. By-value Rc(Concrete) param inspected via rc.get() then converted via Rc(I).fromRc.
+    {
+        const rc_c = try std.zest.Rc(MemCounter).init(alloc, .{ .value = 77 });
+        const id_before = rc_c.identity();
+        var rc_i = convertRcParam(rc_c);
+        defer rc_i.deinit(alloc);
+        try std.testing.expect(std.zest.Identity.eql(id_before, rc_i.identity()));
+        try std.testing.expectEqual(@as(i64, 77), rc_i.as(MemCounter).?.value);
+    }
+
+    // 4. Arena-owning concrete struct (consuming `fn deinit(Self) void`):
+    //    Rc(ArenaRcNode) -> Rc(MutNodeSub).fromRc -> upcast(RoNodeBase), zero leaks, 1 destructor call!
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            const rc_concrete = blk: {
+                var node: ArenaRcNode = .{ .id = 5, .arena = std.zest.Arena.init(alloc) };
+                errdefer node.deinit();
+                _ = try node.arena.dupe(u8, "rc-fromRc-upcast-arena");
+                break :blk try std.zest.Rc(ArenaRcNode).init(alloc, node);
+            };
+            const id_orig = rc_concrete.identity();
+
+            var rc_sub = std.zest.Rc(MutNodeSub).fromRc(rc_concrete);
+            const id_sub = rc_sub.identity();
+            rc_sub.viewMut().?.bump(7);
+
+            // Clone before upcasting so a mutable sub-handle and read-only super-handle coexist!
+            var rc_sub_clone = rc_sub.clone();
+            defer rc_sub_clone.deinit(alloc);
+            {
+                var rc_super = rc_sub.upcast(RoNodeBase);
+                defer rc_super.deinit(alloc);
+
+                try std.testing.expect(std.zest.Identity.eql(id_orig, id_sub));
+                try std.testing.expect(std.zest.Identity.eql(id_orig, rc_super.identity()));
+                try std.testing.expectEqual(@as(usize, 2), rc_super.strongCount());
+                try std.testing.expectEqual(@as(usize, 2), rc_sub_clone.strongCount());
+
+                // Read-only super view works even while strong == 2; mutable sub viewMut is null!
+                try std.testing.expectEqual(@as(u32, 12), rc_super.view().tag());
+                try std.testing.expect(rc_sub_clone.viewMut() == null);
+                try std.testing.expect(rc_sub_clone.asMut(ArenaRcNode) == null);
+
+                // Downcast on upcasted Rc(Super) matches exact concrete type & field value!
+                const super_as = rc_super.as(ArenaRcNode) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(u32, 12), super_as.id);
+                try std.testing.expect(rc_super.as(TrackedRcNode) == null);
+                try std.testing.expect(rc_super.view().as(ArenaRcNode) != null);
+            }
+
+            // Super handle dropped -> destructor MUST NOT fire yet; sub clone regains strong == 1!
+            try std.testing.expectEqual(before, g_ptr_deinit_count.load(.monotonic));
+            try std.testing.expectEqual(@as(usize, 1), rc_sub_clone.strongCount());
+            rc_sub_clone.viewMut().?.bump(3);
+            try std.testing.expectEqual(@as(u32, 15), rc_sub_clone.as(ArenaRcNode).?.id);
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+
+    // 5. Diamond + transitive upcast: Rc(Pipe) -> Rc(ReadWriteCloser) -> upcast(Reader) & upcast(Closer),
+    //    verifying exact VTable identity for `as(Pipe)` / `asMut(Pipe)` and polymorphic dispatch.
+    {
+        var rc_pipe = try std.zest.Rc(Pipe).init(alloc, .{});
+        const id_pipe = rc_pipe.identity();
+        var rc_rwc = std.zest.Rc(ReadWriteCloser).fromRc(rc_pipe);
+        rc_rwc.viewMut().?.writeByte('X');
+        rc_rwc.viewMut().?.writeByte('Y');
+
+        // Clone and upcast one to transitive super `Reader`, the other to transitive super `Closer`.
+        var rc_rwc2 = rc_rwc.clone();
+        var rc_reader = rc_rwc.upcast(Reader);
+        defer rc_reader.deinit(alloc);
+        {
+            var rc_closer = rc_rwc2.upcast(Closer);
+            defer rc_closer.deinit(alloc);
+
+            try std.testing.expect(std.zest.Identity.eql(id_pipe, rc_reader.identity()));
+            try std.testing.expect(std.zest.Identity.eql(id_pipe, rc_closer.identity()));
+            try std.testing.expectEqual(@as(usize, 2), rc_reader.strongCount());
+            try std.testing.expectEqual(@as(usize, 2), rc_reader.as(Pipe).?.len());
+            try std.testing.expect(rc_closer.as(Pipe) != null);
+        }
+
+        // rc_closer dropped so rc_reader has strong == 1, then dispatch mutably + asMut!
+        try std.testing.expectEqual(@as(usize, 1), rc_reader.strongCount());
+        try std.testing.expectEqual(@as(?u8, 'X'), rc_reader.viewMut().?.readByte());
+        try std.testing.expectEqual(@as(?u8, 'Y'), rc_reader.viewMut().?.readByte());
+        try std.testing.expectEqual(@as(?u8, null), rc_reader.viewMut().?.readByte());
+        const pm = rc_reader.asMut(Pipe) orelse return error.TestUnexpectedResult;
+        pm.writeByte('Z');
+        try std.testing.expectEqual(@as(?u8, 'Z'), rc_reader.viewMut().?.readByte());
+    }
+
+    // 6. TrackedRcNode (1-arg `fn (*Self) void` deinit) via Rc(TrackedRcNode) -> fromRc -> upcast -> final drop.
+    {
+        const before = g_ptr_deinit_count.load(.monotonic);
+        {
+            const rc_t = try std.zest.Rc(TrackedRcNode).init(alloc, .{ .id = 33 });
+            const rc_sub = std.zest.Rc(MutNodeSub).fromRc(rc_t);
+            var rc_sup = rc_sub.upcast(RoNodeBase);
+            defer rc_sup.deinit(alloc);
+            try std.testing.expectEqual(@as(u32, 33), rc_sup.view().tag());
+            try std.testing.expectEqual(@as(u32, 33), rc_sup.as(TrackedRcNode).?.id);
+        }
+        try std.testing.expectEqual(before + 1, g_ptr_deinit_count.load(.monotonic));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Round 6A Feature 2: Sound Same-Parameter Cursor Traversal
+// ---------------------------------------------------------------------------
+
+const XmlTreeNode = interface {
+    fn parent(self: *const Self) ?XmlTreeNode;
+    fn tag(self: *const Self) u32;
+
+    pub fn getRoot(self: Self) ?XmlTreeNode {
+        var cur: ?XmlTreeNode = self;
+        while (cur.?.parent()) |p| {
+            cur = p;
+        }
+        return cur;
+    }
+};
+
+const MutXmlTreeNode = interface {
+    fn parent(self: *Self) ?MutXmlTreeNode;
+    fn bump(self: *Self) void;
+    fn tag(self: *const Self) u32;
+
+    pub fn bumpToRoot(self: Self) ?MutXmlTreeNode {
+        var cur: ?MutXmlTreeNode = self;
+        while (cur) |n| {
+            n.bump();
+            if (n.parent()) |p| {
+                cur = p;
+            } else {
+                return cur;
+            }
+        }
+        return cur;
+    }
+};
+
+const ChainNode = struct {
+    id: u32,
+    up: ?std.zest.Box(ChainNode) = null,
+
+    pub fn parent(self: *const ChainNode) ?XmlTreeNode {
+        if (self.up) |*p| return p.get();
+        return null;
+    }
+
+    pub fn tag(self: *const ChainNode) u32 {
+        return self.id;
+    }
+};
+
+const MutChainNode = struct {
+    id: u32,
+    up: ?std.zest.Box(MutChainNode) = null,
+
+    pub fn parent(self: *MutChainNode) ?MutXmlTreeNode {
+        if (self.up) |*p| return p.getMut();
+        return null;
+    }
+
+    pub fn bump(self: *MutChainNode) void {
+        self.id += 1;
+    }
+
+    pub fn tag(self: *const MutChainNode) u32 {
+        return self.id;
+    }
+};
+
+const LinkedItem = struct {
+    val: i32,
+    next: ?std.zest.Box(LinkedItem) = null,
+};
+
+const TreeBranch = struct {
+    val: i32,
+    left: ?std.zest.Box(TreeBranch) = null,
+    right: ?std.zest.Box(TreeBranch) = null,
+};
+
+fn findLinkedTail(head: *const LinkedItem) ?*const LinkedItem {
+    var cur: ?*const LinkedItem = head;
+    while (cur) |n| {
+        if (n.next) |*nxt| {
+            cur = nxt.get();
+        } else {
+            return n;
+        }
+    }
+    return cur;
+}
+
+fn findOrResetNull(head: *const LinkedItem, target: i32) ?*const LinkedItem {
+    var cur: ?*const LinkedItem = head;
+    while (cur) |n| {
+        if (n.val == target) return n;
+        if (n.next) |*nxt| {
+            cur = nxt.get();
+        } else {
+            cur = null;
+        }
+    }
+    cur = null;
+    return cur;
+}
+
+fn walkFromNextField(head: *const LinkedItem) ?*const LinkedItem {
+    const start: *const LinkedItem = if (head.next) |*nxt| nxt.get() else return null;
+    var cur: ?*const LinkedItem = start;
+    while (cur) |n| {
+        if (n.next) |*nxt| {
+            cur = nxt.get();
+        } else {
+            return n;
+        }
+    }
+    return cur;
+}
+
+fn incrementMutList(head: *LinkedItem) void {
+    var cur: ?*LinkedItem = head;
+    while (cur) |n| {
+        n.val += 10;
+        if (n.next) |*nxt| {
+            cur = nxt.getMut();
+        } else {
+            cur = null;
+        }
+    }
+}
+
+fn descendTree(root: *const TreeBranch, target: i32) ?*const TreeBranch {
+    var cur: ?*const TreeBranch = root;
+    while (cur) |n| {
+        if (n.val == target) return n;
+        cur = if (target < n.val)
+            (if (n.left) |*l| l.get() else null)
+        else
+            (if (n.right) |*r| r.get() else null);
+    }
+    return cur;
+}
+
+test "round 6A feature 2: sound same-parameter cursor traversal (interface GetRoot, linked lists, null reset, tree walk)" {
+    const alloc = std.testing.allocator;
+
+    // 1. Read-only interface `GetRoot` loop (`var cur: ?XmlTreeNode = self; while (cur.?.parent()) |p| { cur = p; }`).
+    {
+        var leaf = blk: {
+            const root = try std.zest.Box(ChainNode).init(alloc, .{ .id = 100 });
+            const mid = mid_blk: {
+                var mid_val: ChainNode = .{ .id = 200, .up = root };
+                errdefer std.zest.deinitOwned(ChainNode, &mid_val, alloc);
+                break :mid_blk try std.zest.Box(ChainNode).init(alloc, mid_val);
+            };
+            var leaf_val: ChainNode = .{ .id = 300, .up = mid };
+            errdefer std.zest.deinitOwned(ChainNode, &leaf_val, alloc);
+            break :blk try std.zest.Box(ChainNode).init(alloc, leaf_val);
+        };
+        defer leaf.deinit(alloc);
+        const view: XmlTreeNode = leaf.get();
+        const found = view.getRoot() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 100), found.tag());
+        try std.testing.expect(found.as(ChainNode) != null);
+    }
+
+    // 2. Mutable interface `bumpToRoot` loop.
+    {
+        var leaf = blk: {
+            const root = try std.zest.Box(MutChainNode).init(alloc, .{ .id = 10 });
+            const mid = mid_blk: {
+                var mid_val: MutChainNode = .{ .id = 20, .up = root };
+                errdefer std.zest.deinitOwned(MutChainNode, &mid_val, alloc);
+                break :mid_blk try std.zest.Box(MutChainNode).init(alloc, mid_val);
+            };
+            var leaf_val: MutChainNode = .{ .id = 30, .up = mid };
+            errdefer std.zest.deinitOwned(MutChainNode, &leaf_val, alloc);
+            break :blk try std.zest.Box(MutChainNode).init(alloc, leaf_val);
+        };
+        defer leaf.deinit(alloc);
+        {
+            const view: MutXmlTreeNode = leaf.getMut();
+            const found = view.bumpToRoot() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u32, 11), found.tag());
+        }
+        try std.testing.expectEqual(@as(u32, 31), leaf.get().id);
+        try std.testing.expectEqual(@as(u32, 21), leaf.get().up.?.get().id);
+        try std.testing.expectEqual(@as(u32, 11), leaf.get().up.?.get().up.?.get().id);
+    }
+
+    // 3. Linked-list walk (`?*const LinkedItem`), null reset, and sub-field start.
+    {
+        var list = blk: {
+            const n3 = try std.zest.Box(LinkedItem).init(alloc, .{ .val = 30 });
+            const n2 = n2_blk: {
+                var n2_val: LinkedItem = .{ .val = 20, .next = n3 };
+                errdefer std.zest.deinitOwned(LinkedItem, &n2_val, alloc);
+                break :n2_blk try std.zest.Box(LinkedItem).init(alloc, n2_val);
+            };
+            var n1_val: LinkedItem = .{ .val = 10, .next = n2 };
+            errdefer std.zest.deinitOwned(LinkedItem, &n1_val, alloc);
+            break :blk try std.zest.Box(LinkedItem).init(alloc, n1_val);
+        };
+        defer list.deinit(alloc);
+        try std.testing.expectEqual(@as(i32, 30), findLinkedTail(list.get()).?.val);
+        try std.testing.expectEqual(@as(i32, 20), findOrResetNull(list.get(), 20).?.val);
+        try std.testing.expect(findOrResetNull(list.get(), 999) == null);
+        try std.testing.expectEqual(@as(i32, 30), walkFromNextField(list.get()).?.val);
+
+        // 4. Mutable linked-list walk (`?*LinkedItem`).
+        incrementMutList(list.getMut());
+        try std.testing.expectEqual(@as(i32, 20), list.get().val);
+        try std.testing.expectEqual(@as(i32, 30), list.get().next.?.get().val);
+        try std.testing.expectEqual(@as(i32, 40), list.get().next.?.get().next.?.get().val);
+    }
+
+    // 5. Conditional same-parameter tree descent (`cur = if (...) l.get() else r.get()`).
+    {
+        var tree = blk: {
+            const l_and_r = lr_blk: {
+                var l = try std.zest.Box(TreeBranch).init(alloc, .{ .val = 5 });
+                errdefer l.deinit(alloc);
+                const r = try std.zest.Box(TreeBranch).init(alloc, .{ .val = 15 });
+                break :lr_blk TreeBranch{ .val = 10, .left = l, .right = r };
+            };
+            var root_val = l_and_r;
+            errdefer std.zest.deinitOwned(TreeBranch, &root_val, alloc);
+            break :blk try std.zest.Box(TreeBranch).init(alloc, root_val);
+        };
+        defer tree.deinit(alloc);
+        try std.testing.expectEqual(@as(i32, 5), descendTree(tree.get(), 5).?.val);
+        try std.testing.expectEqual(@as(i32, 15), descendTree(tree.get(), 15).?.val);
+        try std.testing.expect(descendTree(tree.get(), 99) == null);
+    }
+
+    // 6. Interface method returning `?*const Owner` (`?*const LinkedItem`) yields a shared
+    //    `readonly_view` borrow so two concurrent calls on a mutable interface handle succeed.
+    {
+        const LinkedHolder = interface {
+            fn getNode(self: *const Self) ?*const LinkedItem;
+            fn bump(self: *Self) void;
+        };
+        const HolderImpl = struct {
+            head: LinkedItem,
+            pub fn getNode(self: *const @This()) ?*const LinkedItem {
+                return &self.head;
+            }
+            pub fn bump(self: *@This()) void {
+                self.head.val += 1;
+            }
+        };
+        const tail = try std.zest.Box(LinkedItem).init(alloc, .{ .val = 1 });
+        var h_impl: HolderImpl = .{ .head = .{ .val = 21, .next = tail } };
+        defer std.zest.deinitOwned(HolderImpl, &h_impl, alloc);
+        const h: LinkedHolder = &h_impl;
+        const a = h.getNode();
+        const b = h.getNode();
+        try std.testing.expectEqual(@as(i32, 42), a.?.val + b.?.val);
+        h.bump();
+        try std.testing.expectEqual(@as(i32, 22), h.getNode().?.val);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 21. Round 7A: Built-In Read-Only Interface View Projection (`I.Const`)
+// ---------------------------------------------------------------------------
+
+const PdfFuncIface = interface {
+    pub const Kind = enum { linear, stitch };
+    pub const MAGIC: u32 = 0x5044_4646;
+
+    fn v_Init(self: *Self, bias: i32) void;
+    fn v_Call(self: *const Self, x: i32) i32;
+
+    fn v_CallPlusOne(self: *const Self, x: i32) i32 {
+        return self.v_Call(x) + 1;
+    }
+
+    pub fn call(self: Self.Const, x: i32) i32 {
+        return self.v_Call(x);
+    }
+
+    pub fn callViaPtr(self: *const Self.Const, x: i32) i32 {
+        return self.v_Call(x);
+    }
+
+    pub fn initAndCall(self: Self, bias: i32, x: i32) i32 {
+        self.v_Init(bias);
+        return self.call(x);
+    }
+};
+
+const LinearFunc = struct {
+    scale: i32,
+    bias: i32 = 0,
+
+    pub fn v_Init(self: *LinearFunc, bias: i32) void {
+        self.bias = bias;
+    }
+
+    pub fn v_Call(self: *const LinearFunc, x: i32) i32 {
+        return x * self.scale + self.bias;
+    }
+};
+
+const StitchFunc = struct {
+    funcs: std.ArrayListUnmanaged(?std.zest.Box(PdfFuncIface)),
+    bias: i32 = 0,
+
+    pub fn v_Init(self: *StitchFunc, bias: i32) void {
+        self.bias = bias;
+    }
+
+    pub fn v_Call(self: *const StitchFunc, x: i32) i32 {
+        var acc = x + self.bias;
+        for (self.funcs.items) |*slot| {
+            if (slot.*) |*box| {
+                acc = box.viewConst().call(acc);
+            }
+        }
+        return acc;
+    }
+
+    pub fn deinit(self: StitchFunc, alloc: std.mem.Allocator) void {
+        var s = self;
+        std.zest.deinitOwnedList(&s.funcs, alloc);
+    }
+};
+
+const MutBase7 = interface {
+    pub const BASE_TAG: u32 = 77;
+    fn get(self: *const Self) i32;
+    fn set(self: *Self, v: i32) void;
+
+    pub fn doubledConst(self: Self.Const) i32 {
+        return self.get() * 2;
+    }
+};
+
+const MutSub7 = interface {
+    MutBase7;
+    fn extra(self: *const Self) i32;
+    fn bumpExtra(self: *Self) void;
+};
+
+const Sub7Impl = struct {
+    v: i32,
+    e: i32,
+
+    pub fn get(self: *const Sub7Impl) i32 {
+        return self.v;
+    }
+
+    pub fn set(self: *Sub7Impl, v: i32) void {
+        self.v = v;
+    }
+
+    pub fn extra(self: *const Sub7Impl) i32 {
+        return self.e;
+    }
+
+    pub fn bumpExtra(self: *Sub7Impl) void {
+        self.e += 1;
+    }
+};
+
+fn takeConstBase7(b: MutBase7.Const) i32 {
+    return b.doubledConst();
+}
+
+fn takeOptConstBase7(b: ?MutBase7.Const) i32 {
+    if (b) |v| return v.get();
+    return -1;
+}
+
+test "round 7A: I.Const identity, Self.Const helpers, coercions, StitchFunc, Rc.viewConst, as, eq/hash" {
+    const alloc = std.testing.allocator;
+
+    // 1. Type identity, idempotence, @hasDecl, associated consts, layout size.
+    comptime {
+        std.debug.assert(Greeter.Const == Greeter);
+        std.debug.assert(Greeter.Const.Const == Greeter);
+        std.debug.assert(Any.Const == Any);
+        std.debug.assert(Counter.Const != Counter);
+        std.debug.assert(Counter.Const.Const == Counter.Const);
+        std.debug.assert(@hasDecl(Greeter, "Const"));
+        std.debug.assert(@hasDecl(Any, "Const"));
+        std.debug.assert(@hasDecl(Counter, "Const"));
+        std.debug.assert(@hasDecl(Counter.Const, "Const"));
+        std.debug.assert(@hasDecl(PdfFuncIface, "Const"));
+        std.debug.assert(@hasDecl(PdfFuncIface.Const, "Kind"));
+        std.debug.assert(@hasDecl(PdfFuncIface.Const, "MAGIC"));
+        std.debug.assert(@hasDecl(PdfFuncIface.Const, "call"));
+        std.debug.assert(@hasDecl(MutSub7.Const, "BASE_TAG"));
+        std.debug.assert(PdfFuncIface.Const.Kind == PdfFuncIface.Kind);
+        std.debug.assert(PdfFuncIface.Const.MAGIC == PdfFuncIface.MAGIC);
+        std.debug.assert(MutSub7.Const.BASE_TAG == MutBase7.BASE_TAG);
+        std.debug.assert(@sizeOf(Counter.Const) == 16);
+        Counter.Const.assertImpl(MemCounter);
+        PdfFuncIface.Const.assertImpl(LinearFunc);
+    }
+
+    // 2. &const_concrete -> I.Const, &mut_concrete -> I.Const, I.Const.from, ?*const -> ?I.Const.
+    {
+        const const_mc: MemCounter = .{ .value = 41 };
+        var mut_mc: MemCounter = .{ .value = 10 };
+
+        const c1: Counter.Const = &const_mc;
+        const c2: Counter.Const = Counter.Const.from(&const_mc);
+        const c3: Counter.Const = &mut_mc;
+        const c4: Counter.Const = Counter.Const.from(&mut_mc);
+        try std.testing.expectEqual(@as(i64, 41), c1.get());
+        try std.testing.expectEqual(@as(i64, 41), c2.get());
+        try std.testing.expectEqual(@as(i64, 10), c3.get());
+        try std.testing.expectEqual(@as(i64, 10), c4.get());
+
+        // Downcast on I.Const returns `?*const Concrete` (exact canonical VTable).
+        const hit = c1.as(MemCounter) orelse return error.TestUnexpectedResult;
+        comptime std.debug.assert(@TypeOf(c1.as(MemCounter)) == ?*const MemCounter);
+        try std.testing.expectEqual(@as(i64, 41), hit.value);
+        try std.testing.expect(c1.as(StepCounter) == null);
+
+        // Identity equality, hashing, identityOf.
+        try std.testing.expect(c1 == c2);
+        try std.testing.expect(c1 != c3);
+        try std.testing.expect(std.zest.interfaceEql(c1, c2));
+        try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(c1), std.zest.identityOf(&const_mc)));
+        var h1 = std.hash.Wyhash.init(0);
+        var h2 = std.hash.Wyhash.init(0);
+        std.zest.interfaceHash(&h1, c1);
+        std.zest.interfaceHash(&h2, c2);
+        try std.testing.expectEqual(h1.final(), h2.final());
+
+        // Optional coercions: ?*const Concrete -> ?I.Const, ?*Concrete -> ?I.Const.
+        const opt_cp: ?*const MemCounter = &const_mc;
+        const opt_mp: ?*MemCounter = &mut_mc;
+        const oc1: ?Counter.Const = opt_cp;
+        const oc2: ?Counter.Const = opt_mp;
+        const oc_null: ?Counter.Const = @as(?*const MemCounter, null);
+        try std.testing.expectEqual(@as(i64, 41), oc1.?.get());
+        try std.testing.expectEqual(@as(i64, 10), oc2.?.get());
+        try std.testing.expect(oc_null == null);
+        try std.testing.expect(oc1 == @as(?Counter.Const, c1));
+        try std.testing.expect(oc1 != oc_null);
+    }
+
+    // 3. I -> I.Const, ?I -> ?I.Const, peer resolution I == I.Const, Self.Const helpers on I & I.Const.
+    {
+        var lf: LinearFunc = .{ .scale = 3, .bias = 0 };
+        const lf_id = std.zest.identityOf(&lf);
+        const m: PdfFuncIface = &lf;
+        // Calling `pub fn initAndCall(self: Self, ...)` which calls `self.call(x)` (`Self.Const` helper!).
+        try std.testing.expectEqual(@as(i32, 17), m.initAndCall(2, 5));
+        // Calling `Self.Const` helpers directly on mutable `m` AND on `c: PdfFuncIface.Const`.
+        try std.testing.expectEqual(@as(i32, 17), m.call(5));
+        try std.testing.expectEqual(@as(i32, 17), m.callViaPtr(5));
+        {
+            const c: PdfFuncIface.Const = m;
+            try std.testing.expectEqual(@as(i32, 17), c.call(5));
+            try std.testing.expectEqual(@as(i32, 17), c.callViaPtr(5));
+            try std.testing.expectEqual(@as(i32, 18), c.v_CallPlusOne(5));
+            try std.testing.expect(m == c);
+            try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(m), std.zest.identityOf(c)));
+            try std.testing.expect(std.zest.Identity.eql(std.zest.identityOf(m), lf_id));
+            const opt_m: ?PdfFuncIface = m;
+            const opt_c: ?PdfFuncIface.Const = opt_m;
+            try std.testing.expectEqual(@as(i32, 17), opt_c.?.call(5));
+        }
+    }
+
+    // 4. Sub.Const -> Super.Const, Sub -> Super.Const, ?Sub.Const -> ?Super.Const, ?Sub -> ?Super.Const,
+    //    embedded Self.Const helpers on both Sub and Sub.Const, and .as(Concrete) after upcast.
+    {
+        var s_impl: Sub7Impl = .{ .v = 15, .e = 4 };
+        {
+            const sub: MutSub7 = &s_impl;
+            try std.testing.expectEqual(@as(i32, 30), sub.doubledConst());
+            try std.testing.expectEqual(@as(i32, 30), takeConstBase7(sub));
+            try std.testing.expectEqual(@as(i32, 15), takeOptConstBase7(sub));
+            const opt_sub: ?MutSub7 = sub;
+            try std.testing.expectEqual(@as(i32, 15), takeOptConstBase7(opt_sub));
+        }
+        const const_impl: Sub7Impl = .{ .v = 21, .e = 9 };
+        const sub_c: MutSub7.Const = &const_impl;
+        try std.testing.expectEqual(@as(i32, 9), sub_c.extra());
+        try std.testing.expectEqual(@as(i32, 42), sub_c.doubledConst());
+        try std.testing.expectEqual(@as(i32, 42), takeConstBase7(sub_c));
+        const opt_sub_c: ?MutSub7.Const = sub_c;
+        try std.testing.expectEqual(@as(i32, 21), takeOptConstBase7(opt_sub_c));
+        const base_c: MutBase7.Const = sub_c;
+        const down = base_c.as(Sub7Impl) orelse return error.TestUnexpectedResult;
+        comptime std.debug.assert(@TypeOf(base_c.as(Sub7Impl)) == ?*const Sub7Impl);
+        try std.testing.expectEqual(@as(i32, 21), down.v);
+    }
+
+    // 5. CPDF_StitchFunc-style end-to-end test: ArrayListUnmanaged(?Box(PdfFuncIface))
+    //    invoked through `box.viewConst().call(...)` inside `fn v_Call(self: *const StitchFunc)`!
+    {
+        var stitch: StitchFunc = blk: {
+            var funcs: std.ArrayListUnmanaged(?std.zest.Box(PdfFuncIface)) = .empty;
+            errdefer std.zest.deinitOwnedList(&funcs, alloc);
+
+            {
+                var b1 = try std.zest.Box(PdfFuncIface).init(alloc, LinearFunc{ .scale = 2, .bias = 3 });
+                errdefer b1.deinit(alloc);
+                try funcs.append(alloc, b1);
+            }
+            try funcs.append(alloc, null);
+            {
+                var b2 = try std.zest.Box(PdfFuncIface).init(alloc, LinearFunc{ .scale = 10, .bias = 1 });
+                errdefer b2.deinit(alloc);
+                try funcs.append(alloc, b2);
+            }
+            break :blk .{
+                .funcs = funcs,
+                .bias = 0,
+            };
+        };
+        defer stitch.deinit(alloc);
+
+        // Initialize mutably via `PdfFuncIface`, then evaluate read-only via `PdfFuncIface.Const` (concurrently!).
+        {
+            const mut_view: PdfFuncIface = &stitch;
+            mut_view.v_Init(1);
+        }
+        const ro1: PdfFuncIface.Const = &stitch;
+        const ro2: PdfFuncIface.Const = &stitch;
+        // x=4 -> +bias(1)=5 -> f1(5)=5*2+3=13 -> f2(13)=13*10+1=131.
+        try std.testing.expectEqual(@as(i32, 131), ro1.call(4));
+        try std.testing.expectEqual(@as(i32, 132), ro2.v_CallPlusOne(4));
+        try std.testing.expect(ro1.as(StitchFunc) != null);
+
+        // Also test Box(PdfFuncIface).viewConst() directly (concurrent read-only views of a boxed mutable interface!).
+        var boxed_lin = try std.zest.Box(PdfFuncIface).init(alloc, LinearFunc{ .scale = 4, .bias = 0 });
+        defer boxed_lin.deinit(alloc);
+        boxed_lin.view().v_Init(3);
+        const bv1 = boxed_lin.viewConst();
+        const bv2 = boxed_lin.viewConst();
+        try std.testing.expectEqual(@as(i32, 23), bv1.call(5));
+        try std.testing.expectEqual(@as(i32, 24), bv2.v_CallPlusOne(5));
+        try std.testing.expect(bv1.as(LinearFunc) != null);
+    }
+
+    // 6. Shared Rc(MutIface) with strongCount() == 2: concurrent rc1.viewConst() & rc2.viewConst(),
+    //    .as(Concrete) -> ?*const Concrete, exact identityOf, and Box(I.Const) / Rc(I.Const)!
+    {
+        var rc1 = try std.zest.Rc(Counter).init(alloc, MemCounter{ .value = 50 });
+        defer rc1.deinit(alloc);
+        rc1.viewMut().?.add(7);
+
+        var rc2 = rc1.clone();
+        defer rc2.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), rc1.strongCount());
+        try std.testing.expect(rc1.viewMut() == null);
+
+        const v1 = rc1.viewConst();
+        const v2 = rc2.viewConst();
+        try std.testing.expectEqual(@as(i64, 57), v1.get());
+        try std.testing.expectEqual(@as(i64, 57), v2.get());
+        try std.testing.expect(v1 == v2);
+        try std.testing.expect(std.zest.Identity.eql(rc1.identity(), std.zest.identityOf(v1)));
+        try std.testing.expect(std.zest.Identity.eql(rc2.identity(), std.zest.identityOf(v2)));
+
+        const hit = v1.as(MemCounter) orelse return error.TestUnexpectedResult;
+        comptime std.debug.assert(@TypeOf(v1.as(MemCounter)) == ?*const MemCounter);
+        try std.testing.expectEqual(@as(i64, 57), hit.value);
+        try std.testing.expect(v1.as(StepCounter) == null);
+
+        // Rc(I).upcast(I.Const) and Box(I.Const) work cleanly too!
+        var rc_const = rc1.clone().upcast(Counter.Const);
+        defer rc_const.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), rc_const.strongCount());
+        try std.testing.expectEqual(@as(i64, 57), rc_const.view().get());
+        try std.testing.expect(std.zest.Identity.eql(rc1.identity(), rc_const.identity()));
+
+        var box_const = try std.zest.Box(Counter.Const).init(alloc, MemCounter{ .value = 88 });
+        defer box_const.deinit(alloc);
+        try std.testing.expectEqual(@as(i64, 88), box_const.view().get());
+        try std.testing.expectEqual(@as(i64, 88), box_const.viewConst().get());
+    }
+
+    // 7. Round 7A Defect 4: `Self.Const` inside virtual method signatures (mutable & read-only
+    //    interfaces, plus `pub const MyConst = Self.Const;` referenced in virtual signatures).
+    {
+        const MutNode = interface {
+            pub const MyConst = Self.Const;
+            fn set(self: *Self, v: i32) void;
+            fn get(self: *const Self) i32;
+            fn parent(self: *const Self) ?Self.Const;
+            fn altParent(self: *const Self) ?MyConst;
+        };
+        const RoNode = interface {
+            fn get(self: *const Self) i32;
+            fn parent(self: *const Self) ?Self.Const;
+        };
+        const MutNodeImpl = struct {
+            val: i32,
+            up: ?std.zest.Box(@This()) = null,
+
+            pub fn set(self: *@This(), v: i32) void {
+                self.val = v;
+            }
+            pub fn get(self: *const @This()) i32 {
+                return self.val;
+            }
+            pub fn parent(self: *const @This()) ?MutNode.Const {
+                if (self.up) |*p| return p.get();
+                return null;
+            }
+            pub fn altParent(self: *const @This()) ?MutNode.MyConst {
+                return self.parent();
+            }
+        };
+        const RoNodeImpl = struct {
+            val: i32,
+            up: ?std.zest.Box(@This()) = null,
+
+            pub fn get(self: *const @This()) i32 {
+                return self.val;
+            }
+            pub fn parent(self: *const @This()) ?RoNode.Const {
+                if (self.up) |*p| return p.get();
+                return null;
+            }
+        };
+
+        comptime {
+            std.debug.assert(MutNode.Const != MutNode);
+            std.debug.assert(MutNode.Const.Const == MutNode.Const);
+            std.debug.assert(MutNode.MyConst == MutNode.Const);
+            std.debug.assert(RoNode.Const == RoNode);
+            MutNode.assertImpl(MutNodeImpl);
+            RoNode.assertImpl(RoNodeImpl);
+        }
+
+        const root = try std.zest.Box(MutNodeImpl).init(alloc, .{ .val = 100 });
+        var child = blk: {
+            var cv: MutNodeImpl = .{ .val = 200, .up = root };
+            errdefer std.zest.deinitOwned(MutNodeImpl, &cv, alloc);
+            break :blk try std.zest.Box(MutNodeImpl).init(alloc, cv);
+        };
+        defer child.deinit(alloc);
+
+        const m: MutNode = child.getMut();
+        m.set(250);
+        try std.testing.expectEqual(@as(i32, 250), m.get());
+        const p1 = m.parent() orelse return error.TestUnexpectedResult;
+        const p2 = m.altParent() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i32, 100), p1.get());
+        try std.testing.expectEqual(@as(i32, 100), p2.get());
+        try std.testing.expect(p1 == p2);
+        try std.testing.expect(p1.as(MutNodeImpl) != null);
+
+        const ro_root = try std.zest.Box(RoNodeImpl).init(alloc, .{ .val = 77 });
+        var ro_child = blk: {
+            var rv: RoNodeImpl = .{ .val = 88, .up = ro_root };
+            errdefer std.zest.deinitOwned(RoNodeImpl, &rv, alloc);
+            break :blk try std.zest.Box(RoNodeImpl).init(alloc, rv);
+        };
+        defer ro_child.deinit(alloc);
+        const r: RoNode = ro_child.get();
+        try std.testing.expectEqual(@as(i32, 77), r.parent().?.get());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 22. Round 8A: `std.zest.Cell(T)`, `std.zest.Weak(T)`/`Weak(I)`, `std.zest.RefCell(T)`
+// ---------------------------------------------------------------------------
+
+const LockableDoc = struct {
+    items: std.ArrayListUnmanaged(u32),
+    lock_count: std.zest.Cell(u32),
+    dirty: std.zest.Cell(bool),
+
+    pub fn lock(self: *const LockableDoc) u32 {
+        const next = self.lock_count.get() + 1;
+        self.lock_count.set(next);
+        self.dirty.set(true);
+        return next;
+    }
+
+    pub fn unlock(self: *const LockableDoc) u32 {
+        const prev = self.lock_count.replace(self.lock_count.get() - 1);
+        return prev;
+    }
+
+    pub fn deinit(self: LockableDoc, alloc: std.mem.Allocator) void {
+        var s = self;
+        s.items.deinit(alloc);
+    }
+};
+
+const LockableIface = interface {
+    fn lock(self: *const Self) u32;
+    fn getLocks(self: *const Self) u32;
+    fn setLabel(self: *Self, v: u32) void;
+};
+
+const LockableNode = struct {
+    label: u32,
+    locks: std.zest.Cell(u32),
+
+    pub fn lock(self: *const LockableNode) u32 {
+        const n = self.locks.get() + 1;
+        self.locks.set(n);
+        return n;
+    }
+
+    pub fn getLocks(self: *const LockableNode) u32 {
+        return self.locks.get();
+    }
+
+    pub fn setLabel(self: *LockableNode, v: u32) void {
+        self.label = v;
+    }
+};
+
+test "round 8A feature 1: std.zest.Cell(T) zero-cost interior mutability" {
+    const alloc = std.testing.allocator;
+
+    const Mode = enum(u8) { idle, active, done };
+    const PureStats = struct { count: u32, weight: f32 };
+
+    comptime {
+        std.debug.assert(std.zest.Cell(u32).__zest_is_cell);
+        std.debug.assert(std.zest.Cell(u32).Child == u32);
+        std.debug.assert(@sizeOf(std.zest.Cell(u32)) == @sizeOf(u32));
+        std.debug.assert(@sizeOf(std.zest.Cell(bool)) == @sizeOf(bool));
+        std.debug.assert(@sizeOf(std.zest.Cell(std.zest.Identity)) == @sizeOf(std.zest.Identity));
+    }
+
+    // 1. Scalar, enum, Identity, and pure-Value struct Cells (get/set/replace).
+    {
+        var cu = std.zest.Cell(u32).init(10);
+        try std.testing.expectEqual(@as(u32, 10), cu.get());
+        cu.set(25);
+        try std.testing.expectEqual(@as(u32, 25), cu.get());
+        try std.testing.expectEqual(@as(u32, 25), cu.replace(42));
+        try std.testing.expectEqual(@as(u32, 42), cu.get());
+
+        var cm = std.zest.Cell(Mode).init(.idle);
+        try std.testing.expectEqual(Mode.idle, cm.replace(.active));
+        try std.testing.expectEqual(Mode.active, cm.get());
+
+        var cs = std.zest.Cell(PureStats).init(.{ .count = 1, .weight = 1.5 });
+        const old_s = cs.replace(.{ .count = 3, .weight = 2.5 });
+        try std.testing.expectEqual(@as(u32, 1), old_s.count);
+        try std.testing.expectEqual(@as(u32, 3), cs.get().count);
+
+        var target: u64 = 7;
+        const id_t = std.zest.identityOf(&target);
+        var cid = std.zest.Cell(std.zest.Identity).init(.{ .raw = 0 });
+        cid.set(id_t);
+        try std.testing.expect(std.zest.Identity.eql(cid.get(), id_t));
+    }
+
+    // 2. Interior mutation through `*const Owner` and shared `Rc(Owner)` (zero `@constCast`).
+    {
+        var doc: LockableDoc = .{
+            .items = .empty,
+            .lock_count = std.zest.Cell(u32).init(0),
+            .dirty = std.zest.Cell(bool).init(false),
+        };
+        defer doc.deinit(alloc);
+        try doc.items.append(alloc, 99);
+
+        const ro_a: *const LockableDoc = &doc;
+        const ro_b: *const LockableDoc = &doc;
+        try std.testing.expectEqual(@as(u32, 1), ro_a.lock());
+        try std.testing.expectEqual(@as(u32, 2), ro_b.lock());
+        try std.testing.expect(ro_a.dirty.get());
+        try std.testing.expectEqual(@as(u32, 2), ro_a.unlock());
+        try std.testing.expectEqual(@as(u32, 1), ro_b.lock_count.get());
+
+        // Also inside shared Rc with strongCount() == 2 and behind I.Const!
+        var rc1 = try std.zest.Rc(LockableNode).init(alloc, .{
+            .label = 5,
+            .locks = std.zest.Cell(u32).init(0),
+        });
+        defer rc1.deinit(alloc);
+        var rc2 = rc1.clone();
+        defer rc2.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 1), rc1.get().lock());
+        try std.testing.expectEqual(@as(u32, 2), rc2.get().lock());
+        const iface_c: LockableIface.Const = rc1.get();
+        try std.testing.expectEqual(@as(u32, 3), iface_c.lock());
+        try std.testing.expectEqual(@as(u32, 3), rc2.get().getLocks());
+    }
+}
+
+test "round 8A feature 2: std.zest.Weak(T) and std.zest.Weak(I) lifecycle, fromWeak, upcast, cycles" {
+    const alloc = std.testing.allocator;
+
+    comptime {
+        std.debug.assert(@sizeOf(std.zest.Rc(u64)) == 8);
+        std.debug.assert(@sizeOf(std.zest.Weak(u64)) == 8);
+        std.debug.assert(@sizeOf(std.zest.Rc(Counter)) == 16);
+        std.debug.assert(@sizeOf(std.zest.Weak(Counter)) == 16);
+        std.debug.assert(@sizeOf(std.zest.Weak(MutSub7)) == 16);
+    }
+
+    // 1. Concrete Rc(u64) + Weak(u64): downgrade, upgrade, counts, identity, getMut soundness.
+    {
+        var w1: std.zest.Weak(u64) = undefined;
+        var w2: std.zest.Weak(u64) = undefined;
+        var rc_id: std.zest.Identity = .{ .raw = 0 };
+        {
+            var rc = try std.zest.Rc(u64).init(alloc, 100);
+            defer rc.deinit(alloc);
+            rc_id = rc.identity();
+            try std.testing.expectEqual(@as(usize, 1), rc.strongCount());
+            try std.testing.expectEqual(@as(usize, 0), rc.weakCount());
+            try std.testing.expect(rc.getMut() != null);
+
+            w1 = rc.downgrade();
+            errdefer w1.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), rc.weakCount());
+            try std.testing.expectEqual(@as(usize, 1), w1.weakCount());
+            try std.testing.expectEqual(@as(usize, 1), w1.strongCount());
+            try std.testing.expect(w1.isAlive());
+            try std.testing.expect(std.zest.Identity.eql(w1.identity(), rc_id));
+            // Rust Rc::get_mut soundness: while a Weak exists, getMut returns null!
+            try std.testing.expect(rc.getMut() == null);
+
+            w2 = w1.clone();
+            errdefer w2.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 2), rc.weakCount());
+            try std.testing.expectEqual(@as(usize, 2), w2.weakCount());
+
+            // Upgrade while alive succeeds and bumps strongCount to 2.
+            if (w1.upgrade()) |up_val| {
+                var up = up_val;
+                defer up.deinit(alloc);
+                try std.testing.expectEqual(@as(u64, 100), up.get().*);
+                try std.testing.expectEqual(@as(usize, 2), w2.strongCount());
+                try std.testing.expect(std.zest.Identity.eql(up.identity(), rc_id));
+            } else {
+                return error.TestUnexpectedResult;
+            }
+            try std.testing.expectEqual(@as(usize, 1), w1.strongCount());
+        }
+        // Inner scope dropped the last strong Rc while w1 & w2 remain alive!
+        defer w1.deinit(alloc);
+        defer w2.deinit(alloc);
+        try std.testing.expect(!w1.isAlive());
+        try std.testing.expect(!w2.isAlive());
+        try std.testing.expectEqual(@as(usize, 0), w1.strongCount());
+        try std.testing.expectEqual(@as(usize, 2), w1.weakCount());
+        try std.testing.expect(std.zest.Identity.eql(w1.identity(), rc_id));
+        if (w1.upgrade()) |up_val| {
+            var up = up_val;
+            up.deinit(alloc);
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // 2. Deterministic immediate payload destruction BEFORE Weak drops!
+    {
+        const DropTracker = struct {
+            arena: std.zest.Arena,
+            tag: u32,
+            pub fn deinit(self: @This()) void {
+                var a = self.arena;
+                a.deinit();
+            }
+        };
+        var w = blk: {
+            var dt: DropTracker = dt_blk: {
+                var a = std.zest.Arena.init(alloc);
+                errdefer a.deinit();
+                _ = try a.allocBytes(128);
+                break :dt_blk .{ .arena = a, .tag = 7 };
+            };
+            var rc = rc_blk: {
+                errdefer dt.deinit();
+                break :rc_blk try std.zest.Rc(DropTracker).init(alloc, dt);
+            };
+            defer rc.deinit(alloc);
+            try std.testing.expectEqual(@as(u32, 7), rc.get().tag);
+            break :blk rc.downgrade();
+        };
+        defer w.deinit(alloc);
+        // Strong Rc dropped at end of `blk`: DropTracker.deinit() freed the Arena
+        // chunk immediately while the control block stays alive for `w`.
+        try std.testing.expect(!w.isAlive());
+        try std.testing.expectEqual(@as(usize, 0), w.strongCount());
+        try std.testing.expectEqual(@as(usize, 1), w.weakCount());
+    }
+
+    // 3. After Weak drops, Rc.getMut() succeeds again!
+    {
+        var rc = try std.zest.Rc(u32).init(alloc, 5);
+        defer rc.deinit(alloc);
+        {
+            var w = rc.downgrade();
+            defer w.deinit(alloc);
+            try std.testing.expect(rc.getMut() == null);
+        }
+        try std.testing.expectEqual(@as(usize, 0), rc.weakCount());
+        const pm = rc.getMut() orelse return error.TestUnexpectedResult;
+        pm.* = 88;
+        try std.testing.expectEqual(@as(u32, 88), rc.get().*);
+    }
+
+    // 4. Polymorphic Weak(I): downgrade, fromWeak, upcast(Super), upcast(I.Const), ArrayList(Weak(I)).
+    {
+        const WeakPair = struct {
+            super: std.zest.Weak(MutBase7),
+            super_const: std.zest.Weak(MutBase7.Const),
+        };
+        var weak_list: std.ArrayListUnmanaged(std.zest.Weak(MutBase7)) = .empty;
+        defer std.zest.deinitOwnedList(&weak_list, alloc);
+
+        var pair: WeakPair = blk: {
+            var rc_concrete = try std.zest.Rc(Sub7Impl).init(alloc, .{ .v = 11, .e = 22 });
+            defer rc_concrete.deinit(alloc);
+            const orig_id = rc_concrete.identity();
+
+            const w_concrete = rc_concrete.downgrade();
+            var w_sub = std.zest.Weak(MutSub7).fromWeak(w_concrete);
+            defer w_sub.deinit(alloc);
+            try std.testing.expect(std.zest.Identity.eql(w_sub.identity(), orig_id));
+            try std.testing.expect(w_sub.isAlive());
+
+            var w_super = w_sub.clone().upcast(MutBase7);
+            errdefer w_super.deinit(alloc);
+            var w_super_const = w_sub.clone().upcast(MutBase7.Const);
+            errdefer w_super_const.deinit(alloc);
+
+            // Upgrade Weak(MutBase7) -> Rc(MutBase7), verify exact downcast .as(Sub7Impl)!
+            if (w_super.upgrade()) |up_val| {
+                var up = up_val;
+                defer up.deinit(alloc);
+                try std.testing.expectEqual(@as(i32, 11), up.viewConst().get());
+                try std.testing.expectEqual(@as(i32, 22), up.viewConst().doubledConst());
+                const hit = up.as(Sub7Impl) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(i32, 22), hit.e);
+            } else {
+                return error.TestUnexpectedResult;
+            }
+
+            // Store Weak(I) inside ArrayListUnmanaged(Weak(MutBase7))!
+            {
+                var w_item1 = w_sub.clone().upcast(MutBase7);
+                errdefer w_item1.deinit(alloc);
+                try weak_list.append(alloc, w_item1);
+            }
+            {
+                var w_item2 = w_super.clone();
+                errdefer w_item2.deinit(alloc);
+                try weak_list.append(alloc, w_item2);
+            }
+            try std.testing.expectEqual(@as(usize, 5), rc_concrete.weakCount());
+            break :blk .{ .super = w_super, .super_const = w_super_const };
+        };
+        defer std.zest.deinitOwned(WeakPair, &pair, alloc);
+
+        // Strong Rc dropped at end of `blk`; all Weak handles immediately report expired.
+        try std.testing.expect(!pair.super.isAlive());
+        try std.testing.expect(!pair.super_const.isAlive());
+        try std.testing.expect(!weak_list.items[0].isAlive());
+        if (pair.super_const.upgrade()) |up_val| {
+            var up = up_val;
+            up.deinit(alloc);
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "round 8A feature 3: std.zest.RefCell(T) and Rc(RefCell(T)) dynamic borrows and cyclic graphs" {
+    const alloc = std.testing.allocator;
+
+    // 1. Standalone RefCell(u32) (no deinit required) & RefCell(ArrayListUnmanaged(u32)).
+    {
+        var scalar_cell = std.zest.RefCell(u32).init(10);
+        {
+            var g = scalar_cell.borrowMut();
+            defer g.deinit();
+            g.get().* = 20;
+            try std.testing.expectEqual(@as(u32, 20), g.getConst().*);
+            if (scalar_cell.tryBorrow()) |r_val| {
+                var r = r_val;
+                r.deinit();
+                return error.TestUnexpectedResult;
+            }
+            if (scalar_cell.tryBorrowMut()) |m_val| {
+                var m = m_val;
+                m.deinit();
+                return error.TestUnexpectedResult;
+            }
+        }
+        {
+            var r1 = scalar_cell.borrow();
+            defer r1.deinit();
+            var r2 = scalar_cell.borrow();
+            defer r2.deinit();
+            try std.testing.expectEqual(@as(u32, 40), r1.get().* + r2.get().*);
+            if (scalar_cell.tryBorrowMut()) |m_val| {
+                var m = m_val;
+                m.deinit();
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        var list_cell = std.zest.RefCell(std.ArrayListUnmanaged(u32)).init(.empty);
+        defer list_cell.deinit(alloc);
+        {
+            var g = list_cell.borrowMut();
+            defer g.deinit();
+            try g.get().append(alloc, 7);
+            try g.get().append(alloc, 8);
+        }
+        {
+            var r = list_cell.borrow();
+            defer r.deinit();
+            try std.testing.expectEqual(@as(usize, 2), r.get().items.len);
+            try std.testing.expectEqual(@as(u32, 15), r.get().items[0] + r.get().items[1]);
+        }
+    }
+
+    // 2. Shared Rc(RefCell(ArrayListUnmanaged(u32))) with strongCount() == 2.
+    {
+        var rc1 = blk: {
+            var init_cell = std.zest.RefCell(std.ArrayListUnmanaged(u32)).init(.empty);
+            errdefer init_cell.deinit(alloc);
+            break :blk try std.zest.Rc(std.zest.RefCell(std.ArrayListUnmanaged(u32))).init(alloc, init_cell);
+        };
+        defer rc1.deinit(alloc);
+        var rc2 = rc1.clone();
+        defer rc2.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), rc1.strongCount());
+
+        {
+            var g = rc2.get().borrowMut();
+            defer g.deinit();
+            try g.get().append(alloc, 101);
+            try g.get().append(alloc, 202);
+            // Dynamic conflict check through the other Rc clone returns null!
+            if (rc1.get().tryBorrow()) |r_val| {
+                var r = r_val;
+                r.deinit();
+                return error.TestUnexpectedResult;
+            }
+            if (rc1.get().tryBorrowMut()) |m_val| {
+                var m = m_val;
+                m.deinit();
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        // After g.deinit(), rc1.get().tryBorrow() succeeds and sees the mutations!
+        if (rc1.get().tryBorrow()) |r_val| {
+            var r = r_val;
+            defer r.deinit();
+            try std.testing.expectEqual(@as(usize, 2), r.get().items.len);
+            try std.testing.expectEqual(@as(u32, 303), r.get().items[0] + r.get().items[1]);
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // 3. PDFium-style cyclic parent/child graph: Rc(RefCell(GraphNode)) + Weak parent back-pointer
+    //    AND self-Weak cycle (verifies reentrant destroy_value with collective weak hold, 0 leaks!).
+    {
+        const GraphNode = struct {
+            const Self = @This();
+            id: u32,
+            parent: ?std.zest.Weak(std.zest.RefCell(Self)) = null,
+            children: std.ArrayListUnmanaged(std.zest.Rc(std.zest.RefCell(Self))) = .empty,
+        };
+        const NodeCell = std.zest.RefCell(GraphNode);
+        const NodeRc = std.zest.Rc(NodeCell);
+
+        var root = blk: {
+            var c = NodeCell.init(.{ .id = 1 });
+            errdefer c.deinit(alloc);
+            break :blk try NodeRc.init(alloc, c);
+        };
+        defer root.deinit(alloc);
+        var child = blk: {
+            var c = NodeCell.init(.{ .id = 2 });
+            errdefer c.deinit(alloc);
+            break :blk try NodeRc.init(alloc, c);
+        };
+        defer child.deinit(alloc);
+
+        // Link parent <-> child AND root self-weak back-pointer!
+        {
+            var cg = child.get().borrowMut();
+            defer cg.deinit();
+            if (std.zest.replace(&cg.get().parent, root.downgrade())) |old_val| {
+                var old = old_val;
+                old.deinit(alloc);
+            }
+        }
+        {
+            var rg = root.get().borrowMut();
+            defer rg.deinit();
+            if (std.zest.replace(&rg.get().parent, root.downgrade())) |old_val| {
+                var old = old_val;
+                old.deinit(alloc);
+            }
+            var child_clone = child.clone();
+            errdefer child_clone.deinit(alloc);
+            try rg.get().children.append(alloc, child_clone);
+        }
+
+        // Traverse child -> parent via Weak.upgrade() -> RefCell.borrow().
+        {
+            var cg = child.get().borrow();
+            defer cg.deinit();
+            if (cg.get().parent) |*pw| {
+                if (pw.upgrade()) |p_rc_val| {
+                    var p_rc = p_rc_val;
+                    defer p_rc.deinit(alloc);
+                    var pg = p_rc.get().borrow();
+                    defer pg.deinit();
+                    try std.testing.expectEqual(@as(u32, 1), pg.get().id);
+                    try std.testing.expectEqual(@as(usize, 1), pg.get().children.items.len);
+                } else {
+                    return error.TestUnexpectedResult;
+                }
+            } else {
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+noinline fn mutateThroughConstCell(c: *const std.zest.Cell(u32)) void {
+    c.set(c.get() + 10);
+}
+
+noinline fn mutateThroughConstRefCell(rc: *const std.zest.RefCell(u32)) void {
+    var g = rc.borrowMut();
+    defer g.deinit();
+    g.get().* += 20;
+}
+
+test "round 8A defect 6: *const Cell and *const RefCell interior mutation survives LLVM optimization" {
+    var c = std.zest.Cell(u32).init(5);
+    const before_c = c.get();
+    mutateThroughConstCell(&c);
+    const after_c = c.get();
+    try std.testing.expectEqual(@as(u32, 5), before_c);
+    try std.testing.expectEqual(@as(u32, 15), after_c);
+
+    var rc = std.zest.RefCell(u32).init(7);
+    const before_rc = blk: {
+        var r = rc.borrow();
+        defer r.deinit();
+        break :blk r.get().*;
+    };
+    mutateThroughConstRefCell(&rc);
+    const after_rc = blk: {
+        var r = rc.borrow();
+        defer r.deinit();
+        break :blk r.get().*;
+    };
+    try std.testing.expectEqual(@as(u32, 7), before_rc);
+    try std.testing.expectEqual(@as(u32, 27), after_rc);
+}

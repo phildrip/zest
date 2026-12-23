@@ -17,6 +17,7 @@ const target_util = @import("../target.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
+const ZestCommon = @import("../zest_common.zig");
 const aarch64_c_abi = @import("aarch64/abi.zig");
 const FuncGen = @import("llvm/FuncGen.zig");
 const isByRef = FuncGen.isByRef;
@@ -2397,7 +2398,9 @@ pub const Object = struct {
                 {
                     try attributes.addParamAttr(llvm_ptr_index, .nonnull, &o.builder);
                 }
-                if (ptr_info.flags.is_const) {
+                if (ptr_info.flags.is_const and
+                    ZestCommon.isDeeplyInteriorImmutable(zcu, .fromInterned(ptr_info.child), 0))
+                {
                     try attributes.addParamAttr(llvm_ptr_index, .readonly, &o.builder);
                 }
                 const elem_align: Builder.Alignment.Lazy = switch (ptr_info.flags.alignment) {
@@ -3958,7 +3961,9 @@ pub const Object = struct {
                     try attributes.addParamAttr(llvm_arg_i, .{ .byval = child_type }, &o.builder);
                 },
             }
-            if (ptr_info.flags.is_const) {
+            if (ptr_info.flags.is_const and
+                ZestCommon.isDeeplyInteriorImmutable(zcu, .fromInterned(ptr_info.child), 0))
+            {
                 try attributes.addParamAttr(llvm_arg_i, .readonly, &o.builder);
             }
             const elem_align: Builder.Alignment.Lazy = switch (ptr_info.flags.alignment) {
@@ -3981,7 +3986,9 @@ pub const Object = struct {
         param_ty: Type,
     ) Allocator.Error!void {
         const llvm_param_ty = try o.lowerType(param_ty, .in_memory);
-        try attributes.addParamAttr(llvm_arg_i, .readonly, &o.builder);
+        if (ZestCommon.isDeeplyInteriorImmutable(o.zcu, param_ty, 0)) {
+            try attributes.addParamAttr(llvm_arg_i, .readonly, &o.builder);
+        }
         try attributes.addParamAttr(llvm_arg_i, .nonnull, &o.builder);
         try attributes.addParamAttr(llvm_arg_i, .noundef, &o.builder);
         const alignment = if (maybe_byval) |byval| alignment: {
