@@ -34,6 +34,7 @@ const ValidatedStats = struct {
     f64_decls: u32 = 0,
     param_size: ?u32 = null,
     shared_size: ?u32 = null,
+    shared_align: ?u32 = null,
     bar_sync_count: u32 = 0,
     bar_warp_count: u32 = 0,
     shfl_count: u32 = 0,
@@ -89,9 +90,7 @@ fn parseRegDeclCount(line: []const u8, prefix: []const u8) ?u32 {
 }
 
 fn cleanOperandToken(raw: []const u8) []const u8 {
-    var s = std.mem.trim(u8, raw, " \t\r,;{()}[]");
-    if (s.len > 0 and s[0] == '!') s = s[1..];
-    return s;
+    return std.mem.trim(u8, raw, " \t\r,;{()}[]");
 }
 
 fn checkRegInBounds(stats: *const ValidatedStats, tok: []const u8) !void {
@@ -205,12 +204,20 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
             stats.f64_decls = n;
             continue;
         }
-        if (std.mem.startsWith(u8, line, ".shared .align 16 .b8 __zest_smem[")) {
+        if (std.mem.startsWith(u8, line, ".shared .align ")) {
             try testing.expect(std.mem.endsWith(u8, line, "];"));
-            const after = line[".shared .align 16 .b8 __zest_smem[".len..];
+            const after_align = line[".shared .align ".len..];
+            const sp = std.mem.indexOfScalar(u8, after_align, ' ') orelse return error.InvalidPtxShared;
+            const sh_align = try std.fmt.parseInt(u32, after_align[0..sp], 10);
+            try testing.expect(sh_align >= 16 and std.math.isPowerOfTwo(sh_align));
+            const rest = after_align[sp + 1 ..];
+            try testing.expect(std.mem.startsWith(u8, rest, ".b8 __zest_smem["));
+            const after = rest[".b8 __zest_smem[".len..];
             const close = std.mem.indexOfScalar(u8, after, ']') orelse return error.InvalidPtxShared;
             stats.shared_size = try std.fmt.parseInt(u32, after[0..close], 10);
+            stats.shared_align = sh_align;
             try testing.expect(stats.shared_size.? > 0);
+            try testing.expect((stats.shared_size.? % sh_align) == 0);
             continue;
         }
 
@@ -240,16 +247,31 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
             return error.ForbiddenSharedMovU64;
         }
         if (std.mem.indexOf(u8, line, ".xchg.") != null) return error.ForbiddenAtomicXchgSpelling;
+        if (std.mem.indexOf(u8, line, "ld.global.volatile") != null or
+            std.mem.indexOf(u8, line, "st.global.volatile") != null or
+            std.mem.indexOf(u8, line, "ld.shared.volatile") != null or
+            std.mem.indexOf(u8, line, "st.shared.volatile") != null)
+        {
+            return error.ForbiddenVolatilePlacement;
+        }
 
         // Strip optional leading predicate guard `@%pX ` or `@!%pX `
         var inst_line = line[0 .. line.len - 1];
         if (std.mem.startsWith(u8, inst_line, "@")) {
             const sp = std.mem.indexOfScalar(u8, inst_line, ' ') orelse return error.InvalidPredicateGuard;
-            const pred_tok = cleanOperandToken(inst_line[1..sp]);
+            var raw_pred = std.mem.trim(u8, inst_line[1..sp], " \t");
+            if (raw_pred.len > 0 and raw_pred[0] == '!') raw_pred = raw_pred[1..];
+            const pred_tok = cleanOperandToken(raw_pred);
             try checkRegInBounds(&stats, pred_tok);
             const vr = parseVirtReg(pred_tok) orelse return error.InvalidPredicateGuard;
             try testing.expectEqual(.pred, vr.class);
             inst_line = std.mem.trimStart(u8, inst_line[sp + 1 ..], " \t");
+        }
+
+        // Reject `!` negation on any instruction operand (only valid on leading `@!` guards).
+        if (std.mem.indexOfScalar(u8, inst_line, '!') != null) {
+            std.debug.print("PTX validator: forbidden operand negation in '{s}'\n", .{line});
+            return error.ForbiddenOperandNegation;
         }
 
         // Split opcode and operands
@@ -329,13 +351,28 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
             } else 0;
             try testing.expect(off % width == 0);
             try testing.expect(off + width <= psize);
-        } else if (std.mem.startsWith(u8, opcode, "ld.shared.") or std.mem.startsWith(u8, opcode, "st.shared.") or std.mem.startsWith(u8, opcode, "atom.shared.")) {
+        } else if (std.mem.startsWith(u8, opcode, "ld.shared.") or std.mem.startsWith(u8, opcode, "st.shared.") or std.mem.startsWith(u8, opcode, "atom.shared.") or
+            std.mem.startsWith(u8, opcode, "ld.volatile.shared.") or std.mem.startsWith(u8, opcode, "st.volatile.shared."))
+        {
             try testing.expect(stats.shared_size != null);
+        } else if (std.mem.startsWith(u8, opcode, "atom.") and std.mem.indexOf(u8, opcode, ".exch.") != null) {
+            try testing.expectEqual(@as(usize, 3), tok_list.items.len);
+            const want_class = if (std.mem.endsWith(u8, opcode, ".b64")) @TypeOf(parseVirtReg("%rd0").?.class).b64 else .b32;
+            try testing.expectEqual(want_class, parseVirtReg(tok_list.items[0]).?.class);
+            try testing.expectEqual(want_class, parseVirtReg(tok_list.items[2]).?.class);
         } else if (std.mem.eql(u8, opcode, "cvta.shared.u64")) {
             try testing.expect(stats.shared_size != null);
             try testing.expectEqual(.b64, parseVirtReg(tok_list.items[0]).?.class);
         } else if (std.mem.startsWith(u8, opcode, "setp.")) {
+            try testing.expectEqual(@as(usize, 3), tok_list.items.len);
             try testing.expectEqual(.pred, parseVirtReg(tok_list.items[0]).?.class);
+            // PTX forbids two immediate source operands on `setp.*`.
+            const src0_is_reg = tok_list.items[1].len > 0 and tok_list.items[1][0] == '%';
+            const src1_is_reg = tok_list.items[2].len > 0 and tok_list.items[2][0] == '%';
+            if (!src0_is_reg and !src1_is_reg) {
+                std.debug.print("PTX validator: two immediate sources in '{s}'\n", .{line});
+                return error.ForbiddenDualImmediateSetp;
+            }
         } else if (std.mem.startsWith(u8, opcode, "ld.global.f32") or std.mem.startsWith(u8, opcode, "ld.shared.f32")) {
             try testing.expectEqual(.f32, parseVirtReg(tok_list.items[0]).?.class);
         } else if (std.mem.startsWith(u8, opcode, "ld.global.f64") or std.mem.startsWith(u8, opcode, "ld.shared.f64")) {
@@ -913,6 +950,201 @@ test "ptx: br_table, fround, rotl/rotr, 64-bit warp reduction, and option valida
             .workgroup_size = .{ 32, 1, 1 },
             .push_const_size = 8,
             .entry_name = "bad_fexp64",
+        }));
+    }
+}
+
+test "ptx: neon round 1 regressions (pred select, volatile order, i1 const, narrow mul_hi, partial warp, fp atom exch, shared align, limits)" {
+    const gpa = testing.allocator;
+
+    // 1. Volatile global/shared loads & stores place `.volatile` BEFORE state space.
+    {
+        var f = Func.init("vol_mem", gpu_target);
+        defer f.deinit(gpa);
+        const sh_slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 1, .alignment = 64 });
+        const bb0 = try f.addBlock(gpa);
+        const gptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const sh_ptr = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh_slot, .off = 0 } });
+        const vol_g: MemFlags = .{ .is_volatile = true, .align_log2 = 2, .addr_space = .global };
+        const vol_s: MemFlags = .{ .is_volatile = true, .align_log2 = 2, .addr_space = .shared };
+        const gv = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = gptr, .off = 0, .flags = vol_g } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sh_ptr, .val = gv, .off = 0, .flags = vol_s } });
+        const sv = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = sh_ptr, .off = 0, .flags = vol_s } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = gptr, .val = sv, .off = 0, .flags = vol_g } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        const ptx = try emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "vol_mem",
+        });
+        defer gpa.free(ptx);
+
+        const v = try validatePtx(gpa, ptx, "vol_mem");
+        try testing.expectEqual(@as(?u32, 64), v.shared_align);
+        try testing.expectEqual(@as(?u32, 64), v.shared_size);
+        try testing.expect(std.mem.indexOf(u8, ptx, "ld.volatile.global.f32 ") != null);
+        try testing.expect(std.mem.indexOf(u8, ptx, "st.volatile.global.f32 ") != null);
+        try testing.expect(std.mem.indexOf(u8, ptx, "ld.volatile.shared.f32 ") != null);
+        try testing.expect(std.mem.indexOf(u8, ptx, "st.volatile.shared.f32 ") != null);
+    }
+
+    // 2. .iconst .i1 and .undef .i1 materialize without dual-immediate setp.
+    {
+        var f = Func.init("pred_consts", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const pt = try f.addIconst(gpa, bb0, .i1, 1);
+        const pf = try f.addIconst(gpa, bb0, .i1, 0);
+        const pu = try f.appendInst(gpa, bb0, .undef, .i1, .{ .none = {} });
+        const sel = try f.appendInst(gpa, bb0, .select, .i1, .{ .select = .{ .cond = pt, .t = pf, .f = pu } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = sel, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        const ptx = try emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "pred_consts",
+        });
+        defer gpa.free(ptx);
+
+        _ = try validatePtx(gpa, ptx, "pred_consts");
+        try testing.expect(std.mem.indexOf(u8, ptx, "not.pred ") != null);
+    }
+
+    // 3. Narrow i8/i16 mul_hi_u and mul_hi_s use mul.lo + shr.u32 (not mul.hi.u32/s32).
+    {
+        var f = Func.init("narrow_mulhi", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const a8 = try f.appendInst(gpa, bb0, .gpu_push_const, .i8, .{ .gpu_push_const = 8 });
+        const b8 = try f.appendInst(gpa, bb0, .gpu_push_const, .i8, .{ .gpu_push_const = 12 });
+        const a16 = try f.appendInst(gpa, bb0, .gpu_push_const, .i16, .{ .gpu_push_const = 16 });
+        const b16 = try f.appendInst(gpa, bb0, .gpu_push_const, .i16, .{ .gpu_push_const = 20 });
+        const u8h = try f.appendInst(gpa, bb0, .mul_hi_u, .i8, .{ .bin = .{ .a = a8, .b = b8 } });
+        const s8h = try f.appendInst(gpa, bb0, .mul_hi_s, .i8, .{ .bin = .{ .a = a8, .b = b8 } });
+        const u16h = try f.appendInst(gpa, bb0, .mul_hi_u, .i16, .{ .bin = .{ .a = a16, .b = b16 } });
+        const s16h = try f.appendInst(gpa, bb0, .mul_hi_s, .i16, .{ .bin = .{ .a = a16, .b = b16 } });
+        const e0 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = u8h } });
+        const e1 = try f.appendInst(gpa, bb0, .sext, .i32, .{ .un = .{ .a = s8h } });
+        const e2 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = u16h } });
+        const e3 = try f.appendInst(gpa, bb0, .sext, .i32, .{ .un = .{ .a = s16h } });
+        const s0 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = e0, .b = e1 } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = e2, .b = e3 } });
+        const tot = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s0, .b = s1 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = tot, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        const ptx = try emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 24,
+            .entry_name = "narrow_mulhi",
+        });
+        defer gpa.free(ptx);
+
+        _ = try validatePtx(gpa, ptx, "narrow_mulhi");
+        try testing.expect(std.mem.indexOf(u8, ptx, "mul.hi.u32 ") == null);
+        try testing.expect(std.mem.indexOf(u8, ptx, "mul.hi.s32 ") == null);
+        try testing.expect(std.mem.indexOf(u8, ptx, "mul.lo.u32 ") != null);
+        try testing.expect(std.mem.indexOf(u8, ptx, "mul.lo.s32 ") != null);
+        try testing.expect(std.mem.indexOf(u8, ptx, ", 8;") != null);
+        try testing.expect(std.mem.indexOf(u8, ptx, ", 16;") != null);
+    }
+
+    // 4. Partial warp (wg size not divisible by 32) rejects bar.warp.sync & butterfly shfl.sync.
+    {
+        var f_bar = Func.init("partial_warp_bar", gpu_target);
+        defer f_bar.deinit(gpa);
+        const bb0 = try f_bar.addBlock(gpa);
+        _ = try f_bar.appendInst(gpa, bb0, .gpu_barrier, .void, .{ .gpu_barrier = .subgroup });
+        _ = try f_bar.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f_bar);
+
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f_bar, .{
+            .workgroup_size = .{ 16, 1, 1 },
+            .push_const_size = 0,
+            .entry_name = "partial_warp_bar",
+        }));
+
+        var f_red = Func.init("partial_warp_red", gpu_target);
+        defer f_red.deinit(gpa);
+        const bb1 = try f_red.addBlock(gpa);
+        const c1 = try f_red.addFconst(gpa, bb1, .f32, 1.0);
+        _ = try f_red.appendInst(gpa, bb1, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fadd, .a = c1 } });
+        _ = try f_red.addRet(gpa, bb1, &.{});
+        try verify_mod.verify(gpa, &f_red);
+
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f_red, .{
+            .workgroup_size = .{ 16, 1, 1 },
+            .push_const_size = 0,
+            .entry_name = "partial_warp_red",
+        }));
+    }
+
+    // 5. atom.global.exch.{b32,b64} with f32/f64 bitcasts through .b32/.b64 temps.
+    {
+        var f = Func.init("fp_atom_exch", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p32 = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const p64 = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+        const vf = try f.appendInst(gpa, bb0, .gpu_push_const, .f32, .{ .gpu_push_const = 16 });
+        const vd = try f.appendInst(gpa, bb0, .gpu_push_const, .f64, .{ .gpu_push_const = 24 });
+        const old_f = try f.appendInst(gpa, bb0, .gpu_atomic, .f32, .{ .gpu_atomic = .{ .op = .xchg, .flags = .{ .align_log2 = 2, .addr_space = .global }, .ptr = p32, .val = vf } });
+        const old_d = try f.appendInst(gpa, bb0, .gpu_atomic, .f64, .{ .gpu_atomic = .{ .op = .xchg, .flags = .{ .align_log2 = 3, .addr_space = .global }, .ptr = p64, .val = vd } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p32, .val = old_f, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p64, .val = old_d, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        // `verify.zig` currently restricts `.gpu_atomic` to `.i32`/`.i64`; exercise direct emitter bitcasting too.
+
+        const ptx = try emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 32,
+            .entry_name = "fp_atom_exch",
+        });
+        defer gpa.free(ptx);
+
+        _ = try validatePtx(gpa, ptx, "fp_atom_exch");
+        try testing.expect(std.mem.indexOf(u8, ptx, "atom.global.exch.b32 ") != null);
+        try testing.expect(std.mem.indexOf(u8, ptx, "atom.global.exch.b64 ") != null);
+    }
+
+    // 6. sm_75 .reqntid bounds and single-character "_" / "$" identifiers rejected.
+    {
+        var f = Func.init("limits", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 0,
+            .entry_name = "_",
+        }));
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 0,
+            .entry_name = "$",
+        }));
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 2048, 1, 1 },
+            .push_const_size = 0,
+            .entry_name = "too_wide",
+        }));
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 1, 1, 128 },
+            .push_const_size = 0,
+            .entry_name = "too_deep",
+        }));
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 32, 2 },
+            .push_const_size = 0,
+            .entry_name = "too_many_threads",
         }));
     }
 }

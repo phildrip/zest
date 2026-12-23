@@ -156,17 +156,13 @@ const VReg = struct {
     inline fn isValid(self: VReg) bool {
         return self.idx != std.math.maxInt(u32);
     }
-
-    fn write(self: VReg, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        assert(self.isValid());
-        try w.print("{s}{d}", .{ self.class.prefix(), self.idx });
-    }
 };
 
 /// Precomputed byte offsets inside `__zest_smem` for `func.gpu_shared_slots`.
 const SharedLayout = struct {
     slot_offsets: []u32,
     total_bytes: u32,
+    max_align: u32 = 16,
 
     fn deinit(self: *SharedLayout, gpa: Allocator) void {
         gpa.free(self.slot_offsets);
@@ -180,11 +176,12 @@ fn failWhy(opts: EmitOptions, err: EmitError, reason: []const u8) EmitError {
     return err;
 }
 
-/// Validates that `name` is a non-empty PTX identifier (`[A-Za-z_$][A-Za-z0-9_$]*`).
+/// Validates that `name` is a valid PTX identifier (`[A-Za-z][A-Za-z0-9_$]*` or `[_$][A-Za-z0-9_$]+`).
 fn isValidPtxIdent(name: []const u8) bool {
     if (name.len == 0) return false;
     const c0 = name[0];
     if (!std.ascii.isAlphabetic(c0) and c0 != '_' and c0 != '$') return false;
+    if (name.len == 1 and (c0 == '_' or c0 == '$')) return false;
     for (name[1..]) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '$') return false;
     }
@@ -207,6 +204,12 @@ pub fn emitPtxWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions)
     }
     if (opts.workgroup_size[0] == 0 or opts.workgroup_size[1] == 0 or opts.workgroup_size[2] == 0) {
         return failWhy(opts, error.Unsupported, "workgroup_size dimensions must be non-zero");
+    }
+    const wg_total: u64 = @as(u64, opts.workgroup_size[0]) *
+        @as(u64, opts.workgroup_size[1]) *
+        @as(u64, opts.workgroup_size[2]);
+    if (opts.workgroup_size[0] > 1024 or opts.workgroup_size[1] > 1024 or opts.workgroup_size[2] > 64 or wg_total > 1024) {
+        return failWhy(opts, error.Unsupported, "workgroup_size exceeds sm_75 .reqntid limits (1024x1024x64, total <= 1024)");
     }
     if ((opts.push_const_size % 4) != 0 or opts.push_const_size > max_param_bytes) {
         return failWhy(opts, error.InvalidPushConstantOffset, "push_const_size must be 4-byte aligned and <= 4096");
@@ -270,18 +273,19 @@ pub fn emitPtxWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions)
     };
 }
 
-/// Lays out all `func.gpu_shared_slots` sequentially in `__zest_smem`, aligning the final
-/// buffer to 16 bytes for `.shared .align 16 .b8` and rejecting totals above `max_shared_bytes`.
+/// Lays out all `func.gpu_shared_slots` sequentially in `__zest_smem`, aligning the base
+/// and final byte size to `max(16, largest slot alignment)` and rejecting totals above `max_shared_bytes`.
 fn layoutSharedSlots(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError!SharedLayout {
     const n = func.gpu_shared_slots.items.len;
     const offsets = try gpa.alloc(u32, n);
     errdefer gpa.free(offsets);
 
     if (n == 0) {
-        return .{ .slot_offsets = offsets, .total_bytes = 0 };
+        return .{ .slot_offsets = offsets, .total_bytes = 0, .max_align = 16 };
     }
 
     var cursor: u64 = 0;
+    var max_align: u64 = 16;
     for (func.gpu_shared_slots.items, 0..) |slot, i| {
         const elem_bytes: u64 = switch (slot.elem_ty) {
             .i8, .i16, .i32, .i64, .f32, .f64, .ptr => slot.elem_ty.byteSize(func.target),
@@ -292,6 +296,7 @@ fn layoutSharedSlots(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitE
             return failWhy(opts, error.Unsupported, "shared memory alignment must be power of two");
         }
         const eff_align: u64 = @max(@as(u64, 4), @max(raw_align, elem_bytes));
+        if (eff_align > max_align) max_align = eff_align;
         const base = std.mem.alignForward(u64, cursor, eff_align);
         const bytes = std.math.mul(u64, slot.len, elem_bytes) catch {
             return failWhy(opts, error.Unsupported, "shared memory size overflow");
@@ -305,13 +310,14 @@ fn layoutSharedSlots(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitE
         offsets[i] = @intCast(base);
         cursor = end;
     }
-    const total = std.mem.alignForward(u64, cursor, 16);
+    const total = std.mem.alignForward(u64, cursor, max_align);
     if (total > max_shared_bytes) {
         return failWhy(opts, error.Unsupported, "shared memory exceeds 48 KiB default sm_75 limit");
     }
     return .{
         .slot_offsets = offsets,
         .total_bytes = @intCast(total),
+        .max_align = @intCast(max_align),
     };
 }
 
@@ -558,7 +564,7 @@ const Emitter = struct {
             }
         }
         if (self.shared.total_bytes > 0) {
-            try w.print("    .shared .align 16 .b8 __zest_smem[{d}];\n", .{self.shared.total_bytes});
+            try w.print("    .shared .align {d} .b8 __zest_smem[{d}];\n", .{ self.shared.max_align, self.shared.total_bytes });
         }
         try w.print("\n", .{});
         try w.writeAll(self.body.written());
@@ -815,9 +821,14 @@ const Emitter = struct {
             .iconst => {
                 const imm = inst.data.imm64 & intMask(inst.ty);
                 switch (inst.ty) {
-                    .i1 => try w.print("    setp.ne.u32 {s}{d}, {d}, 0;\n", .{
-                        dst.class.prefix(), dst.idx, @intFromBool(imm != 0),
-                    }),
+                    .i1 => {
+                        // PTX forbids two immediate source operands on `setp.*`.
+                        const tmp = self.allocReg(.b32);
+                        try w.print("    mov.u32 {s}{d}, {d};\n", .{ tmp.class.prefix(), tmp.idx, @intFromBool(imm != 0) });
+                        try w.print("    setp.ne.u32 {s}{d}, {s}{d}, 0;\n", .{
+                            dst.class.prefix(), dst.idx, tmp.class.prefix(), tmp.idx,
+                        });
+                    },
                     .i8, .i16, .i32 => try w.print("    mov.u32 {s}{d}, {d};\n", .{
                         dst.class.prefix(), dst.idx, imm,
                     }),
@@ -842,7 +853,14 @@ const Emitter = struct {
                 else => return failWhy(self.opts, error.Unsupported, "unsupported fconst type"),
             },
             .undef => switch (dst.class) {
-                .pred => try w.print("    setp.ne.u32 {s}{d}, 0, 0;\n", .{ dst.class.prefix(), dst.idx }),
+                .pred => {
+                    // PTX forbids two immediate source operands on `setp.*`.
+                    const tmp = self.allocReg(.b32);
+                    try w.print("    mov.u32 {s}{d}, 0;\n", .{ tmp.class.prefix(), tmp.idx });
+                    try w.print("    setp.ne.u32 {s}{d}, {s}{d}, 0;\n", .{
+                        dst.class.prefix(), dst.idx, tmp.class.prefix(), tmp.idx,
+                    });
+                },
                 .b32 => try w.print("    mov.u32 {s}{d}, 0;\n", .{ dst.class.prefix(), dst.idx }),
                 .b64 => try w.print("    mov.u64 {s}{d}, 0;\n", .{ dst.class.prefix(), dst.idx }),
                 .f32 => try w.print("    mov.f32 {s}{d}, 0f00000000;\n", .{ dst.class.prefix(), dst.idx }),
@@ -865,7 +883,15 @@ const Emitter = struct {
                 self.has_barrier = true;
                 switch (inst.data.gpu_barrier) {
                     .workgroup => try w.print("    bar.sync 0;\n", .{}),
-                    .subgroup => try w.print("    bar.warp.sync 0xffffffff;\n", .{}),
+                    .subgroup => {
+                        const wg_total: u64 = @as(u64, self.opts.workgroup_size[0]) *
+                            @as(u64, self.opts.workgroup_size[1]) *
+                            @as(u64, self.opts.workgroup_size[2]);
+                        if ((wg_total % 32) != 0) {
+                            return failWhy(self.opts, error.Unsupported, "bar.warp.sync 0xffffffff requires workgroup_size divisible by 32");
+                        }
+                        try w.print("    bar.warp.sync 0xffffffff;\n", .{});
+                    },
                 }
             },
             .gpu_subgroup => {
@@ -1023,14 +1049,18 @@ const Emitter = struct {
                 const t = self.regOf(sel.t);
                 const f = self.regOf(sel.f);
                 if (dst.class == .pred) {
-                    // PTX has no `selp.pred`; synthesize with two `and.pred` and `or.pred`.
+                    // PTX has no `selp.pred` and forbids `!%p` on `and.pred` operands; synthesize with `not.pred`.
+                    const not_c = self.allocReg(.pred);
                     const t0 = self.allocReg(.pred);
                     const t1 = self.allocReg(.pred);
                     try w.print("    and.pred {s}{d}, {s}{d}, {s}{d};\n", .{
                         t0.class.prefix(), t0.idx, c.class.prefix(), c.idx, t.class.prefix(), t.idx,
                     });
-                    try w.print("    and.pred {s}{d}, !{s}{d}, {s}{d};\n", .{
-                        t1.class.prefix(), t1.idx, c.class.prefix(), c.idx, f.class.prefix(), f.idx,
+                    try w.print("    not.pred {s}{d}, {s}{d};\n", .{
+                        not_c.class.prefix(), not_c.idx, c.class.prefix(), c.idx,
+                    });
+                    try w.print("    and.pred {s}{d}, {s}{d}, {s}{d};\n", .{
+                        t1.class.prefix(), t1.idx, not_c.class.prefix(), not_c.idx, f.class.prefix(), f.idx,
                     });
                     try w.print("    or.pred {s}{d}, {s}{d}, {s}{d};\n", .{
                         dst.class.prefix(), dst.idx, t0.class.prefix(), t0.idx, t1.class.prefix(), t1.idx,
@@ -1267,14 +1297,15 @@ const Emitter = struct {
 
         if (ty == .i1) {
             const tmp = self.allocReg(.b32);
-            try w.print("    ld.{s}{s}.u8 {s}{d}, ", .{ space, vol, tmp.class.prefix(), tmp.idx });
+            // PTX 7.8 places `.volatile` BEFORE the state space (`ld.volatile.global.*`).
+            try w.print("    ld{s}.{s}.u8 {s}{d}, ", .{ vol, space, tmp.class.prefix(), tmp.idx });
             try writeAddrOff(w, addr, ld.off);
             try w.print(";\n", .{});
             try w.print("    and.b32 {s}{d}, {s}{d}, 1;\n", .{ tmp.class.prefix(), tmp.idx, tmp.class.prefix(), tmp.idx });
             try w.print("    setp.ne.u32 {s}{d}, {s}{d}, 0;\n", .{ dst.class.prefix(), dst.idx, tmp.class.prefix(), tmp.idx });
             return;
         }
-        try w.print("    ld.{s}{s}.{s} {s}{d}, ", .{ space, vol, ptxMemType(ty), dst.class.prefix(), dst.idx });
+        try w.print("    ld{s}.{s}.{s} {s}{d}, ", .{ vol, space, ptxMemType(ty), dst.class.prefix(), dst.idx });
         try writeAddrOff(w, addr, ld.off);
         try w.print(";\n", .{});
     }
@@ -1297,7 +1328,8 @@ const Emitter = struct {
             break :blk tmp;
         } else val_reg;
 
-        try w.print("    st.{s}{s}.{s} ", .{ space, vol, ptxMemType(val_ty) });
+        // PTX 7.8 places `.volatile` BEFORE the state space (`st.volatile.global.*`).
+        try w.print("    st{s}.{s}.{s} ", .{ vol, space, ptxMemType(val_ty) });
         try writeAddrOff(w, addr, st.off);
         try w.print(", {s}{d};\n", .{ src.class.prefix(), src.idx });
     }
@@ -1334,6 +1366,27 @@ const Emitter = struct {
                 else => return failWhy(self.opts, error.Unsupported, "unsupported atomic min/max type"),
             },
         };
+        // `atom.*.exch.{b32,b64}` requires bit-typed registers; bitcast FP values through temps.
+        if (at.op == .xchg and (ty == .f32 or ty == .f64)) {
+            const is64 = ty == .f64;
+            const rc: RegClass = if (is64) .b64 else .b32;
+            const bits_ty = if (is64) "b64" else "b32";
+            const in_b = self.allocReg(rc);
+            const out_b = self.allocReg(rc);
+            try w.print("    mov.{s} {s}{d}, {s}{d};\n", .{ bits_ty, in_b.class.prefix(), in_b.idx, val_reg.class.prefix(), val_reg.idx });
+            try w.print("    atom.{s}.exch.{s} {s}{d}, [{s}{d}], {s}{d};\n", .{
+                space,
+                bits_ty,
+                out_b.class.prefix(),
+                out_b.idx,
+                addr.class.prefix(),
+                addr.idx,
+                in_b.class.prefix(),
+                in_b.idx,
+            });
+            try w.print("    mov.{s} {s}{d}, {s}{d};\n", .{ bits_ty, dst.class.prefix(), dst.idx, out_b.class.prefix(), out_b.idx });
+            return;
+        }
         try w.print("    atom.{s}.{s}.{s} {s}{d}, [{s}{d}], {s}{d};\n", .{
             space,
             op_name,
@@ -1405,7 +1458,13 @@ const Emitter = struct {
         }
 
         // Full-warp butterfly reduction using `shfl.sync.bfly.b32` with `0xffffffff` mask.
-        // Safe under `gpu_uniformity` (subgroup-uniform control flow) for full warps.
+        // Reject partial warps because `0xffffffff` is UB on `sm_70+` when fewer than 32 lanes participate.
+        const wg_total: u64 = @as(u64, self.opts.workgroup_size[0]) *
+            @as(u64, self.opts.workgroup_size[1]) *
+            @as(u64, self.opts.workgroup_size[2]);
+        if ((wg_total % 32) != 0) {
+            return failWhy(self.opts, error.Unsupported, "full-warp shfl.sync reduction requires workgroup_size divisible by 32");
+        }
         const deltas = [_]u32{ 16, 8, 4, 2, 1 };
         const is_f32 = ty == .f32;
         const is_f64 = ty == .f64;
@@ -1560,6 +1619,23 @@ const Emitter = struct {
                 try w.print("    shl.{s} {s}{d}, {s}{d}, {s}{d};\n", .{ st_b, p2.class.prefix(), p2.idx, a.class.prefix(), a.idx, inv.class.prefix(), inv.idx });
             }
             try w.print("    or.{s} {s}{d}, {s}{d}, {s}{d};\n", .{ st_b, dst.class.prefix(), dst.idx, p1.class.prefix(), p1.idx, p2.class.prefix(), p2.idx });
+            try maybeMaskNarrow(w, dst, ty);
+            return;
+        }
+
+        // Narrow `i8`/`i16` `mul_hi` must widen to 32-bit `mul.lo`, shift right by width, and mask.
+        if ((op == .mul_hi_u or op == .mul_hi_s) and (ty == .i8 or ty == .i16)) {
+            const signed_mul = op == .mul_hi_s;
+            const lhs = if (signed_mul) try self.signExtendTo32(w, a, ty) else try self.zeroExtendTo32(w, a, ty);
+            const rhs = if (signed_mul) try self.signExtendTo32(w, b, ty) else try self.zeroExtendTo32(w, b, ty);
+            const shift: u32 = if (ty == .i8) 8 else 16;
+            const mul_op = if (signed_mul) "mul.lo.s32" else "mul.lo.u32";
+            try w.print("    {s} {s}{d}, {s}{d}, {s}{d};\n", .{
+                mul_op, dst.class.prefix(), dst.idx, lhs.class.prefix(), lhs.idx, rhs.class.prefix(), rhs.idx,
+            });
+            try w.print("    shr.u32 {s}{d}, {s}{d}, {d};\n", .{
+                dst.class.prefix(), dst.idx, dst.class.prefix(), dst.idx, shift,
+            });
             try maybeMaskNarrow(w, dst, ty);
             return;
         }
