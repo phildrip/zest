@@ -101,6 +101,7 @@ pub const Feature = enum {
     harden_sls_ijmp,
     harden_sls_ret,
     hreset,
+    ibt,
     idivl_to_divb,
     idivq_to_divl,
     inline_asm_use_gpr32,
@@ -792,6 +793,11 @@ pub const all_features = blk: {
     result[@backingInt(Feature.hreset)] = .{
         .llvm_name = "hreset",
         .description = "Has hreset instruction",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.ibt)] = .{
+        .llvm_name = null,
+        .description = "Emit endbr64 at function entry for x86_64 Indirect Branch Tracking (CONFIG_X86_KERNEL_IBT)",
         .dependencies = featureSet(&[_]Feature{}),
     };
     result[@backingInt(Feature.idivl_to_divb)] = .{

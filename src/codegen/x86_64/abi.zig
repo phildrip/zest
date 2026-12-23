@@ -480,6 +480,27 @@ pub const zigcc = struct {
     const sse_return_regs = sse_avx_regs[0..volatile_gpr];
 };
 
+pub const zigcc_kernel = struct {
+    /// Kernel-safe `.auto` (`zigcc`) register partition matching System V AMD64 callee-saved
+    /// registers (`rbx` callee-saved, `r11` caller-saved/param) so Linux `objtool` ORC
+    /// validation never flags un-restored `%rbx` spills.
+    pub const callee_preserved_regs = [_]Register{ .rbx, .r12, .r13, .r14, .r15 } ++ x87_regs[zigcc.volatile_x87 .. x87_regs.len - 1] ++ sse_avx_regs[zigcc.volatile_sse..];
+    pub const caller_preserved_regs = [_]Register{ .rax, .rdx, .r11, .rcx, .rsi, .rdi, .r8, .r9, .r10 } ++ x87_regs[0..zigcc.volatile_x87] ++ sse_avx_regs[0..zigcc.volatile_sse];
+
+    pub const int_param_regs = [_]Register{ .rax, .rdx, .r11, .rcx, .rsi, .rdi, .r8, .r9 };
+    pub const int_return_regs = [_]Register{ .rax, .rdx, .r11, .rcx, .rsi, .rdi, .r8, .r9, .r10 };
+};
+
+/// Returns true when `.auto` (`zigcc`) must use System V AMD64 GP register roles
+/// (`rbx` callee-saved, `r11` caller-saved/param) for x86_64 freestanding kernel targets
+/// with `return_thunk_extern` so Linux `objtool` ORC validation never flags un-restored
+/// `%rbx` spills.
+pub fn useKernelSysvAutoRegs(target: *const std.Target) bool {
+    return target.cpu.arch == .x86_64 and
+        target.os.tag == .freestanding and
+        target.cpu.has(.x86, .return_thunk_extern);
+}
+
 pub const SysV = struct {
     /// Note that .rsp and .rbp also belong to this set, however, we never expect to use them
     /// for anything else but stack offset tracking therefore we exclude them from this set.
@@ -514,27 +535,27 @@ pub const Win64 = struct {
     pub const c_abi_sse_return_regs = sse_avx_regs[0..4];
 };
 
-pub fn getCalleePreservedRegs(cc: std.lang.CallingConvention.Tag) []const Register {
+pub fn getCalleePreservedRegs(cc: std.lang.CallingConvention.Tag, target: *const std.Target) []const Register {
     return switch (cc) {
-        .auto => zigcc.callee_preserved_regs,
+        .auto => if (useKernelSysvAutoRegs(target)) zigcc_kernel.callee_preserved_regs else zigcc.callee_preserved_regs,
         .x86_64_sysv => &SysV.callee_preserved_regs,
         .x86_64_win => &Win64.callee_preserved_regs,
         else => unreachable,
     };
 }
 
-pub fn getCallerPreservedRegs(cc: std.lang.CallingConvention.Tag) []const Register {
+pub fn getCallerPreservedRegs(cc: std.lang.CallingConvention.Tag, target: *const std.Target) []const Register {
     return switch (cc) {
-        .auto => zigcc.caller_preserved_regs,
+        .auto => if (useKernelSysvAutoRegs(target)) zigcc_kernel.caller_preserved_regs else zigcc.caller_preserved_regs,
         .x86_64_sysv => &SysV.caller_preserved_regs,
         .x86_64_win => &Win64.caller_preserved_regs,
         else => unreachable,
     };
 }
 
-pub fn getCAbiIntParamRegs(cc: std.lang.CallingConvention.Tag) []const Register {
+pub fn getCAbiIntParamRegs(cc: std.lang.CallingConvention.Tag, target: *const std.Target) []const Register {
     return switch (cc) {
-        .auto => zigcc.int_param_regs,
+        .auto => if (useKernelSysvAutoRegs(target)) &zigcc_kernel.int_param_regs else zigcc.int_param_regs,
         .x86_64_sysv => &SysV.c_abi_int_param_regs,
         .x86_64_win => &Win64.c_abi_int_param_regs,
         else => unreachable,
@@ -563,9 +584,9 @@ pub fn getCAbiSseParamRegs(cc: std.lang.CallingConvention.Tag, target: *const st
     };
 }
 
-pub fn getCAbiIntReturnRegs(cc: std.lang.CallingConvention.Tag) []const Register {
+pub fn getCAbiIntReturnRegs(cc: std.lang.CallingConvention.Tag, target: *const std.Target) []const Register {
     return switch (cc) {
-        .auto => zigcc.int_return_regs,
+        .auto => if (useKernelSysvAutoRegs(target)) &zigcc_kernel.int_return_regs else zigcc.int_return_regs,
         .x86_64_sysv => &SysV.c_abi_int_return_regs,
         .x86_64_win => &Win64.c_abi_int_return_regs,
         else => unreachable,
@@ -590,9 +611,12 @@ pub fn getCAbiSseReturnRegs(cc: std.lang.CallingConvention.Tag) []const Register
     };
 }
 
-pub fn getCAbiLinkerScratchReg(cc: std.lang.CallingConvention.Tag) Register {
+pub fn getCAbiLinkerScratchReg(cc: std.lang.CallingConvention.Tag, target: *const std.Target) Register {
     return switch (cc) {
-        .auto => zigcc.int_return_regs[zigcc.int_return_regs.len - 1],
+        .auto => if (useKernelSysvAutoRegs(target))
+            zigcc_kernel.int_return_regs[zigcc_kernel.int_return_regs.len - 1]
+        else
+            zigcc.int_return_regs[zigcc.int_return_regs.len - 1],
         .x86_64_sysv => SysV.c_abi_int_return_regs[0],
         .x86_64_win => Win64.c_abi_int_return_regs[0],
         else => unreachable,

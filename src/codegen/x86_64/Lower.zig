@@ -622,7 +622,7 @@ fn generic(lower: *Lower, inst: Mir.Inst) Error!void {
 }
 
 fn pushPopRegList(lower: *Lower, comptime mnemonic: Mnemonic, inst: Mir.Inst) Error!void {
-    const callee_preserved_regs = abi.getCalleePreservedRegs(lower.cc);
+    const callee_preserved_regs = abi.getCalleePreservedRegs(lower.cc, lower.target);
     var off: i32 = switch (mnemonic) {
         .push => 0,
         .pop => undefined,

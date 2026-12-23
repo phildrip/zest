@@ -94,6 +94,32 @@ pub const auto_target_desc_err_trace: TargetDesc = .{
     .scratch_fp = fp.xmm15,
 };
 
+/// Kernel-safe `.auto` (`zigcc`) calling convention on x86_64:
+/// Swaps `rbx` and `r11` so `rbx` is callee-saved and `r11` is caller-saved,
+/// matching System V AMD64 callee-saved registers for Linux `objtool` ORC validation.
+pub const auto_target_desc_kernel: TargetDesc = .{
+    .gp_allocatable = 0b11_1110_1111_1111, // bits 0..7 and 9..13 (excludes scratch bit 8 = r10)
+    .fp_allocatable = 0b0111_1111_1111_1111, // bits 0..14 (excludes scratch bit 15 = xmm15)
+    .gp_caller_saved = 0b00_0010_1111_1011, // rax, rdx, rcx, rsi, rdi, r8, r9, r11
+    .gp_callee_saved = 0b11_1100_0000_0100, // rbx, r14, r15, r12, r13
+    .fp_caller_saved = 0b0111_1111_1111_1111, // xmm0..xmm14
+    .fp_callee_saved = 0,
+    .scratch_gp = gp.r10,
+    .scratch_fp = fp.xmm15,
+};
+
+/// Same as `auto_target_desc_kernel` when `any_error_tracing` is enabled (excludes `r9`).
+pub const auto_target_desc_kernel_err_trace: TargetDesc = .{
+    .gp_allocatable = 0b11_1110_0111_1111, // excludes bit 7 (r9) and bit 8 (r10 scratch)
+    .fp_allocatable = 0b0111_1111_1111_1111,
+    .gp_caller_saved = 0b00_0010_0111_1011, // rax, rdx, rcx, rsi, rdi, r8, r11
+    .gp_callee_saved = 0b11_1100_0000_0100, // rbx, r14, r15, r12, r13
+    .fp_caller_saved = 0b0111_1111_1111_1111,
+    .fp_callee_saved = 0,
+    .scratch_gp = gp.r10,
+    .scratch_fp = fp.xmm15,
+};
+
 /// System V AMD64 C calling convention (`callconv(.c)` / `.x86_64_sysv`) on x86_64:
 /// - Caller-saved GP: rax, rdx, rcx, rsi, rdi, r8, r9, r11 (plus scratch r10)
 /// - Callee-saved GP: rbx, r12, r13, r14, r15
@@ -143,6 +169,8 @@ pub const win64_fp_param_regs = [4]PhysReg{
 /// Full clobber mask for a `.auto`, `.x86_64_sysv`, or `.x86_64_win` call (caller-saved + scratch).
 pub const auto_call_clobbers_gp: u64 = auto_target_desc.gp_caller_saved | gp.r10.mask();
 pub const auto_call_clobbers_gp_err_trace: u64 = auto_target_desc_err_trace.gp_caller_saved | gp.r10.mask();
+pub const auto_call_clobbers_gp_kernel: u64 = auto_target_desc_kernel.gp_caller_saved | gp.r10.mask();
+pub const auto_call_clobbers_gp_kernel_err_trace: u64 = auto_target_desc_kernel_err_trace.gp_caller_saved | gp.r10.mask();
 pub const sysv_call_clobbers_gp: u64 = sysv_target_desc.gp_caller_saved | gp.r10.mask();
 pub const win64_call_clobbers_gp: u64 = win64_target_desc.gp_caller_saved | gp.r10.mask();
 pub const auto_call_clobbers_fp: u64 = auto_target_desc.fp_caller_saved | fp.xmm15.mask();
@@ -153,6 +181,11 @@ pub const win64_call_clobbers_fp: u64 = win64_target_desc.fp_caller_saved;
 /// `.auto` integer parameter registers (shrinks by 1 when `any_error_tracing` reserves `r9`).
 pub const auto_int_param_regs = [8]PhysReg{
     gp.rax, gp.rdx, gp.rbx, gp.rcx, gp.rsi, gp.rdi, gp.r8, gp.r9,
+};
+
+/// Kernel-safe `.auto` integer parameter registers (`r11` replaces `rbx`).
+pub const auto_int_param_regs_kernel = [8]PhysReg{
+    gp.rax, gp.rdx, gp.r11, gp.rcx, gp.rsi, gp.rdi, gp.r8, gp.r9,
 };
 
 /// `.auto` SSE parameter registers.

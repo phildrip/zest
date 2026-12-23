@@ -28,6 +28,7 @@ const Immediate = bits.Immediate;
 const Memory = bits.Memory;
 const Register = bits.Register;
 const RegisterManager = abi.RegisterManager;
+const comptime_r11_tracked_index = RegisterManager.indexOfKnownRegIntoTracked(.r11).?;
 const RegisterLock = RegisterManager.RegisterLock;
 const FrameIndex = bits.FrameIndex;
 
@@ -2107,6 +2108,11 @@ fn gen(
     const zcu = pt.zcu;
     const fn_info = zcu.typeToFunc(self.fn_type).?;
 
+    // Emit endbr64 at byte 0 before any patchable NOP sled so indirect calls/jumps land on ENDBR.
+    if (fn_info.cc != .naked and self.target.cpu.arch == .x86_64 and self.target.cpu.has(.x86, .ibt)) {
+        try self.asmOpOnly(.{ ._64, .endbr });
+    }
+
     for (0..self.mod.patchable_function_entry) |_| {
         try self.asmOpOnly(.{ ._, .nop });
     }
@@ -2271,7 +2277,7 @@ fn gen(
                     } },
                 });
             } else {
-                const scratch_reg = abi.getCAbiLinkerScratchReg(fn_info.cc);
+                const scratch_reg = abi.getCAbiLinkerScratchReg(fn_info.cc, self.target);
                 self.mir_instructions.set(backpatch_stack_alloc, .{
                     .tag = .pseudo,
                     .ops = .pseudo_probe_adjust_setup_rri_s,
@@ -173451,7 +173457,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .elf => if (cg.mod.pic) {
                         // LD model: `__tls_get_addr` uses the standard ABI
                         try cg.spillEflagsIfOccupied();
-                        try cg.spillRegisters(abi.getCallerPreservedRegs(.x86_64_sysv));
+                        try cg.spillRegisters(&abi.SysV.caller_preserved_regs);
                     } else {
                         // LE model: manual lowering uses these two registers
                         try cg.spillRegisters(&.{ .rdi, .rax });
@@ -174133,16 +174139,28 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
     const pt = cg.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(lazy_sym.ty)) {
+    if (cg.target.cpu.arch == .x86_64 and cg.target.cpu.has(.x86, .ibt)) {
+        try cg.asmOpOnly(.{ ._64, .endbr });
+    }
+    // Lock callee-saved GP registers for the duration of the frameless lazy stub so
+    // `allocReg` never clobbers `%rbx` under `useKernelSysvAutoRegs`.
+    {
+        const callee_regs = abi.getCalleePreservedRegs(.auto, cg.target);
+        var callee_locks: [abi.zigcc.callee_preserved_regs.len]?RegisterLock = @splat(null);
+        assert(callee_regs.len <= callee_locks.len);
+        for (callee_regs, 0..) |reg, i| callee_locks[i] = cg.register_manager.lockReg(reg);
+        defer for (callee_locks) |mlock| if (mlock) |lock| cg.register_manager.unlockReg(lock);
+
+        switch (ip.indexToKey(lazy_sym.ty)) {
         .enum_type => {
             const enum_ty: Type = .fromInterned(lazy_sym.ty);
             wip_mir_log.debug("{f}.@tagName:", .{enum_ty.fmt(zcu)});
 
-            const ret_regs = abi.getCAbiIntReturnRegs(.auto)[0..2].*;
+            const ret_regs = abi.getCAbiIntReturnRegs(.auto, cg.target)[0..2].*;
             const ret_locks = cg.register_manager.lockRegsAssumeUnused(2, ret_regs);
             defer for (ret_locks) |lock| cg.register_manager.unlockReg(lock);
 
-            const param_reg = abi.getCAbiIntParamRegs(.auto)[0];
+            const param_reg = abi.getCAbiIntParamRegs(.auto, cg.target)[0];
             const param_lock = cg.register_manager.lockReg(param_reg);
             defer if (param_lock) |lock| cg.register_manager.unlockReg(lock);
 
@@ -174199,11 +174217,11 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
             const err_ty: Type = .fromInterned(lazy_sym.ty);
             wip_mir_log.debug("{f}.@errorCast:", .{err_ty.fmt(zcu)});
 
-            const ret_reg = abi.getCAbiIntReturnRegs(.auto)[0];
+            const ret_reg = abi.getCAbiIntReturnRegs(.auto, cg.target)[0];
             const ret_lock = cg.register_manager.lockRegAssumeUnused(ret_reg);
             defer cg.register_manager.unlockReg(ret_lock);
 
-            const param_reg = abi.getCAbiIntParamRegs(.auto)[0];
+            const param_reg = abi.getCAbiIntParamRegs(.auto, cg.target)[0];
             const param_lock = cg.register_manager.lockReg(param_reg);
             defer if (param_lock) |lock| cg.register_manager.unlockReg(lock);
 
@@ -174244,6 +174262,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
             "TODO implement {s} for {f}",
             .{ @tagName(lazy_sym.kind), Type.fromInterned(lazy_sym.ty).fmt(zcu) },
         ),
+        }
     }
     try cg.resetTemps(@fromBackingInt(@intCast(0)));
     cg.checkInvariantsAfterAirInst();
@@ -174386,7 +174405,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     // Create list of registers to save in the prologue.
     // TODO handle register classes
     var save_reg_list: Mir.RegisterList = .empty;
-    const callee_preserved_regs = abi.getCalleePreservedRegs(cc);
+    const callee_preserved_regs = abi.getCalleePreservedRegs(cc, self.target);
     for (callee_preserved_regs) |reg| {
         if (self.register_manager.isRegAllocated(reg)) {
             save_reg_list.push(callee_preserved_regs, reg);
@@ -174700,8 +174719,21 @@ pub fn spillEflagsIfOccupied(self: *CodeGen) !void {
 
 pub fn spillCallerPreservedRegs(self: *CodeGen, cc: std.lang.CallingConvention.Tag, ignore_reg: Register) !void {
     switch (cc) {
-        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg|
-            if (reg != ignore_reg) try self.register_manager.getKnownReg(reg, null),
+        inline .auto, .x86_64_sysv, .x86_64_win => |tag| {
+            const use_kernel_auto = tag == .auto and abi.useKernelSysvAutoRegs(self.target);
+            inline for (comptime switch (tag) {
+                .auto => abi.zigcc.caller_preserved_regs,
+                .x86_64_sysv => &abi.SysV.caller_preserved_regs,
+                .x86_64_win => &abi.Win64.caller_preserved_regs,
+                else => unreachable,
+            }) |reg| {
+                if (use_kernel_auto and reg == .rbx) {
+                    if (Register.r11 != ignore_reg) try self.register_manager.getKnownReg(.r11, null);
+                } else {
+                    if (reg != ignore_reg) try self.register_manager.getKnownReg(reg, null);
+                }
+            }
+        },
         else => unreachable,
     }
 }
@@ -176292,7 +176324,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                 const elem_ty = arg_ty.childType(zcu);
                 const elem_rc: Register.Class, const param_regs = switch (src_mcv) {
                     else => unreachable,
-                    .elementwise_gpr => .{ .general_purpose, abi.getCAbiIntParamRegs(fn_info.cc) },
+                    .elementwise_gpr => .{ .general_purpose, abi.getCAbiIntParamRegs(fn_info.cc, cg.target) },
                     .elementwise_sse => .{ .sse, abi.getCAbiSseParamRegs(fn_info.cc, cg.target) },
                 };
                 const len = arg_ty.vectorLen(zcu);
@@ -176419,7 +176451,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                 const elem_abi_size: u31 = @intCast(@divExact(elem_size.bitSize(cg.target), 8));
                 const strat = try cg.moveStrategy(elem_ty, .sse, true);
 
-                const param_gpr_regs = abi.getCAbiIntParamRegs(fn_info.cc);
+                const param_gpr_regs = abi.getCAbiIntParamRegs(fn_info.cc, cg.target);
                 const len = @divExact(arg_ty.abiSize(zcu), elem_abi_size);
                 const param_gpr_len: u31 =
                     @intCast(@min(param_gpr_regs.len - regs_frame_addr.info.reg_index, len));
@@ -176826,7 +176858,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
 
             const elem_rc: Register.Class, const param_regs = switch (dst_arg) {
                 else => unreachable,
-                .elementwise_gpr => .{ .general_purpose, abi.getCAbiIntParamRegs(fn_info.cc) },
+                .elementwise_gpr => .{ .general_purpose, abi.getCAbiIntParamRegs(fn_info.cc, cg.target) },
                 .elementwise_sse => .{ .sse, abi.getCAbiSseParamRegs(fn_info.cc, cg.target) },
             };
             const len = arg_ty.vectorLen(zcu);
@@ -176902,7 +176934,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 .ywordwise_sse => 32,
                 .zwordwise_sse => 64,
             };
-            const param_gpr_regs = abi.getCAbiIntParamRegs(fn_info.cc);
+            const param_gpr_regs = abi.getCAbiIntParamRegs(fn_info.cc, cg.target);
             const arg_size: u31 = @intCast(arg_ty.abiSize(zcu));
             const len = @divExact(arg_size, elem_size);
             const param_gpr_len: u31 =
@@ -177033,7 +177065,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
 
             const elem_rc: Register.Class, const param_regs = switch (dst_arg) {
                 else => unreachable,
-                .elementwise_gpr => .{ .general_purpose, abi.getCAbiIntParamRegs(fn_info.cc) },
+                .elementwise_gpr => .{ .general_purpose, abi.getCAbiIntParamRegs(fn_info.cc, cg.target) },
                 .elementwise_sse => .{ .sse, abi.getCAbiSseParamRegs(fn_info.cc, cg.target) },
             };
             const len = arg_ty.vectorLen(zcu);
@@ -177068,7 +177100,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 .ywordwise_sse => 32,
                 .zwordwise_sse => 64,
             };
-            const param_gpr_regs = abi.getCAbiIntParamRegs(fn_info.cc);
+            const param_gpr_regs = abi.getCAbiIntParamRegs(fn_info.cc, cg.target);
             const len = @divExact(arg_ty.abiSize(zcu), elem_size);
             const param_gpr_len: u31 =
                 @intCast(@min(param_gpr_regs.len - regs_frame_addr.info.reg_index, len));
@@ -177108,7 +177140,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             }
         } else {
             assert(cg.typeOf(callee).zigTypeTag(zcu) == .pointer);
-            const scratch_reg = abi.getCAbiLinkerScratchReg(fn_info.cc);
+            const scratch_reg = abi.getCAbiLinkerScratchReg(fn_info.cc, cg.target);
             try cg.genSetReg(scratch_reg, .usize, .{ .air_ref = callee }, opts);
             try cg.asmRegister(.{ ._, .call }, scratch_reg);
         },
@@ -177568,8 +177600,9 @@ fn lowerSwitchBr(
                 }
             }
         }
-        // This condition also triggers for switches with no non-else prongs and switches on bool.
-        if (hasRetpoline(cg.target)) break :table;
+        // Indirect jump tables are forbidden under retpoline and fault `#CP` under IBT
+        // because basic-block targets do not emit `endbr64`.
+        if (hasRetpoline(cg.target) or cg.target.cpu.has(.x86, .ibt)) break :table;
         if (prong_items < 1 << 2 or prong_items > 1 << 8) break :table;
 
         var min_space: Value.BigIntSpace = undefined;
@@ -182160,7 +182193,7 @@ fn resolveCallingConventionValues(
             };
         },
         .x86_64_sysv, .x86_64_win => |cc_opts| {
-            const param_gpr = abi.getCAbiIntParamRegs(cc);
+            const param_gpr = abi.getCAbiIntParamRegs(cc, cg.target);
             var param_gpr_index: u32 = 0;
             const param_sse = abi.getCAbiSseParamRegs(cc, cg.target);
             var param_sse_index: u32 = 0;
@@ -182179,7 +182212,7 @@ fn resolveCallingConventionValues(
                 .runtime, .partially_comptime => return_value: {
                     var ret_tracking: [4]InstTracking = undefined;
                     var ret_tracking_len: u32 = 0;
-                    var ret_gpr = abi.getCAbiIntReturnRegs(cc);
+                    var ret_gpr = abi.getCAbiIntReturnRegs(cc, cg.target);
                     var ret_sse = abi.getCAbiSseReturnRegs(cc);
                     var ret_x87 = abi.getCAbiX87ReturnRegs(cc);
 
@@ -182533,7 +182566,7 @@ fn resolveCallingConventionValues(
         .auto => {
             result.stack_align = abi.zigcc.stack_align orelse .fromByteUnits(cg.vectorSize(.float));
 
-            var param_gpr = abi.getCAbiIntParamRegs(cc);
+            var param_gpr = abi.getCAbiIntParamRegs(cc, cg.target);
             var param_x87 = abi.getCAbiX87ParamRegs(cc);
             var param_sse = abi.getCAbiSseParamRegs(cc, cg.target);
 
@@ -182546,7 +182579,7 @@ fn resolveCallingConventionValues(
                 .no_possible_value => .init(.unreach),
                 .one_possible_value => .init(.none),
                 .runtime, .partially_comptime => return_value: {
-                    const ret_gpr = abi.getCAbiIntReturnRegs(cc);
+                    const ret_gpr = abi.getCAbiIntReturnRegs(cc, cg.target);
                     const ret_size: u31 = @intCast(ret_ty.abiSize(zcu));
                     if (abi.zigcc.return_in_regs) switch (cg.regClassForType(ret_ty)) {
                         .general_purpose, .gphi => if (ret_size <= @as(u4, switch (cg.target.cpu.arch) {
@@ -191033,11 +191066,11 @@ const Select = struct {
                     .mut_mem, .to_mut_mem => try temp.toBase(true, cg),
                     .to_reg => |reg| try temp.toReg(reg, cg),
                     .to_reg_pair => |regs| try temp.toRegPair(regs, cg),
-                    .to_param_gpr => |param_spec| try temp.toReg(abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)], cg),
-                    .to_param_gpr_pair => |param_spec| try temp.toRegPair(abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)..][0..2].*, cg),
+                    .to_param_gpr => |param_spec| try temp.toReg(abi.getCAbiIntParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)], cg),
+                    .to_param_gpr_pair => |param_spec| try temp.toRegPair(abi.getCAbiIntParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)..][0..2].*, cg),
                     .to_param_sse => |param_spec| try temp.toReg(abi.getCAbiSseParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)], cg),
-                    .to_ret_gpr => |ret_spec| try temp.toReg(abi.getCAbiIntReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)], cg),
-                    .to_ret_gpr_pair => |ret_spec| try temp.toRegPair(abi.getCAbiIntReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)..][0..2].*, cg),
+                    .to_ret_gpr => |ret_spec| try temp.toReg(abi.getCAbiIntReturnRegs(ret_spec.tag(cg), cg.target)[ret_spec.index(cg)], cg),
+                    .to_ret_gpr_pair => |ret_spec| try temp.toRegPair(abi.getCAbiIntReturnRegs(ret_spec.tag(cg), cg.target)[ret_spec.index(cg)..][0..2].*, cg),
                     .gpr, .immut_gpr, .to_gpr => try temp.toRegClass(false, .general_purpose, cg),
                     .mut_gpr, .to_mut_gpr => try temp.toRegClass(true, .general_purpose, cg),
                     .to_gphi => try temp.toRegClass(false, .gphi, cg),
@@ -191143,11 +191176,11 @@ const Select = struct {
                     else => return reg_locks,
                     .reg => |reg| .{ reg, .none },
                     .reg_pair => |regs| regs,
-                    .param_gpr => |param_spec| abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)..][0..1].* ++ .{.none},
-                    .param_gpr_pair => |param_spec| abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)..][0..2].*,
+                    .param_gpr => |param_spec| abi.getCAbiIntParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)..][0..1].* ++ .{.none},
+                    .param_gpr_pair => |param_spec| abi.getCAbiIntParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)..][0..2].*,
                     .param_sse => |param_spec| abi.getCAbiSseParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)..][0..1].* ++ .{.none},
-                    .ret_gpr => |ret_spec| abi.getCAbiIntReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)..][0..1].* ++ .{.none},
-                    .ret_gpr_pair => |ret_spec| abi.getCAbiIntReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)..][0..2].*,
+                    .ret_gpr => |ret_spec| abi.getCAbiIntReturnRegs(ret_spec.tag(cg), cg.target)[ret_spec.index(cg)..][0..1].* ++ .{.none},
+                    .ret_gpr_pair => |ret_spec| abi.getCAbiIntReturnRegs(ret_spec.tag(cg), cg.target)[ret_spec.index(cg)..][0..2].*,
                     .ret_sse => |ret_spec| abi.getCAbiSseReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)..][0..1].* ++ .{.none},
                 };
                 for (regs, &reg_locks) |reg, *reg_lock| {
@@ -191183,19 +191216,19 @@ const Select = struct {
                 .reg => |reg| .{ try cg.tempInit(spec.type, .{ .register = reg }), true },
                 .reg_pair => |regs| .{ try cg.tempInit(spec.type, .{ .register_pair = regs }), true },
                 .param_gpr => |param_spec| .{ try cg.tempInit(spec.type, .{
-                    .register = abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)],
+                    .register = abi.getCAbiIntParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)],
                 }), true },
                 .param_gpr_pair => |param_spec| .{ try cg.tempInit(spec.type, .{
-                    .register_pair = abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)..][0..2].*,
+                    .register_pair = abi.getCAbiIntParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)..][0..2].*,
                 }), true },
                 .param_sse => |param_spec| .{ try cg.tempInit(spec.type, .{
                     .register = abi.getCAbiSseParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)],
                 }), true },
                 .ret_gpr => |ret_spec| .{ try cg.tempInit(spec.type, .{
-                    .register = abi.getCAbiIntReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)],
+                    .register = abi.getCAbiIntReturnRegs(ret_spec.tag(cg), cg.target)[ret_spec.index(cg)],
                 }), true },
                 .ret_gpr_pair => |ret_spec| .{ try cg.tempInit(spec.type, .{
-                    .register_pair = abi.getCAbiIntReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)..][0..2].*,
+                    .register_pair = abi.getCAbiIntReturnRegs(ret_spec.tag(cg), cg.target)[ret_spec.index(cg)..][0..2].*,
                 }), true },
                 .ret_sse => |ret_spec| .{ try cg.tempInit(spec.type, .{
                     .register = abi.getCAbiSseReturnRegs(ret_spec.tag(cg))[ret_spec.index(cg)],
@@ -192971,16 +193004,29 @@ fn select(
                 };
                 assert(case.clobbers.eflags);
                 const err_ret_trace_reg = if (cc == .auto and cg.pt.zcu.comp.config.any_error_tracing) err_ret_trace_reg: {
-                    const param_gpr = abi.getCAbiIntParamRegs(.auto);
+                    const param_gpr = abi.getCAbiIntParamRegs(.auto, cg.target);
                     break :err_ret_trace_reg param_gpr[param_gpr.len - 1];
                 } else .none;
+                const r11_tracked_index = comptime_r11_tracked_index;
                 switch (cc) {
                     else => unreachable,
-                    inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| skip: {
-                        if (reg == err_ret_trace_reg) break :skip;
-                        const tracked_index = RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip;
-                        try cg.register_manager.getRegIndex(tracked_index, null);
-                        assert(cg.register_manager.lockRegIndexAssumeUnused(tracked_index).tracked_index == tracked_index);
+                    inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| {
+                        const use_kernel_auto = tag == .auto and abi.useKernelSysvAutoRegs(cg.target);
+                        inline for (comptime switch (tag) {
+                            .auto => abi.zigcc.caller_preserved_regs,
+                            .x86_64_sysv => &abi.SysV.caller_preserved_regs,
+                            .x86_64_win => &abi.Win64.caller_preserved_regs,
+                            else => unreachable,
+                        }) |reg| skip: {
+                            const actual_reg: Register = if (use_kernel_auto and reg == .rbx) .r11 else reg;
+                            if (actual_reg == err_ret_trace_reg) break :skip;
+                            const tracked_index = if (use_kernel_auto and reg == .rbx)
+                                r11_tracked_index
+                            else
+                                RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip;
+                            try cg.register_manager.getRegIndex(tracked_index, null);
+                            assert(cg.register_manager.lockRegIndexAssumeUnused(tracked_index).tracked_index == tracked_index);
+                        }
                     },
                 }
             }
@@ -193035,14 +193081,28 @@ fn select(
                     .zigcc => .auto,
                 };
                 const err_ret_trace_reg = if (cc == .auto and cg.pt.zcu.comp.config.any_error_tracing) err_ret_trace_reg: {
-                    const param_gpr = abi.getCAbiIntParamRegs(.auto);
+                    const param_gpr = abi.getCAbiIntParamRegs(.auto, cg.target);
                     break :err_ret_trace_reg param_gpr[param_gpr.len - 1];
                 } else .none;
+                const r11_tracked_index = comptime_r11_tracked_index;
                 switch (cc) {
                     else => unreachable,
-                    inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| skip: {
-                        if (reg == err_ret_trace_reg) break :skip;
-                        cg.register_manager.unlockReg(.{ .tracked_index = RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip });
+                    inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| {
+                        const use_kernel_auto = tag == .auto and abi.useKernelSysvAutoRegs(cg.target);
+                        inline for (comptime switch (tag) {
+                            .auto => abi.zigcc.caller_preserved_regs,
+                            .x86_64_sysv => &abi.SysV.caller_preserved_regs,
+                            .x86_64_win => &abi.Win64.caller_preserved_regs,
+                            else => unreachable,
+                        }) |reg| skip: {
+                            const actual_reg: Register = if (use_kernel_auto and reg == .rbx) .r11 else reg;
+                            if (actual_reg == err_ret_trace_reg) break :skip;
+                            const tracked_index = if (use_kernel_auto and reg == .rbx)
+                                r11_tracked_index
+                            else
+                                RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip;
+                            cg.register_manager.unlockReg(.{ .tracked_index = tracked_index });
+                        }
                     },
                 }
             }

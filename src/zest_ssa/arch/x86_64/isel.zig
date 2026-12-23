@@ -343,6 +343,7 @@ pub const IselOptions = struct {
     /// Enables direct `[uav_sym + idx*scale + disp]` SIB addressing (non-PIC small-model ELF
     /// only, where `Emit.zig` lowers `.uav` SIB operands to `R_X86_64_32S` disp32 relocations).
     allow_abs_sym_sib: bool = false,
+    use_sysv_auto_regs: bool = false,
 };
 
 pub const IselResult = struct {
@@ -575,7 +576,9 @@ pub fn select(
     const target_desc = switch (func.abi_cc) {
         .sysv => xtarget.sysv_target_desc,
         .win64 => xtarget.win64_target_desc,
-        .auto => if (opts.any_error_tracing)
+        .auto => if (opts.use_sysv_auto_regs)
+            (if (opts.any_error_tracing) xtarget.auto_target_desc_kernel_err_trace else xtarget.auto_target_desc_kernel)
+        else if (opts.any_error_tracing)
             xtarget.auto_target_desc_err_trace
         else
             xtarget.auto_target_desc,
@@ -643,7 +646,9 @@ pub fn select(
     const param_gprs: []const mach.PhysReg = switch (func.abi_cc) {
         .sysv => &xtarget.sysv_int_param_regs,
         .win64 => &xtarget.win64_int_param_regs,
-        .auto => if (opts.any_error_tracing)
+        .auto => if (opts.use_sysv_auto_regs)
+            (if (opts.any_error_tracing) xtarget.auto_int_param_regs_kernel[0..7] else &xtarget.auto_int_param_regs_kernel)
+        else if (opts.any_error_tracing)
             xtarget.auto_int_param_regs[0..7]
         else
             &xtarget.auto_int_param_regs,
@@ -4983,6 +4988,8 @@ const Ctx = struct {
                     &xtarget.sysv_int_param_regs
                 else if (is_win64_call)
                     &xtarget.win64_int_param_regs
+                else if (self.opts.use_sysv_auto_regs)
+                    (if (self.opts.any_error_tracing) xtarget.auto_int_param_regs_kernel[0..7] else &xtarget.auto_int_param_regs_kernel)
                 else if (self.opts.any_error_tracing)
                     xtarget.auto_int_param_regs[0..7]
                 else
@@ -5026,6 +5033,8 @@ const Ctx = struct {
                     xtarget.sysv_call_clobbers_gp
                 else if (is_win64_call)
                     xtarget.win64_call_clobbers_gp
+                else if (self.opts.use_sysv_auto_regs)
+                    (if (self.opts.any_error_tracing) xtarget.auto_call_clobbers_gp_kernel_err_trace else xtarget.auto_call_clobbers_gp_kernel)
                 else if (self.opts.any_error_tracing)
                     xtarget.auto_call_clobbers_gp_err_trace
                 else

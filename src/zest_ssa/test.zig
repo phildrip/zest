@@ -27748,3 +27748,30 @@ test "align(8192) stack local preserves 8192-byte alignment" {
     const addr = H.checkAlign();
     try testing.expectEqual(@as(usize, 0), addr % 8192);
 }
+
+test "func_cache: use_ibt and use_sysv_auto_regs differentiate cache key" {
+    const gpa = testing.allocator;
+    var f = Func.init("ibt_cache_key", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const c = try f.addIconst(gpa, bb0, .i64, 7);
+    _ = try f.addRet(gpa, bb0, &.{c});
+
+    const cfg_base = defaultTestCacheConfig();
+    var key_base = try func_cache.computeKey(gpa, &f, cfg_base);
+    defer key_base.deinit(gpa);
+
+    var cfg_ibt = cfg_base;
+    cfg_ibt.use_ibt = true;
+    var key_ibt = try func_cache.computeKey(gpa, &f, cfg_ibt);
+    defer key_ibt.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_ibt.digest));
+
+    var cfg_sysv = cfg_base;
+    cfg_sysv.isel_opts.use_sysv_auto_regs = true;
+    var key_sysv = try func_cache.computeKey(gpa, &f, cfg_sysv);
+    defer key_sysv.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_sysv.digest));
+    try testing.expect(!std.mem.eql(u8, &key_ibt.digest, &key_sysv.digest));
+}
