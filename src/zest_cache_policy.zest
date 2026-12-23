@@ -122,7 +122,8 @@ pub fn shouldRunAutoPrune(now_ns: i128, last_run_ns: i128, interval_ns: i128) bo
 pub fn isEligibleForEviction(entry_mtime_ns: i128, now_ns: i128, min_age_ns: i128) bool {
     if (min_age_ns < 0) return false;
     if (entry_mtime_ns > now_ns) return false;
-    return (now_ns - entry_mtime_ns) >= min_age_ns;
+    const diff = @subWithOverflow(now_ns, entry_mtime_ns);
+    return if (diff[1] != 0) true else diff[0] >= min_age_ns;
 }
 
 /// Returns `true` iff entry `a` should be placed before entry `b` in oldest-first LRU order.
@@ -261,6 +262,8 @@ test "cache_policy: parseMaxGb, timestamps, recency guard, and rate limit" {
     assert(isEligibleForEviction(now - 60 * 1_000_000_000, now, default_min_entry_age_ns));
     assert(isEligibleForEviction(now - 600 * 1_000_000_000, now, default_min_entry_age_ns));
     assert(!isEligibleForEviction(now + 10 * 1_000_000_000, now, default_min_entry_age_ns));
+    const min_i128: i128 = @as(i128, -1) << 127;
+    assert(isEligibleForEviction(min_i128, now, default_min_entry_age_ns));
 }
 
 test "cache_policy: planLruEviction evicts oldest-first and respects recency guard" {

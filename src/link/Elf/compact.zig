@@ -45,12 +45,28 @@ pub const Region = struct {
 /// Rounds `addr` upward to the smallest value `>= addr` satisfying
 /// `result % alignment == vaddr % alignment`.
 pub fn alignForwardCongruent(addr: u64, alignment: u64, vaddr: u64) u64 {
+    return alignForwardCongruentChecked(addr, alignment, vaddr) orelse std.math.maxInt(u64);
+}
+
+/// Overflow-checked variant of `alignForwardCongruent`.
+pub fn alignForwardCongruentChecked(addr: u64, alignment: u64, vaddr: u64) ?u64 {
     const a = if (alignment == 0) 1 else alignment;
     if (a == 1) return addr;
     const rem = vaddr % a;
     const cur_rem = addr % a;
     const delta = if (rem >= cur_rem) rem - cur_rem else a - (cur_rem - rem);
-    return addr + delta;
+    return std.math.add(u64, addr, delta) catch null;
+}
+
+/// Returns the maximum `old_offset + size` across all non-empty regions.
+pub fn maxOldEnd(regions: []const Region) PlanError!u64 {
+    var max_end: u64 = 0;
+    for (regions) |r| {
+        if (r.size == 0) continue;
+        const end = std.math.add(u64, r.old_offset, r.size) catch return error.InvalidLayout;
+        if (end > max_end) max_end = end;
+    }
+    return max_end;
 }
 
 fn regionLessThan(_: void, lhs: Region, rhs: Region) bool {
@@ -60,7 +76,7 @@ fn regionLessThan(_: void, lhs: Region, rhs: Region) bool {
 
 /// Errors returned when input regions cannot be safely compacted in-place.
 pub const PlanError = error{
-    /// Two input regions overlap or start before `start_offset`.
+    /// Two input regions overlap, start before `start_offset`, or overflow `u64`.
     InvalidLayout,
 };
 
@@ -74,7 +90,7 @@ pub fn planRegions(regions: []Region, start_offset: u64) PlanError!u64 {
     for (regions) |r| {
         if (r.size == 0) continue;
         if (r.old_offset < prev_old_end) return error.InvalidLayout;
-        prev_old_end = r.old_offset + r.size;
+        prev_old_end = std.math.add(u64, r.old_offset, r.size) catch return error.InvalidLayout;
     }
 
     var cursor: u64 = start_offset;
@@ -83,9 +99,9 @@ pub fn planRegions(regions: []Region, start_offset: u64) PlanError!u64 {
             r.new_offset = r.old_offset;
             continue;
         }
-        const aligned = alignForwardCongruent(cursor, r.alignment, r.vaddr);
+        const aligned = alignForwardCongruentChecked(cursor, r.alignment, r.vaddr) orelse return error.InvalidLayout;
         r.new_offset = aligned;
-        cursor = aligned + r.size;
+        cursor = std.math.add(u64, aligned, r.size) catch return error.InvalidLayout;
     }
     return cursor;
 }
@@ -303,6 +319,37 @@ test "planRegions and applyCompaction compact holes with left, right, and mixed 
             .{ .old_offset = 0x120, .size = 0x50, .alignment = 1, .vaddr = 0, .id = 1, .is_load = false },
         };
         try testing.expectError(error.InvalidLayout, planRegions(&bad, 0x40));
+    }
+
+    // Case 4: Overflowing offset+size is rejected instead of panicking.
+    {
+        var overflow = [_]Region{
+            .{ .old_offset = std.math.maxInt(u64) - 8, .size = 32, .alignment = 1, .vaddr = 0, .id = 0, .is_load = false },
+        };
+        try testing.expectError(error.InvalidLayout, planRegions(&overflow, 0x40));
+    }
+
+    // Case 5: Trailing padding where old_offset + size exceeds EOF must zero-extend safely.
+    {
+        const file = try tmp.dir.createFile(io, "short_tail.bin", .{ .read = true });
+        defer file.close(io);
+
+        try file.writePositionalAll(io, "HEADER", 0);
+        try file.writePositionalAll(io, "DATA", 0x1000);
+        // Simulate unwritten trailing padding in a segment whose filesz ends at 0x1100 while file length is 0x1004.
+        try file.setLength(io, 0x1004);
+
+        var regions = [_]Region{
+            .{ .old_offset = 0x1000, .size = 0x100, .alignment = 0x1000, .vaddr = 0x1000, .id = 1, .is_load = true },
+        };
+        const end_off = try planRegions(&regions, 0x40);
+        const max_old = try maxOldEnd(&regions);
+        try testing.expectEqual(@as(u64, 0x1100), max_old);
+        const orig_len = try file.length(io);
+        try testing.expect(max_old > orig_len);
+        try file.setLength(io, max_old);
+        try applyCompaction(io, file, &regions, 0x40, end_off);
+        try testing.expectEqual(end_off, try file.length(io));
     }
 }
 

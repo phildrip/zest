@@ -250,9 +250,21 @@ fn countSubEntries(io: Io, cache_dir: Io.Dir, sub_name: []const u8) usize {
     return count;
 }
 
+/// Resolves the effective soft cap for a manual `zest cache prune` invocation.
+/// Returns `null` when `--max-gb` is omitted and `ZEST_CACHE_MAX_GB=0` so setting
+/// `ZEST_CACHE_MAX_GB=0` to disable auto-prune never silently wipes the cache on
+/// a manual `zest cache prune` call.
+pub fn resolvePruneMaxGb(opt_max_gb: ?u64, env_max_gb: u64) ?u64 {
+    if (opt_max_gb) |explicit| return explicit;
+    if (env_max_gb == 0) return null;
+    return env_max_gb;
+}
+
 /// Scans `path` and returns aggregate byte size, file count, and `o/`/`tmp/` entry counts.
+/// Allows symlinks on the user-configured top-level cache root while enforcing
+/// `follow_symlinks = false` on all interior directories and files.
 pub fn inspectCacheDir(io: Io, path: []const u8) DirStats {
-    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch return .{};
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = true }) catch return .{};
     defer dir.close(io);
 
     var stats: DirStats = .{ .exists = true };
@@ -263,22 +275,24 @@ pub fn inspectCacheDir(io: Io, path: []const u8) DirStats {
     return stats;
 }
 
-/// Collects direct children of `bucket` (e.g. `"o"` or `"tmp"`) into SoA arrays for LRU eviction.
+const Bucket = enum { o, tmp };
+
+/// Collects direct non-symlink children of `bucket_dir` into SoA arrays using
+/// single-component entry names so deletion can execute directly against the
+/// already-opened `bucket_dir` handle without TOCTOU path re-resolution.
 fn collectBucketEntries(
     gpa: Allocator,
     io: Io,
-    cache_dir: Io.Dir,
-    bucket: []const u8,
-    rel_paths: *std.ArrayList([]u8),
+    bucket_dir: Io.Dir,
+    bucket: Bucket,
+    buckets: *std.ArrayList(Bucket),
+    entry_names: *std.ArrayList([]u8),
     sizes: *std.ArrayList(u64),
     mtimes_ns: *std.ArrayList(i128),
 ) !void {
-    var sub = cache_dir.openDir(io, bucket, .{ .iterate = true, .follow_symlinks = false }) catch return;
-    defer sub.close(io);
-
-    var it = sub.iterate();
+    var it = bucket_dir.iterate();
     while (it.next(io) catch null) |entry| {
-        const st = sub.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        const st = bucket_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         if (st.kind == .sym_link) continue;
 
         var entry_bytes: u64 = 0;
@@ -291,23 +305,26 @@ fn collectBucketEntries(
                 entry_files = 1;
             },
             .directory => {
-                var child_dir = sub.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+                var child_dir = bucket_dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
                 defer child_dir.close(io);
                 measureTree(io, child_dir, &entry_bytes, &entry_files, &entry_mtime);
             },
             else => continue,
         }
 
-        const rel = try Io.Dir.path.join(gpa, &.{ bucket, entry.name });
-        errdefer gpa.free(rel);
-        try rel_paths.append(gpa, rel);
+        const name_copy = try gpa.dupe(u8, entry.name);
+        errdefer gpa.free(name_copy);
+        try buckets.append(gpa, bucket);
+        try entry_names.append(gpa, name_copy);
         try sizes.append(gpa, entry_bytes);
         try mtimes_ns.append(gpa, entry_mtime);
     }
 }
 
 /// LRU-prunes `o/*` and `tmp/*` entries inside `path` until under `max_bytes`,
-/// never deleting entries newer than `min_age_ns`.
+/// never deleting entries newer than `min_age_ns`. Allows symlinks on the
+/// top-level `path` root while keeping `o/` and `tmp/` open with
+/// `follow_symlinks = false` so deletions operate on single-component names.
 pub fn pruneCacheDir(
     gpa: Allocator,
     io: Io,
@@ -317,26 +334,37 @@ pub fn pruneCacheDir(
     min_age_ns: i128,
     dry_run: bool,
 ) !PruneReport {
-    var cache_dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+    var cache_dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .{},
         else => return err,
     };
     defer cache_dir.close(io);
 
-    var rel_paths: std.ArrayList([]u8) = .empty;
+    var o_dir_opt: ?Io.Dir = cache_dir.openDir(io, "o", .{ .iterate = true, .follow_symlinks = false }) catch null;
+    defer if (o_dir_opt) |*d| d.close(io);
+    var tmp_dir_opt: ?Io.Dir = cache_dir.openDir(io, "tmp", .{ .iterate = true, .follow_symlinks = false }) catch null;
+    defer if (tmp_dir_opt) |*d| d.close(io);
+
+    var buckets: std.ArrayList(Bucket) = .empty;
+    defer buckets.deinit(gpa);
+    var entry_names: std.ArrayList([]u8) = .empty;
     defer {
-        for (rel_paths.items) |p| gpa.free(p);
-        rel_paths.deinit(gpa);
+        for (entry_names.items) |p| gpa.free(p);
+        entry_names.deinit(gpa);
     }
     var sizes: std.ArrayList(u64) = .empty;
     defer sizes.deinit(gpa);
     var mtimes_ns: std.ArrayList(i128) = .empty;
     defer mtimes_ns.deinit(gpa);
 
-    try collectBucketEntries(gpa, io, cache_dir, "o", &rel_paths, &sizes, &mtimes_ns);
-    try collectBucketEntries(gpa, io, cache_dir, "tmp", &rel_paths, &sizes, &mtimes_ns);
+    if (o_dir_opt) |d| {
+        try collectBucketEntries(gpa, io, d, .o, &buckets, &entry_names, &sizes, &mtimes_ns);
+    }
+    if (tmp_dir_opt) |d| {
+        try collectBucketEntries(gpa, io, d, .tmp, &buckets, &entry_names, &sizes, &mtimes_ns);
+    }
 
-    const n = rel_paths.items.len;
+    const n = entry_names.items.len;
     const order = try gpa.alloc(usize, n);
     defer gpa.free(order);
     @memset(order, 0);
@@ -359,7 +387,17 @@ pub fn pruneCacheDir(
     if (!dry_run and plan.evict_count > 0) {
         for (order) |idx| {
             if (!evict_flags[idx]) continue;
-            cache_dir.deleteTree(io, rel_paths.items[idx]) catch {
+            const bucket_dir = switch (buckets.items[idx]) {
+                .o => o_dir_opt.?,
+                .tmp => tmp_dir_opt.?,
+            };
+            // Re-verify the direct entry is still not a symlink before deleting.
+            const st = bucket_dir.statFile(io, entry_names.items[idx], .{ .follow_symlinks = false }) catch {
+                delete_errors += 1;
+                continue;
+            };
+            if (st.kind == .sym_link) continue;
+            bucket_dir.deleteTree(io, entry_names.items[idx]) catch {
                 delete_errors += 1;
                 continue;
             };
@@ -402,13 +440,13 @@ pub fn autoPruneIfDue(
     const max_gb = resolveMaxGb(environ_map);
     if (max_gb == 0) return;
 
-    var dir = Io.Dir.cwd().openDir(io, cache_dir_path, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    var dir = Io.Dir.cwd().openDir(io, cache_dir_path, .{ .iterate = true, .follow_symlinks = true }) catch return;
     defer dir.close(io);
 
     const now_ns = nowUnixNs(io);
     var last_run_ns: i128 = 0;
     var buf: [64]u8 = undefined;
-    if (dir.openFile(io, marker_file_name, .{})) |f| {
+    if (dir.openFile(io, marker_file_name, .{ .follow_symlinks = false })) |f| {
         defer f.close(io);
         const n = f.readPositionalAll(io, &buf, 0) catch 0;
         if (n > 0) {
@@ -418,9 +456,16 @@ pub fn autoPruneIfDue(
 
     if (!policy.shouldRunAutoPrune(now_ns, last_run_ns, policy.auto_prune_interval_ns)) return;
 
-    // Stamp the marker before scanning so concurrent builds do not stampede.
+    // Atomically stamp the marker before scanning so concurrent builds do not
+    // stampede or observe a truncated timestamp.
     if (std.fmt.bufPrint(&buf, "{d}\n", .{now_ns})) |stamp| {
-        dir.writeFile(io, .{ .sub_path = marker_file_name, .data = stamp }) catch {};
+        if (dir.createFileAtomic(io, marker_file_name, .{ .replace = true })) |atomic_val| {
+            var atomic = atomic_val;
+            defer atomic.deinit(io);
+            if (atomic.file.writePositionalAll(io, stamp, 0)) {
+                atomic.replace(io) catch {};
+            } else |_| {}
+        } else |_| {}
     } else |_| {}
 
     const max_bytes = policy.gbToBytesSaturating(max_gb);
@@ -533,7 +578,13 @@ pub fn run(
                 try Io.File.stderr().writeStreamingAll(io, "error: cache directory could not be resolved\n");
                 process.exit(1);
             };
-            const max_gb = opts.max_gb orelse resolveMaxGb(environ_map);
+            const max_gb = resolvePruneMaxGb(opts.max_gb, resolveMaxGb(environ_map)) orelse {
+                try Io.File.stderr().writeStreamingAll(
+                    io,
+                    "error: ZEST_CACHE_MAX_GB=0 disables the default cap; pass --max-gb N explicitly to prune\n",
+                );
+                process.exit(1);
+            };
             const max_bytes = policy.gbToBytesSaturating(max_gb);
             const min_age_ns: i128 = @as(i128, opts.min_age_secs) * 1_000_000_000;
             const rep = try pruneCacheDir(gpa, io, path, max_bytes, nowUnixNs(io), min_age_ns, opts.dry_run);
@@ -717,4 +768,88 @@ test "inspectCacheDir, pruneCacheDir (LRU + recency guard), and cleanCacheDir" {
     defer gpa.free(cache_sub);
     try testing.expect(try cleanCacheDir(io, cache_sub));
     try testing.expect(!try cleanCacheDir(io, cache_sub));
+}
+
+test "resolvePruneMaxGb refuses implicit 0 cap from ZEST_CACHE_MAX_GB=0" {
+    const testing = std.testing;
+    // Implicit cap from env=0 must NOT silently prune to 0 bytes.
+    try testing.expectEqual(@as(?u64, null), resolvePruneMaxGb(null, 0));
+    // Explicit --max-gb 0 IS allowed.
+    try testing.expectEqual(@as(?u64, 0), resolvePruneMaxGb(0, 0));
+    try testing.expectEqual(@as(?u64, 4), resolvePruneMaxGb(4, 0));
+    try testing.expectEqual(@as(?u64, 8), resolvePruneMaxGb(null, 8));
+}
+
+test "symlinked top-level cache root works while interior symlinks are ignored" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Outside target that must NEVER be deleted or counted.
+    var outside = try tmp.dir.createDirPathOpen(io, "outside", .{});
+    defer outside.close(io);
+    try outside.writeFile(io, .{ .sub_path = "precious.bin", .data = "DO_NOT_DELETE" });
+
+    var real_cache = try tmp.dir.createDirPathOpen(io, "real-cache/o/real_entry", .{});
+    defer real_cache.close(io);
+    try real_cache.writeFile(io, .{ .sub_path = "ok.bin", .data = "123456" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const outside_path = try Io.Dir.path.join(gpa, &.{ root, "outside" });
+    defer gpa.free(outside_path);
+    const link_in_o = try Io.Dir.path.join(gpa, &.{ root, "real-cache", "o", "evil_link" });
+    defer gpa.free(link_in_o);
+    const real_cache_path = try Io.Dir.path.join(gpa, &.{ root, "real-cache" });
+    defer gpa.free(real_cache_path);
+    const cache_link = try Io.Dir.path.join(gpa, &.{ root, "cache-symlink" });
+    defer gpa.free(cache_link);
+
+    Io.Dir.symLinkAbsolute(io, outside_path, link_in_o, .{ .is_directory = true }) catch return error.SkipZigTest;
+    Io.Dir.symLinkAbsolute(io, real_cache_path, cache_link, .{ .is_directory = true }) catch return error.SkipZigTest;
+
+    // Top-level symlink MUST work for inspectCacheDir and pruneCacheDir.
+    const st = inspectCacheDir(io, cache_link);
+    try testing.expect(st.exists);
+    try testing.expectEqual(@as(u64, 6), st.total_bytes);
+
+    const future_ns = nowUnixNs(io) + 120 * 1_000_000_000;
+    const rep = try pruneCacheDir(gpa, io, cache_link, 0, future_ns, policy.default_min_entry_age_ns, false);
+    try testing.expect(rep.exists);
+    try testing.expectEqual(@as(usize, 1), rep.deleted_count);
+
+    // Outside target behind interior symlink MUST remain intact.
+    const precious_path = try Io.Dir.path.join(gpa, &.{ root, "outside", "precious.bin" });
+    defer gpa.free(precious_path);
+    const precious = try Io.Dir.cwd().readFileAlloc(io, precious_path, gpa, .limited(64));
+    defer gpa.free(precious);
+    try testing.expectEqualStrings("DO_NOT_DELETE", precious);
+}
+
+test "autoPruneIfDue writes atomic marker and ignores symlinked marker" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var env: process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("ZEST_CACHE_MAX_GB", "8");
+
+    autoPruneIfDue(gpa, io, &env, root);
+
+    // Marker file must exist and contain a valid timestamp.
+    var marker_buf: [64]u8 = undefined;
+    const marker_file = try tmp.dir.openFile(io, marker_file_name, .{ .follow_symlinks = false });
+    defer marker_file.close(io);
+    const n = try marker_file.readPositionalAll(io, &marker_buf, 0);
+    try testing.expect(policy.parseTimestampNs(marker_buf[0..n]) != null);
 }

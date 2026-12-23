@@ -793,6 +793,19 @@ pub fn writeAr(self: ZigObject, writer: anytype) !void {
 
 pub fn initRelaSections(self: *ZigObject, elf_file: *Elf) !void {
     const gpa = elf_file.base.comp.gpa;
+    const num_sections = elf_file.sections.items(.shdr).len;
+    const rela_by_target = try gpa.alloc(?u32, num_sections);
+    defer gpa.free(rela_by_target);
+    @memset(rela_by_target, null);
+
+    // Build an O(1) target-shndx -> `.rela` lookup table to avoid both O(N^2)
+    // linear scans and section-name collisions when long names are truncated.
+    for (elf_file.sections.items(.shdr), 0..) |shdr, shndx| {
+        if (shdr.sh_type == elf.SHT_RELA and shdr.sh_info < num_sections) {
+            rela_by_target[shdr.sh_info] = @intCast(shndx);
+        }
+    }
+
     for (self.atoms_indexes.items) |atom_index| {
         const atom_ptr = self.atom(atom_index) orelse continue;
         if (!atom_ptr.alive) continue;
@@ -803,17 +816,28 @@ pub fn initRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.sh_type == elf.SHT_NOBITS) continue;
+        if (rela_by_target[out_shndx] != null) continue;
         const rela_sect_name = try std.fmt.allocPrintSentinel(gpa, ".rela{s}", .{
             elf_file.getShString(out_shdr.sh_name),
         }, 0);
         defer gpa.free(rela_sect_name);
-        _ = elf_file.sectionByName(rela_sect_name) orelse
-            try elf_file.addRelaShdr(try elf_file.insertShString(rela_sect_name), out_shndx);
+        rela_by_target[out_shndx] = try elf_file.addRelaShdr(try elf_file.insertShString(rela_sect_name), out_shndx);
     }
 }
 
 pub fn addAtomsToRelaSections(self: *ZigObject, elf_file: *Elf) !void {
     const gpa = elf_file.base.comp.gpa;
+    const num_sections = elf_file.sections.items(.shdr).len;
+    const rela_by_target = try gpa.alloc(?u32, num_sections);
+    defer gpa.free(rela_by_target);
+    @memset(rela_by_target, null);
+
+    for (elf_file.sections.items(.shdr), 0..) |shdr, shndx| {
+        if (shdr.sh_type == elf.SHT_RELA and shdr.sh_info < num_sections) {
+            rela_by_target[shdr.sh_info] = @intCast(shndx);
+        }
+    }
+
     for (self.atoms_indexes.items) |atom_index| {
         const atom_ptr = self.atom(atom_index) orelse continue;
         if (!atom_ptr.alive) continue;
@@ -824,11 +848,7 @@ pub fn addAtomsToRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.sh_type == elf.SHT_NOBITS) continue;
-        const rela_sect_name = try std.fmt.allocPrintSentinel(gpa, ".rela{s}", .{
-            elf_file.getShString(out_shdr.sh_name),
-        }, 0);
-        defer gpa.free(rela_sect_name);
-        const out_rela_shndx = elf_file.sectionByName(rela_sect_name).?;
+        const out_rela_shndx = rela_by_target[out_shndx].?;
         const out_rela_shdr = &elf_file.sections.items(.shdr)[out_rela_shndx];
         out_rela_shdr.sh_info = out_shndx;
         out_rela_shdr.sh_link = elf_file.section_indexes.symtab.?;
@@ -1231,7 +1251,9 @@ fn getNavShdrIndex(
     // outputs so downstream `--gc-sections` can discard unused functions and tables (e.g.
     // dead `compiler_rt` math helpers). Cap below 30,000 sections so matching `.rela.*`
     // sections never approach `SHN_LORESERVE` (65,280) with 16-bit `e_shnum`.
-    const split_sections = elf_file.base.isRelocatable() and elf_file.sections.items(.shdr).len < 30_000;
+    const split_sections = elf_file.base.isRelocatable() and
+        elf_file.base.comp.cache_use != .incremental and
+        elf_file.sections.items(.shdr).len < 30_000;
     const fqn_slice = nav.fqn.toSlice(ip);
 
     if (is_func) {
@@ -1365,8 +1387,10 @@ fn getNavShdrIndex(
     return osec;
 }
 
-/// Allocates a dedicated output section named `<prefix><fqn>` (truncated to
-/// fit a compact stack buffer) for fine-grained section GC in relocatable output.
+/// Allocates a dedicated output section named `<prefix><fqn>.<shndx>` (truncating
+/// `<fqn>` to fit a compact stack buffer) for fine-grained section GC in relocatable
+/// output. The trailing section index guarantees uniqueness even when two long FQNs
+/// share the same prefix.
 fn addPerNavSection(
     elf_file: *Elf,
     prefix: []const u8,
@@ -1375,14 +1399,19 @@ fn addPerNavSection(
     sh_flags: u64,
     addralign: u64,
 ) error{OutOfMemory}!u32 {
+    const next_shndx = elf_file.sections.items(.shdr).len;
+    var suffix_buf: [24]u8 = undefined;
+    const suffix = std.fmt.bufPrint(&suffix_buf, ".{d}", .{next_shndx}) catch "";
+
     var name_buf: [161]u8 = undefined;
     const max_len = name_buf.len - 1;
-    const prefix_len = @min(prefix.len, max_len);
+    const prefix_len = @min(prefix.len, max_len -| suffix.len);
     @memcpy(name_buf[0..prefix_len], prefix[0..prefix_len]);
-    const avail = max_len - prefix_len;
+    const avail = max_len -| prefix_len -| suffix.len;
     const fqn_len = @min(fqn.len, avail);
     @memcpy(name_buf[prefix_len..][0..fqn_len], fqn[0..fqn_len]);
-    const total_len = prefix_len + fqn_len;
+    @memcpy(name_buf[prefix_len + fqn_len ..][0..suffix.len], suffix);
+    const total_len = prefix_len + fqn_len + suffix.len;
     name_buf[total_len] = 0;
     const name_off = try elf_file.insertShString(name_buf[0..total_len :0]);
     return elf_file.addSection(.{

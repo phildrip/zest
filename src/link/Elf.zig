@@ -1499,7 +1499,11 @@ pub fn compactNonIncrementalFile(self: *Elf) !void {
     }
 
     const end_offset = compact.planRegions(regions.items, header_end) catch return;
+    const max_old_end = compact.maxOldEnd(regions.items) catch return;
     const orig_len = try out_file.length(io);
+    // Compaction must never grow the output file.
+    if (end_offset > orig_len) return;
+
     var any_moved = false;
     for (regions.items) |r| {
         if (r.new_offset != r.old_offset) {
@@ -1509,18 +1513,28 @@ pub fn compactNonIncrementalFile(self: *Elf) !void {
     }
     if (!any_moved and end_offset >= orig_len) return;
 
+    // Zero-extend if any segment's trailing alignment/filesz padding extends past
+    // current EOF so overlap-safe copies never hit UnexpectedEndOfFile.
+    if (max_old_end > orig_len) {
+        try out_file.setLength(io, max_old_end);
+    }
+
     try compact.applyCompaction(io, out_file, regions.items, header_end, end_offset);
 
+    const phndxs = self.sections.items(.phndx);
     for (regions.items) |r| {
         if (r.new_offset == r.old_offset) continue;
         if (r.is_load) {
             const phdr = &self.phdrs.items[r.id];
-            const seg_end = r.old_offset + r.size;
-            for (shdrs) |*shdr| {
+            // Match strictly by recorded `phndx` so right-moving regions never
+            // double-shift sections and 0-size sections at `seg_end` shift cleanly.
+            for (shdrs, phndxs) |*shdr, maybe_phndx| {
                 if (shdr.sh_type == elf.SHT_NULL or shdr.sh_type == elf.SHT_NOBITS) continue;
                 if (shdr.sh_flags & elf.SHF_ALLOC == 0) continue;
-                if (shdr.sh_offset >= r.old_offset and shdr.sh_offset < seg_end) {
-                    shdr.sh_offset = shdr.sh_offset - r.old_offset + r.new_offset;
+                if (maybe_phndx.int()) |p| {
+                    if (p == r.id and shdr.sh_offset >= r.old_offset) {
+                        shdr.sh_offset = shdr.sh_offset - r.old_offset + r.new_offset;
+                    }
                 }
             }
             phdr.offset = r.new_offset;
@@ -1528,6 +1542,14 @@ pub fn compactNonIncrementalFile(self: *Elf) !void {
             self.shdr_table_offset = r.new_offset;
         } else {
             shdrs[r.id].sh_offset = r.new_offset;
+        }
+    }
+
+    // Clamp any leftover 0-size non-NOBITS sections whose offset sat past the new EOF.
+    for (shdrs) |*shdr| {
+        if (shdr.sh_type == elf.SHT_NULL or shdr.sh_type == elf.SHT_NOBITS) continue;
+        if (shdr.sh_size == 0 and shdr.sh_offset > end_offset) {
+            shdr.sh_offset = end_offset;
         }
     }
 
@@ -3017,6 +3039,12 @@ pub fn allocateAllocSections(self: *Elf) !void {
                 shdr.sh_offset = new_offset;
                 new_offset += shdr.sh_size;
             }
+        }
+
+        // Always record section -> PT_LOAD ownership (even when `filesz <= allocated_size`)
+        // so `compactNonIncrementalFile` can shift sections by `phndx` without range checks.
+        for (cover.items) |shndx| {
+            slice.items(.phndx)[shndx] = phndx.toOptional();
         }
 
         phdr.vaddr = first.sh_addr;

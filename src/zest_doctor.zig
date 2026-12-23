@@ -397,6 +397,7 @@ fn fileExists(io: Io, path: []const u8) bool {
 /// `/proc/sys/kernel/osrelease` because procfs reports `st_size == 0`, causing
 /// size-guided reads like `readFileAlloc` to return an empty slice.
 pub fn readLinuxKernelRelease(arena: Allocator) ?[]const u8 {
+    if (builtin.os.tag != .linux) return null;
     const uts = std.posix.uname();
     const trimmed = mem.trim(u8, mem.sliceTo(&uts.release, 0), " \t\r\n");
     if (trimmed.len == 0) return null;
