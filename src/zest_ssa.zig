@@ -51,6 +51,9 @@ pub const spirv = struct {
 pub const amdgcn = struct {
     pub const emit_amdgcn = @import("zest_ssa/arch/amdgcn/emit_amdgcn.zig");
 };
+pub const ptx = struct {
+    pub const emit_ptx = @import("zest_ssa/arch/ptx/emit_ptx.zig");
+};
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 const X86Bits = @import("codegen/x86_64/bits.zig");
@@ -981,10 +984,12 @@ pub fn tryGenerateAarch64(
 /// through `lower_air -> verify -> mem2reg -> simplify_cfg -> gvn -> range -> licm ->
 /// gpu_uniformity.verify` into either:
 /// - standalone native `gfx90c` ELF64 `.hsaco` bytes on `SpirvMir.raw_bytes` when
-///   `ZEST_SSA_AMDGCN=1`, or
+///   `ZEST_SSA_AMDGCN=1`,
+/// - standalone NVIDIA PTX 7.8 (`sm_75`+) UTF-8 text on `SpirvMir.raw_bytes` when
+///   `ZEST_SSA_PTX=1`, or
 /// - standalone SPIR-V 1.6 words on `SpirvMir.raw_spv` when `ZEST_SSA_SPIRV=1`.
 ///
-/// Both backends are opt-in so default `stage2_spirv` compilations stay untouched.
+/// All three backends are opt-in so default `stage2_spirv` compilations stay untouched.
 /// Returns `null` on unsupported constructs, invalid push-constant layout, register
 /// exhaustion, or uniformity rejections so `codegen.zig` falls back cleanly.
 pub fn tryGenerateSpirv(
@@ -1008,8 +1013,15 @@ pub fn tryGenerateSpirv(
         std.mem.eql(u8, v, "1")
     else
         false;
-    if (!use_amdgcn and !use_spirv) return null;
-    if (use_amdgcn and use_spirv) return null; // Rejected loudly in `link/Spirv.zig:flush`.
+    const use_ptx = if (comp.environ_map.get("ZEST_SSA_PTX")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+    const gpu_mode_count: u8 = @as(u8, @intFromBool(use_amdgcn)) +
+        @as(u8, @intFromBool(use_spirv)) +
+        @as(u8, @intFromBool(use_ptx));
+    if (gpu_mode_count == 0) return null;
+    if (gpu_mode_count > 1) return null; // Rejected loudly in `link/Spirv.zig:flush`.
 
     const func_info = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func_info.owner_nav).mod orelse return null;
@@ -1177,6 +1189,58 @@ pub fn tryGenerateSpirv(
 
     // Uniformity was already verified directly above on the post-optimization CFG.
     var emit_why: ?[]const u8 = null;
+    if (use_ptx) {
+        const res = ptx.emit_ptx.emitPtxWithStats(gpa, &ssa_func, .{
+            .workgroup_size = .{ wg.x, wg.y, wg.z },
+            .push_const_size = push_const_size,
+            .entry_name = entry_name,
+            .check_uniformity = false,
+            .why_out = if (trace_matched or print_stats) &emit_why else null,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsupported,
+            error.InvalidPushConstantOffset,
+            error.DivergentWorkgroupBarrier,
+            error.DivergentSubgroupOp,
+            => {
+                if (trace_matched or print_stats) {
+                    logLine(zcu, "ZEST_SSA fallback (emit_ptx: {s} ({s})): {s}\n", .{ @errorName(err), emit_why orelse "other", fqn });
+                }
+                return null;
+            },
+        };
+
+        if (print_stats or trace_matched) {
+            logLine(zcu, "ZEST_SSA compiled (ptx): {s} (blocks={d}, insts={d}, loops={d}, bytes={d}, p={d}, r={d}, rd={d}, f={d}, fd={d}, smem={d}B, push={d}, wg={d}x{d}x{d})\n", .{
+                fqn,
+                res.blocks,
+                ssa_func.insts.items.len,
+                ssa_cfg.loops.len,
+                res.ptx.len,
+                res.pred_regs,
+                res.b32_regs,
+                res.b64_regs,
+                res.f32_regs,
+                res.f64_regs,
+                res.shared_bytes,
+                push_const_size,
+                wg.x,
+                wg.y,
+                wg.z,
+            });
+        }
+
+        return .{
+            .id_bound = 1,
+            .module = .empty,
+            .nav_refs = &.{},
+            .externs = &.{},
+            .entry_points = &.{},
+            .raw_spv = null,
+            .raw_bytes = res.ptx,
+        };
+    }
+
     if (use_amdgcn) {
         const res = amdgcn.emit_amdgcn.emitHsacoWithStats(gpa, &ssa_func, .{
             .workgroup_size = .{ wg.x, wg.y, wg.z },
