@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changes &amp; Roadmap — Zest</title>
-  <meta name="description" content="What Zest changes from Zig, what is still rough, and the roadmap from v0.1.2 to v1.0.">
+  <meta name="description" content="What Zest changes from Zig, what is still rough, and the roadmap from v0.2.0 to v1.0.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.2</span>
+          <span class="brand-ver">v0.2.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -53,13 +53,13 @@
             <thead>
               <tr>
                 <th>Area</th>
-                <th>Zest <code>v0.1.2</code></th>
+                <th>Zest <code>v0.2.0</code></th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Self-hosted optimizing backend <code>ZestSSA</code> written in Zest, with a BLAKE3 incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster on 10 CPU benchmarks and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use the built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
+                <td>Self-hosted optimizing backend <code>ZestSSA</code> written in Zest, with a BLAKE3 incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.26&times; faster on 10 CPU benchmarks and 14.0&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use the built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
@@ -88,17 +88,25 @@
     </details>
 
     <h2>What Is Still Rough</h2>
-    <p>Known gaps in <code>v0.1.2</code>:</p>
+    <p>Known gaps in <code>v0.2.0</code>:</p>
     <ul>
       <li><strong>Large struct returns on <code>aarch64</code> (<code>sret</code>):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
       <li><strong>Standalone <code>.c</code> files without LLVM:</strong> <code>-Duse-llvm=false</code> builds compile <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) requires an LLVM-enabled compiler or external C compiler (<code>aro</code> does not yet emit C object files).</li>
       <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
       <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
-      <li><strong>Interfaces:</strong> Go-style <code>interface</code> dynamic dispatch for <code>View</code> and <code>Box</code> is designed, not yet landed.</li>
-      <li><strong>GPU backends:</strong> Experimental <code>std.zest.gpu</code> (SPIR-V 1.6, bare-metal AMD <code>/dev/kfd</code> <code>gfx90c</code>, <code>SimGpu</code>, and <code>std.zest.gpu.trace</code>) ships as a <code>v0.1.2</code> preview; NVIDIA PTX and Apple Metal backends are planned.</li>
+      <li><strong>GPU backends:</strong> Experimental <code>std.zest.gpu</code> (SPIR-V 1.6, bare-metal AMD <code>/dev/kfd</code> <code>gfx90c</code>, <code>SimGpu</code>, and <code>std.zest.gpu.trace</code>) ships as a preview; NVIDIA PTX and Apple Metal backends are planned.</li>
     </ul>
 
     <h2>Roadmap</h2>
+
+    <h3><code>v0.2.0</code> &mdash; Interfaces, Tooling &amp; Backend Speed <span class="badge badge-pass">Released</span></h3>
+    <ul>
+      <li>Go-style <code>interface</code> types in <code>.zest</code> for polymorphism without boilerplate, including read-only interface views, heap-boxed values (<code>Box</code>), shared reference counting (<code>Rc</code>/<code>Weak</code>), interior mutability (<code>Cell</code>/<code>RefCell</code>), and safe read-only cursors.</li>
+      <li>Better editor and CLI tooling: multi-file IDE support (<code>zest lsp</code>) with VS Code, Neovim, and Helix starter configs, built-in error explanations (<code>zest explain</code>), environment health checks (<code>zest doctor</code>), one-command self-updates (<code>zest update</code>), and an AI coding-agent skill.</li>
+      <li>Faster compiled code: <strong>1.17&times; faster</strong> than LLVM overall across an expanded 26-benchmark CPU suite, with improved SIMD vectorization.</li>
+      <li>Zero-dependency GPU timeline traces (<code>.pftrace.gz</code>) that open directly in Perfetto (<code>std.zest.gpu.trace</code>).</li>
+      <li>Test helpers for enforcing memory allocation budgets and catching leaks (<code>std.zest.AllocBudget</code>).</li>
+    </ul>
 
     <h3><code>v0.1.2</code> &mdash; Public Alpha <span class="badge badge-pass">Released</span></h3>
     <ul>
@@ -108,19 +116,11 @@
       <li>50 Lean 4 theorems with 0 <code>sorry</code> placeholders and 233/233 differential backend tests.</li>
     </ul>
 
-    <h3><code>v0.2.0</code> &mdash; Codegen Polish, Interfaces &amp; Fast Linker <span class="badge badge-wip">Next</span></h3>
+    <h3><code>v0.3.0</code> &mdash; GPU Backends &amp; Scale <span class="badge badge-wip">Next</span></h3>
     <ul>
-      <li>Finish <code>aarch64</code> large struct returns (<code>sret</code>).</li>
-      <li>Shrink <code>.text</code> code size toward LLVM parity and close the <code>Tokenizer.next</code> gap.</li>
-      <li>Land Go-style <code>interface</code> support for <code>View</code> and <code>Box</code> in <code>.zest</code>.</li>
-      <li>Expand ergonomics tooling: fuller <code>zest lsp</code>, <code>zest mcp</code>, <code>zest explain</code>, and editor integration.</li>
-      <li>Add a parallel cold linker plus fast incremental relinking.</li>
-    </ul>
-
-    <h3><code>v0.3.0</code> &mdash; Pure-Zest Static <code>libc</code> &amp; Expanded GPU Backends <span class="badge badge-wip">Planned</span></h3>
-    <ul>
-      <li>Expand standalone static <code>libc</code> without <code>-lc</code> to full <code>libm</code>, <code>string</code>, <code>stdlib</code>, and <code>stdio</code> verified against <code>libc-test</code>.</li>
       <li>Expand <code>std.zest.gpu</code> beyond SPIR-V and AMD <code>/dev/kfd</code> to NVIDIA PTX and Apple Metal.</li>
+      <li>Finish <code>aarch64</code> large struct returns (<code>sret</code>), shrink <code>.text</code> code size toward LLVM parity, and close the <code>Tokenizer.next</code> gap.</li>
+      <li>Add a parallel cold linker, fast incremental relinking, and expand standalone static <code>libc</code> without <code>-lc</code> to full <code>libm</code>, <code>string</code>, <code>stdlib</code>, and <code>stdio</code> verified against <code>libc-test</code>.</li>
     </ul>
 
     <h3><code>v1.0</code> &mdash; Self-Hosted Verified Toolchain <span class="badge badge-wip">Target</span></h3>
@@ -132,7 +132,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.2 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

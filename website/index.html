@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.2</span>
+          <span class="brand-ver">v0.2.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -34,11 +34,11 @@
         Fast like C at runtime, fast like Go at build, safe like Rust. A pragmatic Zig fork with compile-time memory safety, no LLVM, and experimental GPU compute.
       </p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="install.html">Install v0.1.2</a>
+        <a class="btn btn-primary" href="install.html">Install v0.2.0</a>
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
-      <ul class="stat-chips" aria-label="Verified v0.1.2 measurements">
-        <li class="stat-chip"><strong>0.95 s</strong><span>clean HTTP build (vs 12.2 s Zig)</span></li>
+      <ul class="stat-chips" aria-label="Verified v0.2.0 measurements">
+        <li class="stat-chip"><strong>0.90 s</strong><span>clean HTTP build (vs 12.6 s Zig)</span></li>
         <li class="stat-chip"><strong>0</strong><span>LLVM dependencies</span></li>
         <li class="stat-chip"><strong>8 / 8</strong><span>memory bugs caught at compile time</span></li>
       </ul>
@@ -52,7 +52,7 @@
         I forked Zig as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those lightweight restrictions also pair cleanly with a self-hosted backend (<code>ZestSSA</code>) that drops LLVM, brings clean builds under a second, and compiles straight to GPUs.
       </p>
       <p>
-        I like where Zig has been heading, but its policy against AI-assisted contributions meant I could never meaningfully contribute there. Forking was the only way to experiment at this pace with AI-assisted development: a non-LLVM compiler, <code>io_uring</code>, experimental GPU compute, and Go-style interfaces on the way in <code>v0.2</code>.
+        I like where Zig has been heading, but its policy against AI-assisted contributions meant I could never meaningfully contribute there. Forking was the only way to experiment at this pace with AI-assisted development: a non-LLVM compiler, <code>io_uring</code>, experimental GPU compute, and Go-style interfaces in <code>v0.2</code>.
       </p>
       <p>
         Zest is still young. Even in the AI age, a compiler and ecosystem take time to bake. Existing <code>.zig</code> files still compile unchanged alongside <code>.zest</code> files, so you can try it one file at a time.
@@ -108,9 +108,9 @@ pub fn main() !void {
           <tbody>
             <tr>
               <td>HTTP server build (clean)</td>
-              <td class="num"><strong>0.95 s</strong></td>
-              <td class="num">12.22 s</td>
-              <td class="num">2.27 s</td>
+              <td class="num"><strong>0.90 s</strong></td>
+              <td class="num">12.61 s</td>
+              <td class="num">2.29 s</td>
             </tr>
             <tr>
               <td>1-fn edit release rebuild</td>
@@ -126,21 +126,21 @@ pub fn main() !void {
             </tr>
             <tr>
               <td>10 CPU benchmarks</td>
-              <td class="num"><strong>135.1 ms</strong></td>
-              <td class="num">159.0 ms</td>
-              <td class="num">&mdash;</td>
+              <td class="num"><strong>129.3 ms</strong></td>
+              <td class="num">163.3 ms</td>
+              <td class="num">148.4 ms</td>
             </tr>
             <tr>
               <td>Async channel ring (200k hops)</td>
-              <td class="num"><strong>11.2 ms</strong></td>
-              <td class="num">99.1 ms</td>
-              <td class="num">13.7 ms</td>
+              <td class="num"><strong>11.3 ms</strong></td>
+              <td class="num">105.6 ms</td>
+              <td class="num">12.5 ms</td>
             </tr>
             <tr>
               <td>Async task fanout (50k tasks)</td>
-              <td class="num">12.2 ms</td>
-              <td class="num"><strong>7.31 ms</strong></td>
-              <td class="num">18.2 ms</td>
+              <td class="num"><strong>11.9 ms</strong></td>
+              <td class="num">15.1 ms</td>
+              <td class="num">18.9 ms</td>
             </tr>
             <tr>
               <td>HTTP/1.1 C=2048 p99 / RSS</td>
@@ -158,7 +158,7 @@ pub fn main() !void {
         </table>
       </div>
       <p class="muted">
-        Zest uses <code>ZestSSA</code> and Linux <code>io_uring</code>; Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile); Rust uses <code>rustc 1.99.1</code> and <code>tokio</code> (warm crate cache, ThinLTO). <a href="benchmarks.html">Full methodology &amp; known gaps &rarr;</a>
+        Zest uses <code>ZestSSA</code> and Linux <code>io_uring</code>; Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile); Rust uses <code>rustc 1.99.1</code> (<code>-O3</code> / <code>tokio</code> ThinLTO); Pure C (<code>gcc -O3</code>) runs the 10 CPU benchmarks in 126.1 ms. <a href="benchmarks.html">Full 4-way &amp; 5-way results &rarr;</a>
       </p>
     </section>
 
@@ -182,7 +182,7 @@ pub fn main() !void {
         </li>
       </ul>
       <p class="muted">
-        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. Experimental zero-LLVM GPU compute (<code>std.zest.gpu</code> &amp; <code>std.zest.gpu.trace</code>) ships as a <code>v0.1.2</code> preview for <code>SimGpu</code> (CPU), Vulkan 1.2+, and bare-metal AMD <code>/dev/kfd</code> (<code>gfx90c</code>), with NVIDIA PTX and Apple Metal planned.
+        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. Experimental zero-LLVM GPU compute (<code>std.zest.gpu</code> &amp; <code>std.zest.gpu.trace</code>) ships in <code>v0.2.0</code> for <code>SimGpu</code> (CPU), Vulkan 1.2+, and bare-metal AMD <code>/dev/kfd</code> (<code>gfx90c</code>), with NVIDIA PTX and Apple Metal planned.
       </p>
     </section>
 
@@ -199,7 +199,7 @@ pub fn main() !void {
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">What changed from Zig, what is still rough, and the plan from <code>v0.1.2</code> to <code>v1.0</code>.</span>
+          <span class="nav-card-desc">What changed from Zig, what is still rough, and the plan from <code>v0.2.0</code> to <code>v1.0</code>.</span>
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
@@ -211,7 +211,7 @@ pub fn main() !void {
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.2 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

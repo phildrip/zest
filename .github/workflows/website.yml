@@ -27,9 +27,11 @@ jobs:
     name: Build & Verify Website
     runs-on: ubuntu-latest
     env:
-      ZEST_VERSION: "0.1.2"
-      ZEST_RELEASE_TAG: "zest-0.1.2"
-      ZEST_SHA256: "34ebf8d16b4c7e2dbbc4c9207a82c987bb04c098b0365d917d295e55dc2be9b1"
+      ZEST_SITE_VERSION: "0.2.0"
+      # Bootstrap compiler used to build website/zest_demo.wasm (bump once zest-0.2.0 is live)
+      ZEST_BOOTSTRAP_VERSION: "0.1.2"
+      ZEST_BOOTSTRAP_RELEASE_TAG: "zest-0.1.2"
+      ZEST_BOOTSTRAP_SHA256: "34ebf8d16b4c7e2dbbc4c9207a82c987bb04c098b0365d917d295e55dc2be9b1"
       ZEST_JOBS: "4"
     steps:
       - name: Checkout repository
@@ -37,13 +39,13 @@ jobs:
 
       - name: Install Zest release binary
         run: |
-          ZEST_TARBALL="zest-${ZEST_VERSION}-x86_64-linux.tar.xz"
+          ZEST_TARBALL="zest-${ZEST_BOOTSTRAP_VERSION}-x86_64-linux.tar.xz"
           ZEST_DIR="${RUNNER_TEMP}/zest-release"
           mkdir -p "${ZEST_DIR}"
           curl -fsSL --retry 3 --retry-delay 2 \
-            "https://github.com/phildrip/zest/releases/download/${ZEST_RELEASE_TAG}/${ZEST_TARBALL}" \
+            "https://github.com/phildrip/zest/releases/download/${ZEST_BOOTSTRAP_RELEASE_TAG}/${ZEST_TARBALL}" \
             -o "${RUNNER_TEMP}/${ZEST_TARBALL}"
-          echo "${ZEST_SHA256}  ${RUNNER_TEMP}/${ZEST_TARBALL}" | sha256sum -c -
+          echo "${ZEST_BOOTSTRAP_SHA256}  ${RUNNER_TEMP}/${ZEST_TARBALL}" | sha256sum -c -
           tar -xJf "${RUNNER_TEMP}/${ZEST_TARBALL}" -C "${ZEST_DIR}" --strip-components=1
           echo "${ZEST_DIR}/bin" >> "${GITHUB_PATH}"
 
@@ -88,7 +90,7 @@ jobs:
           bash -n website/zest-out/site/install.sh
           python3 -c '
           import os, re
-          ver = os.environ["ZEST_VERSION"]
+          ver = os.environ["ZEST_SITE_VERSION"]
           base = "https://github.com/phildrip/zest/releases/download"
           sh_text = open("website/zest-out/site/install.sh").read()
           ps_text = open("website/zest-out/site/install.ps1").read()
@@ -139,7 +141,7 @@ jobs:
           '
           python3 -c '
           import glob, os, re
-          ver = os.environ["ZEST_VERSION"]
+          ver = os.environ["ZEST_SITE_VERSION"]
           expected_brand = f"<span class=\"brand-ver\">v{ver}</span>"
           expected_footer = f"<span>Zest v{ver} &middot;"
           pages = sorted(glob.glob("website/zest-out/site/*.html"))
@@ -161,8 +163,7 @@ jobs:
           index_html = open("website/zest-out/site/index.html").read()
           assert f">Install v{ver}<" in index_html, f"index.html: missing >Install v{ver}<"
           changes_html = open("website/zest-out/site/changes.html").read()
-          expected_heading = f"<h3><code>v{ver}</code> &mdash; Public Alpha <span class=\"badge badge-pass\">Released</span></h3>"
-          assert expected_heading in changes_html, "changes.html: missing Released roadmap heading"
+          assert re.search(rf"<h3><code>v{re.escape(ver)}</code> &mdash; [^<]+ <span class=\"badge badge-pass\">Released</span></h3>", changes_html), "changes.html: missing Released roadmap heading"
           assert "Pre-release" not in changes_html, "changes.html: unexpected Pre-release badge"
           print(f"Version consistency OK (v{ver} across {len(pages)} pages)")
           '

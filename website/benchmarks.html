@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks — Zest</title>
-  <meta name="description" content="ZestSSA build and runtime numbers vs LLVM and Rust, async I/O throughput, deterministic SimIo simulation, and known gaps.">
+  <meta name="description" content="ZestSSA build and runtime numbers vs LLVM (Zig), Rust, Pure C, and Go, async I/O throughput, deterministic SimIo simulation, and known gaps.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.2</span>
+          <span class="brand-ver">v0.2.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -31,7 +31,7 @@
     <div class="container hero-inner">
       <h1>Benchmarks</h1>
       <p class="lead">
-        Measured with the in-repo harnesses on a Ryzen 7 5700G on Linux <code>x86_64</code> with <code>-mcpu=native</code> against upstream Zig <code>0.17.1</code> (LLVM). Every run verifies bit-exact output checksums.
+        Measured with the in-repo harnesses on a Ryzen 7 5700G on Linux <code>x86_64</code> with <code>-mcpu=native</code> against upstream Zig <code>0.17.1</code> (LLVM), Rust, Pure C, and Go. Every run verifies bit-exact output checksums.
       </p>
     </div>
   </section>
@@ -53,8 +53,8 @@
         <tbody>
           <tr>
             <td>10 CPU benchmarks, <code>ReleaseFast</code></td>
-            <td class="num">135.1 ms / 159.0 ms</td>
-            <td><strong>1.18&times; faster</strong>, 10/10 bit-exact</td>
+            <td class="num">129.3 ms / 163.3 ms</td>
+            <td><strong>1.26&times; faster</strong>, 10/10 bit-exact</td>
           </tr>
           <tr>
             <td>Self-host compiler build</td>
@@ -63,76 +63,242 @@
           </tr>
           <tr>
             <td>Clean HTTP server build, <code>-fzest</code></td>
-            <td class="num">952.5 ms / 12.22 s</td>
-            <td><strong>12.8&times; faster</strong></td>
+            <td class="num">901.4 ms / 12.61 s</td>
+            <td><strong>14.0&times; faster</strong></td>
           </tr>
           <tr>
             <td>Clean async suite build, <code>-fzest</code></td>
-            <td class="num">1.09 s / 12.98 s</td>
-            <td><strong>11.9&times; faster</strong></td>
+            <td class="num">987.0 ms / 13.41 s</td>
+            <td><strong>13.6&times; faster</strong></td>
           </tr>
         </tbody>
       </table>
     </div>
     <p class="muted">
-      Enabling <code>-fzest</code> adds zero runtime overhead. It speeds up <code>matmul_f64</code> and <code>dot_f64</code> because the safety checker proves pointer parameters do not overlap, letting the backend optimize memory loads.
+      Enabling <code>-fzest</code> adds zero runtime overhead. It speeds up <code>matmul_f64</code> and <code>dot_f64</code> because the safety checker proves pointer parameters do not overlap, letting the backend optimize memory loads. In <code>v0.2.0</code>, Zest's native backend is also <strong>1.17&times; faster</strong> than LLVM overall across an expanded 26-benchmark CPU suite, with improved SIMD vectorization.
     </p>
+
+    <h2>Head-to-Head vs Rust, C, Go &amp; Zig</h2>
+    <h3>10 CPU Compute Kernels (Zest <code>v0.2.0</code> vs C, Rust &amp; Zig LLVM)</h3>
+    <p class="muted">
+      1 warmup + 5 timed runs (pure compute only, median ms, <code>-mcpu=native</code> / <code>-march=native</code> / <code>-C target-cpu=native</code>), 10/10 bit-exact 64-bit checksum parity across all 4 languages.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Kernel</th>
+            <th class="num">Zest <code>0.2.0</code> (ms)</th>
+            <th class="num">Pure C <code>gcc -O3</code> (ms)</th>
+            <th class="num">Rust <code>-O3</code> (ms)</th>
+            <th class="num">Zig LLVM (ms)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">dot_f64</td>
+            <td class="num">6.074</td>
+            <td class="num"><strong>5.842</strong></td>
+            <td class="num">8.486</td>
+            <td class="num">6.232</td>
+          </tr>
+          <tr>
+            <td class="mono">saxpy_f32</td>
+            <td class="num"><strong>3.790</strong></td>
+            <td class="num">4.203</td>
+            <td class="num">4.026</td>
+            <td class="num">14.457</td>
+          </tr>
+          <tr>
+            <td class="mono">matmul_f64</td>
+            <td class="num">4.830</td>
+            <td class="num"><strong>4.655</strong></td>
+            <td class="num">5.941</td>
+            <td class="num">16.010</td>
+          </tr>
+          <tr>
+            <td class="mono">mandelbrot</td>
+            <td class="num">32.965</td>
+            <td class="num"><strong>31.073</strong></td>
+            <td class="num">32.736</td>
+            <td class="num">32.522</td>
+          </tr>
+          <tr>
+            <td class="mono">crc32_stream</td>
+            <td class="num">29.793</td>
+            <td class="num">29.933</td>
+            <td class="num">29.881</td>
+            <td class="num"><strong>29.779</strong></td>
+          </tr>
+          <tr>
+            <td class="mono">fnv1a_json_scan</td>
+            <td class="num"><strong>6.433</strong></td>
+            <td class="num">6.888</td>
+            <td class="num">6.469</td>
+            <td class="num">7.516</td>
+          </tr>
+          <tr>
+            <td class="mono">utf8_validate</td>
+            <td class="num">10.916</td>
+            <td class="num"><strong>10.623</strong></td>
+            <td class="num">16.208</td>
+            <td class="num">20.737</td>
+          </tr>
+          <tr>
+            <td class="mono">quicksort_u64</td>
+            <td class="num">12.677</td>
+            <td class="num">13.827</td>
+            <td class="num">12.326</td>
+            <td class="num"><strong>12.308</strong></td>
+          </tr>
+          <tr>
+            <td class="mono">hashmap_churn</td>
+            <td class="num">10.350</td>
+            <td class="num"><strong>6.756</strong></td>
+            <td class="num">18.878</td>
+            <td class="num">11.107</td>
+          </tr>
+          <tr>
+            <td class="mono">sha256_bench</td>
+            <td class="num"><strong>10.876</strong></td>
+            <td class="num">11.548</td>
+            <td class="num">11.260</td>
+            <td class="num">11.668</td>
+          </tr>
+          <tr>
+            <td><strong>Total (median)</strong></td>
+            <td class="num">129.3 ms</td>
+            <td class="num"><strong>126.1 ms</strong></td>
+            <td class="num">148.4 ms</td>
+            <td class="num">163.3 ms</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">
+      <strong>10/10 bit-exact checksum parity across all 4 languages.</strong> Zest <code>0.2.0</code> (zero LLVM, <code>-fzest</code> enabled) is <strong>1.26&times; faster</strong> than Zig LLVM (<code>1.41&times;</code> geomean), <strong>1.15&times; faster</strong> than Rust <code>-O3</code> (<code>1.17&times;</code> geomean, winning 8/10 kernels), and within <strong>2.5%</strong> of <code>gcc -O3</code> (winning 5/10 kernels: <code>saxpy_f32</code>, <code>crc32_stream</code>, <code>fnv1a_json_scan</code>, <code>quicksort_u64</code>, <code>sha256_bench</code>).
+    </p>
+    <h3>Keep-Alive HTTP/1.1 Server (<code>C = 2048</code>)</h3>
+    <p>
+      Comparing <code>std.zest.Uring</code> (<code>io_uring</code>, 4 workers) against Pure C (<code>gcc 15.2</code> <code>-O3</code>, 4W <code>epoll</code>), Rust (<code>rustc 1.99.1</code>, <code>tokio</code> 4W <code>epoll</code>, ThinLTO), Go (<code>go 1.25.4</code>, <code>GOMAXPROCS=4</code>), and upstream Zig <code>0.17.1</code> (LLVM, <code>Threaded</code> backend because upstream Zig&rsquo;s <code>std.Io.Uring</code> does not compile). Server processes are restricted to cores 0&ndash;3 and the load generator to cores 4&ndash;7 via <code>taskset</code> (individual worker threads are not pinned), with bit-exact response checksums and 0 errors.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Runtime</th>
+            <th class="num">req/s</th>
+            <th class="num">p99 (&micro;s)</th>
+            <th class="num">RSS (MiB)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Zest (<code>std.zest.Uring</code>, 4W)</strong></td>
+            <td class="num"><strong>255,800</strong></td>
+            <td class="num"><strong>13,820</strong></td>
+            <td class="num"><strong>12.30</strong></td>
+          </tr>
+          <tr>
+            <td>Rust (<code>tokio</code> 4W <code>epoll</code>)</td>
+            <td class="num">253,518</td>
+            <td class="num">15,104</td>
+            <td class="num">13.07</td>
+          </tr>
+          <tr>
+            <td>Pure C (4W <code>epoll</code>)</td>
+            <td class="num">247,506</td>
+            <td class="num">16,640</td>
+            <td class="num">17.68</td>
+          </tr>
+          <tr>
+            <td>Go (4P <code>epoll</code>)</td>
+            <td class="num">221,841</td>
+            <td class="num">14,976</td>
+            <td class="num">20.25</td>
+          </tr>
+          <tr>
+            <td>Zig (<code>Threaded</code>, LLVM)</td>
+            <td class="num">210,620</td>
+            <td class="num">14,976</td>
+            <td class="num">536.87</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">
+      At <code>C = 512</code> under the same 4-vs-4 core split, Zest hits <strong>296,290 req/s</strong> (7.12 MiB RSS) vs Pure C 271,848 req/s, Rust <code>tokio</code> 264,387 req/s, Go 263,490 req/s, and Zig 243,075 req/s.
+    </p>
+
+    <h3>Clean Build Times &amp; In-Process Async (Pinned 4 Cores)</h3>
+    <p class="muted">
+      Warm toolchain/crate caches, median wall time on cores 0&ndash;3, bit-exact checksums across all five languages. Pure C uses <code>pthreads</code> for the in-process workloads; <code>SimIo</code> runs single-threaded deterministic simulation.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th class="num">Zest (<code>Uring</code>)</th>
+            <th class="num">Pure C</th>
+            <th class="num">Go</th>
+            <th class="num">Rust (<code>tokio</code>)</th>
+            <th class="num">Zig (<code>Threaded</code>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Clean HTTP server build</td>
+            <td class="num">901.4 ms</td>
+            <td class="num"><strong>128.3 ms</strong></td>
+            <td class="num">179.3 ms</td>
+            <td class="num">2,285.6 ms</td>
+            <td class="num">12,611.3 ms</td>
+          </tr>
+          <tr>
+            <td>Clean runtime suite build</td>
+            <td class="num">987.0 ms</td>
+            <td class="num"><strong>127.9 ms</strong></td>
+            <td class="num">137.1 ms</td>
+            <td class="num">2,792.1 ms</td>
+            <td class="num">13,409.7 ms</td>
+          </tr>
+          <tr>
+            <td><code>fanout_fanin</code> (50k ops)</td>
+            <td class="num">11.86 ms</td>
+            <td class="num"><strong>8.00 ms</strong></td>
+            <td class="num">13.75 ms</td>
+            <td class="num">18.89 ms</td>
+            <td class="num">15.06 ms</td>
+          </tr>
+          <tr>
+            <td><code>channel_ring</code> (200k hops)</td>
+            <td class="num">11.29 ms (<code>SimIo</code> 10.68 ms)</td>
+            <td class="num">102.91 ms</td>
+            <td class="num"><strong>8.06 ms</strong></td>
+            <td class="num">12.55 ms</td>
+            <td class="num">105.61 ms</td>
+          </tr>
+          <tr>
+            <td><code>mutex_cancel_race</code> (6.4k ops)</td>
+            <td class="num">9.85 ms (<code>SimIo</code> 6.75 ms)</td>
+            <td class="num">135.44 ms</td>
+            <td class="num"><strong>5.12 ms</strong></td>
+            <td class="num">5.45 ms</td>
+            <td class="num">84.66 ms</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
 
     <h2>Details &amp; Reproduction</h2>
     <p>
-      The async harness benchmarks keep-alive HTTP/1.1 servers and in-process concurrency across <code>std.zest.Uring</code> (<code>io_uring</code>), Zig, Rust, Go, and C. <code>SimIo</code> runs the same async code deterministically in memory with fault injection and exact seed replay.
+      Mixed-load HTTP/1.1 tail latency and deterministic <code>SimIo</code> simulation (in-memory fault injection with exact seed replay).
     </p>
 
     <details class="disclosure">
-      <summary>Async I/O Server (<code>std.zest.Uring</code>) &amp; Deterministic Simulation (<code>SimIo</code>)</summary>
+      <summary>Mixed-Load HTTP/1.1 (<code>C = 2048</code>) &amp; Deterministic Simulation (<code>SimIo</code>)</summary>
       <div class="disclosure-body">
-        <p>
-          Keep-alive HTTP/1.1 server at concurrency <code>C = 2048</code>. The server process is restricted to cores 0&ndash;3 and the load generator to cores 4&ndash;7 (via <code>taskset</code>) so they do not share CPUs on a single machine; individual worker threads are not pinned to cores. All runs use 4 worker threads or <code>GOMAXPROCS=4</code>, report 0 errors, and verify response hashes. Upstream Zig <code>0.17.1</code>'s <code>std.Io.Uring</code> does not compile (<code>Io.Operation</code> is missing <code>net_accept</code>), so Zig is benchmarked with its shipping <code>Threaded</code> backend (blocking OS threads).
-        </p>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Runtime</th>
-                <th class="num">req/s</th>
-                <th class="num">p99 (&micro;s)</th>
-                <th class="num">RSS (MiB)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Zest (<code>std.zest.Uring</code>, 4W)</strong></td>
-                <td class="num"><strong>255,800</strong></td>
-                <td class="num"><strong>13,820</strong></td>
-                <td class="num"><strong>12.30</strong></td>
-              </tr>
-              <tr>
-                <td>Zig (<code>Threaded</code>, LLVM)</td>
-                <td class="num">210,620</td>
-                <td class="num">14,976</td>
-                <td class="num">536.87</td>
-              </tr>
-              <tr>
-                <td>Rust (<code>tokio</code> 4W <code>epoll</code>)</td>
-                <td class="num">253,518</td>
-                <td class="num">15,104</td>
-                <td class="num">13.07</td>
-              </tr>
-              <tr>
-                <td>Go (4P <code>epoll</code>)</td>
-                <td class="num">221,841</td>
-                <td class="num">14,976</td>
-                <td class="num">20.25</td>
-              </tr>
-              <tr>
-                <td>Pure C (4W <code>epoll</code>)</td>
-                <td class="num">247,506</td>
-                <td class="num">16,640</td>
-                <td class="num">17.68</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
         <h3>Mixed-Load HTTP/1.1 (<code>C = 2048</code>, 90% fast / 9% medium / 1% heavy)</h3>
         <p class="muted">
           Deterministic per-connection mix (<code>--mix 90:64,9:2000,1:200000</code>): 90% trivial requests, 9% medium work, and 1% heavy CPU spikes (~300&nbsp;&micro;s). Every response is verified bit-for-bit across all three tiers with 0 errors. At <code>C = 64</code> and <code>C = 512</code>, Zest leads in both throughput (<code>270.1k</code> / <code>267.0k req/s</code>) and tail latency. At <code>C = 2048</code>, the numbers reflect a scheduler trade-off: Rust <code>tokio</code>'s LIFO slot keeps reusing hot connections in cache for 5.5% higher throughput, which leaves queued connections waiting longer (<code>32.5 ms</code> p99, <code>46.6 ms</code> p99.9). Zest's <code>io_uring</code> ring drains completions in FIFO order, giving the lowest p99 (<code>14.6 ms</code>) and p99.9 (<code>17.9 ms</code>) of the five runtimes.
@@ -187,60 +353,6 @@
             </tbody>
           </table>
         </div>
-        <h3>In-Process Async &amp; Clean / Incremental Build Times</h3>
-        <p class="muted">
-          Restricted to 4 CPU cores (simulating a 4-vCPU box, not per-thread pinning), median of 5 runtime runs / 3 builds (warm toolchain &amp; crate caches; Rust uses <code>tokio</code> with ThinLTO).
-        </p>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Workload</th>
-                <th class="num">Zest (<code>Uring</code>)</th>
-                <th class="num">Zig (<code>Threaded</code>)</th>
-                <th class="num">Rust (<code>tokio</code>)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>HTTP server build (clean)</td>
-                <td class="num"><strong>952.5 ms</strong></td>
-                <td class="num">12,218.4 ms</td>
-                <td class="num">2,273.7 ms</td>
-              </tr>
-              <tr>
-                <td>Runtime suite build (clean)</td>
-                <td class="num"><strong>1,091.8 ms</strong></td>
-                <td class="num">12,982.1 ms</td>
-                <td class="num">2,710.1 ms</td>
-              </tr>
-              <tr>
-                <td>1-fn edit release rebuild</td>
-                <td class="num"><strong>1,461.9 ms</strong> (22 ms <code>--watch</code>)</td>
-                <td class="num">12,244.2 ms</td>
-                <td class="num">2,260.2 ms</td>
-              </tr>
-              <tr>
-                <td><code>fanout_fanin</code> (50k tasks)</td>
-                <td class="num">12.23 ms</td>
-                <td class="num"><strong>7.31 ms</strong></td>
-                <td class="num">18.23 ms</td>
-              </tr>
-              <tr>
-                <td><code>channel_ring</code> (200k hops)</td>
-                <td class="num"><strong>11.16 ms</strong></td>
-                <td class="num">99.07 ms</td>
-                <td class="num">13.65 ms</td>
-              </tr>
-              <tr>
-                <td><code>mutex_cancel_race</code> (6.4k ops)</td>
-                <td class="num">6.40 ms</td>
-                <td class="num">77.94 ms</td>
-                <td class="num"><strong>3.84 ms</strong></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
         <p class="muted">
           <strong><code>SimIo</code> (<code>async_simio_demo.zest</code>):</strong> Replaces real sockets and clocks with an in-memory fault-injecting simulator that replays deterministically from a seed. 50 randomized failure seeds &times; 24 virtual hours across 300 fibers and 15,684 context switches complete in <strong>14.16&ndash;15.27 ms</strong> with exact seed replay and 7,648 B peak fiber stack usage.
         </p>
@@ -285,7 +397,7 @@
       <summary>Where LLVM Still Wins</summary>
       <div class="disclosure-body">
         <ul>
-          <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.2.0</code>.</li>
+          <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.3.0</code>.</li>
           <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
           <li><strong>Large struct returns on <code>aarch64</code> (<code>sret</code>):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
         </ul>
@@ -308,6 +420,10 @@
 ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --quick
 ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --only safety
 
+# 4-way 10-kernel CPU benchmark (Pure C &amp; Rust alongside Zest/Zig)
+gcc -O3 -march=native benchmarks/kernels.c -lm -o kernels_c &amp;&amp; ./kernels_c
+rustc -C opt-level=3 -C target-cpu=native benchmarks/kernels.rs -o kernels_rs &amp;&amp; ./kernels_rs
+
 # 5-way async HTTP &amp; micro-suite (Zest, Zig, Rust, Go, C)
 python3 benchmarks/async_bench/run_async_bench.py --cache-dir .async_bench_cache
 
@@ -320,7 +436,7 @@ python3 benchmarks/async_bench/run_async_bench.py --http-only --langs zest_nativ
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.2 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

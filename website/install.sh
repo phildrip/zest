@@ -3,23 +3,23 @@
 #
 # Usage:
 #   curl -fsSL https://zestlang.org/install.sh | sh
-#   curl -fsSL https://zestlang.org/install.sh | sh -s -- --version 0.1.2 --dir "$HOME/.zest"
+#   curl -fsSL https://zestlang.org/install.sh | sh -s -- --version 0.2.0 --dir "$HOME/.zest"
 #
 # Flags:
-#   --version <ver>     Zest version to install (default: 0.1.2)
+#   --version <ver>     Zest version to install (default: 0.2.0)
 #   --dir <path>        Installation directory (default: $HOME/.zest)
 #   --no-modify-path    Do not edit shell profile files
 #   -h, --help          Show this help message and exit
 #
 # Environment variables:
-#   ZEST_VERSION            Overrides default version (0.1.2)
+#   ZEST_VERSION            Overrides default version (0.2.0)
 #   ZEST_INSTALL_DIR        Overrides default install directory ($HOME/.zest)
 #   ZEST_NO_MODIFY_PATH=1   Skips shell profile PATH updates
 #   ZEST_RELEASE_BASE_URL   Overrides release download base URL
 
 set -eu
 
-DEFAULT_ZEST_VERSION="0.1.2"
+DEFAULT_ZEST_VERSION="0.2.0"
 DEFAULT_RELEASE_BASE_URL="https://github.com/phildrip/zest/releases/download"
 
 CLEANUP_TMP=""
@@ -42,7 +42,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <ver>     Zest version to install (default: 0.1.2)
+  --version <ver>     Zest version to install (default: 0.2.0)
   --dir <path>        Installation directory (default: $HOME/.zest)
   --no-modify-path    Do not modify shell profile files
   -h, --help          Show this help message and exit

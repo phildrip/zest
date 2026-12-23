@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Install — Zest</title>
-  <meta name="description" content="Download Zest v0.1.2 for Linux, macOS, or Windows, verify checksums, or build from source without LLVM.">
+  <meta name="description" content="Download Zest v0.2.0 for Linux, macOS, or Windows, verify checksums, or build from source without LLVM.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.2</span>
+          <span class="brand-ver">v0.2.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -29,7 +29,7 @@
 
   <section class="hero" aria-label="Introduction">
     <div class="container hero-inner">
-      <h1>Install Zest <code>v0.1.2</code></h1>
+      <h1>Install Zest <code>v0.2.0</code></h1>
       <p class="lead">
         Single compiler binary with the standard library, <code>std.zest</code>, and per-target <code>SHA256SUMS-*.txt</code> checksums. No LLVM or external linker required.
       </p>
@@ -43,7 +43,7 @@
       <section class="os-panel" id="os-linux" data-os-panel="linux" data-os-label="Linux">
         <h3 class="os-panel-heading">Linux (<code>x86_64</code>)</h3>
         <div class="os-panel-meta">
-          <span>Archive: <code>zest-0.1.2-x86_64-linux.tar.xz</code></span>
+          <span>Archive: <code>zest-0.2.0-x86_64-linux.tar.xz</code></span>
           <span>Native async I/O: <code>io_uring</code> (Linux 5.19+ recommended) + <code>pprof</code> CPU profiler</span>
         </div>
         <div class="code-block">
@@ -59,8 +59,8 @@
             <span>Manual install: verify SHA256SUMS-x86_64-linux.txt and unpack</span>
           </div>
           <pre><code class="lang-sh">sha256sum -c SHA256SUMS-x86_64-linux.txt
-tar -xf zest-0.1.2-x86_64-linux.tar.xz
-export PATH="$PWD/zest-0.1.2-x86_64-linux/bin:$PATH"
+tar -xf zest-0.2.0-x86_64-linux.tar.xz
+export PATH="$PWD/zest-0.2.0-x86_64-linux/bin:$PATH"
 zest version</code></pre>
         </div>
       </section>
@@ -68,7 +68,7 @@ zest version</code></pre>
       <section class="os-panel" id="os-macos" data-os-panel="macos" data-os-label="macOS">
         <h3 class="os-panel-heading">macOS (<code>aarch64</code> / Apple Silicon)</h3>
         <div class="os-panel-meta">
-          <span>Archive: <code>zest-0.1.2-aarch64-macos.tar.xz</code></span>
+          <span>Archive: <code>zest-0.2.0-aarch64-macos.tar.xz</code></span>
           <span>Native async I/O: <code>kqueue</code> &middot; Native Apple Silicon binary</span>
         </div>
         <div class="code-block">
@@ -84,8 +84,8 @@ zest version</code></pre>
             <span>Manual install: verify SHA256SUMS-aarch64-macos.txt and unpack</span>
           </div>
           <pre><code class="lang-sh">shasum -a 256 -c SHA256SUMS-aarch64-macos.txt
-tar -xf zest-0.1.2-aarch64-macos.tar.xz
-export PATH="$PWD/zest-0.1.2-aarch64-macos/bin:$PATH"
+tar -xf zest-0.2.0-aarch64-macos.tar.xz
+export PATH="$PWD/zest-0.2.0-aarch64-macos/bin:$PATH"
 zest version</code></pre>
         </div>
       </section>
@@ -93,7 +93,7 @@ zest version</code></pre>
       <section class="os-panel" id="os-windows" data-os-panel="windows" data-os-label="Windows">
         <h3 class="os-panel-heading">Windows (<code>x86_64</code>)</h3>
         <div class="os-panel-meta">
-          <span>Archive: <code>zest-0.1.2-x86_64-windows.zip</code></span>
+          <span>Archive: <code>zest-0.2.0-x86_64-windows.zip</code></span>
           <span>Native async I/O: <code>IOCP</code> &middot; Native Windows binary (<code>bin\zest.exe</code>)</span>
         </div>
         <div class="code-block">
@@ -108,10 +108,10 @@ zest version</code></pre>
             <span>powershell</span>
             <span>Manual install: verify checksum, extract, and run zest.exe</span>
           </div>
-          <pre><code class="lang-ps">Get-FileHash .\zest-0.1.2-x86_64-windows.zip -Algorithm SHA256
+          <pre><code class="lang-ps">Get-FileHash .\zest-0.2.0-x86_64-windows.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS-x86_64-windows.txt
-Expand-Archive .\zest-0.1.2-x86_64-windows.zip -DestinationPath .\zest
-$env:PATH = "$PWD\zest\zest-0.1.2-x86_64-windows\bin;$env:PATH"
+Expand-Archive .\zest-0.2.0-x86_64-windows.zip -DestinationPath .\zest
+$env:PATH = "$PWD\zest\zest-0.2.0-x86_64-windows\bin;$env:PATH"
 zest.exe version</code></pre>
         </div>
       </section>
@@ -133,6 +133,23 @@ zest build run</code></pre>
     <p class="muted">
       <code>zest</code> compiles both <code>.zest</code> and <code>.zig</code> files. See <a href="changes.html">Changes</a> for versioning and Zig compatibility details.
     </p>
+
+    <h2>Updating &amp; Diagnostics</h2>
+    <p>
+      Run <code>zest update</code> to download, SHA-256 verify, and install the latest release in place, and <code>zest doctor</code> to check your toolchain, native async I/O backend, cache, workspace, and GPU availability.
+    </p>
+
+    <h2>Editor &amp; AI Agent Setup</h2>
+    <p>
+      For go-to-definition, hover, and live diagnostics in VS Code, Neovim, or Helix, Zest includes a built-in language server (<code>zest lsp</code>) with starter configs in the <code>phildrip/zest</code> repository under <code>editors/</code>. To give AI coding agents Zest's syntax and safety rules, install the agent skill:
+    </p>
+    <div class="code-block">
+      <div class="code-block-header">
+        <span>shell</span>
+        <span>Install the Zest agent skill</span>
+      </div>
+      <pre><code class="lang-sh">npx skills add phildrip/zest</code></pre>
+    </div>
 
     <h2>Build From Source &amp; Run Tests</h2>
     <p>
@@ -181,7 +198,7 @@ cd proofs/lean4 &amp;&amp; lake build</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.2 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
