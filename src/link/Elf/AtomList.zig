@@ -100,7 +100,8 @@ pub fn write(list: AtomList, buffer: *std.Io.Writer.Allocating, undefs: anytype,
     log.debug("writing atoms in section '{s}'", .{elf_file.getShString(osec.sh_name)});
 
     const list_size = math.cast(usize, list.size) orelse return error.Overflow;
-    try buffer.writer.splatByteAll(0, list_size);
+    const fill_byte = elf_file.sectionFillByte(osec);
+    try buffer.writer.splatByteAll(fill_byte, list_size);
 
     for (list.atoms.keys()) |ref| {
         const atom_ptr = elf_file.atom(ref).?;
@@ -137,8 +138,9 @@ pub fn writeRelocatable(list: AtomList, buffer: *std.array_list.Managed(u8), elf
     log.debug("writing atoms in section '{s}'", .{elf_file.getShString(osec.sh_name)});
 
     const list_size = math.cast(usize, list.size) orelse return error.Overflow;
+    const fill_byte = elf_file.sectionFillByte(osec);
     try buffer.ensureUnusedCapacity(list_size);
-    buffer.appendNTimesAssumeCapacity(0, list_size);
+    buffer.appendNTimesAssumeCapacity(fill_byte, list_size);
 
     for (list.atoms.keys()) |ref| {
         const atom_ptr = elf_file.atom(ref).?;

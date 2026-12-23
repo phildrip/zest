@@ -101,6 +101,7 @@ pub const Feature = enum {
     harden_sls_ijmp,
     harden_sls_ret,
     hreset,
+    ibt,
     idivl_to_divb,
     idivq_to_divl,
     inline_asm_use_gpr32,
@@ -153,6 +154,7 @@ pub const Feature = enum {
     retpoline_external_thunk,
     retpoline_indirect_branches,
     retpoline_indirect_calls,
+    return_thunk_extern,
     rtm,
     sahf,
     sbb_dep_breaking,
@@ -793,6 +795,11 @@ pub const all_features = blk: {
         .description = "Has hreset instruction",
         .dependencies = featureSet(&[_]Feature{}),
     };
+    result[@backingInt(Feature.ibt)] = .{
+        .llvm_name = null,
+        .description = "Emit endbr64 at function entry for x86_64 Indirect Branch Tracking (CONFIG_X86_KERNEL_IBT)",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
     result[@backingInt(Feature.idivl_to_divb)] = .{
         .llvm_name = "idivl-to-divb",
         .description = "Use 8-bit divide for positive values less than 256",
@@ -1060,6 +1067,11 @@ pub const all_features = blk: {
     result[@backingInt(Feature.retpoline_indirect_calls)] = .{
         .llvm_name = "retpoline-indirect-calls",
         .description = "Remove speculation of indirect calls from the generated code",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.return_thunk_extern)] = .{
+        .llvm_name = null,
+        .description = "Emit jmp __x86_return_thunk on function returns (Linux MITIGATION_RETHUNK)",
         .dependencies = featureSet(&[_]Feature{}),
     };
     result[@backingInt(Feature.rtm)] = .{

@@ -207,7 +207,7 @@ pub fn init(self: *ZigObject, elf_file: *Elf, options: InitOptions) !void {
                 self.debug_rnglists_index = try addSectionSymbolWithAtom(self, gpa, ".debug_rnglists", .@"1", osec);
             }
 
-            if (self.eh_frame_index == null) {
+            if (comp.config.any_unwind_tables and self.eh_frame_index == null) {
                 const osec = try elf_file.addSection(.{
                     .name = try elf_file.insertShString(".eh_frame"),
                     .type = if (elf_file.getTarget().cpu.arch == .x86_64)
@@ -314,7 +314,7 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
 
         // TODO invert this logic so that we manage the output section with the atom, not the
         // other way around
-        for ([_]u32{
+        for ([_]?u32{
             self.debug_info_index.?,
             self.debug_abbrev_index.?,
             self.debug_str_index.?,
@@ -323,7 +323,7 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
             self.debug_line_str_index.?,
             self.debug_loclists_index.?,
             self.debug_rnglists_index.?,
-            self.eh_frame_index.?,
+            self.eh_frame_index,
         }, [_]*Dwarf.Section{
             &dwarf.debug_info.section,
             &dwarf.debug_abbrev.section,
@@ -344,7 +344,8 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
             .debug_loclists,
             .debug_rnglists,
             .debug_frame,
-        }) |sym_index, sect, sect_index| {
+        }) |maybe_sym_index, sect, sect_index| {
+            const sym_index = maybe_sym_index orelse continue;
             const sym = self.symbol(sym_index);
             const atom_ptr = self.atom(sym.ref.index).?;
             if (!atom_ptr.alive) continue;

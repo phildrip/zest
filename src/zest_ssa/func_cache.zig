@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 16;
+pub const CACHE_FORMAT_VERSION: u32 = 18;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -147,6 +147,8 @@ pub const IselFlags = struct {
     has_fma: bool,
     needs_stack_probe: bool,
     allow_abs_sym_sib: bool = false,
+    use_sysv_auto_regs: bool = false,
+    has_sse2: bool = true,
 };
 
 /// All compilation and target parameters that influence ZestSSA passes after `lower_air`.
@@ -161,6 +163,8 @@ pub const CacheConfig = struct {
     strip: bool,
     any_error_tracing: bool,
     allow_jump_table: bool,
+    use_rethunk: bool = false,
+    use_ibt: bool = false,
     needs_stack_probe: bool,
     arch: std.Target.Cpu.Arch,
     os_tag: std.Target.Os.Tag,
@@ -175,7 +179,7 @@ pub const CacheConfig = struct {
 comptime {
     // Guard against silently omitting newly added VecConfig or IselFlags fields from computeKey.
     assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 9);
-    assert(@typeInfo(IselFlags).@"struct".field_names.len == 12);
+    assert(@typeInfo(IselFlags).@"struct".field_names.len == 14);
 }
 
 /// Bidirectional mapping between the current compilation's raw `Nav.Index` integers and
@@ -329,6 +333,8 @@ pub fn computeKey(
     hashBool(&h, config.strip);
     hashBool(&h, config.any_error_tracing);
     hashBool(&h, config.allow_jump_table);
+    hashBool(&h, config.use_rethunk);
+    hashBool(&h, config.use_ibt);
     hashBool(&h, config.needs_stack_probe);
     hashU32(&h, @backingInt(config.arch));
     hashU32(&h, @backingInt(config.os_tag));
@@ -358,6 +364,8 @@ pub fn computeKey(
     hashBool(&h, config.isel_opts.has_fma);
     hashBool(&h, config.isel_opts.needs_stack_probe);
     hashBool(&h, config.isel_opts.allow_abs_sym_sib);
+    hashBool(&h, config.isel_opts.use_sysv_auto_regs);
+    hashBool(&h, config.isel_opts.has_sse2);
 
     // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed so
     //    structurally identical monomorphized generics can share a cache entry).

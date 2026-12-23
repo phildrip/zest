@@ -13,6 +13,7 @@ const Compilation = @import("Compilation.zig");
 const InternPool = @import("InternPool.zig");
 const Zcu = @import("Zcu.zig");
 const link = @import("link.zig");
+const x86_64_abi = @import("codegen/x86_64/abi.zig");
 
 pub const ir = @import("zest_ssa/ir.zig");
 pub const cfg = @import("zest_ssa/cfg.zig");
@@ -71,12 +72,9 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
     switch (target_res.cpu.arch) {
         .x86_64 => {
             if (mod.optimize_mode == .debug) return false;
-            if (target_res.cpu.has(.x86, .soft_float) or
-                !target_res.cpu.has(.x86, .sse2) or
-                !target_res.cpu.has(.x86, .cmov))
-            {
-                return false;
-            }
+            // Allow GP-only targets (`-sse2` / `+soft_float`, e.g. Linux kernel objects):
+            // `isel` lowers copies/zero-inits with GP `movq` and falls back only on FP/vector IR.
+            if (!target_res.cpu.has(.x86, .cmov)) return false;
             return true;
         },
         .aarch64 => {
@@ -101,6 +99,9 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
 fn vecConfigForTarget(target: std.Target) vec_loop.VecConfig {
     return switch (target.cpu.arch) {
         .x86_64 => blk: {
+            if (!target.cpu.has(.x86, .sse2) or target.cpu.has(.x86, .soft_float)) {
+                break :blk .{};
+            }
             const has_avx2 = target.cpu.has(.x86, .avx2);
             const has_sse4_1 = target.cpu.has(.x86, .sse4_1);
             break :blk .{
@@ -166,8 +167,9 @@ pub fn tryGenerateX86_64(
         false;
     const budget_mode = stackBudgetMode(comp.environ_map);
 
-    const has_avx2 = target_res.cpu.has(.x86, .avx2);
-    const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);
+    const has_sse2 = target_res.cpu.has(.x86, .sse2) and !target_res.cpu.has(.x86, .soft_float);
+    const has_avx2 = has_sse2 and target_res.cpu.has(.x86, .avx2);
+    const has_sse4_1 = has_sse2 and target_res.cpu.has(.x86, .sse4_1);
 
     var lower_why: ?[]const u8 = null;
     var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
@@ -209,17 +211,26 @@ pub fn tryGenerateX86_64(
         .has_bmi = target_res.cpu.has(.x86, .bmi),
         .has_bmi2 = target_res.cpu.has(.x86, .bmi2),
         .has_popcnt = target_res.cpu.has(.x86, .popcnt),
-        .has_ssse3 = target_res.cpu.has(.x86, .ssse3),
+        .has_ssse3 = has_sse2 and target_res.cpu.has(.x86, .ssse3),
         .has_sse4_1 = has_sse4_1,
-        .has_avx = target_res.cpu.has(.x86, .avx),
+        .has_avx = has_sse2 and target_res.cpu.has(.x86, .avx),
         .has_avx2 = has_avx2,
-        .has_fma = target_res.cpu.has(.x86, .fma),
+        .has_fma = has_sse2 and target_res.cpu.has(.x86, .fma),
         .needs_stack_probe = target_res.os.tag == .windows,
         .allow_abs_sym_sib = allow_abs_sym_sib,
+        .use_sysv_auto_regs = x86_64_abi.useKernelSysvAutoRegs(target_res),
+        .has_sse2 = has_sse2,
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
-    const allow_jump_table = true;
+    // Disable jump tables when retpoline or IBT is active:
+    // - retpoline forbids indirect jumps (`MITIGATION_RETPOLINE`);
+    // - IBT (`endbr64`) faults with `#CP` on indirect jumps to basic-block targets lacking `endbr64`.
+    const has_retpoline = target_res.cpu.has(.x86, .retpoline) or
+        target_res.cpu.has(.x86, .retpoline_indirect_branches);
+    const use_rethunk = target_res.cpu.has(.x86, .return_thunk_extern);
+    const use_ibt = target_res.cpu.has(.x86, .ibt);
+    const allow_jump_table = !has_retpoline and !use_ibt;
 
     // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
     // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
@@ -245,6 +256,8 @@ pub fn tryGenerateX86_64(
             .strip = mod.strip,
             .any_error_tracing = comp.config.any_error_tracing,
             .allow_jump_table = allow_jump_table,
+            .use_rethunk = use_rethunk,
+            .use_ibt = use_ibt,
             .needs_stack_probe = isel_opts.needs_stack_probe,
             .arch = target_res.cpu.arch,
             .os_tag = target_res.os.tag,
@@ -265,6 +278,8 @@ pub fn tryGenerateX86_64(
                 .has_fma = isel_opts.has_fma,
                 .needs_stack_probe = isel_opts.needs_stack_probe,
                 .allow_abs_sym_sib = isel_opts.allow_abs_sym_sib,
+                .use_sysv_auto_regs = isel_opts.use_sysv_auto_regs,
+                .has_sse2 = isel_opts.has_sse2,
             },
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
@@ -505,7 +520,7 @@ pub fn tryGenerateX86_64(
     };
     defer alloc.deinit(gpa);
 
-    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
+    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table, use_rethunk, use_ibt) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});
