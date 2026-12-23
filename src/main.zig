@@ -114,6 +114,7 @@ const normal_usage =
     \\  std              View standard library documentation in a browser
     \\  libc             Display native libc paths file or validate one
     \\  targets          List available compilation targets
+    \\  update           Update Zest toolchain from GitHub Releases
     \\  version          Print version number and exit
     \\  zen              Print Zen of Zig and exit
     \\
@@ -273,6 +274,7 @@ const Cmd = enum {
     objdump,
     std,
     targets,
+    update,
     version,
     env,
     reduce,
@@ -429,6 +431,10 @@ fn mainArgs(
         .lsp => {
             dev.check(.lsp_command);
             return @import("zest_lsp.zig").run(gpa, arena, io, cmd_args, environ_map);
+        },
+        .update => {
+            dev.check(.update_command);
+            return @import("zest_update.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
         },
         .objcopy => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
