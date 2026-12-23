@@ -713,6 +713,9 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
     // 2. Affine heap owners (must be moved or `deinit`'d before scope exit).
     const owner_names = [_][]const u8{
         "Box",
+        "Rc",
+        "Weak",
+        "RefCell",
         "OwnedSlice",
         "SlotMap",
         "Arena",
@@ -751,6 +754,8 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
 
     // 4. Plain copyable scalar values.
     const value_names = [_][]const u8{
+        "Cell",
+        "Identity",
         "bool",
         "void",
         "usize",
@@ -2085,7 +2090,14 @@ const StdZestEntry = struct {
 
 const std_zest_members = [_]StdZestEntry{
     .{ .label = "OwnedSlice", .kind = .@"struct", .detail = "Owner: affine heap-allocated slice" },
-    .{ .label = "Box", .kind = .@"struct", .detail = "Owner: affine single-item heap box" },
+    .{ .label = "Box", .kind = .@"struct", .detail = "Owner: affine single-item or Box(I) heap box" },
+    .{ .label = "Rc", .kind = .@"struct", .detail = "Owner: reference-counted shared Rc(T) / Rc(I)" },
+    .{ .label = "Weak", .kind = .@"struct", .detail = "Owner: non-owning weak reference Weak(T) / Weak(I)" },
+    .{ .label = "Cell", .kind = .@"struct", .detail = "Value: zero-cost interior mutability for Value types" },
+    .{ .label = "RefCell", .kind = .@"struct", .detail = "Owner: dynamic runtime borrow-checked interior mutability" },
+    .{ .label = "Identity", .kind = .@"struct", .detail = "Value: type-safe object identity token" },
+    .{ .label = "identityOf", .kind = .function, .detail = "Compute Identity for a pointer or interface view" },
+    .{ .label = "AllocBudget", .kind = .@"struct", .detail = "Allocator wrapper with alloc-count/byte caps and leak assertions" },
     .{ .label = "Arena", .kind = .@"struct", .detail = "Owner: arena-backed allocator" },
     .{ .label = "SlotMap", .kind = .@"struct", .detail = "Owner: generational handle-indexed map" },
     .{ .label = "OutSlice", .kind = .@"struct", .detail = "View: write-only output slice builder" },
@@ -2156,6 +2168,11 @@ pub fn completeAtPosition(
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(gpa);
 
+    // Suppress completions inside comments, multiline strings, string literals, or char literals.
+    if (isCursorInCommentOrString(source, byte_offset)) {
+        return try out.toOwnedSlice(gpa);
+    }
+
     // 1. `@` builtin completion.
     if (word_start > 0 and source[word_start - 1] == '@') {
         for (zest_builtins) |b| {
@@ -2200,10 +2217,67 @@ pub fn completeAtPosition(
         return try out.toOwnedSlice(gpa);
     }
 
-    // 3. Bare identifier completion: local bindings in enclosing scope + top-level decls.
+    const zest_keywords = [_]BuiltinEntry{
+        .{ .label = "interface", .detail = "Go-style structural interface declaration" },
+        .{ .label = "struct", .detail = "Composite data structure" },
+        .{ .label = "enum", .detail = "Tagged enumeration type" },
+        .{ .label = "union", .detail = "Tagged or untagged union type" },
+        .{ .label = "comptime", .detail = "Compile-time evaluated expression or parameter" },
+        .{ .label = "defer", .detail = "Execute cleanup on scope exit" },
+        .{ .label = "errdefer", .detail = "Execute cleanup on error return" },
+    };
+
+    // 3. Bare identifier completion: local bindings in enclosing scope, top-level decls, and keywords.
     try collectLocalCompletions(gpa, &tree, tree.rootDecls(), byte_offset, prefix, &out, &seen);
     try collectDeclCompletions(gpa, &tree, tree.rootDecls(), false, prefix, &out, &seen);
+    for (zest_keywords) |kw| {
+        if (mem.startsWith(u8, kw.label, prefix)) {
+            try appendCompletionUnique(gpa, &out, &seen, kw.label, .keyword, kw.detail);
+        }
+    }
     return try out.toOwnedSlice(gpa);
+}
+
+/// Returns true if `byte_offset` on its current line sits inside a `//` line comment,
+/// a `\\` multiline string literal, an unclosed `"..."` double-quoted string literal,
+/// or an unclosed `'...'` character literal (respecting backslash escapes).
+fn isCursorInCommentOrString(source: []const u8, byte_offset: usize) bool {
+    const line_start = if (mem.lastIndexOfScalar(u8, source[0..byte_offset], '\n')) |nl| nl + 1 else 0;
+    const line = source[line_start..byte_offset];
+    const trimmed = mem.trimStart(u8, line, " \t");
+    if (mem.startsWith(u8, trimmed, "//") or mem.startsWith(u8, trimmed, "\\\\")) {
+        return true;
+    }
+    var in_string = false;
+    var in_char = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (in_string) {
+            if (c == '\\') {
+                i += 1; // Skip escaped character (`\"`, `\\`, etc.).
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else if (in_char) {
+            if (c == '\\') {
+                i += 1; // Skip escaped character (`\'`, `\\`, etc.).
+            } else if (c == '\'') {
+                in_char = false;
+            }
+        } else {
+            if (c == '"') {
+                in_string = true;
+            } else if (c == '\'') {
+                in_char = true;
+            } else if (c == '/' and i + 1 < line.len and line[i + 1] == '/') {
+                return true;
+            } else if (c == '\\' and i + 1 < line.len and line[i + 1] == '\\') {
+                return true;
+            }
+        }
+    }
+    return in_string or in_char;
 }
 
 fn completeMemberAccess(
@@ -2600,13 +2674,14 @@ fn classifyInitializerTokens(tree: *const Ast, init_node: Ast.Node.Index) ?Owner
                 if (mem.eql(u8, ident, n)) return .linear;
             }
             const owner_names = [_][]const u8{
-                "Box",                         "OwnedSlice",
-                "SlotMap",                     "Arena",
-                "Uring",                       "ArrayListUnmanaged",
-                "ArrayList",                   "HashMapUnmanaged",
-                "AutoHashMapUnmanaged",        "StringHashMapUnmanaged",
-                "StringArrayHashMapUnmanaged", "BufSet",
-                "ArenaAllocator",
+                "Box",                    "OwnedSlice",
+                "Rc",                     "Weak",
+                "RefCell",                "SlotMap",
+                "Arena",                  "Uring",
+                "ArrayListUnmanaged",     "ArrayList",
+                "HashMapUnmanaged",       "AutoHashMapUnmanaged",
+                "StringHashMapUnmanaged", "StringArrayHashMapUnmanaged",
+                "BufSet",                 "ArenaAllocator",
             };
             for (owner_names) |n| {
                 if (mem.eql(u8, ident, n)) return .owner;
@@ -5502,6 +5577,67 @@ test "textDocument/completion completes @ builtins, std.zest members, locals, an
         }
         try std.testing.expect(found_local);
     }
+
+    // 5. Keyword `interface` and v0.2 std.zest members (Rc, Weak, Cell, RefCell, Identity, AllocBudget)
+    {
+        const kw_src: [:0]const u8 = "const Greeter = inter";
+        const kw_items = try completeAtPosition(gpa, io, kw_src, .{ .line = 0, .character = 21 }, null);
+        defer freeCompletionItems(gpa, kw_items);
+        var found_iface = false;
+        for (kw_items) |it| {
+            if (mem.eql(u8, it.label, "interface")) found_iface = true;
+        }
+        try std.testing.expect(found_iface);
+
+        const v2_src: [:0]const u8 = "const x = std.zest.";
+        const v2_items = try completeAtPosition(gpa, io, v2_src, .{ .line = 0, .character = 19 }, null);
+        defer freeCompletionItems(gpa, v2_items);
+        const expected = [_][]const u8{ "Rc", "Weak", "Cell", "RefCell", "Identity", "identityOf", "AllocBudget" };
+        for (expected) |name| {
+            var found = false;
+            for (v2_items) |it| {
+                if (mem.eql(u8, it.label, name)) {
+                    found = true;
+                    if (mem.eql(u8, name, "AllocBudget")) {
+                        try std.testing.expectEqualStrings(
+                            "Allocator wrapper with alloc-count/byte caps and leak assertions",
+                            it.detail.?,
+                        );
+                    }
+                }
+            }
+            try std.testing.expect(found);
+        }
+
+        // `zest_keywords` must NOT leak into `std.zest.`, strings, `@import("...")`, multiline strings, or comments.
+        for (v2_items) |it| {
+            try std.testing.expect(it.kind != .keyword);
+        }
+        const suppressed_cases = [_]struct { src: [:0]const u8, col: u32 }{
+            .{ .src = "const m = @import(\"inter", .col = 24 },
+            .{ .src = "const s = \"str", .col = 14 },
+            .{ .src = "const ml = \\\\inter", .col = 18 },
+            .{ .src = "// inter", .col = 8 },
+            .{ .src = "// std.zest.", .col = 12 },
+            .{ .src = "const s = \"std.zest.", .col = 20 },
+            .{ .src = "// @imp", .col = 7 },
+        };
+        for (suppressed_cases) |sc| {
+            const sup_items = try completeAtPosition(gpa, io, sc.src, .{ .line = 0, .character = sc.col }, null);
+            defer freeCompletionItems(gpa, sup_items);
+            try std.testing.expectEqual(@as(usize, 0), sup_items.len);
+        }
+
+        // Char literal containing `"` must NOT trigger string suppression for following code.
+        const char_src: [:0]const u8 = "if (c == '\"') const x = inter";
+        const char_items = try completeAtPosition(gpa, io, char_src, .{ .line = 0, .character = 29 }, null);
+        defer freeCompletionItems(gpa, char_items);
+        var found_char_iface = false;
+        for (char_items) |it| {
+            if (mem.eql(u8, it.label, "interface")) found_char_iface = true;
+        }
+        try std.testing.expect(found_char_iface);
+    }
 }
 
 test "textDocument/inlayHint emits Owner/View/Linear badges, skips explicit annotations, and filters range" {
@@ -5512,20 +5648,24 @@ test "textDocument/inlayHint emits Owner/View/Linear badges, skips explicit anno
         \\    const explicit: std.zest.Box(u32) = try std.zest.Box(u32).init(alloc, 8);
         \\    const scalar = 42;
         \\    var tg = std.zest.TaskGroup.init();
-        \\    _ = .{ box, explicit, scalar, &tg, buf, count };
+        \\    const rc = try std.zest.Rc(u32).init(alloc, 9);
+        \\    var cell = std.zest.RefCell(u32).init(0);
+        \\    _ = .{ box, explicit, scalar, &tg, buf, count, rc, &cell };
         \\}
     ;
 
-    // Request range covering lines 0..4
+    // Request range covering lines 0..6
     const hints = try collectInlayHints(gpa, src, .{
         .start = .{ .line = 0, .character = 0 },
-        .end = .{ .line = 4, .character = 80 },
+        .end = .{ .line = 6, .character = 80 },
     });
     defer freeInlayHints(gpa, hints);
 
     var saw_box_owner = false;
     var saw_tg_linear = false;
     var saw_buf_view = false;
+    var saw_rc_owner = false;
+    var saw_refcell_owner = false;
     var saw_explicit_line = false;
     var saw_scalar_line = false;
 
@@ -5533,6 +5673,8 @@ test "textDocument/inlayHint emits Owner/View/Linear badges, skips explicit anno
         if (h.position.line == 1 and mem.indexOf(u8, h.label, "Owner") != null) saw_box_owner = true;
         if (h.position.line == 4 and mem.indexOf(u8, h.label, "Linear") != null) saw_tg_linear = true;
         if (h.position.line == 0 and mem.indexOf(u8, h.label, "View") != null) saw_buf_view = true;
+        if (h.position.line == 5 and mem.indexOf(u8, h.label, "Owner") != null) saw_rc_owner = true;
+        if (h.position.line == 6 and mem.indexOf(u8, h.label, "Owner") != null) saw_refcell_owner = true;
         if (h.position.line == 2) saw_explicit_line = true;
         if (h.position.line == 3) saw_scalar_line = true;
     }
@@ -5540,6 +5682,8 @@ test "textDocument/inlayHint emits Owner/View/Linear badges, skips explicit anno
     try std.testing.expect(saw_box_owner);
     try std.testing.expect(saw_tg_linear);
     try std.testing.expect(saw_buf_view);
+    try std.testing.expect(saw_rc_owner);
+    try std.testing.expect(saw_refcell_owner);
     try std.testing.expect(!saw_explicit_line);
     try std.testing.expect(!saw_scalar_line);
 
@@ -5551,6 +5695,32 @@ test "textDocument/inlayHint emits Owner/View/Linear badges, skips explicit anno
     defer freeInlayHints(gpa, narrow);
     try std.testing.expectEqual(@as(usize, 1), narrow.len);
     try std.testing.expectEqual(@as(u32, 1), narrow[0].position.line);
+}
+
+test "classifyOwnership and hover classify Rc, Weak, RefCell as Owner and Cell, Identity as Value" {
+    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.Rc(u32)"));
+    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.Weak(u32)"));
+    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.RefCell(u32)"));
+    try std.testing.expectEqual(OwnershipKind.value, classifyOwnership("std.zest.Cell(u32)"));
+    try std.testing.expectEqual(OwnershipKind.value, classifyOwnership("std.zest.Identity"));
+
+    const gpa = std.testing.allocator;
+    const src: [:0]const u8 =
+        \\pub fn demo(rc: std.zest.Rc(u32), cell: std.zest.Cell(u32), id: std.zest.Identity) void {
+        \\    _ = .{ rc, cell, id };
+        \\}
+    ;
+    const h_rc = (try hoverAtPosition(gpa, src, .{ .line = 0, .character = 12 })).?;
+    defer h_rc.deinit(gpa);
+    try std.testing.expect(mem.indexOf(u8, h_rc.markdown, "Owner") != null);
+
+    const h_cell = (try hoverAtPosition(gpa, src, .{ .line = 0, .character = 34 })).?;
+    defer h_cell.deinit(gpa);
+    try std.testing.expect(mem.indexOf(u8, h_cell.markdown, "Value") != null);
+
+    const h_id = (try hoverAtPosition(gpa, src, .{ .line = 0, .character = 60 })).?;
+    defer h_id.deinit(gpa);
+    try std.testing.expect(mem.indexOf(u8, h_id.markdown, "Value") != null);
 }
 
 test "LSP session advertises completionProvider and inlayHintProvider and handles both requests" {

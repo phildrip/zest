@@ -75,5 +75,37 @@
       "}"
     ],
     "description": "Zest function declaration"
+  },
+  "Interface": {
+    "prefix": "interface",
+    "body": [
+      "const ${1:Name} = interface {",
+      "    fn ${2:method}(self: *const Self) ${3:void};",
+      "",
+      "    fn ${4:defaultMethod}(self: *const Self) ${5:void} {",
+      "        self.${2:method}();",
+      "        $0",
+      "    }",
+      "};"
+    ],
+    "description": "Go-style structural interface with an optional default virtual method"
+  },
+  "Box Interface": {
+    "prefix": "boxiface",
+    "body": [
+      "var ${1:boxed} = std.zest.Box(${2:Iface}).fromBox(${3:concrete_box});",
+      "defer ${1:boxed}.deinit(${4:alloc});",
+      "$0"
+    ],
+    "description": "Zero-reallocation owned polymorphic Box(I) from Box(Concrete)"
+  },
+  "Rc Interface": {
+    "prefix": "rciface",
+    "body": [
+      "var ${1:shared} = try std.zest.Rc(${2:Iface}).init(${3:alloc}, ${4:value});",
+      "defer ${1:shared}.deinit(${3:alloc});",
+      "$0"
+    ],
+    "description": "Reference-counted shared polymorphic Rc(I) with defer deinit"
   }
 }

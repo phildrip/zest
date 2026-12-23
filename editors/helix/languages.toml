@@ -2,7 +2,7 @@
 #
 # Copy the sections below into your Helix `languages.toml` to enable:
 # - `.zest` file recognition with Zig Tree-sitter highlighting
-# - Built-in `zest lsp` diagnostics, hover, go-to-definition, symbols, and quick-fixes
+# - Built-in `zest lsp` diagnostics, completions (`interface`, `std.zest`), inlay hints, hover, go-to-definition, symbols, and quick-fixes
 # - Canonical formatting via `zest fmt --stdin`
 
 [language-server.zest-lsp]

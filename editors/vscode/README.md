@@ -4,8 +4,8 @@ Syntax highlighting, Core `.zest` snippets, and built-in Language Server (`zest 
 
 ## Features
 
-- Syntax highlighting for `.zest` files (keywords, primitive types, `std.zest` ownership/concurrency types, `@builtins`, doc comments, multiline strings)
-- Practical Core `.zest` snippets (`ownedslice`, `box`, `slotmap`, `outslice`, `scope`, `simiotest`, `test`, `fn`)
+- Syntax highlighting for `.zest` files (`interface`, `struct`, `enum`, `union`, primitive types, `std.zest` ownership/concurrency types, `@builtins`, doc comments, multiline strings)
+- Practical Core `.zest` snippets (`interface`, `boxiface`, `rciface`, `ownedslice`, `box`, `slotmap`, `outslice`, `scope`, `simiotest`, `test`, `fn`)
 - Live diagnostics, hover, go-to-definition, symbols, formatting, and quick-fixes via `zest lsp`
 - Command palette actions: **Zest: Explain Diagnostic Code** (`zest explain`) and **Zest: Restart Language Server**
 

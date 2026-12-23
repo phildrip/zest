@@ -19,6 +19,9 @@ zest explain zest.core.leak
 # Check toolchain, native async I/O, cache, workspace, and GPU health
 zest doctor
 
+# Check for or install Zest toolchain updates
+zest update --check
+
 # Build and run project tests (filtered for fast iteration)
 zest build test
 zest test src/foo.zest --test-filter "handles empty"
@@ -37,9 +40,9 @@ Every value in Core `.zest` belongs to one of three universes:
 
 | Universe | Semantics | Examples | Rules |
 | :--- | :--- | :--- | :--- |
-| **`Value`** | Plain copyable data | `u32`, `bool`, `f64`, POD structs, `BoundedArray` | Freely copied; no cleanup needed |
-| **`Owner`** | Affine/linear heap or resource owner | `Box(T)`, `OwnedSlice(T)`, `Arena`, `SlotMap`, `TaskGroup`, `Scope`, `Channel`, `Future`, `ProvidedPacket` | Single owner; must be moved or `deinit()`/`release()`d on every path |
-| **`View`** | Non-owning borrow / handle / slice | `[]const T`, `[]T`, `*T`, `*const T`, `OutSlice(T)`, `Handle`, `std.mem.Allocator` | Cannot outlive its owner; no aliasing mutable borrows |
+| **`Value`** | Plain copyable data | `u32`, `bool`, `f64`, POD structs, `BoundedArray`, `Cell(T)`, `Identity` | Freely copied; no cleanup needed |
+| **`Owner`** | Affine/linear heap or resource owner | `Box(T)`, `Box(I)`, `Rc(T)`, `Rc(I)`, `Weak(T)`, `Weak(I)`, `RefCell(T)`, `OwnedSlice(T)`, `Arena`, `SlotMap`, `TaskGroup`, `Scope`, `Channel`, `Future`, `ProvidedPacket` | Single or ref-counted owner; must be moved or `deinit()`/`release()`d on every path |
+| **`View`** | Non-owning borrow / handle / slice | `[]const T`, `[]T`, `*T`, `*const T`, `I`, `I.Const`, `*View` cursors, `OutSlice(T)`, `Handle`, `std.mem.Allocator` | Cannot outlive its owner; no aliasing mutable borrows |
 
 ### Strict File Boundary (Zero `unsafe {}` Blocks)
 
@@ -72,3 +75,12 @@ Zest has **no `unsafe {}` blocks**. Safety is enforced at the file/module bounda
 | `zest.raw.ptr_cast` | `@ptrCast` used in Core `.zest` | Use `std.zest.pod` for bytes, or move FFI cast into a `.zig` substrate |
 | `zest.raw.ptr_from_int` | `@ptrFromInt` used in Core `.zest` | Keep MMIO/address-to-pointer conversions in a thin `.zig` substrate |
 | `zest.raw.extern_ffi` | `@extern` / `extern fn` in Core `.zest` | Wrap C FFI in a `.zig` substrate exposing safe `.zest` types |
+
+## 5. v0.2 Interfaces, Shared Ownership & Allocation Budgets
+
+- **Structural `interface`:** Go-style structural satisfaction (no `implements` keyword), embedding with O(1) upcasting, default virtual methods, associated `pub const`/`pub fn`, `.as(Concrete)` downcasting, optional coercions (`?*T -> ?I`, `?Sub -> ?Super`), and read-only `I.Const` / `Self.Const` projections.
+- **Owned polymorphism (`Box(I)`, `Rc(I)`, `Weak(I)`):**
+  - `std.zest.Box(I).fromBox(box_t)` moves a `Box(T)` into `Box(I)` with zero reallocation (`defer b.deinit(alloc)`). Heap-owning concrete types in `Box(I)`/`Rc(I)` require a 1-arg `fn deinit(Self) void`.
+  - `std.zest.Rc(T)` provides `.get()`, `.getMut()` (when unique), `.clone()`, `.downgrade() Weak(T)`, and `defer rc.deinit(alloc)`. `std.zest.Rc(I)` provides `.view()` (read-only `I` only), `.viewConst()` (`I.Const`), `.viewMut()` (`?I`, mutable `I` when unique), `Rc(I).fromRc(rc_t)`, `rc_sub.upcast(Super)`, and `.downgrade() Weak(I)`. `Weak(T)`/`Weak(I)` are affine owners requiring `defer weak.deinit(alloc)` with `.upgrade()` / `.isAlive()`, plus `std.zest.Identity` / `std.zest.identityOf(x)`.
+- **Interior mutability & cursors:** `std.zest.Cell(T)` (zero-cost `get`/`set`/`replace` for `Value` types), `std.zest.RefCell(T)` (`borrow`/`borrowMut`/`tryBorrow`/`tryBorrowMut` with `defer guard.deinit()`, `guard.get().*`), and safe `*View` read-only cursor structs.
+- **Allocation budgets in tests:** Wrap `std.testing.allocator` in `var budget = std.zest.AllocBudget.init(alloc, .{ .max_allocs = ..., .max_peak_bytes = ... });`, pass `budget.allocator()`, and assert `try budget.expectZeroAllocs()` or `try budget.expectMaxPeakBytes(n)`.

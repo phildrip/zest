@@ -36,6 +36,7 @@ Existing `.zig` files continue to compile identically to stock Zig `0.17.1`.
 ### Reference
 
 - [Safety Rules & Diagnostic Catalog](reference/safety-rules.md) — The seven Core Zest rules and every `zest.core.*`, `zest.raw.*`, and `zest.uninit.*` diagnostic code.
+- [Interfaces & Polymorphism](interfaces.md) — Go-style structural `interface` types, `I.Const`, `Box(I)`, `Rc(I)`/`Weak(I)`, `Identity`, `Cell`/`RefCell`, and `*View` cursors.
 - [`std.zest` Standard Library Reference](reference/std-zest.md) — `Arena`, `Box`, `OwnedSlice`, `SlotMap`, `Handle`, `Pool`, `OutSlice`, `BoundedArray`, `pod`, `splitAt`, `Mutex`, `Scope`, `Future`, `TaskGroup`, `Channel`, `AsyncMutex`, `selectFirst`, `SimIo`, `Uring`, `Kqueue`, `Iocp`, `pprof`, and links to GPU references.
 - [GPU Kernel & Runtime API Reference](reference/gpu-kernel-api.md) — Exact contracts for `std.zest.gpu.kernel` (`GlobalSlice`, `ConstGlobalSlice`, `SharedBuf`, `PushRoot`, `Dispatch`) and `std.zest.gpu` (`Device`, `DevicePtr`, `GpuBuffer`, `GpuArena`, `SimGpu`, `kfd`, `layout`).
 - [GPU Trace Reference (`std.zest.gpu.trace`)](reference/gpu-trace.md) — Exact ABI layouts (`WaveRecord`, `DispatchMeta`, `HostSpan`, `KernargTrailer`), `TraceSession`, `ClockCalib`, `PerfettoOptions`, env vars, and Perfetto `pid=1..4` schema.
