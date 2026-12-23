@@ -2,7 +2,7 @@
 
 *Fast, safe code, fast.*
 
-Zest is a fork of **Zig 0.17.1** (`v0.1.0+zig.0.17.1`) that brings together four capabilities without an LLVM dependency:
+Zest is a fork of **Zig 0.17.1** (`v0.2.0+zig.0.17.1`) that brings together four capabilities without an LLVM dependency:
 
 1. **Core Zest static safety (`.zest` / `-fzest`)** — compile-time memory, aliasing, initialization, ownership, and data-race safety without lifetime annotations.
 2. **`ZestSSA` native optimizing backend** — a zero-LLVM SSA backend targeting Linux `x86_64`/`aarch64`, Windows `x86_64`, and macOS `aarch64` (plus SPIR-V 1.6 and bare-metal AMD `gfx90c` `.hsaco`), backed by 50 Lean 4 formal proofs.

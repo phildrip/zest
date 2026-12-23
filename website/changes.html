@@ -20,7 +20,9 @@
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
+        <a href="gpu.html">GPU</a>
         <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html" aria-current="page">Changes</a>
         <a href="install.html">Install</a>
       </nav>
@@ -31,7 +33,7 @@
     <div class="container hero-inner">
       <h1>Changes &amp; Roadmap</h1>
       <p class="lead">
-        Zest is an independent fork of Zig <code>0.17.1</code>. Upstream does not accept AI-assisted contributions, so Zest tracks its own path: compile-time memory safety, a non-LLVM backend, and built-in async and GPU tooling while keeping existing <code>.zig</code> code working.
+        What Zest adds on top of Zig <code>0.17.1</code>, what is still rough in <code>v0.2.0</code>, and where the language is headed next.
       </p>
     </div>
   </section>
@@ -59,7 +61,7 @@
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Self-hosted optimizing backend (<code>ZestSSA</code>) written in Zest, with incremental function caching and no LLVM. Targets Linux <code>x86_64</code> (1.26&times; faster on 10 CPU benchmarks and 14.0&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (ARM64 SIMD vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS Apple Silicon, and experimental GPU compute (Vulkan/SPIR-V and direct Linux AMD GPUs). WebAssembly (<code>wasm32</code>) and other architectures use built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
+                <td>Self-hosted optimizing backend (<code>ZestSSA</code>) written in Zest, with incremental function caching and no LLVM. Targets Linux <code>x86_64</code> (1.26&times; faster on 10 CPU benchmarks and 14.0&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (ARM64 SIMD vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS Apple Silicon, Android &amp; iOS <code>aarch64</code> cross-compilation (native ARM64 objects and static libraries for JNI, Swift, and C interop), and experimental GPU compute (Vulkan/SPIR-V and direct Linux AMD GPUs). WebAssembly (<code>wasm32</code>) and other architectures use built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
@@ -71,7 +73,7 @@
               </tr>
               <tr>
                 <td><strong>Formal Proofs</strong></td>
-                <td><code>proofs/lean4/</code> contains 50 Lean 4 theorems with zero skipped or unfinished proofs, 233 differential <code>ZestSSA</code> backend tests, and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
+                <td><code>proofs/lean4/</code> contains 50 machine-checked Lean 4 theorems, 233 differential <code>ZestSSA</code> backend tests, and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
               <tr>
                 <td><strong>Shared-Library Exports</strong></td>
@@ -113,7 +115,7 @@
       <li>Compile-time memory safety in <code>.zest</code> files with a strict <code>.zest</code> / <code>.zig</code> boundary.</li>
       <li>Native <code>ZestSSA</code> backend on Linux <code>x86_64</code>/<code>aarch64</code> (AVX2 &amp; NEON auto-vectorization), Windows <code>x86_64</code>, and macOS <code>aarch64</code>.</li>
       <li><code>std.zest</code> standard library: <code>Arena</code>, <code>SlotMap</code>, <code>io_uring</code>/<code>IOCP</code>/<code>kqueue</code>, <code>SimIo</code>, <code>pprof</code>, and experimental <code>std.zest.gpu</code> + <code>std.zest.gpu.trace</code> preview.</li>
-      <li>50 Lean 4 theorems with zero skipped or unfinished proofs and 233 differential backend tests.</li>
+      <li>50 machine-checked Lean 4 theorems and 233 differential backend tests.</li>
     </ul>
 
     <h3><code>v0.3.0</code> &mdash; GPU Backends &amp; Scale <span class="badge badge-wip">Next</span></h3>
@@ -136,7 +138,9 @@
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
+        <a href="gpu.html">GPU</a>
         <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html">Changes</a>
         <a href="install.html">Install</a>
       </div>

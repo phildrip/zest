@@ -1,0 +1,1534 @@
+//! Pure Core Zest (`.zest`) Markdown-to-HTML compiler for the Zest documentation site.
+//!
+//! Why: Keeping all Markdown parsing, HTML escaping, GitHub-compatible heading slug
+//! generation, link rewriting, and HTML emission inside a `-fzest`-verified Core `.zest`
+//! module keeps the unsafe `.zig` CLI wrapper (`render_docs.zig`) down to pure OS file
+//! discovery and I/O, while statically proving absence of memory leaks, use-after-free,
+//! aliasing hazards, and uninitialized reads across the entire rendering pipeline.
+//!
+//! How:
+//! - `renderMarkdown` scans lines in a single forward pass with an explicit fixed-depth
+//!   list stack (`[max_list_depth]ListFrame`) and flat `SlugSet` byte arena, writing
+//!   directly into caller-provided `std.ArrayList(u8)` buffers so batch rendering reuses
+//!   capacity across all pages with minimal allocations.
+//! - Link rewriting converts in-docs `.md` targets to `.html` (`README.md` -> `index.html`)
+//!   and degrades external `http(s)://`, protocol-relative `//`, out-of-docs (`../` past
+//!   `doc_depth`), and non-HTML source-file targets into plain inline text so generated
+//!   HTML can never emit external URLs in tags or broken 404 links.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Byte range `[start, end)` indexing into a contiguous backing slice.
+///
+/// Why: Storing plain `(start, end)` offsets instead of borrowed `[]const u8` slices
+/// satisfies Core Zest's type wall (no `View` fields inside `Owner` containers) and
+/// keeps `SlugSet` immune to buffer reallocation invalidation.
+pub const Span = struct {
+    start: usize,
+    end: usize,
+};
+
+/// Options controlling how a Markdown document is rendered into an HTML body fragment.
+pub const RenderOptions = struct {
+    /// Directory nesting depth of the document relative to `docs/` (`0` for `docs/README.md`,
+    /// `1` for `docs/start/install.md`, etc.). Used to detect relative links whose leading
+    /// `../` segments escape above the docs root.
+    doc_depth: usize = 0,
+    /// When `true`, the first `# Heading` is extracted into the title buffers and omitted
+    /// from the rendered body HTML so the page template can place it in `<title>` and `<section class="hero"><h1>`.
+    strip_first_h1: bool = true,
+};
+
+/// Classification for a Markdown link destination after safety and `.md`->`.html` rewriting.
+pub const LinkAction = enum(u8) {
+    /// Emit `<a href="...">label</a>` using the rewritten target written to the output buffer.
+    emit_anchor,
+    /// Emit only the inline-formatted label without an `<a>` wrapper (used for external URLs,
+    /// links escaping above `docs/`, and links to non-HTML repository source files).
+    plain_text,
+};
+
+/// List container type tracked on the fixed-depth list nesting stack.
+const ListKind = enum(u8) {
+    unordered,
+    ordered,
+};
+
+/// One active `<ul>` or `<ol>` nesting level during block parsing.
+const ListFrame = struct {
+    kind: ListKind,
+    indent: usize,
+    item_open: bool,
+};
+
+/// Maximum nested list depth supported without heap allocation.
+const max_list_depth: usize = 8;
+
+/// Flat byte-arena set of emitted heading slugs for deterministic deduplication (`slug`, `slug-2`, ...).
+///
+/// Why: Packing all previously emitted slug bytes into one `ArrayList(u8)` plus a flat
+/// `ArrayList(Span)` avoids per-heading heap allocations and complies with Core Zest's
+/// `Owner`/`View` separation.
+const SlugSet = struct {
+    bytes: std.ArrayList(u8),
+    spans: std.ArrayList(Span),
+
+    fn init() SlugSet {
+        return .{
+            .bytes = .empty,
+            .spans = .empty,
+        };
+    }
+
+    fn deinit(self: SlugSet, gpa: Allocator) void {
+        var s = self;
+        s.bytes.deinit(gpa);
+        s.spans.deinit(gpa);
+    }
+
+    fn contains(self: *const SlugSet, candidate: []const u8) bool {
+        for (self.spans.items) |sp| {
+            if (std.mem.eql(u8, self.bytes.items[sp.start..sp.end], candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Computes a unique lowercase ASCII slug for `heading_raw`, records it in `self`,
+    /// and appends the final unique slug bytes to `out`.
+    fn nextUnique(self: *SlugSet, gpa: Allocator, heading_raw: []const u8, out: *std.ArrayList(u8)) !void {
+        var base: std.ArrayList(u8) = .empty;
+        defer base.deinit(gpa);
+        try slugifyInto(gpa, heading_raw, &base);
+
+        var candidate: std.ArrayList(u8) = .empty;
+        defer candidate.deinit(gpa);
+        try candidate.appendSlice(gpa, base.items);
+
+        var suffix: usize = 2;
+        while (self.contains(candidate.items)) : (suffix += 1) {
+            candidate.clearRetainingCapacity();
+            try candidate.appendSlice(gpa, base.items);
+            try candidate.append(gpa, '-');
+            try appendUsizeDecimal(gpa, &candidate, suffix);
+        }
+
+        const start = self.bytes.items.len;
+        try self.bytes.appendSlice(gpa, candidate.items);
+        try self.spans.append(gpa, .{ .start = start, .end = self.bytes.items.len });
+        try out.appendSlice(gpa, candidate.items);
+    }
+};
+
+/// Appends base-10 ASCII digits of `value` to `out` without pulling in heavy format machinery.
+fn appendUsizeDecimal(gpa: Allocator, out: *std.ArrayList(u8), value: usize) !void {
+    var buf: [24]u8 = @splat(0);
+    var n = value;
+    var len: usize = 0;
+    if (n == 0) {
+        try out.append(gpa, '0');
+        return;
+    }
+    while (n > 0) : (len += 1) {
+        buf[len] = @intCast('0' + (n % 10));
+        n /= 10;
+    }
+    var i: usize = len;
+    while (i > 0) {
+        i -= 1;
+        try out.append(gpa, buf[i]);
+    }
+}
+
+/// Appends `text` to `out` with HTML special characters escaped (`&`, `<`, `>`).
+/// When `escape_quotes` is `true`, `"` is also escaped as `&quot;` (for attributes and code blocks).
+pub fn appendHtmlEscaped(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8, escape_quotes: bool) !void {
+    var chunk_start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        const repl: ?[]const u8 = switch (ch) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => if (escape_quotes) "&quot;" else null,
+            else => null,
+        };
+        if (repl) |ent| {
+            if (i > chunk_start) {
+                try out.appendSlice(gpa, text[chunk_start..i]);
+            }
+            try out.appendSlice(gpa, ent);
+            chunk_start = i + 1;
+        }
+    }
+    if (chunk_start < text.len) {
+        try out.appendSlice(gpa, text[chunk_start..]);
+    }
+}
+
+/// Strips inline Markdown markup (backticks, bold/italic markers, link destinations) to
+/// produce plain text suitable for `<title>` elements and heading slug generation.
+pub fn extractPlainText(gpa: Allocator, text: []const u8, out: *std.ArrayList(u8)) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const ch = text[i];
+        // Backslash-escaped ASCII punctuation.
+        if (ch == '\\' and i + 1 < text.len and isAsciiPunct(text[i + 1])) {
+            try out.append(gpa, text[i + 1]);
+            i += 2;
+            continue;
+        }
+        // Inline code span: emit raw inner bytes without backticks.
+        if (ch == '`') {
+            var tick_end = i;
+            while (tick_end < text.len and text[tick_end] == '`') : (tick_end += 1) {}
+            const tick_len = tick_end - i;
+            if (findClosingBackticks(text, tick_end, tick_len)) |close_pos| {
+                const inner = trimCodeSpan(text[tick_end..close_pos]);
+                try out.appendSlice(gpa, inner);
+                i = close_pos + tick_len;
+                continue;
+            }
+            try out.appendSlice(gpa, text[i..tick_end]);
+            i = tick_end;
+            continue;
+        }
+        // Markdown link `[label](target)` -> extract plain text of `label`.
+        if (ch == '[') {
+            if (parseLinkAt(text, i)) |lnk| {
+                try extractPlainText(gpa, text[lnk.label.start..lnk.label.end], out);
+                i = lnk.after;
+                continue;
+            }
+        }
+        // Bold `**inner**`.
+        if (ch == '*' and i + 1 < text.len and text[i + 1] == '*') {
+            if (findClosingDoubleStar(text, i + 2)) |close_pos| {
+                try extractPlainText(gpa, text[i + 2 .. close_pos], out);
+                i = close_pos + 2;
+                continue;
+            }
+        }
+        // Italic `*inner*`.
+        if (ch == '*') {
+            if (findClosingSingleStar(text, i)) |close_pos| {
+                try extractPlainText(gpa, text[i + 1 .. close_pos], out);
+                i = close_pos + 1;
+                continue;
+            }
+        }
+        try out.append(gpa, ch);
+        i += 1;
+    }
+}
+
+/// Generates a GitHub-compatible lowercase ASCII heading slug into `out`.
+///
+/// How: First strips Markdown formatting via `extractPlainText`, then lowercases ASCII
+/// letters, keeps ASCII digits/underscores, maps whitespace and hyphens to single `-`
+/// separators, and drops other punctuation (so `Profiling (`std.zest.pprof`)` produces
+/// `profiling-stdzestpprof`, matching existing cross-doc `#fragment` links).
+pub fn slugifyInto(gpa: Allocator, heading_raw: []const u8, out: *std.ArrayList(u8)) !void {
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(gpa);
+    try extractPlainText(gpa, heading_raw, &plain);
+
+    const start_len = out.items.len;
+    var prev_dash = true; // suppresses leading '-'
+    for (plain.items) |ch| {
+        if (ch >= 'A' and ch <= 'Z') {
+            try out.append(gpa, ch + ('a' - 'A'));
+            prev_dash = false;
+        } else if ((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_') {
+            try out.append(gpa, ch);
+            prev_dash = false;
+        } else if (ch == ' ' or ch == '\t' or ch == '-') {
+            if (!prev_dash) {
+                try out.append(gpa, '-');
+                prev_dash = true;
+            }
+        }
+    }
+    // Trim any trailing '-'.
+    while (out.items.len > start_len and out.items[out.items.len - 1] == '-') {
+        _ = out.pop();
+    }
+    if (out.items.len == start_len) {
+        try out.appendSlice(gpa, "section");
+    }
+}
+
+/// Rewrites a Markdown link destination into a safe relative HTML `href` (appended to `out`)
+/// or returns `.plain_text` when the link must be rendered without an `<a>` tag.
+///
+/// Safety invariants:
+/// - Any ASCII control byte (`< 0x20` or `0x7f`) anywhere in `target` returns `.plain_text`.
+/// - Any `:` in `path_part` (blocking all URI schemes: `http:`, `https:`, `mailto:`, `javascript:`,
+///   `data:`, `vbscript:`, `ftp:`, `file:`, etc.) or `\` in `path_part` (blocking backslash
+///   protocol-relative normalization) ALWAYS returns `.plain_text`.
+/// - Protocol-relative (`//`) and root-absolute (`/`) paths ALWAYS return `.plain_text`.
+/// - Relative paths with more leading `../` segments than `doc_depth` escape above `docs/`
+///   and return `.plain_text` so they never produce broken 404 links.
+/// - In-docs `.md` links rewrite `README.md` -> `index.html` and `<name>.md` -> `<name>.html`,
+///   preserving any `#fragment`. Non-HTML source files (e.g. `.zig`, `.zest`) return `.plain_text`.
+pub fn rewriteLinkTarget(gpa: Allocator, raw_target: []const u8, doc_depth: usize, out: *std.ArrayList(u8)) !LinkAction {
+    const target = trimAsciiSpace(raw_target);
+    if (target.len == 0) return .plain_text;
+
+    for (target) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return .plain_text;
+    }
+
+    if (std.mem.startsWith(u8, target, "//")) {
+        return .plain_text;
+    }
+
+    // Pure intra-page anchor link `#section`.
+    if (target[0] == '#') {
+        try out.appendSlice(gpa, target);
+        return .emit_anchor;
+    }
+
+    // Split optional `#fragment`.
+    const hash_idx = std.mem.indexOfScalar(u8, target, '#');
+    const path_part = if (hash_idx) |h| target[0..h] else target;
+    const frag_part = if (hash_idx) |h| target[h..] else "";
+
+    // Reject absolute site-root paths, any URI scheme (`:`), or backslashes (`\`).
+    if (path_part.len == 0) {
+        try out.appendSlice(gpa, frag_part);
+        return .emit_anchor;
+    }
+    if (path_part[0] == '/' or
+        std.mem.indexOfScalar(u8, path_part, ':') != null or
+        std.mem.indexOfScalar(u8, path_part, '\\') != null)
+    {
+        return .plain_text;
+    }
+
+    // Track net directory depth while walking path segments so nested `a/../../b` is also checked.
+    var depth: isize = @intCast(doc_depth);
+    var seg_start: usize = 0;
+    var p_idx: usize = 0;
+    while (p_idx <= path_part.len) : (p_idx += 1) {
+        if (p_idx == path_part.len or path_part[p_idx] == '/') {
+            const seg = path_part[seg_start..p_idx];
+            if (std.mem.eql(u8, seg, "..")) {
+                depth -= 1;
+                if (depth < 0) return .plain_text;
+            } else if (seg.len > 0 and !std.mem.eql(u8, seg, ".")) {
+                if (p_idx < path_part.len) depth += 1;
+            }
+            seg_start = p_idx + 1;
+        }
+    }
+
+    if (std.mem.endsWith(u8, path_part, ".md")) {
+        const last_slash = std.mem.lastIndexOfScalar(u8, path_part, '/');
+        const dir_prefix = if (last_slash) |s| path_part[0 .. s + 1] else "";
+        const basename = if (last_slash) |s| path_part[s + 1 ..] else path_part;
+        if (std.mem.eql(u8, basename, "README.md")) {
+            try out.appendSlice(gpa, dir_prefix);
+            try out.appendSlice(gpa, "index.html");
+        } else {
+            try out.appendSlice(gpa, path_part[0 .. path_part.len - 3]);
+            try out.appendSlice(gpa, ".html");
+        }
+        try out.appendSlice(gpa, frag_part);
+        return .emit_anchor;
+    }
+
+    if (std.mem.endsWith(u8, path_part, ".html") or std.mem.endsWith(u8, path_part, ".htm")) {
+        try out.appendSlice(gpa, path_part);
+        try out.appendSlice(gpa, frag_part);
+        return .emit_anchor;
+    }
+
+    return .plain_text;
+}
+
+/// Maps a fenced code block language token to the CSS class expected by `website/zest.js`,
+/// or `""` when no syntax highlighter class applies.
+pub fn codeClassForLang(lang: []const u8) []const u8 {
+    if (eqlIgnoreCase(lang, "zest") or eqlIgnoreCase(lang, "zig")) {
+        return " class=\"lang-zest\"";
+    }
+    if (eqlIgnoreCase(lang, "sh") or eqlIgnoreCase(lang, "bash") or eqlIgnoreCase(lang, "shell") or eqlIgnoreCase(lang, "zsh")) {
+        return " class=\"lang-sh\"";
+    }
+    if (eqlIgnoreCase(lang, "ps") or eqlIgnoreCase(lang, "ps1") or eqlIgnoreCase(lang, "powershell")) {
+        return " class=\"lang-ps\"";
+    }
+    return "";
+}
+
+/// Renders a Markdown document into HTML body markup, extracting the first H1 title.
+///
+/// Writes:
+/// - `out_html`: rendered HTML body fragment (appended; caller may clear beforehand).
+/// - `out_title_plain`: plain-text first H1 title for `<title>` (empty if no H1 exists).
+/// - `out_title_html`: inline-formatted HTML of the first H1 for hero `<h1>` (empty if no H1 exists).
+pub fn renderMarkdown(
+    gpa: Allocator,
+    markdown: []const u8,
+    opts: RenderOptions,
+    out_html: *std.ArrayList(u8),
+    out_title_plain: *std.ArrayList(u8),
+    out_title_html: *std.ArrayList(u8),
+) !void {
+    var lines: std.ArrayList(Span) = .empty;
+    defer lines.deinit(gpa);
+
+    var slugs = SlugSet.init();
+    defer slugs.deinit(gpa);
+
+    var para_buf: std.ArrayList(u8) = .empty;
+    defer para_buf.deinit(gpa);
+
+    try renderMarkdownBody(
+        gpa,
+        markdown,
+        opts,
+        &lines,
+        &slugs,
+        &para_buf,
+        out_html,
+        out_title_plain,
+        out_title_html,
+    );
+}
+
+fn renderMarkdownBody(
+    gpa: Allocator,
+    markdown: []const u8,
+    opts: RenderOptions,
+    lines: *std.ArrayList(Span),
+    slugs: *SlugSet,
+    para_buf: *std.ArrayList(u8),
+    out_html: *std.ArrayList(u8),
+    out_title_plain: *std.ArrayList(u8),
+    out_title_html: *std.ArrayList(u8),
+) !void {
+    // Collect line spans up front so lookahead (e.g. GFM table separator detection) is O(1).
+    try splitLines(gpa, markdown, lines);
+
+    var list_stack: [max_list_depth]ListFrame = @splat(.{
+        .kind = .unordered,
+        .indent = 0,
+        .item_open = false,
+    });
+    var list_depth: usize = 0;
+
+    var seen_first_h1 = false;
+
+    var line_idx: usize = 0;
+    while (line_idx < lines.items.len) {
+        const line = sliceSpan(markdown, lines.items[line_idx]);
+        const trimmed = trimAsciiSpace(line);
+
+        // Blank line closes open paragraphs and lists.
+        if (trimmed.len == 0) {
+            try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+            try closeListsTo(gpa, &list_stack, &list_depth, 0, out_html);
+            line_idx += 1;
+            continue;
+        }
+
+        // Fenced code block (``` or ~~~).
+        if (parseFenceOpen(line)) |fence| {
+            try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+            try closeListsTo(gpa, &list_stack, &list_depth, 0, out_html);
+            line_idx = try renderFencedCode(gpa, markdown, lines.items, line_idx, fence, out_html);
+            continue;
+        }
+
+        // ATX heading (# through ######).
+        if (parseHeading(line)) |hd| {
+            try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+            try closeListsTo(gpa, &list_stack, &list_depth, 0, out_html);
+            const heading_text = line[hd.text.start..hd.text.end];
+            if (hd.level == 1 and !seen_first_h1) {
+                seen_first_h1 = true;
+                try extractPlainText(gpa, heading_text, out_title_plain);
+                try renderInline(gpa, heading_text, opts.doc_depth, out_title_html);
+                if (!opts.strip_first_h1) {
+                    try emitHeading(gpa, slugs, hd.level, heading_text, opts.doc_depth, out_html);
+                }
+            } else {
+                try emitHeading(gpa, slugs, hd.level, heading_text, opts.doc_depth, out_html);
+            }
+            line_idx += 1;
+            continue;
+        }
+
+        // Horizontal rule (---, ***, ___).
+        if (isHorizontalRule(line)) {
+            try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+            try closeListsTo(gpa, &list_stack, &list_depth, 0, out_html);
+            try out_html.appendSlice(gpa, "<hr>\n");
+            line_idx += 1;
+            continue;
+        }
+
+        // Blockquote (`> ...`).
+        if (isBlockquoteLine(line)) {
+            try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+            try closeListsTo(gpa, &list_stack, &list_depth, 0, out_html);
+            line_idx = try renderBlockquote(gpa, markdown, lines.items, line_idx, opts.doc_depth, para_buf, out_html);
+            continue;
+        }
+
+        // GFM pipe table (header row containing `|` followed by a matching `|---|---|` separator row).
+        if (line_idx + 1 < lines.items.len and
+            std.mem.indexOfScalar(u8, line, '|') != null and
+            isMatchingTableSeparator(line, sliceSpan(markdown, lines.items[line_idx + 1])))
+        {
+            try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+            try closeListsTo(gpa, &list_stack, &list_depth, 0, out_html);
+            line_idx = try renderTable(gpa, markdown, lines.items, line_idx, opts.doc_depth, out_html);
+            continue;
+        }
+
+        // List item (`- `, `* `, `+ `, or `1. `).
+        if (parseListItem(line)) |item| {
+            try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+            try openListItem(gpa, &list_stack, &list_depth, item.kind, item.indent, out_html);
+            try renderInline(gpa, line[item.text_start..], opts.doc_depth, out_html);
+            line_idx += 1;
+            continue;
+        }
+
+        // Continuation line immediately after a list item (no blank line in between).
+        if (list_depth > 0 and list_stack[list_depth - 1].item_open) {
+            try out_html.append(gpa, ' ');
+            try renderInline(gpa, trimmed, opts.doc_depth, out_html);
+            line_idx += 1;
+            continue;
+        }
+
+        // Plain paragraph text: accumulate until a blank line or block starter.
+        if (para_buf.items.len > 0) {
+            try para_buf.append(gpa, ' ');
+        }
+        try para_buf.appendSlice(gpa, trimmed);
+        line_idx += 1;
+    }
+
+    // Flush any remaining open paragraph or list frames cleanly at EOF.
+    try flushParagraph(gpa, para_buf, opts.doc_depth, out_html);
+    try closeListsTo(gpa, &list_stack, &list_depth, 0, out_html);
+}
+
+/// Splits `src` into line `Span`s (stripping trailing `\r` for CRLF compatibility).
+fn splitLines(gpa: Allocator, src: []const u8, out: *std.ArrayList(Span)) !void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        if (src[i] == '\n') {
+            const end = if (i > start and src[i - 1] == '\r') i - 1 else i;
+            try out.append(gpa, .{ .start = start, .end = end });
+            start = i + 1;
+        }
+    }
+    if (start < src.len) {
+        const end = if (src[src.len - 1] == '\r') src.len - 1 else src.len;
+        try out.append(gpa, .{ .start = start, .end = end });
+    }
+}
+
+fn sliceSpan(src: []const u8, sp: Span) []const u8 {
+    return src[sp.start..sp.end];
+}
+
+fn flushParagraph(gpa: Allocator, para_buf: *std.ArrayList(u8), doc_depth: usize, out: *std.ArrayList(u8)) !void {
+    if (para_buf.items.len == 0) return;
+    try out.appendSlice(gpa, "<p>");
+    try renderInline(gpa, para_buf.items, doc_depth, out);
+    try out.appendSlice(gpa, "</p>\n");
+    para_buf.clearRetainingCapacity();
+}
+
+const HeadingInfo = struct {
+    level: u8,
+    text: Span,
+};
+
+fn parseHeading(line: []const u8) ?HeadingInfo {
+    var i: usize = 0;
+    while (i < line.len and i < 3 and line[i] == ' ') : (i += 1) {}
+    const hash_start = i;
+    while (i < line.len and line[i] == '#') : (i += 1) {}
+    const count = i - hash_start;
+    if (count == 0 or count > 6) return null;
+    if (i < line.len and line[i] != ' ' and line[i] != '\t') return null;
+
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    var end = line.len;
+    while (end > i and (line[end - 1] == ' ' or line[end - 1] == '\t')) : (end -= 1) {}
+    // Strip optional closing `###` only when preceded by whitespace.
+    var hash_trim = end;
+    while (hash_trim > i and line[hash_trim - 1] == '#') : (hash_trim -= 1) {}
+    if (hash_trim < end and (hash_trim == i or line[hash_trim - 1] == ' ' or line[hash_trim - 1] == '\t')) {
+        end = hash_trim;
+        while (end > i and (line[end - 1] == ' ' or line[end - 1] == '\t')) : (end -= 1) {}
+    }
+
+    return .{
+        .level = @intCast(count),
+        .text = .{ .start = i, .end = end },
+    };
+}
+
+fn emitHeading(
+    gpa: Allocator,
+    slugs: *SlugSet,
+    level: u8,
+    heading_text: []const u8,
+    doc_depth: usize,
+    out: *std.ArrayList(u8),
+) !void {
+    const tag_digit: u8 = '0' + level;
+    try out.appendSlice(gpa, "<h");
+    try out.append(gpa, tag_digit);
+    try out.appendSlice(gpa, " id=\"");
+    try slugs.nextUnique(gpa, heading_text, out);
+    try out.appendSlice(gpa, "\">");
+    try renderInline(gpa, heading_text, doc_depth, out);
+    try out.appendSlice(gpa, "</h");
+    try out.append(gpa, tag_digit);
+    try out.appendSlice(gpa, ">\n");
+}
+
+const FenceInfo = struct {
+    marker: u8,
+    marker_len: usize,
+    lang: Span,
+};
+
+fn parseFenceOpen(line: []const u8) ?FenceInfo {
+    var i: usize = 0;
+    while (i < line.len and i < 3 and line[i] == ' ') : (i += 1) {}
+    if (i >= line.len) return null;
+    const ch = line[i];
+    if (ch != '`' and ch != '~') return null;
+    const start = i;
+    while (i < line.len and line[i] == ch) : (i += 1) {}
+    const run = i - start;
+    if (run < 3) return null;
+
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    const lang_start = i;
+    while (i < line.len and line[i] != ' ' and line[i] != '\t') : (i += 1) {}
+    // Backtick fences cannot contain backticks in their info string.
+    if (ch == '`' and std.mem.indexOfScalar(u8, line[lang_start..], '`') != null) return null;
+    return .{
+        .marker = ch,
+        .marker_len = run,
+        .lang = .{ .start = lang_start, .end = i },
+    };
+}
+
+fn isFenceClose(line: []const u8, marker: u8, min_len: usize) bool {
+    var i: usize = 0;
+    while (i < line.len and i < 3 and line[i] == ' ') : (i += 1) {}
+    const start = i;
+    while (i < line.len and line[i] == marker) : (i += 1) {}
+    if (i - start < min_len) return false;
+    while (i < line.len) : (i += 1) {
+        if (line[i] != ' ' and line[i] != '\t') return false;
+    }
+    return true;
+}
+
+fn renderFencedCode(
+    gpa: Allocator,
+    markdown: []const u8,
+    lines: []const Span,
+    start_idx: usize,
+    fence: FenceInfo,
+    out: *std.ArrayList(u8),
+) !usize {
+    const open_line = sliceSpan(markdown, lines[start_idx]);
+    const lang = open_line[fence.lang.start..fence.lang.end];
+    const header_label = if (lang.len == 0) "text" else lang;
+    const code_cls = codeClassForLang(lang);
+
+    try out.appendSlice(gpa, "<div class=\"code-block\"><div class=\"code-block-header\"><span>");
+    try appendHtmlEscaped(gpa, out, header_label, false);
+    try out.appendSlice(gpa, "</span></div><pre><code");
+    try out.appendSlice(gpa, code_cls);
+    try out.appendSlice(gpa, ">");
+
+    var i = start_idx + 1;
+    var first = true;
+    while (i < lines.len) : (i += 1) {
+        const l = sliceSpan(markdown, lines[i]);
+        if (isFenceClose(l, fence.marker, fence.marker_len)) {
+            i += 1;
+            break;
+        }
+        if (!first) {
+            try out.append(gpa, '\n');
+        }
+        first = false;
+        try appendHtmlEscaped(gpa, out, l, true);
+    }
+
+    try out.appendSlice(gpa, "</code></pre></div>\n");
+    return i;
+}
+
+fn isHorizontalRule(line: []const u8) bool {
+    var i: usize = 0;
+    while (i < line.len and i < 3 and line[i] == ' ') : (i += 1) {}
+    if (i >= line.len) return false;
+    const marker = line[i];
+    if (marker != '-' and marker != '*' and marker != '_') return false;
+    var count: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == marker) {
+            count += 1;
+        } else if (line[i] != ' ' and line[i] != '\t') {
+            return false;
+        }
+    }
+    return count >= 3;
+}
+
+fn isBlockquoteLine(line: []const u8) bool {
+    var i: usize = 0;
+    while (i < line.len and i < 3 and line[i] == ' ') : (i += 1) {}
+    return i < line.len and line[i] == '>';
+}
+
+fn stripBlockquotePrefix(line: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < line.len and i < 3 and line[i] == ' ') : (i += 1) {}
+    if (i < line.len and line[i] == '>') {
+        i += 1;
+        if (i < line.len and line[i] == ' ') i += 1;
+    }
+    return trimAsciiSpace(line[i..]);
+}
+
+fn renderBlockquote(
+    gpa: Allocator,
+    markdown: []const u8,
+    lines: []const Span,
+    start_idx: usize,
+    doc_depth: usize,
+    para: *std.ArrayList(u8),
+    out: *std.ArrayList(u8),
+) !usize {
+    try out.appendSlice(gpa, "<blockquote class=\"note\">\n");
+    para.clearRetainingCapacity();
+
+    var i = start_idx;
+    while (i < lines.len) : (i += 1) {
+        const l = sliceSpan(markdown, lines[i]);
+        if (!isBlockquoteLine(l)) break;
+        const inner = stripBlockquotePrefix(l);
+        if (inner.len == 0) {
+            try flushParagraph(gpa, para, doc_depth, out);
+        } else {
+            if (para.items.len > 0) try para.append(gpa, ' ');
+            try para.appendSlice(gpa, inner);
+        }
+    }
+    try flushParagraph(gpa, para, doc_depth, out);
+    try out.appendSlice(gpa, "</blockquote>\n");
+    return i;
+}
+
+/// Returns the column count if `line` is a valid GFM pipe table delimiter row containing
+/// at least one `|` (e.g. `|---|---:|` or `|---|`), or `null` otherwise. Requiring `|`
+/// ensures standalone thematic breaks like `---` never turn a preceding line with `|`
+/// (such as ``Choose `a | b` below:``) into a bogus table.
+fn tableSeparatorColumns(line: []const u8) ?usize {
+    const trimmed = trimAsciiSpace(line);
+    if (trimmed.len < 3) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, '-') == null) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, '|') == null) return null;
+
+    const start: usize = if (trimmed[0] == '|') 1 else 0;
+    const end: usize = if (trimmed.len > start and trimmed[trimmed.len - 1] == '|') trimmed.len - 1 else trimmed.len;
+    const body = trimmed[start..end];
+    if (body.len == 0) return null;
+
+    var cells: usize = 0;
+    var seg_start: usize = 0;
+    var i: usize = 0;
+    while (i <= body.len) : (i += 1) {
+        if (i == body.len or body[i] == '|') {
+            const cell = trimAsciiSpace(body[seg_start..i]);
+            if (cell.len == 0) return null;
+            var dashes: usize = 0;
+            for (cell, 0..) |ch, ci| {
+                if (ch == '-') {
+                    dashes += 1;
+                } else if (ch == ':' and (ci == 0 or ci + 1 == cell.len)) {
+                    // alignment colon allowed at start or end of separator cell
+                } else {
+                    return null;
+                }
+            }
+            if (dashes == 0) return null;
+            cells += 1;
+            seg_start = i + 1;
+        }
+    }
+    return if (cells >= 1) cells else null;
+}
+
+/// Returns the inner byte range of a GFM table row with outer unescaped `|` delimiters stripped.
+fn tableRowInnerRange(trimmed: []const u8) Span {
+    const start: usize = if (trimmed.len > 0 and trimmed[0] == '|') 1 else 0;
+    var end: usize = trimmed.len;
+    if (end > start and trimmed[end - 1] == '|') {
+        var bs_count: usize = 0;
+        var k = end - 1;
+        while (k > start and trimmed[k - 1] == '\\') : (k -= 1) {
+            bs_count += 1;
+        }
+        if ((bs_count % 2) == 0) {
+            end -= 1;
+        }
+    }
+    return .{ .start = start, .end = end };
+}
+
+/// Returns `true` iff `sep_line` is a valid GFM table separator whose column count
+/// matches `header_line` (handling `\|` escaped pipes without allocating).
+fn isMatchingTableSeparator(header_line: []const u8, sep_line: []const u8) bool {
+    const sep_cols = tableSeparatorColumns(sep_line) orelse return false;
+    const trimmed = trimAsciiSpace(header_line);
+    const bounds = tableRowInnerRange(trimmed);
+    var header_cols: usize = 1;
+    var i = bounds.start;
+    while (i < bounds.end) {
+        if (trimmed[i] == '\\' and i + 1 < bounds.end and trimmed[i + 1] == '|') {
+            i += 2;
+            continue;
+        }
+        if (trimmed[i] == '|') header_cols += 1;
+        i += 1;
+    }
+    return header_cols == sep_cols;
+}
+
+/// Splits a GFM table row into cell slices, honoring `\|` escaped pipes (which are
+/// unescaped to literal `|` in the returned cell text buffer).
+fn splitTableRow(
+    gpa: Allocator,
+    row: []const u8,
+    cell_bytes: *std.ArrayList(u8),
+    cell_spans: *std.ArrayList(Span),
+) !void {
+    cell_bytes.clearRetainingCapacity();
+    cell_spans.clearRetainingCapacity();
+
+    const trimmed = trimAsciiSpace(row);
+    const bounds = tableRowInnerRange(trimmed);
+
+    var cur_start = cell_bytes.items.len;
+    var i = bounds.start;
+    while (i < bounds.end) {
+        if (trimmed[i] == '\\' and i + 1 < bounds.end and trimmed[i + 1] == '|') {
+            try cell_bytes.append(gpa, '|');
+            i += 2;
+            continue;
+        }
+        if (trimmed[i] == '|') {
+            try appendTrimmedSpan(gpa, cell_bytes.items, cur_start, cell_bytes.items.len, cell_spans);
+            cur_start = cell_bytes.items.len;
+            i += 1;
+            continue;
+        }
+        try cell_bytes.append(gpa, trimmed[i]);
+        i += 1;
+    }
+    try appendTrimmedSpan(gpa, cell_bytes.items, cur_start, cell_bytes.items.len, cell_spans);
+}
+
+fn appendTrimmedSpan(
+    gpa: Allocator,
+    buf: []const u8,
+    raw_start: usize,
+    raw_end: usize,
+    spans: *std.ArrayList(Span),
+) !void {
+    var s = raw_start;
+    var e = raw_end;
+    while (s < e and (buf[s] == ' ' or buf[s] == '\t')) : (s += 1) {}
+    while (e > s and (buf[e - 1] == ' ' or buf[e - 1] == '\t')) : (e -= 1) {}
+    try spans.append(gpa, .{ .start = s, .end = e });
+}
+
+fn renderTable(
+    gpa: Allocator,
+    markdown: []const u8,
+    lines: []const Span,
+    start_idx: usize,
+    doc_depth: usize,
+    out: *std.ArrayList(u8),
+) !usize {
+    var cell_bytes: std.ArrayList(u8) = .empty;
+    defer cell_bytes.deinit(gpa);
+    var cell_spans: std.ArrayList(Span) = .empty;
+    defer cell_spans.deinit(gpa);
+
+    try splitTableRow(gpa, sliceSpan(markdown, lines[start_idx]), &cell_bytes, &cell_spans);
+    const col_count = cell_spans.items.len;
+
+    try out.appendSlice(gpa, "<div class=\"table-wrap\"><table>\n<thead><tr>");
+    for (cell_spans.items) |sp| {
+        try out.appendSlice(gpa, "<th>");
+        try renderInline(gpa, cell_bytes.items[sp.start..sp.end], doc_depth, out);
+        try out.appendSlice(gpa, "</th>");
+    }
+    try out.appendSlice(gpa, "</tr></thead>\n<tbody>\n");
+
+    var i = start_idx + 2; // skip header + separator
+    while (i < lines.len) : (i += 1) {
+        const l = sliceSpan(markdown, lines[i]);
+        const t = trimAsciiSpace(l);
+        if (t.len == 0) break;
+        if (std.mem.indexOfScalar(u8, t, '|') == null) break;
+        if (parseFenceOpen(l) != null or parseHeading(l) != null or isHorizontalRule(l) or isBlockquoteLine(l)) break;
+
+        try splitTableRow(gpa, l, &cell_bytes, &cell_spans);
+        try out.appendSlice(gpa, "<tr>");
+        var c: usize = 0;
+        while (c < col_count) : (c += 1) {
+            try out.appendSlice(gpa, "<td>");
+            if (c < cell_spans.items.len) {
+                const sp = cell_spans.items[c];
+                try renderInline(gpa, cell_bytes.items[sp.start..sp.end], doc_depth, out);
+            }
+            try out.appendSlice(gpa, "</td>");
+        }
+        try out.appendSlice(gpa, "</tr>\n");
+    }
+
+    try out.appendSlice(gpa, "</tbody>\n</table></div>\n");
+    return i;
+}
+
+const ListItemInfo = struct {
+    kind: ListKind,
+    indent: usize,
+    text_start: usize,
+};
+
+fn parseListItem(line: []const u8) ?ListItemInfo {
+    var i: usize = 0;
+    var indent: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == ' ') {
+            indent += 1;
+        } else if (line[i] == '\t') {
+            indent += 2;
+        } else {
+            break;
+        }
+    }
+    if (i >= line.len) return null;
+
+    // Unordered list: `- `, `* `, `+ `.
+    if ((line[i] == '-' or line[i] == '*' or line[i] == '+') and
+        i + 1 < line.len and (line[i + 1] == ' ' or line[i + 1] == '\t'))
+    {
+        var text_start = i + 1;
+        while (text_start < line.len and (line[text_start] == ' ' or line[text_start] == '\t')) : (text_start += 1) {}
+        return .{ .kind = .unordered, .indent = indent, .text_start = text_start };
+    }
+
+    // Ordered list: `<digits>. `.
+    const digit_start = i;
+    while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {}
+    if (i > digit_start and i + 1 < line.len and line[i] == '.' and (line[i + 1] == ' ' or line[i + 1] == '\t')) {
+        var text_start = i + 1;
+        while (text_start < line.len and (line[text_start] == ' ' or line[text_start] == '\t')) : (text_start += 1) {}
+        return .{ .kind = .ordered, .indent = indent, .text_start = text_start };
+    }
+
+    return null;
+}
+
+fn closeListsTo(
+    gpa: Allocator,
+    stack: *[max_list_depth]ListFrame,
+    depth: *usize,
+    target_depth: usize,
+    out: *std.ArrayList(u8),
+) !void {
+    while (depth.* > target_depth) {
+        depth.* -= 1;
+        const frame = stack[depth.*];
+        if (frame.item_open) {
+            try out.appendSlice(gpa, "</li>\n");
+        }
+        try out.appendSlice(gpa, if (frame.kind == .unordered) "</ul>\n" else "</ol>\n");
+    }
+}
+
+fn openListItem(
+    gpa: Allocator,
+    stack: *[max_list_depth]ListFrame,
+    depth: *usize,
+    kind: ListKind,
+    indent: usize,
+    out: *std.ArrayList(u8),
+) !void {
+    if (depth.* == 0) {
+        try out.appendSlice(gpa, if (kind == .unordered) "<ul>\n" else "<ol>\n");
+        stack[0] = .{ .kind = kind, .indent = indent, .item_open = true };
+        depth.* = 1;
+        try out.appendSlice(gpa, "<li>");
+        return;
+    }
+
+    // Deeper indent -> open nested list inside the currently open `<li>`.
+    if (indent > stack[depth.* - 1].indent and depth.* < max_list_depth) {
+        try out.appendSlice(gpa, if (kind == .unordered) "\n<ul>\n" else "\n<ol>\n");
+        stack[depth.*] = .{ .kind = kind, .indent = indent, .item_open = true };
+        depth.* += 1;
+        try out.appendSlice(gpa, "<li>");
+        return;
+    }
+
+    // Outdent -> pop frames deeper than `indent`.
+    while (depth.* > 1 and indent < stack[depth.* - 1].indent) {
+        try closeListsTo(gpa, stack, depth, depth.* - 1, out);
+    }
+
+    // Switch list kind at the same indentation level if needed.
+    if (stack[depth.* - 1].kind != kind) {
+        try closeListsTo(gpa, stack, depth, depth.* - 1, out);
+        try out.appendSlice(gpa, if (kind == .unordered) "<ul>\n" else "<ol>\n");
+        stack[depth.*] = .{ .kind = kind, .indent = indent, .item_open = true };
+        depth.* += 1;
+        try out.appendSlice(gpa, "<li>");
+        return;
+    }
+
+    // Sibling item at the same nesting level (also update indent when reusing the root frame after outdent).
+    if (stack[depth.* - 1].item_open) {
+        try out.appendSlice(gpa, "</li>\n");
+    }
+    stack[depth.* - 1].indent = indent;
+    stack[depth.* - 1].item_open = true;
+    try out.appendSlice(gpa, "<li>");
+}
+
+/// Renders inline Markdown formatting (code spans, links, bold, italic, and HTML escaping)
+/// into `out`. Formatting is strictly disabled inside inline backtick code spans.
+pub fn renderInline(gpa: Allocator, text: []const u8, doc_depth: usize, out: *std.ArrayList(u8)) !void {
+    return renderInlineInner(gpa, text, doc_depth, false, out);
+}
+
+/// Recursive inline renderer carrying `in_link` so nested `[a [b](c.md)](d.md)` constructs
+/// (even through `**...**` or `*...*`) degrade inner links to plain text instead of emitting
+/// invalid nested `<a>` tags.
+fn renderInlineInner(
+    gpa: Allocator,
+    text: []const u8,
+    doc_depth: usize,
+    in_link: bool,
+    out: *std.ArrayList(u8),
+) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const ch = text[i];
+
+        // 1. Backslash escape of ASCII punctuation.
+        if (ch == '\\' and i + 1 < text.len and isAsciiPunct(text[i + 1])) {
+            try appendHtmlEscaped(gpa, out, text[i + 1 .. i + 2], false);
+            i += 2;
+            continue;
+        }
+
+        // 2. Inline code span (`...` or ``...``).
+        if (ch == '`') {
+            var tick_end = i;
+            while (tick_end < text.len and text[tick_end] == '`') : (tick_end += 1) {}
+            const tick_len = tick_end - i;
+            if (findClosingBackticks(text, tick_end, tick_len)) |close_pos| {
+                const inner = trimCodeSpan(text[tick_end..close_pos]);
+                try out.appendSlice(gpa, "<code>");
+                try appendHtmlEscaped(gpa, out, inner, false);
+                try out.appendSlice(gpa, "</code>");
+                i = close_pos + tick_len;
+                continue;
+            }
+            try out.appendSlice(gpa, text[i..tick_end]);
+            i = tick_end;
+            continue;
+        }
+
+        // 3. Markdown link `[label](target)`.
+        if (ch == '[') {
+            if (parseLinkAt(text, i)) |lnk| {
+                const label = text[lnk.label.start..lnk.label.end];
+                const raw_target = text[lnk.target.start..lnk.target.end];
+                var href_buf: std.ArrayList(u8) = .empty;
+                defer href_buf.deinit(gpa);
+                const action: LinkAction = if (in_link)
+                    .plain_text
+                else
+                    try rewriteLinkTarget(gpa, raw_target, doc_depth, &href_buf);
+                switch (action) {
+                    .emit_anchor => {
+                        try out.appendSlice(gpa, "<a href=\"");
+                        try appendHtmlEscaped(gpa, out, href_buf.items, true);
+                        try out.appendSlice(gpa, "\">");
+                        try renderInlineInner(gpa, label, doc_depth, true, out);
+                        try out.appendSlice(gpa, "</a>");
+                    },
+                    .plain_text => {
+                        try renderInlineInner(gpa, label, doc_depth, in_link, out);
+                    },
+                }
+                i = lnk.after;
+                continue;
+            }
+        }
+
+        // 4. Bold `**...**`.
+        if (ch == '*' and i + 1 < text.len and text[i + 1] == '*') {
+            if (findClosingDoubleStar(text, i + 2)) |close_pos| {
+                try out.appendSlice(gpa, "<strong>");
+                try renderInlineInner(gpa, text[i + 2 .. close_pos], doc_depth, in_link, out);
+                try out.appendSlice(gpa, "</strong>");
+                i = close_pos + 2;
+                continue;
+            }
+        }
+
+        // 5. Italic `*...*` (strict boundaries prevent mangling `*T`, `*const T`, or `2 * 3`).
+        if (ch == '*') {
+            if (findClosingSingleStar(text, i)) |close_pos| {
+                try out.appendSlice(gpa, "<em>");
+                try renderInlineInner(gpa, text[i + 1 .. close_pos], doc_depth, in_link, out);
+                try out.appendSlice(gpa, "</em>");
+                i = close_pos + 1;
+                continue;
+            }
+        }
+
+        // 6. Plain character with HTML escaping.
+        switch (ch) {
+            '&' => try out.appendSlice(gpa, "&amp;"),
+            '<' => try out.appendSlice(gpa, "&lt;"),
+            '>' => try out.appendSlice(gpa, "&gt;"),
+            else => try out.append(gpa, ch),
+        }
+        i += 1;
+    }
+}
+
+fn findClosingBackticks(text: []const u8, start: usize, tick_len: usize) ?usize {
+    var i = start;
+    while (i < text.len) {
+        if (text[i] == '`') {
+            var end = i;
+            while (end < text.len and text[end] == '`') : (end += 1) {}
+            if (end - i == tick_len) return i;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    return null;
+}
+
+fn trimCodeSpan(inner: []const u8) []const u8 {
+    if (inner.len >= 2 and inner[0] == ' ' and inner[inner.len - 1] == ' ') {
+        for (inner) |ch| {
+            if (ch != ' ') return inner[1 .. inner.len - 1];
+        }
+    }
+    return inner;
+}
+
+const LinkSpan = struct {
+    label: Span,
+    target: Span,
+    after: usize,
+};
+
+fn parseLinkAt(text: []const u8, open_bracket: usize) ?LinkSpan {
+    var i = open_bracket + 1;
+    var bracket_depth: usize = 1;
+    while (i < text.len and bracket_depth > 0) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 2;
+            continue;
+        }
+        if (text[i] == '`') {
+            var tick_end = i;
+            while (tick_end < text.len and text[tick_end] == '`') : (tick_end += 1) {}
+            if (findClosingBackticks(text, tick_end, tick_end - i)) |close_bt| {
+                i = close_bt + (tick_end - i);
+                continue;
+            }
+            i = tick_end;
+            continue;
+        }
+        if (text[i] == '[') {
+            bracket_depth += 1;
+        } else if (text[i] == ']') {
+            bracket_depth -= 1;
+            if (bracket_depth == 0) break;
+        }
+        i += 1;
+    }
+    if (bracket_depth != 0) return null;
+    const close_bracket = i;
+    if (close_bracket + 1 >= text.len or text[close_bracket + 1] != '(') return null;
+
+    var j = close_bracket + 2;
+    var paren_depth: usize = 1;
+    while (j < text.len and paren_depth > 0) {
+        if (text[j] == '\\' and j + 1 < text.len) {
+            j += 2;
+            continue;
+        }
+        if (text[j] == '(') {
+            paren_depth += 1;
+        } else if (text[j] == ')') {
+            paren_depth -= 1;
+            if (paren_depth == 0) break;
+        } else if (text[j] == '\n') {
+            return null;
+        }
+        j += 1;
+    }
+    if (paren_depth != 0) return null;
+
+    return .{
+        .label = .{ .start = open_bracket + 1, .end = close_bracket },
+        .target = .{ .start = close_bracket + 2, .end = j },
+        .after = j + 1,
+    };
+}
+
+fn findClosingDoubleStar(text: []const u8, content_start: usize) ?usize {
+    if (content_start >= text.len or isAsciiSpace(text[content_start])) return null;
+    var i = content_start;
+    while (i + 1 < text.len) {
+        if (text[i] == '\n') return null;
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 2;
+            continue;
+        }
+        if (text[i] == '`') {
+            var tick_end = i;
+            while (tick_end < text.len and text[tick_end] == '`') : (tick_end += 1) {}
+            if (findClosingBackticks(text, tick_end, tick_end - i)) |close_bt| {
+                i = close_bt + (tick_end - i);
+                continue;
+            }
+            i = tick_end;
+            continue;
+        }
+        if (text[i] == '*' and text[i + 1] == '*' and i > content_start and !isAsciiSpace(text[i - 1])) {
+            // Advance to the end of the contiguous `*` run so trailing `***` closes
+            // inner `<em>` before outer `<strong>` (e.g. `**a *b***`, `***bold italic***`).
+            var run_end = i + 2;
+            while (run_end < text.len and text[run_end] == '*') : (run_end += 1) {}
+            return run_end - 2;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn findClosingSingleStar(text: []const u8, open_pos: usize) ?usize {
+    // Reject `**` (handled by bold) and require word/punctuation boundary before `*`.
+    if (open_pos + 1 >= text.len or text[open_pos + 1] == '*' or isAsciiSpace(text[open_pos + 1])) return null;
+    if (open_pos > 0 and isWordByte(text[open_pos - 1])) return null;
+
+    var i = open_pos + 1;
+    while (i < text.len) {
+        if (text[i] == '\n') return null;
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 2;
+            continue;
+        }
+        if (text[i] == '`') {
+            var tick_end = i;
+            while (tick_end < text.len and text[tick_end] == '`') : (tick_end += 1) {}
+            if (findClosingBackticks(text, tick_end, tick_end - i)) |close_bt| {
+                i = close_bt + (tick_end - i);
+                continue;
+            }
+            i = tick_end;
+            continue;
+        }
+        if (text[i] == '*') {
+            // Skip `**` spans inside italic (rare, but never mis-close on them).
+            if (i + 1 < text.len and text[i + 1] == '*') {
+                i += 2;
+                continue;
+            }
+            if (i > open_pos + 1 and !isAsciiSpace(text[i - 1])) {
+                if (i + 1 == text.len or !isWordByte(text[i + 1])) {
+                    return i;
+                }
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn isAsciiSpace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
+fn isWordByte(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
+}
+
+fn isAsciiPunct(ch: u8) bool {
+    return switch (ch) {
+        '\\', '`', '*', '_', '{', '}', '[', ']', '(', ')', '#', '+', '-', '.', '!', '|', '<', '>', '~' => true,
+        else => false,
+    };
+}
+
+fn trimAsciiSpace(s: []const u8) []const u8 {
+    var start: usize = 0;
+    var end = s.len;
+    while (start < end and (s[start] == ' ' or s[start] == '\t' or s[start] == '\r')) : (start += 1) {}
+    while (end > start and (s[end - 1] == ' ' or s[end - 1] == '\t' or s[end - 1] == '\r')) : (end -= 1) {}
+    return s[start..end];
+}
+
+fn toLowerAscii(ch: u8) u8 {
+    return if (ch >= 'A' and ch <= 'Z') ch + ('a' - 'A') else ch;
+}
+
+fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (toLowerAscii(ca) != toLowerAscii(cb)) return false;
+    }
+    return true;
+}
+
+fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+// ============================================================================
+// Strict Core `.zest` Unit Tests
+// ============================================================================
+
+test "slugify matches GitHub-style heading anchors and deduplicates repeats" {
+    const gpa = std.testing.allocator;
+    var slugs = SlugSet.init();
+    defer slugs.deinit(gpa);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try slugs.nextUnique(gpa, "Profiling (`std.zest.pprof`)", &out);
+    try std.testing.expectEqualStrings("profiling-stdzestpprof", out.items);
+
+    out.clearRetainingCapacity();
+    try slugs.nextUnique(gpa, "Overview", &out);
+    try std.testing.expectEqualStrings("overview", out.items);
+
+    out.clearRetainingCapacity();
+    try slugs.nextUnique(gpa, "Overview", &out);
+    try std.testing.expectEqualStrings("overview-2", out.items);
+
+    out.clearRetainingCapacity();
+    try slugs.nextUnique(gpa, "Overview", &out);
+    try std.testing.expectEqualStrings("overview-3", out.items);
+}
+
+test "link rewriting converts .md to .html and strips external or escaping links" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    try std.testing.expectEqual(LinkAction.emit_anchor, try rewriteLinkTarget(gpa, "start/install.md", 0, &buf));
+    try std.testing.expectEqualStrings("start/install.html", buf.items);
+
+    buf.clearRetainingCapacity();
+    try std.testing.expectEqual(LinkAction.emit_anchor, try rewriteLinkTarget(gpa, "../interfaces.md#box", 1, &buf));
+    try std.testing.expectEqualStrings("../interfaces.html#box", buf.items);
+
+    buf.clearRetainingCapacity();
+    try std.testing.expectEqual(LinkAction.emit_anchor, try rewriteLinkTarget(gpa, "README.md", 0, &buf));
+    try std.testing.expectEqualStrings("index.html", buf.items);
+
+    buf.clearRetainingCapacity();
+    try std.testing.expectEqual(LinkAction.emit_anchor, try rewriteLinkTarget(gpa, "../README.md#top", 1, &buf));
+    try std.testing.expectEqualStrings("../index.html#top", buf.items);
+
+    // External URLs and protocol-relative URLs must NEVER emit anchors.
+    buf.clearRetainingCapacity();
+    try std.testing.expectEqual(LinkAction.plain_text, try rewriteLinkTarget(gpa, "https://example.com/x", 0, &buf));
+    try std.testing.expectEqual(LinkAction.plain_text, try rewriteLinkTarget(gpa, "http://example.com", 1, &buf));
+    try std.testing.expectEqual(LinkAction.plain_text, try rewriteLinkTarget(gpa, "//cdn.example.com/a", 1, &buf));
+
+    // Relative links escaping above docs/ or pointing to repo .zig files degrade to plain text.
+    try std.testing.expectEqual(LinkAction.plain_text, try rewriteLinkTarget(gpa, "../../src/zest_version.zig", 1, &buf));
+    try std.testing.expectEqual(LinkAction.plain_text, try rewriteLinkTarget(gpa, "../benchmarks/run_all.zig", 0, &buf));
+}
+
+test "inline formatting protects code spans, pointers, math, and escapes HTML" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try renderInline(
+        gpa,
+        "Use `a < b & *ptr` with **bold** and *italic*, pointers *T & *const U, math 2 * 3, and [Doc](../README.md) plus [Ext](https://ui.perfetto.dev).",
+        1,
+        &out,
+    );
+    try std.testing.expectEqualStrings(
+        "Use <code>a &lt; b &amp; *ptr</code> with <strong>bold</strong> and <em>italic</em>, pointers *T &amp; *const U, math 2 * 3, and <a href=\"../index.html\">Doc</a> plus Ext.",
+        out.items,
+    );
+}
+
+test "full block rendering: H1 extraction, code fences, tables with escaped pipes, blockquotes, hr, nested lists" {
+    const gpa = std.testing.allocator;
+    const md =
+        \\# Hello `Zest`
+        \\
+        \\First line
+        \\second line.
+        \\
+        \\> **Note:** Check `a < b`.
+        \\
+        \\---
+        \\
+        \\| Cmd | Opts |
+        \\|---|---|
+        \\| `zest build` | `ReleaseSafe\|ReleaseFast` |
+        \\
+        \\- Outer one
+        \\  - Inner a
+        \\  - Inner b
+        \\- Outer two
+        \\
+        \\1. First
+        \\2. Second
+        \\
+        \\```zig
+        \\const x: *const u8 = "a & b";
+        \\```
+        \\
+        \\```powershell
+        \\echo "hi"
+        \\```
+    ;
+
+    var html: std.ArrayList(u8) = .empty;
+    defer html.deinit(gpa);
+    var title_plain: std.ArrayList(u8) = .empty;
+    defer title_plain.deinit(gpa);
+    var title_html: std.ArrayList(u8) = .empty;
+    defer title_html.deinit(gpa);
+
+    try renderMarkdown(gpa, md, .{ .doc_depth = 0, .strip_first_h1 = true }, &html, &title_plain, &title_html);
+
+    try std.testing.expectEqualStrings("Hello Zest", title_plain.items);
+    try std.testing.expectEqualStrings("Hello <code>Zest</code>", title_html.items);
+
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<h1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<p>First line second line.</p>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<blockquote class=\"note\">\n<p><strong>Note:</strong> Check <code>a &lt; b</code>.</p>\n</blockquote>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<hr>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<td><code>ReleaseSafe|ReleaseFast</code></td>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<ul>\n<li>Outer one\n<ul>\n<li>Inner a</li>\n<li>Inner b</li>\n</ul>\n</li>\n<li>Outer two</li>\n</ul>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<ol>\n<li>First</li>\n<li>Second</li>\n</ol>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<div class=\"code-block\"><div class=\"code-block-header\"><span>zig</span></div><pre><code class=\"lang-zest\">const x: *const u8 = &quot;a &amp; b&quot;;</code></pre></div>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html.items, "<div class=\"code-block\"><div class=\"code-block-header\"><span>powershell</span></div><pre><code class=\"lang-ps\">echo &quot;hi&quot;</code></pre></div>\n") != null);
+}
+
+test "nested bold and italic closing star runs (**a *b*** and ***bold italic***)" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try renderInline(gpa, "**a *b***", 0, &out);
+    try std.testing.expectEqualStrings("<strong>a <em>b</em></strong>", out.items);
+
+    out.clearRetainingCapacity();
+    try renderInline(gpa, "***bold italic***", 0, &out);
+    try std.testing.expectEqualStrings("<strong><em>bold italic</em></strong>", out.items);
+}
+
+test "link rewriting rejects control bytes, all URI schemes, and backslashes" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    const rejected = [_][]const u8{
+        "data:text/html,<script>alert(1)</script>.html",
+        "vbscript:msgbox(1).html",
+        "ftp://evil.com/doc.md",
+        "file:///etc/passwd.html",
+        "\\\\evil.com\\doc.html",
+        "\nhttps://evil.com/a.html",
+    };
+    for (rejected) |target| {
+        buf.clearRetainingCapacity();
+        try std.testing.expectEqual(LinkAction.plain_text, try rewriteLinkTarget(gpa, target, 0, &buf));
+    }
+}
+
+test "nested markdown links do not emit nested anchor tags" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try renderInline(gpa, "[outer [inner](b.md)](a.md)", 0, &out);
+    try std.testing.expectEqualStrings("<a href=\"a.html\">outer inner</a>", out.items);
+
+    out.clearRetainingCapacity();
+    try renderInline(gpa, "[outer **[inner](b.md)**](a.md)", 0, &out);
+    try std.testing.expectEqualStrings("<a href=\"a.html\">outer <strong>inner</strong></a>", out.items);
+}
+
+test "paragraph containing pipe followed by --- renders paragraph and hr, not table" {
+    const gpa = std.testing.allocator;
+    const md = "Choose `a | b` below:\n---";
+
+    var html: std.ArrayList(u8) = .empty;
+    defer html.deinit(gpa);
+    var title_plain: std.ArrayList(u8) = .empty;
+    defer title_plain.deinit(gpa);
+    var title_html: std.ArrayList(u8) = .empty;
+    defer title_html.deinit(gpa);
+
+    try renderMarkdown(gpa, md, .{ .doc_depth = 0, .strip_first_h1 = false }, &html, &title_plain, &title_html);
+    try std.testing.expectEqualStrings("<p>Choose <code>a | b</code> below:</p>\n<hr>\n", html.items);
+}
+
+test "root list outdent updates base indent so subsequent indented item nests" {
+    const gpa = std.testing.allocator;
+    const md = "  - a\n- b\n  - c";
+
+    var html: std.ArrayList(u8) = .empty;
+    defer html.deinit(gpa);
+    var title_plain: std.ArrayList(u8) = .empty;
+    defer title_plain.deinit(gpa);
+    var title_html: std.ArrayList(u8) = .empty;
+    defer title_html.deinit(gpa);
+
+    try renderMarkdown(gpa, md, .{ .doc_depth = 0, .strip_first_h1 = false }, &html, &title_plain, &title_html);
+    try std.testing.expectEqualStrings("<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n", html.items);
+}

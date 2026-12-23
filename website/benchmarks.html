@@ -20,7 +20,9 @@
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
+        <a href="gpu.html">GPU</a>
         <a href="benchmarks.html" aria-current="page">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html">Changes</a>
         <a href="install.html">Install</a>
       </nav>
@@ -385,7 +387,7 @@
               </tr>
               <tr>
                 <td class="mono">GPU (Vulkan / AMD)</td>
-                <td>Experimental zero-LLVM GPU compute. On Linux AMD hardware, runs a 26B MoE model decode at <strong>14.19 tok/s</strong> vs 13.68 tok/s on Mesa Vulkan + LLVM with identical outputs.</td>
+                <td>Experimental zero-LLVM GPU compute. On Ryzen 7 5700G (<code>gfx90c</code>), runs Gemma-4 26B-A4B MoE at <strong>14.19 tok/s</strong> (33.93 GB/s, <strong>92.9%</strong> of <code>llama.cpp</code> Vulkan RADV's 36.51 GB/s) with bit-exact parity between Zest's <code>/dev/kfd</code> and Vulkan backends; see <a href="gpu.html">GPU Compute</a>.</td>
               </tr>
             </tbody>
           </table>
@@ -440,7 +442,9 @@ python3 benchmarks/async_bench/run_async_bench.py --http-only --langs zest_nativ
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
+        <a href="gpu.html">GPU</a>
         <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html">Changes</a>
         <a href="install.html">Install</a>
       </div>

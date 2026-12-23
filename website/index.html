@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zest — Fast, safe code, fast.</title>
-  <meta name="description" content="Fast like C at runtime, fast like Go at build, safe like Rust. Zest is a Zig fork with compile-time memory safety, no LLVM, io_uring, and experimental GPU compute.">
+  <meta name="description" content="A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, no LLVM, structured async I/O, Go-style interfaces, and experimental GPU compute.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -20,7 +20,9 @@
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html" aria-current="page">Overview</a>
         <a href="safety.html">Safety</a>
+        <a href="gpu.html">GPU</a>
         <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html">Changes</a>
         <a href="install.html">Install</a>
       </nav>
@@ -31,14 +33,14 @@
     <div class="container hero-inner">
       <h1>Fast, safe code, fast.</h1>
       <p class="lead">
-        Fast like C at runtime, fast like Go at build, safe like Rust. A pragmatic Zig fork with compile-time memory safety, no LLVM, and experimental GPU compute.
+        A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, and no LLVM. One binary ships the compiler, structured async I/O, Go-style interfaces, profiler, language server, and experimental GPU compute.
       </p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="install.html">Install v0.2.0</a>
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
       <ul class="stat-chips" aria-label="v0.2.0 highlights">
-        <li class="stat-chip"><strong>0.90 s</strong><span>clean HTTP build (vs 12.6 s Zig)</span></li>
+        <li class="stat-chip"><strong>0.90 s</strong><span>clean HTTP build (22 ms incremental)</span></li>
         <li class="stat-chip"><strong>No LLVM</strong><span>self-hosted ZestSSA backend</span></li>
         <li class="stat-chip"><strong>No GC or lifetimes</strong><span>compile-time memory safety</span></li>
       </ul>
@@ -47,26 +49,91 @@
 
   <main class="container">
     <section class="page-section">
-      <h2>Why Zest</h2>
-      <p>
-        I forked Zig as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those same rules also make it practical to drop LLVM for a self-hosted backend (<code>ZestSSA</code>), get clean builds under a second, and compile straight to GPUs.
-      </p>
-      <p>
-        I like where Zig has been heading, but its policy against AI-assisted contributions meant I could never meaningfully contribute there. Forking was the only way to experiment at this pace with AI-assisted development: a non-LLVM compiler, <code>io_uring</code>, experimental GPU compute, and Go-style interfaces in <code>v0.2</code>.
-      </p>
-      <p>
-        Zest is still young. Even in the AI age, a compiler and ecosystem take time to bake. Existing <code>.zig</code> files still compile unchanged alongside <code>.zest</code> files, so you can try it one file at a time.
-      </p>
+      <h2>What Zest Gives You</h2>
+      <div class="feature-grid">
+        <article class="feature-card">
+          <h3>Memory Safety &amp; Data-Oriented Design</h3>
+          <p>
+            <code>.zest</code> files catch use-after-free, double-free, leaks, uninitialized reads, and data races at compile time without lifetime annotations. Because raw pointers cannot live in structs or heap containers, you store state in contiguous arrays, <code>Arena</code>s, and 32-bit <code>SlotMap</code> handles, improving cache locality alongside ownership. Existing <code>.zig</code> files compile unchanged alongside <code>.zest</code>.
+          </p>
+        </article>
+        <article class="feature-card">
+          <h3>C-Speed Runtime &amp; Instant Rebuilds</h3>
+          <p>
+            <code>ZestSSA</code> replaces LLVM with a self-hosted optimizing backend written in Zest. Release CPU benchmarks land within 2.5% of <code>gcc -O3</code>, clean HTTP server builds finish in <code>0.90 s</code>, and <code>--watch</code> incremental caching rebuilds edits in <code>22 ms</code>.
+          </p>
+        </article>
+        <article class="feature-card">
+          <h3>Structured Async I/O &amp; <code>SimIo</code></h3>
+          <p>
+            Native <code>io_uring</code> (Linux), <code>IOCP</code> (Windows), and <code>kqueue</code> (macOS) with <code>TaskGroup</code>, <code>Channel</code>, <code>AsyncMutex</code>, and <code>Future</code>, where forgetting to await a task is a compile error. Swap the runtime for <code>SimIo</code> to run the same code under injected faults with deterministic seed replay.
+          </p>
+        </article>
+        <article class="feature-card">
+          <h3>GPU Compute</h3>
+          <p>
+            Write safe <code>.zest</code> GPU kernels compiled zero-LLVM via <code>ZestSSA</code> to Vulkan 1.2+ (SPIR-V 1.6) or direct Linux AMD GPUs, plus deterministic <code>SimGpu</code> CPU dispatch simulation. Experimental in <code>v0.2.0</code> and likely to change. <a href="gpu.html">GPU Compute &rarr;</a>
+          </p>
+        </article>
+      </div>
     </section>
 
     <section class="page-section">
       <h2>What Zest Looks Like</h2>
       <p>
-        This program allocates an array on the heap, splits it into two non-overlapping halves, and writes to a separate output buffer. <code>defer</code> frees the array when the function exits, with no garbage collector. Forgetting to free it or freeing twice is a compile error.
+        Three compile-checked <code>.zest</code> examples covering structured concurrency, ownership without lifetimes, and structural interfaces.
+      </p>
+
+      <h3>Structured Async I/O</h3>
+      <p>
+        <code>TaskGroup</code> runs concurrent tasks over a bounded <code>Channel(u32)</code>. Forgetting to await or cancel a group is a compile error, and the same <code>run(io: std.Io)</code> function executes on <code>io_uring</code>, <code>IOCP</code>, <code>kqueue</code>, or deterministic <code>SimIo</code>.
       </p>
       <div class="code-block">
         <div class="code-block-header">
-          <span>example.zest</span>
+          <span>async_example.zest</span>
+          <span>structured concurrency &middot; highlighted by Zest's lexer in WASM</span>
+        </div>
+        <pre><code class="lang-zest">const std = @import("std");
+
+fn producer(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+    defer ch.close(io);
+    ch.putOne(io, 21) catch |err| switch (err) {
+        error.Closed =&gt; return,
+        error.Canceled =&gt; return error.Canceled,
+    };
+}
+
+fn consumer(io: std.Io, ch: *std.zest.Channel(u32), sum: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+    while (ch.getOne(io)) |v| {
+        _ = sum.fetchAdd(v, .acq_rel);
+    } else |err| switch (err) {
+        error.Closed =&gt; return,
+        error.Canceled =&gt; return error.Canceled,
+    }
+}
+
+// Same code runs on io_uring, IOCP, kqueue, or deterministic SimIo.
+pub fn run(io: std.Io) !u32 {
+    var buf: [4]u32 = undefined;
+    var ch = std.zest.Channel(u32).init(&amp;buf);
+    var sum: std.atomic.Value(u32) = .init(0);
+
+    var group = std.zest.TaskGroup.init();
+    defer group.cancel(io); // forgetting await/cancel is a compile error
+    try group.concurrent(io, producer, .{ io, &amp;ch });
+    try group.concurrent(io, consumer, .{ io, &amp;ch, &amp;sum });
+    try group.await(io);
+    return sum.load(.acquire);
+}</code></pre>
+      </div>
+
+      <h3>Ownership &amp; Data-Oriented Safety</h3>
+      <p>
+        <code>OwnedSlice</code> has a single owner freed by <code>defer</code>, <code>splitAt</code> yields two halves proven non-overlapping at compile time, and <code>OutSlice</code> prevents reading uninitialized buffer bytes. For long-lived object graphs, flat arrays and generational <code>SlotMap</code> handles replace stored pointers.
+      </p>
+      <div class="code-block">
+        <div class="code-block-header">
+          <span>ownership.zest</span>
           <span>no lifetime annotations &middot; highlighted by Zest's lexer in WASM</span>
         </div>
         <pre><code class="lang-zest">const std = @import("std");
@@ -83,6 +150,55 @@ pub fn main() !void {
     var raw: [16]u8 = undefined;
     var out = std.zest.OutSlice(u8).init(&amp;raw); // write-only until initialized
     try out.appendSlice("ZEST");
+}</code></pre>
+      </div>
+
+      <h3>Go-Style Interfaces</h3>
+      <p>
+        A type implements an <code>interface</code> by defining matching methods, with no separate <code>impl</code> block. Embedded interfaces such as <code>ReadCloser</code> upcast automatically to <code>Closer</code>.
+      </p>
+      <div class="code-block">
+        <div class="code-block-header">
+          <span>interface_example.zest</span>
+          <span>structural interfaces &middot; highlighted by Zest's lexer in WASM</span>
+        </div>
+        <pre><code class="lang-zest">const Reader = interface {
+    fn readByte(self: *Self) ?u8;
+};
+
+const Closer = interface {
+    fn close(self: *Self) void;
+};
+
+const ReadCloser = interface {
+    Reader;
+    Closer;
+};
+
+// Pipe satisfies ReadCloser structurally; no `impl` declaration needed.
+const Pipe = struct {
+    byte: u8,
+    done: bool = false,
+    pub fn readByte(self: *Pipe) ?u8 {
+        if (self.done) return null;
+        self.done = true;
+        return self.byte;
+    }
+    pub fn close(self: *Pipe) void {
+        self.done = true;
+    }
+};
+
+fn finish(c: Closer) void {
+    c.close();
+}
+
+pub fn run() ?u8 {
+    var p: Pipe = .{ .byte = 42 };
+    const rc: ReadCloser = &amp;p;
+    const out = rc.readByte();
+    finish(rc); // upcasts ReadCloser to Closer
+    return out;
 }</code></pre>
       </div>
     </section>
@@ -172,6 +288,27 @@ pub fn main() !void {
     </section>
 
     <section class="page-section">
+      <h2>Pragmatism First</h2>
+      <p>
+        Zest avoids heavy type-system ceremony and multi-tool setup by shipping compiler, runtime, editor, and profiling tools together in one binary:
+      </p>
+      <ul>
+        <li>
+          <strong>Owning the SSA backend (<code>ZestSSA</code>):</strong> Full-stack iteration without waiting on upstream LLVM releases: feeding <code>-fzest</code> alias proofs directly into codegen, tuning hot loops, and fixing backend bugs ourselves.
+        </li>
+        <li>
+          <strong>Go-style interfaces:</strong> Structural polymorphism with <code>.as(T)</code> downcasting and read-only <code>.Const</code> views, with no <code>impl</code> boilerplate.
+        </li>
+        <li>
+          <strong>Developer &amp; AI-agent experience:</strong> Built-in multi-file language server (<code>zest lsp</code> with starter configs in <code>editors/</code> for VS Code, Neovim, and Helix), <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an official agent skill (<code>npx skills add phildrip/zest</code>).
+        </li>
+        <li>
+          <strong>Built-in profiling, tracing &amp; budgets:</strong> Native Linux <code>pprof</code> CPU profiling, zero-dependency Perfetto <code>.pftrace.gz</code> GPU timelines (<code>std.zest.gpu.trace</code>), and test-time allocation budgets (<code>AllocBudget</code>) in the same single binary.
+        </li>
+      </ul>
+    </section>
+
+    <section class="page-section">
       <h2>Supported Platforms</h2>
       <ul class="platform-strip">
         <li class="platform-row">
@@ -189,10 +326,49 @@ pub fn main() !void {
           <span class="badge badge-pass">Full</span>
           <span class="platform-detail">native async I/O (<code>kqueue</code>) and ARM64 SIMD vectorization</span>
         </li>
+        <li class="platform-row">
+          <span class="platform-target">Android &amp; iOS aarch64</span>
+          <span class="badge badge-wip">Cross-compile</span>
+          <span class="platform-detail">native ARM64 objects and static libraries via <code>ZestSSA</code> (<code>-fzest</code>) for JNI, Swift, and C interop</span>
+        </li>
       </ul>
       <p class="muted">
-        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. Experimental GPU compute (<code>std.zest.gpu</code>) ships in <code>v0.2.0</code> for CPU simulation (<code>SimGpu</code>), Vulkan 1.2+, and direct Linux AMD GPUs, with NVIDIA and Apple Metal planned.
+        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. Experimental <a href="gpu.html">GPU Compute</a> (<code>std.zest.gpu</code>) ships in <code>v0.2.0</code> for CPU simulation (<code>SimGpu</code>), Vulkan 1.2+, and direct Linux AMD GPUs, with NVIDIA and Apple Metal planned.
       </p>
+    </section>
+
+    <section class="page-section">
+      <h2>Why Zest</h2>
+      <p>
+        I forked Zig <code>0.17.1</code> as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those same rules also make it practical to drop LLVM for a self-hosted backend (<code>ZestSSA</code>), get clean builds under a second, and compile straight to GPUs.
+      </p>
+      <p>
+        I like where Zig has been heading, but upstream does not accept AI-assisted contributions, so I could never meaningfully contribute there. Forking was the only way to experiment at this pace with AI-assisted development while keeping existing <code>.zig</code> files working alongside <code>.zest</code>.
+      </p>
+      <p>
+        Zest is still young. Even in the AI age, a compiler and ecosystem take time to bake. You can adopt <code>.zest</code> one file at a time without rewriting existing Zig code.
+      </p>
+    </section>
+
+    <section class="page-section">
+      <h2>Shoulders of Giants</h2>
+      <p>
+        Zest builds directly on ideas, tools, and engineering work from across systems programming:
+      </p>
+      <ul>
+        <li><strong>Zig (<code>0.17.1</code>):</strong> the language, compiler frontend, <code>comptime</code>, build system, and standard library Zest forked from.</li>
+        <li><strong>Rust:</strong> proving compile-time memory safety and data-race freedom without a garbage collector works for systems code.</li>
+        <li><strong>Go:</strong> fast builds, structural interfaces without boilerplate, and practical developer tooling.</li>
+        <li><strong>Cranelift &amp; QBE:</strong> proving clean, fast, non-LLVM SSA backends are practical to build and maintain.</li>
+        <li><strong>TigerBeetle &amp; FoundationDB:</strong> deterministic simulation testing (<code>SimIo</code>), strict resource budgets (<code>AllocBudget</code>), and data-oriented systems design.</li>
+        <li><strong>Game-dev data-oriented patterns (<code>slotmap</code>):</strong> generational handles for safe, cache-friendly graphs without pointer chasing.</li>
+        <li><strong>PyTorch &amp; tinygrad:</strong> practical GPU kernel workflows, direct hardware dispatch without heavyweight vendor stacks, and CPU-first GPU simulation.</li>
+        <li><strong>Shokado &amp; Bento:</strong> zero-LLVM GPU compiler design with first-class uniformity analysis, barriers, and direct GPU target emission without heavyweight shader toolchains.</li>
+        <li><strong>Sebastian Aaltonen (<em>The No-Graphics API</em>):</strong> thin, direct-address GPU compute design without layers of legacy graphics-API ceremony.</li>
+        <li><strong>Tracy, Perfetto &amp; pprof:</strong> open profiling and timeline-tracing formats (<code>std.zest.gpu.trace</code> and <code>std.zest.pprof</code>).</li>
+        <li><strong>Lean 4:</strong> machine-checked formal proofs for the core safety rules and backend optimizations.</li>
+        <li><strong>Google Gemini:</strong> AI-assisted compiler engineering, optimization iteration, and adversarial review.</li>
+      </ul>
     </section>
 
     <section class="page-section">
@@ -200,19 +376,27 @@ pub fn main() !void {
       <div class="nav-cards">
         <a class="nav-card" href="safety.html">
           <span class="nav-card-title">Safety &amp; Proofs <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">How <code>.zest</code> catches memory bugs and data races without lifetime annotations, with a live browser demo.</span>
+          <span class="nav-card-desc">How <code>.zest</code> checks ownership, non-overlapping borrows, and data races without lifetime syntax, plus a live <code>SlotMap</code> WebAssembly demo.</span>
+        </a>
+        <a class="nav-card" href="gpu.html">
+          <span class="nav-card-title">GPU Compute <span class="nav-card-arrow">&rarr;</span></span>
+          <span class="nav-card-desc">Experimental (and likely to change) checked <code>.zest</code> compute kernels for Vulkan 1.2+ and direct Linux AMD hardware, plus deterministic <code>SimGpu</code> simulation and Perfetto tracing.</span>
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Speed and build times measured against C, Rust, Go, and Zig, including where LLVM still wins.</span>
+          <span class="nav-card-desc">Build times, CPU kernels, and async HTTP throughput measured against C, Rust, Go, and Zig, including where LLVM still wins.</span>
+        </a>
+        <a class="nav-card" href="docs/index.html">
+          <span class="nav-card-title">Documentation <span class="nav-card-arrow">&rarr;</span></span>
+          <span class="nav-card-desc">Tutorials, how-to guides, <code>std.zest</code> and CLI references, and compiler architecture notes.</span>
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Where Zest splits from Zig, the rough edges in <code>v0.2.0</code>, and what comes next.</span>
+          <span class="nav-card-desc">Where Zest splits from Zig <code>0.17.1</code>, known gaps in <code>v0.2.0</code>, and what is planned for <code>v0.3.0</code> and <code>v1.0</code>.</span>
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Grab a prebuilt binary for Linux, macOS, or Windows, or build the compiler from source.</span>
+          <span class="nav-card-desc">Prebuilt archives and checksums for Linux, macOS, and Windows, editor configs, or instructions to build the compiler from source.</span>
         </a>
       </div>
     </section>
@@ -224,7 +408,9 @@ pub fn main() !void {
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
+        <a href="gpu.html">GPU</a>
         <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html">Changes</a>
         <a href="install.html">Install</a>
       </div>

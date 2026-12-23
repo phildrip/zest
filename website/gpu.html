@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU Compute — Zest</title>
+  <meta name="description" content="Write compute kernels in checked .zest code compiled zero-LLVM via ZestSSA to Vulkan 1.2+ (SPIR-V 1.6) or direct Linux AMD GPUs, plus deterministic SimGpu CPU dispatch simulation.">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="zest.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="header-top">
+        <a class="brand" href="index.html">
+          <span class="brand-name">zest</span>
+          <span class="brand-ver">v0.2.0</span>
+        </a>
+      </div>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="index.html">Overview</a>
+        <a href="safety.html">Safety</a>
+        <a href="gpu.html" aria-current="page">GPU</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="changes.html">Changes</a>
+        <a href="install.html">Install</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero" aria-label="Introduction">
+    <div class="container hero-inner">
+      <h1>GPU Compute</h1>
+      <p class="lead">
+        Write compute kernels in checked <code>.zest</code> code with no separate shader language, no raw pointers, and no LLVM. <code>ZestSSA</code> compiles kernels directly to Vulkan 1.2+ (SPIR-V 1.6) and Linux AMD GPUs, while <code>SimGpu</code> runs deterministic CPU dispatch simulation. GPU support is experimental in <code>v0.2.0</code> and the API is likely to change as NVIDIA and Apple Metal land in <code>v0.3.0</code>.
+      </p>
+    </div>
+  </section>
+
+  <main class="container">
+    <h2>Safe <code>.zest</code> Kernels</h2>
+    <p>
+      Kernels written with <code>std.zest.gpu.kernel</code> go through the same <code>-fzest</code> checks as host code. Raw pointer casts (<code>@ptrFromInt</code>), multi-item pointers, and explicit <code>addrspace(...)</code> qualifiers are disallowed; you read and write global buffers through bounded <code>GlobalSlice</code> and <code>ConstGlobalSlice</code> wrappers.
+    </p>
+    <p>
+      Before emitting GPU code, the compiler also runs uniformity analysis over control flow so divergent workgroup barriers fail at compile time instead of hanging the GPU at runtime.
+    </p>
+    <div class="code-block">
+      <div class="code-block-header">
+        <span>saxpy.zest</span>
+        <span>checked .zest kernel &middot; highlighted by Zest's lexer in WASM</span>
+      </div>
+      <pre><code class="lang-zest">//! Checked `.zest` SAXPY compute kernel compiled zero-LLVM via `ZestSSA` (SPIR-V 1.6 or AMD AMDGCN).
+//! Uses only `std.zest.gpu.kernel` safe wrappers: no `@ptrFromInt`, `[*]T`, `@extern`, or `addrspace(...)`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const SaxpyPush = extern struct {
+    x: gk.ConstGlobalSlice(f32),
+    y: gk.GlobalSlice(f32),
+    a: f32,
+    n: u32,
+};
+
+const pc = gk.PushRoot(SaxpyPush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const idx = gk.Dispatch.globalIdX();
+    const n = pc.field("n");
+    const x = pc.field("x");
+    const y = pc.field("y");
+    // Combine bounds and slice-length guards into one structured exit branch.
+    const bad = (@intFromBool(idx &gt;= n) | @intFromBool(n &gt; x.length()) | @intFromBool(n &gt; y.length())) != 0;
+    if (bad) return;
+    const a = pc.field("a");
+    y.store(idx, a * x.load(idx) + y.load(idx));
+}</code></pre>
+    </div>
+
+    <h2>One Kernel, Zero-LLVM Backends</h2>
+    <p>
+      Checked <code>.zest</code> kernels compile through <code>ZestSSA</code> to GPU hardware targets with no LLVM or external shader compiler, and <code>SimGpu</code> simulates host dispatch pipelines deterministically on CPU:
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Target</th>
+            <th>Status</th>
+            <th>How It Runs</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">SimGpu (CPU simulator)</td>
+            <td><span class="badge badge-pass">Available</span></td>
+            <td>Deterministic CPU simulation of <code>std.zest.gpu</code> host dispatch callbacks (<code>*SimDispatch</code>), with memory-hazard checking and exact schedule replay; test dispatch pipelines without GPU hardware.</td>
+          </tr>
+          <tr>
+            <td class="mono">Vulkan 1.2+ (SPIR-V 1.6)</td>
+            <td><span class="badge badge-wip">Experimental</span></td>
+            <td>Compiled directly from <code>.zest</code> to SPIR-V by <code>ZestSSA</code> with no LLVM or external shader compiler.</td>
+          </tr>
+          <tr>
+            <td class="mono">Linux AMD (AMDGCN / KFD)</td>
+            <td><span class="badge badge-wip">Experimental</span></td>
+            <td>Compiles straight to native AMD GCN5/Vega (<code>gfx90c</code>) machine code and dispatches directly to the Linux <code>kfd</code> driver with no ROCm or Mesa stack in between.</td>
+          </tr>
+          <tr>
+            <td class="mono">NVIDIA (PTX) &amp; Apple Metal</td>
+            <td><span class="badge badge-wip">Planned (v0.3.0)</span></td>
+            <td>Next backends on the roadmap, sharing the same <code>.zest</code> kernel frontend.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>End-to-End Inference on AMD Hardware</h2>
+    <p>
+      On an AMD Ryzen 7 5700G integrated GPU (<code>gfx90c</code>, Renoir/Cezanne) on Linux, we benchmarked the same 30-layer Gemma-4 26B-A4B MoE model quantized to <code>Q4_0</code> across Zest and <code>llama.cpp</code>:
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Backend</th>
+            <th class="num">Decode (tok/s)</th>
+            <th>Weight Format</th>
+            <th class="num">Effective BW (GB/s)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>llama.cpp</code> Vulkan RADV (<code>-ngl 99</code>, Flash Attention, <code>tg64</code>)</td>
+            <td class="num">16.96</td>
+            <td><code>Q4_0</code> (FP16 scale, 18 B/32w)</td>
+            <td class="num">36.51</td>
+          </tr>
+          <tr>
+            <td><strong>Zest <code>/dev/kfd</code> AMDGCN</strong> (zero LLVM, zero Mesa/ROCm)</td>
+            <td class="num"><strong>14.19</strong></td>
+            <td><code>Q4_0</code> (FP32 scale, 20 B/32w)</td>
+            <td class="num"><strong>33.93</strong></td>
+          </tr>
+          <tr>
+            <td>Zest Vulkan RADV (zero LLVM)</td>
+            <td class="num">13.68</td>
+            <td><code>Q4_0</code> (FP32 scale, 20 B/32w)</td>
+            <td class="num">32.71</td>
+          </tr>
+          <tr>
+            <td><code>llama.cpp</code> CPU (<code>-ngl 0 -t 8</code>, <code>-march=native</code>)</td>
+            <td class="num">15.13</td>
+            <td><code>Q4_0</code> (FP16 scale, 18 B/32w)</td>
+            <td class="num">32.57</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      Compiled straight from checked <code>.zest</code> code with no LLVM, no Mesa, and no ROCm, Zest's <code>/dev/kfd</code> backend reaches <strong>92.9% of hand-tuned <code>llama.cpp</code> Vulkan RADV's effective memory bandwidth</strong> (33.93 vs 36.51 GB/s) and beats <code>llama.cpp</code> CPU (32.57 GB/s).
+    </p>
+    <p>
+      The two runners do not read the same number of bytes per token. Zest stores FP32 scales (20 B per 32 weights, 2.391 GB active per token), while <code>llama.cpp</code>'s GGML <code>Q4_0</code> stores FP16 scales (18 B per 32 weights, 2.153 GB active per token, 10% fewer bytes per token). That format difference accounts for roughly half of the raw <code>tok/s</code> gap.
+    </p>
+    <p class="muted">
+      Zest's <code>/dev/kfd</code> and Vulkan outputs match bit-for-bit (<code>cos = 1.0</code>). Zest's runner includes token detokenization and uses router pruning (0.05 threshold), while <code>llama-bench</code> runs synthetic token IDs across all 8 top-k experts unconditionally.
+    </p>
+
+    <h2>Built-In Perfetto Hardware Tracing</h2>
+    <p>
+      <code>std.zest.gpu.trace</code> records per-wave GPU start and end timestamps, compute-unit and SIMD placement, host dispatch spans, active-wave counters, and achieved GB/s bandwidth, with no extra GPU barriers or hot-path atomics.
+    </p>
+    <p>
+      Traces export as gzipped native Perfetto protobuf files (<code>.pftrace.gz</code> via <code>writePerfettoProtoGz</code>) or Chrome Trace JSON that open directly in Perfetto without a vendor profiler SDK.
+    </p>
+
+    <div class="note">
+      <strong>Experimental status:</strong> GPU compute is experimental in <code>v0.2.0</code> and the API is likely to change. <code>SimGpu</code>, Vulkan 1.2+, and Linux AMD (<code>KFD</code>) work today; NVIDIA, Apple Metal, and multi-GPU scheduling are planned for <code>v0.3.0</code>.
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
+      <div class="footer-links">
+        <a href="index.html">Overview</a>
+        <a href="safety.html">Safety</a>
+        <a href="gpu.html">GPU</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="changes.html">Changes</a>
+        <a href="install.html">Install</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

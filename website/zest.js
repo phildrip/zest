@@ -4,6 +4,9 @@
 (function () {
   'use strict';
 
+  const scriptSrc = (document.currentScript && document.currentScript.src) ? document.currentScript.src : window.location.href;
+  const wasmUrl = new URL('wasm/zest_demo.wasm', scriptSrc).toString();
+
   /* ------------------------------------------------------------------
    * 1. Theme toggle (Auto / Light / Dark), persisted in localStorage
    * ------------------------------------------------------------------ */
@@ -128,7 +131,7 @@
 
   function loadWasm() {
     if (wasmPromise) return wasmPromise;
-    wasmPromise = fetch('wasm/zest_demo.wasm')
+    wasmPromise = fetch(wasmUrl)
       .then(function (resp) {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         if (typeof WebAssembly.instantiateStreaming === 'function') {
