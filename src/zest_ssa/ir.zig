@@ -372,6 +372,24 @@ pub const VecElem = enum(u8) {
             .i64, .f64 => 8,
         };
     }
+
+    /// Returns the element bit width (8, 16, 32, or 64) used to validate immediate shift bounds.
+    pub fn bitWidth(self: VecElem) u8 {
+        return switch (self) {
+            .i8 => 8,
+            .i16 => 16,
+            .i32, .f32 => 32,
+            .i64, .f64 => 64,
+        };
+    }
+};
+
+/// Lane-wise SIMD immediate shift operation for `.vshift_imm`.
+/// Invariant: `amt < elem.bitWidth()` (enforced by `verify.zig`; `amt == 0` is identity).
+pub const VecShiftOp = enum(u8) {
+    shl,
+    shr_u,
+    shr_s,
 };
 
 pub const VecBinOp = enum(u8) {
@@ -531,6 +549,7 @@ pub const Opcode = enum(u8) {
     vselect, // lane-wise blend `mask ? t : f` (each mask lane MUST be all-1s or all-0s, e.g. from `vcmp`, so bitwise SSE2 fallback `(t & mask) | (~mask & f)` is sound)
     vmovemask, // extract MSB of each byte lane of v128/v256 into low 16/32 bits of i32 (`[v]pmovmskb`)
     vshufb, // in-lane 16-byte lookup/zero shuffle of v128/v256 (`[v]pshufb`)
+    vshift_imm, // uniform immediate lane-wise shift of v128/v256 (`[v]psll/psrl/psra`)
 
     // Comparisons & select
     icmp,
@@ -665,6 +684,7 @@ pub const InstData = union {
     vred: struct { op: VecRedOp, elem: VecElem, a: InstId },
     vextract: struct { elem: VecElem, lane: u8, a: InstId },
     vinsert: struct { elem: VecElem, lane: u8, vec: InstId, val: InstId },
+    vshift_imm: struct { op: VecShiftOp, elem: VecElem, amt: u8, a: InstId },
     vload_ext: struct { src_elem: VecElem, dst_elem: VecElem, signed: bool, flags: MemFlags, ptr: InstId, off: i32 },
     vfma: struct { elem: VecElem, a: InstId, b: InstId, c: InstId },
     vcmp: struct { elem: VecElem, is_float: bool, cond: u8, a: InstId, b: InstId },
@@ -1603,6 +1623,7 @@ pub const Func = struct {
                 try cb(ctx, inst.data.bin.a);
                 try cb(ctx, inst.data.bin.b);
             },
+            .vshift_imm => try cb(ctx, inst.data.vshift_imm.a),
             .select => {
                 try cb(ctx, inst.data.select.cond);
                 try cb(ctx, inst.data.select.t);

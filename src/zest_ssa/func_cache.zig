@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 15;
+pub const CACHE_FORMAT_VERSION: u32 = 16;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -600,6 +600,13 @@ pub fn computeKey(
             .vshufb => {
                 hashU32(&h, @backingInt(inst.data.bin.a));
                 hashU32(&h, @backingInt(inst.data.bin.b));
+            },
+            .vshift_imm => {
+                const vs = inst.data.vshift_imm;
+                hashU8(&h, @backingInt(vs.op));
+                hashU8(&h, @backingInt(vs.elem));
+                hashU8(&h, vs.amt);
+                hashU32(&h, @backingInt(vs.a));
             },
             .icmp => {
                 hashU8(&h, @backingInt(inst.data.icmp.cond));

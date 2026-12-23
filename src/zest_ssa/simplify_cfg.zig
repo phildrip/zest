@@ -3030,6 +3030,9 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.bin.a = replaceId(map, inst.data.bin.a);
             inst.data.bin.b = replaceId(map, inst.data.bin.b);
         },
+        .vshift_imm => {
+            inst.data.vshift_imm.a = replaceId(map, inst.data.vshift_imm.a);
+        },
         .gpu_subgroup => {
             inst.data.gpu_subgroup.a = replaceId(map, inst.data.gpu_subgroup.a);
         },

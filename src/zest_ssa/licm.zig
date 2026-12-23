@@ -1089,6 +1089,7 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .vselect,
         .vmovemask,
         .vshufb,
+        .vshift_imm,
         .gpu_builtin,
         .gpu_push_const,
         .gpu_shared_ptr,
@@ -3443,6 +3444,10 @@ fn remapClonedInst(
             p.data.bin.a = mapInst(inst_map, p.data.bin.a);
             p.data.bin.b = mapInst(inst_map, p.data.bin.b);
         },
+        .vshift_imm => {
+            const p = func.instPtr(new_iid);
+            p.data.vshift_imm.a = mapInst(inst_map, p.data.vshift_imm.a);
+        },
         .gpu_subgroup => {
             const p = func.instPtr(new_iid);
             p.data.gpu_subgroup.a = mapInst(inst_map, p.data.gpu_subgroup.a);
@@ -3771,6 +3776,7 @@ fn isLocalLoadSinkBarrier(inst: *const Inst) bool {
         .vselect,
         .vmovemask,
         .vshufb,
+        .vshift_imm,
         .undef,
         .stack_addr,
         .sym_addr,

@@ -4765,6 +4765,50 @@ fn evalVecSsa(func: *const Func, mem: []u8, entry_args: []const u64) u64 {
                     }
                     vals[iid.index()] = .{ .vec = out };
                 },
+                .vshift_imm => {
+                    const vs = inst.data.vshift_imm;
+                    const va = vals[vs.a.index()].vec;
+                    const total: usize = if (inst.ty == .v256) 32 else 16;
+                    const eb: usize = vs.elem.byteSize();
+                    var out: [32]u8 = @splat(0);
+                    var pos: usize = 0;
+                    while (pos < total) : (pos += eb) {
+                        switch (vs.elem) {
+                            .i16 => {
+                                const x = std.mem.readInt(u16, va[pos..][0..2], .little);
+                                const amt: u4 = @intCast(vs.amt);
+                                const y: u16 = switch (vs.op) {
+                                    .shl => x << amt,
+                                    .shr_u => x >> amt,
+                                    .shr_s => @bitCast(@as(i16, @bitCast(x)) >> amt),
+                                };
+                                std.mem.writeInt(u16, out[pos..][0..2], y, .little);
+                            },
+                            .i32 => {
+                                const x = std.mem.readInt(u32, va[pos..][0..4], .little);
+                                const amt: u5 = @intCast(vs.amt);
+                                const y: u32 = switch (vs.op) {
+                                    .shl => x << amt,
+                                    .shr_u => x >> amt,
+                                    .shr_s => @bitCast(@as(i32, @bitCast(x)) >> amt),
+                                };
+                                std.mem.writeInt(u32, out[pos..][0..4], y, .little);
+                            },
+                            .i64 => {
+                                const x = std.mem.readInt(u64, va[pos..][0..8], .little);
+                                const amt: u6 = @intCast(vs.amt);
+                                const y: u64 = switch (vs.op) {
+                                    .shl => x << amt,
+                                    .shr_u => x >> amt,
+                                    .shr_s => @bitCast(@as(i64, @bitCast(x)) >> amt),
+                                };
+                                std.mem.writeInt(u64, out[pos..][0..8], y, .little);
+                            },
+                            else => unreachable,
+                        }
+                    }
+                    vals[iid.index()] = .{ .vec = out };
+                },
                 .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic => unreachable,
                 .load => {
                     const base = vals[inst.data.load.ptr.index()].scalar;
@@ -27502,5 +27546,170 @@ test "Phase 5 Round-1 Adversarial Review Defect 2 & 3: slow_bb > 8 params in vec
         try verify_mod.verify(gpa, &f);
 
         try testing.expectEqual(@as(u32, 0), try vec_loop.coalesceContiguousCopies(gpa, &f, 32));
+    }
+}
+
+test "vshift_imm: verify, eval, GVN, and func_cache key" {
+    const gpa = testing.allocator;
+
+    // 1. Valid v256 + v128 shifts across i16/i32/i64 and shl/shr_u/shr_s, plus amt == 0.
+    {
+        var f = Func.init("vshift_imm_eval_gvn", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const v256_in = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const s_shl = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 3, .a = v256_in } });
+        const s_shl_dup = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 3, .a = v256_in } });
+        const s_shru = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i32, .amt = 17, .a = s_shl } });
+        const s_shrs = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shr_s, .elem = .i16, .amt = 4, .a = s_shru } });
+        const s_64 = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i64, .amt = 1, .a = s_shrs } });
+        const s_zero = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 0, .a = s_64 } });
+        const x0 = try f.appendInst(gpa, bb0, .vextract, .i32, .{ .vextract = .{ .elem = .i32, .lane = 0, .a = s_zero } });
+        const x1 = try f.appendInst(gpa, bb0, .vextract, .i32, .{ .vextract = .{ .elem = .i32, .lane = 0, .a = s_shl_dup } });
+        const out = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = x0, .b = x1 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+
+        var mem: [32]u8 = @splat(0);
+        std.mem.writeInt(u32, mem[0..4], 0x8000_0001, .little);
+        std.mem.writeInt(u32, mem[4..8], 0x1234_5678, .little);
+
+        const before = evalVecSsa(&f, &mem, &.{0});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const gvn_res = try gvn.run(gpa, &f, &cfg);
+        try testing.expect(gvn_res.gvn_hits >= 1);
+        try verify_mod.verify(gpa, &f);
+        const after = evalVecSsa(&f, &mem, &.{0});
+        try testing.expectEqual(before, after);
+    }
+
+    // 1b. Explicit .v128 eval + verify + negative GVN non-aliasing (different op, elem, or amt).
+    {
+        var f = Func.init("vshift_imm_v128_gvn_distinct", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const v128_in = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const s_shl = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 3, .a = v128_in } });
+        const s_diff_op = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i32, .amt = 3, .a = v128_in } });
+        const s_diff_elem = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shl, .elem = .i16, .amt = 3, .a = v128_in } });
+        const s_diff_amt = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 4, .a = v128_in } });
+
+        const x0 = try f.appendInst(gpa, bb0, .vextract, .i32, .{ .vextract = .{ .elem = .i32, .lane = 0, .a = s_shl } });
+        const x1 = try f.appendInst(gpa, bb0, .vextract, .i32, .{ .vextract = .{ .elem = .i32, .lane = 0, .a = s_diff_op } });
+        const x2 = try f.appendInst(gpa, bb0, .vextract, .i32, .{ .vextract = .{ .elem = .i32, .lane = 0, .a = s_diff_elem } });
+        const x3 = try f.appendInst(gpa, bb0, .vextract, .i32, .{ .vextract = .{ .elem = .i32, .lane = 0, .a = s_diff_amt } });
+        const t0 = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = x0, .b = x1 } });
+        const t1 = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = x2, .b = x3 } });
+        const out = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = t0, .b = t1 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+
+        var mem: [16]u8 = @splat(0);
+        std.mem.writeInt(u32, mem[0..4], 0x1234_5678, .little);
+        const expected: u32 = (@as(u32, 0x1234_5678) << 3) ^
+            (@as(u32, 0x1234_5678) >> 3) ^
+            ((@as(u32, 0x5678 << 3) & 0xffff) | (@as(u32, 0x1234 << 3) << 16)) ^
+            (@as(u32, 0x1234_5678) << 4);
+        try testing.expectEqual(@as(u64, expected), evalVecSsa(&f, &mem, &.{0}));
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const gvn_res = try gvn.run(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 0), gvn_res.gvn_hits);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, expected), evalVecSsa(&f, &mem, &.{0}));
+    }
+
+    // 1c. func_cache.computeKey distinguishes op, elem, and amt.
+    {
+        const cfg_base = defaultTestCacheConfig();
+        const makeFunc = struct {
+            fn build(alloc: std.mem.Allocator, op: ir.VecShiftOp, elem: ir.VecElem, amt: u8) !Func {
+                var f = Func.init("vshift_cache_key", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .v128);
+                const bb0 = try f.addBlock(alloc);
+                const v = try f.addBlockParam(alloc, bb0, .v128);
+                const s = try f.appendInst(alloc, bb0, .vshift_imm, .v128, .{
+                    .vshift_imm = .{ .op = op, .elem = elem, .amt = amt, .a = v },
+                });
+                _ = try f.addRet(alloc, bb0, &.{s});
+                return f;
+            }
+        }.build;
+
+        var f_base = try makeFunc(gpa, .shl, .i32, 3);
+        defer f_base.deinit(gpa);
+        var f_op = try makeFunc(gpa, .shr_u, .i32, 3);
+        defer f_op.deinit(gpa);
+        var f_elem = try makeFunc(gpa, .shl, .i16, 3);
+        defer f_elem.deinit(gpa);
+        var f_amt = try makeFunc(gpa, .shl, .i32, 4);
+        defer f_amt.deinit(gpa);
+
+        var k_base = try func_cache.computeKey(gpa, &f_base, cfg_base);
+        defer k_base.deinit(gpa);
+        var k_op = try func_cache.computeKey(gpa, &f_op, cfg_base);
+        defer k_op.deinit(gpa);
+        var k_elem = try func_cache.computeKey(gpa, &f_elem, cfg_base);
+        defer k_elem.deinit(gpa);
+        var k_amt = try func_cache.computeKey(gpa, &f_amt, cfg_base);
+        defer k_amt.deinit(gpa);
+
+        try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_op.digest));
+        try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_elem.digest));
+        try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_amt.digest));
+
+        // 1d. AArch64 isel rejects .vshift_imm with error.Unsupported.
+        var a64_cfg = try Cfg.compute(gpa, &f_base);
+        defer a64_cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f_base, &a64_cfg, .{}));
+    }
+
+    // 2. Verify rejects invalid element types, out-of-range shift amounts, and type mismatches.
+    {
+        var f = Func.init("vshift_imm_bad_amt", .{});
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .v128);
+        const bad = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 32, .a = v } });
+        _ = try f.addRet(gpa, bb0, &.{bad});
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("vshift_imm_bad_elem_i8", .{});
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .v128);
+        const bad = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shl, .elem = .i8, .amt = 1, .a = v } });
+        _ = try f.addRet(gpa, bb0, &.{bad});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("vshift_imm_bad_elem_f32", .{});
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .v128);
+        const bad = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shr_u, .elem = .f32, .amt = 1, .a = v } });
+        _ = try f.addRet(gpa, bb0, &.{bad});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("vshift_imm_bad_ty", .{});
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .v128);
+        const bad = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 1, .a = v } });
+        _ = try f.addRet(gpa, bb0, &.{bad});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
     }
 }
