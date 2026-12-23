@@ -201,6 +201,8 @@ pub fn tryGenerateX86_64(
     }
 
     const vec_cfg = vecConfigForTarget(target_res.*);
+    const allow_abs_sym_sib = !mod.pic and target_res.ofmt == .elf and
+        (mod.code_model == .default or mod.code_model == .small);
     const isel_opts: x86_64.isel.IselOptions = .{
         .any_error_tracing = comp.config.any_error_tracing,
         .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
@@ -213,6 +215,7 @@ pub fn tryGenerateX86_64(
         .has_avx2 = has_avx2,
         .has_fma = target_res.cpu.has(.x86, .fma),
         .needs_stack_probe = target_res.os.tag == .windows,
+        .allow_abs_sym_sib = allow_abs_sym_sib,
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
@@ -261,6 +264,7 @@ pub fn tryGenerateX86_64(
                 .has_avx2 = isel_opts.has_avx2,
                 .has_fma = isel_opts.has_fma,
                 .needs_stack_probe = isel_opts.needs_stack_probe,
+                .allow_abs_sym_sib = isel_opts.allow_abs_sym_sib,
             },
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
@@ -394,12 +398,30 @@ pub fn tryGenerateX86_64(
         if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
     }
     const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
-    if (vec_stats.changedAny()) {
+    const coalesced_copies = try vec_loop.coalesceContiguousCopies(gpa, &ssa_func, vec_cfg.vec_bytes);
+    if (vec_stats.changedAny() or coalesced_copies > 0) {
         post_licm_changed = true;
-        const scfg_v = try simplify_cfg.run(gpa, &ssa_func);
-        _ = scfg_v;
+        _ = try simplify_cfg.run(gpa, &ssa_func);
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        const gvn_v = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_v.changedAny()) {
+            const scfg_v2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_v2.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+        }
+        if (vec_stats.fast_arms_vectorized > 0) {
+            const licm_v = try licm.run(gpa, &ssa_func, &ssa_cfg);
+            if (licm_v.changedAny()) {
+                const scfg_v3 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_v3.changedAny()) {
+                    ssa_cfg.deinit(gpa);
+                    ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+                }
+            }
+        }
     }
 
     if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
@@ -430,8 +452,14 @@ pub fn tryGenerateX86_64(
         }
     }
 
+    if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+    }
+
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
     if (sunk_insts > 0) post_licm_changed = true;
+    const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
+    if (sunk_loads > 0) post_licm_changed = true;
     const sched_stats = try schedule.run(gpa, &ssa_func);
     if (sched_stats.blocks_scheduled > 0) post_licm_changed = true;
     if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
@@ -647,6 +675,7 @@ pub fn tryGenerateAarch64(
                 .has_avx2 = false,
                 .has_fma = false,
                 .needs_stack_probe = false,
+                .allow_abs_sym_sib = false,
             },
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
@@ -782,10 +811,27 @@ pub fn tryGenerateAarch64(
         }
 
         const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
-        if (vec_stats.changedAny()) {
+        const coalesced_copies = try vec_loop.coalesceContiguousCopies(gpa, &ssa_func, vec_cfg.vec_bytes);
+        if (vec_stats.changedAny() or coalesced_copies > 0) {
             middle_end_changed = true;
             _ = try simplify_cfg.run(gpa, &ssa_func);
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            const gvn_v = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_v.changedAny()) {
+                const scfg_v2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_v2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+            if (vec_stats.fast_arms_vectorized > 0) {
+                const licm_v = try licm.run(gpa, &ssa_func, &ssa_cfg);
+                if (licm_v.changedAny()) {
+                    const scfg_v3 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_v3.changedAny()) {
+                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                    }
+                }
+            }
         }
 
         if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
@@ -813,8 +859,14 @@ pub fn tryGenerateAarch64(
             }
         }
 
+        if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+        }
+
         const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
         if (sunk_insts > 0) middle_end_changed = true;
+        const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
+        if (sunk_loads > 0) middle_end_changed = true;
         const sched_stats = try schedule.run(gpa, &ssa_func);
         if (sched_stats.blocks_scheduled > 0) middle_end_changed = true;
     }
@@ -1522,7 +1574,7 @@ fn x86MirToBlob(
                 std.mem.writeInt(u32, wire[4..8], d.rx.payload, .little);
                 mem_extra_idx = d.rx.payload;
             },
-            .rmi_s => {
+            .rmi_s, .rmi_u => {
                 wire[0] = @backingInt(d.rx.fixes);
                 wire[1] = @backingInt(d.rx.r1);
                 std.mem.writeInt(u32, wire[4..8], d.rx.payload, .little);
@@ -1715,7 +1767,7 @@ fn blobToX86Mir(
                 }
                 mem_extra_idx = d.x.payload;
             },
-            .rmi_s => {
+            .rmi_s, .rmi_u => {
                 if (@as(u64, d.rx.payload) + 4 >= blob.extra.len) {
                     insts.deinit(gpa);
                     return null;
@@ -2252,7 +2304,7 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .fixes = decodeFixes(wire[0]) orelse return null,
             .i = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .rm, .mr, .rmi_s => .{ .rx = .{
+        .rm, .mr, .rmi_s, .rmi_u => .{ .rx = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
             .payload = std.mem.readInt(u32, wire[4..8], .little),

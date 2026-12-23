@@ -37,6 +37,7 @@ pub const Stats = struct {
     blocks_removed: u32 = 0,
     params_removed: u32 = 0,
     if_converted: u32 = 0,
+    returns_merged: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
         return self.branches_folded > 0 or
@@ -46,7 +47,8 @@ pub const Stats = struct {
             self.blocks_merged > 0 or
             self.blocks_removed > 0 or
             self.params_removed > 0 or
-            self.if_converted > 0;
+            self.if_converted > 0 or
+            self.returns_merged > 0;
     }
 };
 
@@ -101,8 +103,10 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try foldRangeCheckBranches(gpa, func, &stats)) round_changed = true;
         if (try foldOrChainToBitmaskBranches(gpa, func, &stats)) round_changed = true;
         if (try foldValueRangeAndBitmask(gpa, func, &stats)) round_changed = true;
+        if (try tailMergeIdenticalReturnBlocks(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
         if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
+        if (try eliminateUniformBlockParams(gpa, func, &stats)) round_changed = true;
         if (try mergeLinearBlocks(gpa, func, &stats)) round_changed = true;
 
         if (!round_changed) break;
@@ -2561,6 +2565,136 @@ fn eliminateSinglePredBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Al
     return true;
 }
 
+/// Replaces any block parameter `p = B.params[i]` (on a multi-predecessor block `B != bb0`)
+/// where every incoming edge passes either `p` itself or the exact same dominating value `v`
+/// (with at least one non-self edge).
+///
+/// Why: Loop rotation (`licm.rotateLoops`) and CFG transformations often leave invariant
+/// constants (e.g. `iconst 3` in `base64Encode`) threaded as a loop-header block parameter.
+/// Replacing `p` with `v` removes the redundant parameter and restores immediate/displacement
+/// folding (`add(di, 3)` -> `0x3(%base,%idx)`).
+///
+/// How: Runs after `compactUnreachableBlocks` so every block is reachable. Tracks per-param
+/// uniform incoming value in one pass over all CFG edges, lazily computes `Cfg` only when a
+/// candidate exists to verify `cfg.strictlyDominates(v.block, B)`, and rewrites all uses so
+/// `removeUnusedBlockParams` deletes the parameter cleanly.
+fn eliminateUniformBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks <= 1) return false;
+
+    const block_param_base = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(block_param_base);
+    var total_params: u32 = 0;
+    for (func.blocks.items, 0..) |*blk, bi| {
+        block_param_base[bi] = total_params;
+        if (bi > 0) total_params += @intCast(blk.params.items.len);
+    }
+    if (total_params == 0) return false;
+
+    const NONE_VAL: InstId = .none;
+    const param_val = try gpa.alloc(InstId, total_params);
+    defer gpa.free(param_val);
+    @memset(param_val, NONE_VAL);
+
+    const param_mixed = try gpa.alloc(bool, total_params);
+    defer gpa.free(param_mixed);
+    @memset(param_mixed, false);
+
+    for (func.blocks.items) |*blk| {
+        if (blk.insts.items.len == 0) continue;
+        const term = func.instConst(blk.insts.items[blk.insts.items.len - 1]);
+        const EdgeScan = struct {
+            f: *const Func,
+            base: []const u32,
+            vals: []InstId,
+            mixed: []bool,
+
+            fn visit(c: *@This(), target: BlockId, edge_args: ExtraRange) error{}!void {
+                const ti = target.index();
+                if (ti == 0) return;
+                const tgt_params = c.f.blockConst(target).params.items;
+                if (tgt_params.len == 0) return;
+                const args = c.f.extraInsts(edge_args);
+                assert(args.len == tgt_params.len);
+                const off = c.base[ti];
+                for (tgt_params, args, 0..) |pid, arg_id, pi| {
+                    if (arg_id == pid) continue; // ignore self-loop edges
+                    const slot = off + pi;
+                    if (c.mixed[slot]) continue;
+                    if (c.vals[slot] == .none) {
+                        c.vals[slot] = arg_id;
+                    } else if (c.vals[slot] != arg_id) {
+                        c.mixed[slot] = true;
+                    }
+                }
+            }
+        };
+        var es: EdgeScan = .{
+            .f = func,
+            .base = block_param_base,
+            .vals = param_val,
+            .mixed = param_mixed,
+        };
+        func.forEachSuccEdge(term, &es, error{}, EdgeScan.visit) catch unreachable;
+    }
+
+    var any_cand = false;
+    for (0..total_params) |si| {
+        if (!param_mixed[si] and param_val[si] != .none) {
+            any_cand = true;
+            break;
+        }
+    }
+    if (!any_cand) return false;
+
+    var cfg = try Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+
+    const replace = try gpa.alloc(InstId, func.insts.items.len);
+    defer gpa.free(replace);
+    @memset(replace, .none);
+
+    var any_replaced = false;
+    for (1..num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const params = func.blockConst(bb).params.items;
+        if (params.len == 0) continue;
+        const off = block_param_base[bi];
+        for (params, 0..) |pid, pi| {
+            const slot = off + pi;
+            if (param_mixed[slot] or param_val[slot] == .none) continue;
+            const v = param_val[slot];
+            const v_blk = func.instConst(v).block;
+            if (v_blk == .none or !cfg.strictlyDominates(v_blk, bb)) continue;
+            replace[pid.index()] = v;
+            any_replaced = true;
+        }
+    }
+    if (!any_replaced) return false;
+
+    // Path-compress replacement chains (e.g. nested uniform params) before rewriting.
+    for (replace, 0..) |r, idx| {
+        if (r == .none) continue;
+        var cur = r;
+        var steps: usize = 0;
+        while (cur.index() < replace.len and replace[cur.index()] != .none and steps < replace.len) : (steps += 1) {
+            const next = replace[cur.index()];
+            if (next == cur) break;
+            cur = next;
+        }
+        replace[idx] = cur;
+    }
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            rewriteOperands(func, iid, replace);
+        }
+    }
+
+    // Immediately prune the now-unused parameters so follow-up passes see clean block signatures.
+    _ = try removeUnusedBlockParams(gpa, func, stats);
+    return true;
+}
+
 /// Merges `A -> B` whenever `A` ends in unconditional `jmp B(args)` (`B != A`, `B != bb0`)
 /// and `B` has exactly ONE incoming CFG edge across the entire function.
 fn mergeLinearBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
@@ -2997,6 +3131,15 @@ fn isCmovSelectableType(ty: ScalarType) bool {
     };
 }
 
+/// Returns true iff `.select` of `ty` is natively legal on BOTH x86_64 (`select_gp`/`select_fp`)
+/// and AArch64 (`csel`/`fcsel`). Excludes `.i128`, `.v128`, `.v256`, and `.void`.
+fn isSameTargetSelectType(ty: ScalarType) bool {
+    return switch (ty) {
+        .i1, .i8, .i16, .i32, .i64, .ptr, .f32, .f64 => true,
+        else => false,
+    };
+}
+
 /// Checks whether `arm_bb` is a small pure straight-line block (`0..3` cheap
 /// side-effect-free ops) with 0 block params ending in `jmp join_bb(...)`,
 /// where every non-local operand of `arm_bb`'s instructions and `jmp` args is
@@ -3121,12 +3264,13 @@ fn clonePureArmBeforeTerm(
     }
 }
 
-/// If-converts small pure diamonds (`br_if c, T, F -> join`) and pure triangles
-/// (`br_if c, A, join` / `br_if c, join, A`) with 1..2 differing GP/ptr args into
-/// straight-line `select` instructions (which lower to branchless `cmovCC` on x86_64).
+/// If-converts same-target branches (`br_if c, T(a), T(b)`), small pure diamonds
+/// (`br_if c, T, F -> join`), and pure triangles (`br_if c, A, join` / `br_if c, join, A`)
+/// with 1..2 differing selectable args into straight-line `select` instructions (which lower
+/// to branchless `cmovCC` on x86_64 and `csel`/`fcsel` on AArch64).
 fn ifConvertPureBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
     const num_blocks = func.blocks.items.len;
-    if (num_blocks < 3) return false;
+    if (num_blocks == 0) return false;
 
     // Build predecessor count + unique predecessor per block (for dominance chain).
     const pred_count = try gpa.alloc(u32, num_blocks);
@@ -3200,7 +3344,78 @@ fn ifConvertPureBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.E
         const br = func.getBrIf(term.data.br_if.payload);
         const then_bb = br.then_bb;
         const else_bb = br.else_bb;
-        if (then_bb == else_bb or then_bb == bid or else_bb == bid) continue;
+
+        // Case 0: Same-target `br_if cond, target(then_args), target(else_args)` (e.g.
+        // `lo = if (table[mid] < key) mid else lo;` in branchless binary search).
+        //
+        // Why: Both arms already target the same join block with zero side effects; keeping
+        // a conditional branch forces unpredictable 50/50 branch mispredicts AND prevents
+        // `mergeLinearBlocks` from fusing the join block into the loop body.
+        // How: When 0 args differ, collapse straight to `jmp target(then_args)`. When 1..2
+        // args differ and every differing param type is legal for `.select` on both x86_64
+        // and AArch64, emit `.select` before the terminator and rewrite to `jmp target(...)`.
+        if (then_bb == else_bb) {
+            const target_params = func.blockConst(then_bb).params.items;
+            const t_raw = func.extraInsts(br.then_args);
+            const f_raw = func.extraInsts(br.else_args);
+            if (t_raw.len == f_raw.len and t_raw.len == target_params.len) {
+                var diff_count: usize = 0;
+                var ok_types = true;
+                for (t_raw, f_raw, target_params) |tv, fv, jp| {
+                    if (tv != fv) {
+                        diff_count += 1;
+                        if (!isSameTargetSelectType(func.instConst(jp).ty)) {
+                            ok_types = false;
+                            break;
+                        }
+                    }
+                }
+                if (diff_count == 0) {
+                    const mut_t = func.instPtr(term_id);
+                    mut_t.op = .jmp;
+                    mut_t.data = .{ .jmp = .{ .target = then_bb, .args = br.then_args } };
+                    if (pred_count[then_bb.index()] > 1) pred_count[then_bb.index()] -= 1;
+                    stats.if_converted += 1;
+                    changed = true;
+                    continue;
+                }
+                if (ok_types and diff_count <= 2) {
+                    // Snapshot `t_raw` / `f_raw` before mutating `func.insts`/`func.extra`.
+                    t_args_buf.clearRetainingCapacity();
+                    try t_args_buf.appendSlice(gpa, t_raw);
+                    f_args_buf.clearRetainingCapacity();
+                    try f_args_buf.appendSlice(gpa, f_raw);
+                    merged_args.clearRetainingCapacity();
+                    for (t_args_buf.items, f_args_buf.items, target_params) |tv, fv, jp| {
+                        if (tv == fv) {
+                            try merged_args.append(gpa, tv);
+                        } else {
+                            const sel_ty = func.instConst(jp).ty;
+                            const sel_id = InstId.fromIndex(@intCast(func.insts.items.len));
+                            try func.insts.append(gpa, .{
+                                .op = .select,
+                                .ty = sel_ty,
+                                .block = bid,
+                                .data = .{ .select = .{ .cond = cond_id, .t = tv, .f = fv } },
+                            });
+                            const p_insts = &func.blockPtr(bid).insts;
+                            try p_insts.insert(gpa, p_insts.items.len - 1, sel_id);
+                            try merged_args.append(gpa, sel_id);
+                        }
+                    }
+                    const new_args = try func.addInstList(gpa, merged_args.items);
+                    const mut_t = func.instPtr(term_id);
+                    mut_t.op = .jmp;
+                    mut_t.data = .{ .jmp = .{ .target = then_bb, .args = new_args } };
+                    if (pred_count[then_bb.index()] > 1) pred_count[then_bb.index()] -= 1;
+                    stats.if_converted += 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            continue;
+        }
+        if (num_blocks < 3 or then_bb == bid or else_bb == bid) continue;
 
         // Collect guaranteed-dominating block chain for `bid`:
         // `{bid, single-pred ancestors..., bb0}`.
@@ -3451,4 +3666,196 @@ pub fn lowerConstEqlBytesCalls(gpa: Allocator, func: *Func) Allocator.Error!usiz
         }
     }
     return lowered;
+}
+
+const TailRetKey = struct {
+    kind: enum(u8) { void_ret, iconst, fconst, vzero },
+    ty: ScalarType = .void,
+    imm64: u64 = 0,
+};
+
+const TailRetInfo = struct {
+    key: TailRetKey,
+    /// True when the block's return value requires no external non-`bb0` definition
+    /// (i.e. `ret void`, `ret` of a `bb0`-defined constant, or local `[const; ret const]`),
+    /// so ANY predecessor in the function can safely jump to this block without violating SSA.
+    self_contained: bool,
+};
+
+fn classifyTrivialRetBlock(func: *const Func, bb: BlockId) ?TailRetInfo {
+    const blk = func.blockConst(bb);
+    if (blk.params.items.len != 0) return null;
+    if (blk.insts.items.len == 1) {
+        const term = func.instConst(blk.insts.items[0]);
+        if (term.op != .ret) return null;
+        const vals = func.extraInsts(term.data.ret.vals);
+        if (vals.len == 0) {
+            return .{ .key = .{ .kind = .void_ret }, .self_contained = true };
+        }
+        if (vals.len == 1) {
+            const vi = func.instConst(vals[0]);
+            const sc = vi.block == BlockId.fromIndex(0);
+            return switch (vi.op) {
+                .iconst => .{ .key = .{ .kind = .iconst, .ty = vi.ty, .imm64 = vi.data.imm64 }, .self_contained = sc },
+                .fconst => .{ .key = .{ .kind = .fconst, .ty = vi.ty, .imm64 = vi.data.imm64 }, .self_contained = sc },
+                .vzero => .{ .key = .{ .kind = .vzero, .ty = vi.ty }, .self_contained = sc },
+                else => null,
+            };
+        }
+        return null;
+    }
+    if (blk.insts.items.len == 2) {
+        const cid = blk.insts.items[0];
+        const term = func.instConst(blk.insts.items[1]);
+        if (term.op != .ret) return null;
+        const vals = func.extraInsts(term.data.ret.vals);
+        if (vals.len != 1 or vals[0] != cid) return null;
+        const ci = func.instConst(cid);
+        return switch (ci.op) {
+            .iconst => .{ .key = .{ .kind = .iconst, .ty = ci.ty, .imm64 = ci.data.imm64 }, .self_contained = true },
+            .fconst => .{ .key = .{ .kind = .fconst, .ty = ci.ty, .imm64 = ci.data.imm64 }, .self_contained = true },
+            .vzero => .{ .key = .{ .kind = .vzero, .ty = ci.ty }, .self_contained = true },
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// Tail-merges identical parameterless `ret void` or `ret <const>` blocks (e.g.
+/// early-error `return 0` blocks in parsers/validators like `validateUtf8Count`)
+/// into a single self-contained canonical return block, shrinking code size and
+/// improving I-cache density.
+///
+/// Soundness: if the chosen canonical block referenced a constant defined in a
+/// non-entry block (not `bb0`), a local clone of that constant is materialized
+/// inside the canonical block before redirecting any predecessors, guaranteeing
+/// strict SSA dominance regardless of which predecessors now branch to it.
+fn tailMergeIdenticalReturnBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks <= 2) return false;
+
+    const Group = struct {
+        canon_bb: BlockId,
+        self_contained: bool,
+        count: u32,
+    };
+
+    var groups: std.AutoHashMapUnmanaged(TailRetKey, Group) = .empty;
+    defer groups.deinit(gpa);
+
+    const blk_keys = try gpa.alloc(?TailRetKey, num_blocks);
+    defer gpa.free(blk_keys);
+    @memset(blk_keys, null);
+
+    var any_mergeable = false;
+    for (1..num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const info = classifyTrivialRetBlock(func, bb) orelse continue;
+        blk_keys[bi] = info.key;
+        const gop = try groups.getOrPut(gpa, info.key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .canon_bb = bb,
+                .self_contained = info.self_contained,
+                .count = 1,
+            };
+        } else {
+            gop.value_ptr.count += 1;
+            if (!gop.value_ptr.self_contained and info.self_contained) {
+                gop.value_ptr.canon_bb = bb;
+                gop.value_ptr.self_contained = true;
+            }
+            any_mergeable = true;
+        }
+    }
+    if (!any_mergeable) return false;
+
+    // Ensure every multi-block canonical target is self-contained before redirecting edges.
+    var it = groups.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.count < 2 or entry.value_ptr.self_contained) continue;
+        const canon_bb = entry.value_ptr.canon_bb;
+        const key = entry.key_ptr.*;
+        const local_c: InstId = switch (key.kind) {
+            .iconst => try func.addIconst(gpa, canon_bb, key.ty, key.imm64),
+            .fconst => try func.appendInst(gpa, canon_bb, .fconst, key.ty, .{ .imm64 = key.imm64 }),
+            .vzero => try func.appendInst(gpa, canon_bb, .vzero, key.ty, .{ .none = {} }),
+            .void_ret => unreachable,
+        };
+        // Move `local_c` before the terminating `ret` and update `ret`'s operand to `local_c`.
+        const cblk = func.blockPtr(canon_bb);
+        const ret_id = cblk.insts.items[0];
+        cblk.insts.items[0] = local_c;
+        cblk.insts.items[1] = ret_id;
+        const new_vals = try func.addInstList(gpa, &.{local_c});
+        func.instPtr(ret_id).data.ret.vals = new_vals;
+        entry.value_ptr.self_contained = true;
+    }
+
+    const redirect = try gpa.alloc(BlockId, num_blocks);
+    defer gpa.free(redirect);
+    @memset(redirect, .none);
+    for (1..num_blocks) |bi| {
+        const key = blk_keys[bi] orelse continue;
+        const g = groups.get(key).?;
+        if (g.count >= 2 and g.canon_bb.index() != bi) {
+            redirect[bi] = g.canon_bb;
+        }
+    }
+
+    var changed = false;
+    for (0..num_blocks) |bi| {
+        const blk = func.blockConst(BlockId.fromIndex(@intCast(bi)));
+        if (blk.insts.items.len == 0) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instConst(term_id);
+        switch (term.op) {
+            .jmp => {
+                const dst = redirect[term.data.jmp.target.index()];
+                if (dst != .none) {
+                    func.instPtr(term_id).data.jmp.target = dst;
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+            },
+            .br_if => {
+                const payload = term.data.br_if.payload;
+                const br = func.getBrIf(payload);
+                const then_dst = redirect[br.then_bb.index()];
+                if (then_dst != .none) {
+                    func.extra.items[payload + 0] = @backingInt(then_dst);
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+                const else_dst = redirect[br.else_bb.index()];
+                if (else_dst != .none) {
+                    func.extra.items[payload + 3] = @backingInt(else_dst);
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+            },
+            .br_table => {
+                const payload = term.data.br_table.payload;
+                const view = func.getBrTable(payload);
+                const def_dst = redirect[view.default_bb.index()];
+                if (def_dst != .none) {
+                    func.extra.items[payload + 0] = @backingInt(def_dst);
+                    stats.returns_merged += 1;
+                    changed = true;
+                }
+                for (0..view.case_count) |ci| {
+                    const base = payload + 4 + ci * 7;
+                    const c_bb: BlockId = @fromBackingInt(func.extra.items[base + 4]);
+                    const c_dst = redirect[c_bb.index()];
+                    if (c_dst != .none) {
+                        func.extra.items[base + 4] = @backingInt(c_dst);
+                        stats.returns_merged += 1;
+                        changed = true;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return changed;
 }

@@ -1624,12 +1624,18 @@ const LowerCtx = struct {
         switch (val) {
             .void => {},
             .scalar => |raw_val| {
+                // In unsafe/ReleaseFast (`!is_safe`), storing `undef` through a non-volatile,
+                // non-atomic pointer has no observable effect and can be elided. Volatile/atomic
+                // stores and `.store_safe` (`0xaa` poison) are NEVER skipped.
+                if (!is_safe and !flags.is_volatile and !flags.is_atomic and self.func.instConst(raw_val).op == .undef) return;
                 const val_id = try self.resolveSafeVal(is_safe, raw_val);
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                     .store = .{ .ptr = ptr_id, .val = val_id, .off = base_off, .flags = flags },
                 });
             },
             .slice => |sl| {
+                if (!is_safe and !flags.is_volatile and !flags.is_atomic and
+                    self.func.instConst(sl.ptr).op == .undef and self.func.instConst(sl.len).op == .undef) return;
                 const p_val = try self.resolveSafeVal(is_safe, sl.ptr);
                 const l_val = try self.resolveSafeVal(is_safe, sl.len);
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
@@ -1645,6 +1651,8 @@ const LowerCtx = struct {
                 });
             },
             .pair128 => |p128| {
+                if (!is_safe and !flags.is_volatile and !flags.is_atomic and
+                    self.func.instConst(p128.lo).op == .undef and self.func.instConst(p128.hi).op == .undef) return;
                 const lo = try self.resolveSafeVal(is_safe, p128.lo);
                 const hi = try self.resolveSafeVal(is_safe, p128.hi);
                 _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
@@ -1849,6 +1857,9 @@ const LowerCtx = struct {
             if (is_safe) {
                 const dst = try self.emitPtrAddConst(dst_ptr, base_off);
                 try self.emitFillConstBytes(dst, 0xaa, ty.abiSize(zcu), subFlags(dst_flags, base_off));
+            } else if (dst_flags.is_volatile) {
+                const dst = try self.emitPtrAddConst(dst_ptr, base_off);
+                try self.emitFillConstBytes(dst, 0x00, ty.abiSize(zcu), subFlags(dst_flags, base_off));
             }
             return;
         }
@@ -2905,6 +2916,14 @@ const LowerCtx = struct {
                         const info = ptr_ty.ptrInfo(zcu);
                         const elem_ty = ptr_ty.childType(zcu);
                         if (val_ty.toIntern() != elem_ty.toIntern()) return self.fail("vec_elem_store_ty");
+                        if (tag == .store and !ptr_ty.isVolatilePtr(zcu)) {
+                            if (bin.rhs.toInterned()) |rhs_ip| {
+                                if (Value.fromInterned(rhs_ip).isUndef(zcu)) {
+                                    self.vals[bi] = .void;
+                                    continue;
+                                }
+                            }
+                        }
                         const elem_idx: u64 = @backingInt(info.flags.vector_index);
                         const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
                         const base_ptr_id = try self.lowerScalarRef(bin.lhs);
@@ -2973,6 +2992,17 @@ const LowerCtx = struct {
                     if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("store_ptr_ty");
                     const is_safe = tag == .store_safe;
                     const flags = try self.memFlagsForPtr(ptr_ty);
+                    // In unsafe/ReleaseFast (`.store`, NOT `.store_safe`), storing `undefined` through
+                    // a non-volatile pointer is a no-op (matching `lowerMemset` and `storeInternedConstInto`).
+                    // Volatile stores and `.store_safe` (which writes `0xaa` poison) are NEVER skipped.
+                    if (!is_safe and !flags.is_volatile) {
+                        if (bin.rhs.toInterned()) |rhs_ip| {
+                            if (Value.fromInterned(rhs_ip).isUndef(zcu)) {
+                                self.vals[bi] = .void;
+                                continue;
+                            }
+                        }
+                    }
                     const ptr_id = try self.lowerScalarRef(bin.lhs);
                     if (bin.rhs.toInterned()) |rhs_ip| {
                         if (self.isSupportedMemType(val_ty)) {
@@ -6607,6 +6637,11 @@ const LowerCtx = struct {
         const is_volatile = ptr_ty.isVolatilePtr(zcu);
         const fbits = val_ty.bitSize(zcu);
         const win = self.packedWindow(host_bytes, bit_off, fbits, is_volatile) orelse return self.fail("packed_store_bits");
+        if (!is_safe and !is_volatile) {
+            if (val_ref.toInterned()) |val_ip| {
+                if (Value.fromInterned(val_ip).isUndef(zcu)) return;
+            }
+        }
         const host_sty = win.host_sty;
         const host_bits = win.host_bits;
         const raw_val = try self.lowerScalarRef(val_ref);

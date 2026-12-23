@@ -127,6 +127,21 @@ pub fn emitMir(
     for (isel_res.mem_ops.items) |m| {
         if (m.slot != .none) slot_used[m.slot.index()] = true;
     }
+    for (isel_res.gp_alu_mem_ops.items) |am| {
+        if (am.mem.slot != .none) slot_used[am.mem.slot.index()] = true;
+    }
+    for (isel_res.gp_rmw_mem_ops.items) |rmw| {
+        if (rmw.mem.slot != .none) slot_used[rmw.mem.slot.index()] = true;
+    }
+    for (isel_res.vbin_mem_ops.items) |vm| {
+        if (vm.mem.slot != .none) slot_used[vm.mem.slot.index()] = true;
+    }
+    for (isel_res.vload_ext_ops.items) |vl| {
+        if (vl.mem.slot != .none) slot_used[vl.mem.slot.index()] = true;
+    }
+    for (isel_res.cmp_ops.items) |c| {
+        if (c.slot != .none) slot_used[c.slot.index()] = true;
+    }
 
     var layout = try frame_layout.compute(gpa, ssa_func, .{
         .used_callee_saved_gp = alloc.used_callee_saved_gp,
@@ -190,6 +205,34 @@ pub fn emitMir(
     defer gpa.free(skip_block);
     @memset(skip_block, false);
 
+    // 3a. Bypass empty no-op trampolines (0 insts, 0 params, 0 target-entry edits, 0 edge edits).
+    //
+    // Why: `mach.splitCriticalEdges` inserts a trampoline block on every critical edge before
+    // regalloc; once regalloc coalesces its edge copies to empty (`edgeEdits.len == 0`), keeping
+    // the empty trampoline alive breaks BOTH loop-backedge branch inversion (making `emitCondBranch`
+    // fall through into an unconditional `jmp <hdr>`!) AND `scoreInLoopArm` guard-chain detection
+    // (hiding true CFG successors behind trampoline blocks!).
+    if (alloc.rpo_blocks.len > 0) {
+        const entry_bid = alloc.rpo_blocks[0];
+        for (alloc.rpo_blocks) |bid| {
+            if (bid == entry_bid) continue;
+            const bi = bid.index();
+            const blk = vfunc.blockConst(bid);
+            if (!blk.is_trampoline) continue;
+            if (blk.insts.items.len != 0 or blk.params.items.len != 0 or blk.succs.items.len != 1) continue;
+            if (target_entry_edits[bi].len != 0 or alloc.edgeEdits(bid, 0).len != 0) continue;
+            // Guard against cycles of empty trampolines.
+            var tgt = blk.succs.items[0].target;
+            var steps: usize = 0;
+            while (bypass_target[tgt.index()] != .none and steps < num_blocks) : (steps += 1) {
+                tgt = bypass_target[tgt.index()];
+            }
+            if (tgt == bid) continue;
+            bypass_target[bi] = tgt;
+            skip_block[bi] = true;
+        }
+    }
+
     {
         const pred_count = try gpa.alloc(u32, num_blocks);
         defer gpa.free(pred_count);
@@ -206,7 +249,7 @@ pub fn emitMir(
             const term_iid = blk.insts.items[blk.insts.items.len - 1];
             const term_op: X86Op = @fromBackingInt(@intCast(vfunc.insts.items[term_iid.index()].arch_op));
             const is_single_jcc = switch (term_op) {
-                .br_if, .br_if_icmp, .br_if_icmp_imm, .br_if_icmp_mem, .br_if_icmp_sib, .br_if_fcmp => true,
+                .br_if, .br_if_icmp, .br_if_icmp_imm, .br_if_icmp_mem, .br_if_icmp_sib, .br_if_icmp_mem_imm, .br_if_icmp_sib_imm, .br_if_test_imm, .br_if_fcmp => true,
                 else => false,
             };
             if (!is_single_jcc) continue;
@@ -384,6 +427,13 @@ pub fn emitMir(
         ymm_in = yi;
     }
 
+    const block_emit_pos = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(block_emit_pos);
+    @memset(block_emit_pos, std.math.maxInt(u32));
+    for (emit_order, 0..) |bid, oi| {
+        block_emit_pos[bid.index()] = @intCast(oi);
+    }
+
     var e: Emitter = .{
         .gpa = gpa,
         .ssa_func = ssa_func,
@@ -407,6 +457,7 @@ pub fn emitMir(
         .hoisted_pool = hoisted_pool.items,
         .hoist_starts = hoist_ranges,
         .bypass_target = bypass_target,
+        .block_emit_pos = block_emit_pos,
     };
     errdefer e.deinit();
 
@@ -453,6 +504,19 @@ pub fn emitMir(
     var table_patches: std.ArrayListUnmanaged(TablePatch) = .empty;
     defer table_patches.deinit(gpa);
 
+    // Reusable per-block scratch buffers for spill memory-operand / RMW folding
+    // and post-fold no-op save+restore cancellation (zero per-block heap churn).
+    var blk_folded_src: std.ArrayListUnmanaged(?Emitter.FoldedSpill) = .empty;
+    defer blk_folded_src.deinit(gpa);
+    var blk_folded_rmw: std.ArrayListUnmanaged(?Emitter.FoldedRmw) = .empty;
+    defer blk_folded_rmw.deinit(gpa);
+    var blk_before_skip: std.ArrayListUnmanaged(u64) = .empty;
+    defer blk_before_skip.deinit(gpa);
+    var blk_after_skip: std.ArrayListUnmanaged(u64) = .empty;
+    defer blk_after_skip.deinit(gpa);
+    const slot_dead_w = try gpa.alloc(u8, alloc.spill_slots.len);
+    defer gpa.free(slot_dead_w);
+
     for (emit_order, 0..) |bid, order_idx| {
         const next_bid: ?MBlockId = if (order_idx + 1 < emit_order.len)
             emit_order[order_idx + 1]
@@ -468,7 +532,17 @@ pub fn emitMir(
         }
 
         const blk = vfunc.blockConst(bid);
-        for (blk.insts.items) |iid| {
+        try e.planBlockSpillFolds(
+            bid,
+            blk,
+            &blk_folded_src,
+            &blk_folded_rmw,
+            &blk_before_skip,
+            &blk_after_skip,
+            slot_dead_w,
+        );
+
+        for (blk.insts.items, 0..) |iid, inst_i| {
             if (alloc.isInstRematSkipped(vfunc, iid)) continue;
             const inst = vfunc.insts.items[iid.index()];
             if (inst.flags.is_terminator and blk.succs.items.len == 1 and
@@ -480,13 +554,14 @@ pub fn emitMir(
             }
             const before_edits = alloc.beforeInstEdits(iid);
             const after_edits = alloc.afterInstEdits(iid);
-            const folded = e.findFoldableSpill(iid, before_edits, after_edits);
-            try e.emitEditsSkipping(before_edits, if (folded) |f| f.edit_idx else null);
-            if (any_ymm_vreg and editsTouchYmm(before_edits)) e.ymm_dirty = true;
-            try e.emitVInst(bid, iid, next_bid, folded, &patches, &table_patches);
+            const b_skip = blk_before_skip.items[inst_i];
+            const a_skip = blk_after_skip.items[inst_i];
+            try e.emitEditsSkipping(before_edits, b_skip);
+            if (any_ymm_vreg and editsTouchYmmSkipping(before_edits, b_skip)) e.ymm_dirty = true;
+            try e.emitVInst(bid, iid, next_bid, blk_folded_src.items[inst_i], blk_folded_rmw.items[inst_i], &patches, &table_patches);
             if (any_ymm_vreg and instTouchesYmm(vfunc, iid)) e.ymm_dirty = true;
-            try e.emitEdits(after_edits);
-            if (any_ymm_vreg and editsTouchYmm(after_edits)) e.ymm_dirty = true;
+            try e.emitEditsSkipping(after_edits, a_skip);
+            if (any_ymm_vreg and editsTouchYmmSkipping(after_edits, a_skip)) e.ymm_dirty = true;
         }
 
         if (blk.is_trampoline) {
@@ -500,7 +575,7 @@ pub fn emitMir(
                     try e.emitEdits((&ed)[0..1]);
                 }
             }
-            const tgt = blk.succs.items[0].target;
+            const tgt = e.resolveBypass(blk.succs.items[0].target);
             if (next_bid == null or next_bid.? != tgt) {
                 const j_idx = try e.asmJmpPlaceholder();
                 try patches.append(gpa, .{ .mir_idx = j_idx, .target = tgt });
@@ -511,14 +586,16 @@ pub fn emitMir(
     // Ensure any jump targeting a trailing empty/unreach block resolves to a valid MIR index.
     var needs_tail_ud2 = false;
     for (patches.items) |p| {
-        if (block_mir_start[p.target.index()] >= e.insts.len) {
+        const tgt = e.resolveBypass(p.target);
+        if (block_mir_start[tgt.index()] >= e.insts.len) {
             needs_tail_ud2 = true;
             break;
         }
     }
     if (!needs_tail_ud2) {
         for (table_patches.items) |tp| {
-            if (block_mir_start[tp.target.index()] >= e.insts.len) {
+            const tgt = e.resolveBypass(tp.target);
+            if (block_mir_start[tgt.index()] >= e.insts.len) {
                 needs_tail_ud2 = true;
                 break;
             }
@@ -531,10 +608,12 @@ pub fn emitMir(
     // 6. Patch jump targets & jump tables.
     const inst_datas = e.insts.items(.data);
     for (patches.items) |p| {
-        inst_datas[p.mir_idx].inst.inst = block_mir_start[p.target.index()];
+        const tgt = e.resolveBypass(p.target);
+        inst_datas[p.mir_idx].inst.inst = block_mir_start[tgt.index()];
     }
     for (table_patches.items) |tp| {
-        e.table.items[tp.table_idx] = block_mir_start[tp.target.index()];
+        const tgt = e.resolveBypass(tp.target);
+        e.table.items[tp.table_idx] = block_mir_start[tgt.index()];
     }
 
     // Terminate `.debug_line` sequence when debug info is enabled (`!strip`).
@@ -600,6 +679,9 @@ const Emitter = struct {
     hoisted_pool: []const Edit,
     hoist_starts: []const HoistRange,
     bypass_target: []const MBlockId,
+    /// Per-block emission position in `emit_order` (`maxInt(u32)` if skipped), used by
+    /// `emitCondBranch` to detect loop backedges when neither branch target is `next_bid`.
+    block_emit_pos: []const u32,
     max_transient_push_bytes: u32 = 0,
 
     insts: std.MultiArrayList(Mir.Inst) = .empty,
@@ -610,6 +692,15 @@ const Emitter = struct {
         self.insts.deinit(self.gpa);
         self.extra.deinit(self.gpa);
         self.table.deinit(self.gpa);
+    }
+
+    fn resolveBypass(self: *const Emitter, bid: MBlockId) MBlockId {
+        var cur = bid;
+        var steps: usize = 0;
+        while (self.bypass_target[cur.index()] != .none and steps < self.bypass_target.len) : (steps += 1) {
+            cur = self.bypass_target[cur.index()];
+        }
+        return cur;
     }
 
     fn addInst(self: *Emitter, inst: Mir.Inst) Allocator.Error!Mir.Inst.Index {
@@ -773,6 +864,19 @@ const Emitter = struct {
         });
     }
 
+    /// Emits a register-memory-unsigned-immediate instruction (e.g. BMI2 `rorx r32/r64, m32/m64, imm8`)
+    /// matching `codegen/x86_64/Lower.zig`'s `.rmi_u` extra layout (`Imm32` followed by `Mir.Memory`).
+    fn asmRMI_u(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, mem: bits.Memory, imm: u32) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Imm32{ .imm = imm });
+        const mem_off = try self.addExtra(Mir.Memory.encode(mem));
+        assert(mem_off == payload + 1);
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .rmi_u,
+            .data = .{ .rx = .{ .fixes = tag[0], .r1 = r1, .payload = payload } },
+        });
+    }
+
     fn asmM(self: *Emitter, tag: Mir.Inst.FixedTag, mem: bits.Memory) Allocator.Error!void {
         const payload = try self.addExtra(Mir.Memory.encode(mem));
         _ = try self.addInst(.{
@@ -874,6 +978,418 @@ const Emitter = struct {
         disp: i32,
         byte_size: u8,
     };
+
+    /// Describes a fused spill-slot memory-destination RMW (`load_spill(r_tmp, slot)` +
+    /// `add/sub/and/or/xor(r_tmp, r_other)` + `store_spill(r_tmp, slot)` -> `op r_other, [rbp+disp]`)
+    /// proven safe because `r_tmp` is dead immediately after `after_edits[store_edit_idx]`.
+    const FoldedRmw = struct {
+        load_edit_idx: usize,
+        store_edit_idx: usize,
+        rhs_reg: PhysReg,
+        disp: i32,
+        byte_size: u8,
+    };
+
+    /// Proves whether GP register `r_tmp` is guaranteed overwritten at full width (64b / 32b zero-ext)
+    /// before any read, call, terminator, or block exit starting at `after_tail` of `blk_insts[inst_i]`.
+    /// Conservative: never treats a `foldable` `before_inst` `load_spill` as a guaranteed kill
+    /// (since that load may later fold away), and returns `false` on any ambiguity.
+    fn isGpRegDeadAfter(
+        self: *const Emitter,
+        blk_insts: []const mach.VInstId,
+        inst_i: usize,
+        after_tail: []const Edit,
+        r_tmp: PhysReg,
+    ) bool {
+        const vfunc = &self.isel_res.vfunc;
+        const scanEdits = struct {
+            fn check(edits: []const Edit, r: PhysReg) enum { live, dead, unknown } {
+                for (edits) |ed| {
+                    switch (ed) {
+                        .move_reg => |m| if (m.class == .gp) {
+                            if (m.src == r) return .live;
+                            if (m.dst == r) return .dead;
+                        },
+                        .store_spill => |s| if (s.class == .gp and s.src == r) return .live,
+                        .load_spill => |l| if (l.class == .gp and l.dst == r) {
+                            if (!l.foldable) return .dead;
+                        },
+                        .remat => |rm| if (rm.class == .gp and rm.dst == r) return .dead,
+                    }
+                }
+                return .unknown;
+            }
+        }.check;
+
+        switch (scanEdits(after_tail, r_tmp)) {
+            .live => return false,
+            .dead => return true,
+            .unknown => {},
+        }
+
+        for (blk_insts[inst_i + 1 ..]) |next_iid| {
+            if (self.alloc.isInstRematSkipped(vfunc, next_iid)) continue;
+            const next_inst = vfunc.insts.items[next_iid.index()];
+            if (next_inst.flags.is_terminator) return false;
+
+            switch (scanEdits(self.alloc.beforeInstEdits(next_iid), r_tmp)) {
+                .live => return false,
+                .dead => return true,
+                .unknown => {},
+            }
+
+            if (next_inst.flags.is_call or next_inst.flags.is_ret) return false;
+            const op_range = next_inst.operands;
+            const ops = vfunc.operands.items[op_range.start .. op_range.start + op_range.len];
+            const regs = self.alloc.operand_regs[op_range.start .. op_range.start + op_range.len];
+            // Check uses/early_defs first: a tied def also reads `r_tmp` via its partner use!
+            for (ops, regs) |op, pr| {
+                if (op.kind != .def and vfunc.vregInfo(op.vreg).class == .gp and pr == r_tmp) {
+                    return false;
+                }
+            }
+            if ((next_inst.clobbers_gp & r_tmp.mask()) != 0) return false;
+            for (ops, regs) |op, pr| {
+                if (op.kind == .def and pr == r_tmp) {
+                    const info = vfunc.vregInfo(op.vreg);
+                    if (info.class == .gp and info.byte_size >= 4) return true;
+                }
+            }
+
+            switch (scanEdits(self.alloc.afterInstEdits(next_iid), r_tmp)) {
+                .live => return false,
+                .dead => return true,
+                .unknown => {},
+            }
+        }
+        return false;
+    }
+
+    /// Matches a spill-slot memory-destination RMW on `iid`:
+    /// `before_edits[ld]: load_spill(r_tmp, S, bs, foldable)` + `op(r_tmp, r_other)` +
+    /// `after_edits[st]: store_spill(r_tmp, S, bs)` where `r_tmp` is dead immediately after `st`.
+    /// Note: ZestSSA x86_64 never carries EFLAGS live across `VInst` boundaries, so replacing
+    /// `lea_add` / `add` / `sub` / `and` / `or` / `xor` with memory-destination `op [rbp+disp], r_other`
+    /// is 100% semantics-preserving.
+    fn tryMatchFoldRmw(
+        self: *const Emitter,
+        blk_insts: []const mach.VInstId,
+        inst_i: usize,
+        iid: mach.VInstId,
+        before_edits: []const Edit,
+        after_edits: []const Edit,
+    ) ?FoldedRmw {
+        if (before_edits.len == 0 or after_edits.len == 0) return null;
+        const vfunc = &self.isel_res.vfunc;
+        const inst = vfunc.insts.items[iid.index()];
+        const op_range = inst.operands;
+        const ops = vfunc.operands.items[op_range.start .. op_range.start + op_range.len];
+        const regs = self.alloc.operand_regs[op_range.start .. op_range.start + op_range.len];
+        const xop: X86Op = @fromBackingInt(@intCast(inst.arch_op));
+        switch (xop) {
+            .add, .sub, .bit_and, .bit_or, .bit_xor, .lea_add => {},
+            else => return null,
+        }
+        if (ops.len < 3) return null;
+
+        const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+        if (bs != 4 and bs != 8) return null;
+
+        const pair: struct { r_tmp: PhysReg, r_other: PhysReg } = switch (xop) {
+            .add, .sub, .bit_and, .bit_or, .bit_xor => .{ .r_tmp = regs[0], .r_other = regs[2] },
+            .lea_add => if (regs[0] == regs[1])
+                .{ .r_tmp = regs[0], .r_other = regs[2] }
+            else if (regs[0] == regs[2])
+                .{ .r_tmp = regs[0], .r_other = regs[1] }
+            else
+                return null,
+            else => unreachable,
+        };
+        if (pair.r_tmp == pair.r_other) return null;
+
+        // Find the last `foldable` GP `load_spill` into `r_tmp` in `before_edits`.
+        var ld_idx_opt: ?usize = null;
+        var ld_slot: mach.SpillSlot = .none;
+        var bi: usize = before_edits.len;
+        while (bi > 0) {
+            bi -= 1;
+            const ed = before_edits[bi];
+            if (ed == .load_spill) {
+                const l = ed.load_spill;
+                if (l.foldable and l.class == .gp and l.dst == pair.r_tmp and l.byte_size == bs) {
+                    ld_idx_opt = bi;
+                    ld_slot = l.slot;
+                    break;
+                }
+            }
+        }
+        const ld_idx = ld_idx_opt orelse return null;
+        if (ld_idx >= 64) return null;
+
+        // Verify no later edit in `before_edits` reads/writes `r_tmp` or stores to `ld_slot`.
+        for (before_edits[ld_idx + 1 ..]) |later| {
+            switch (later) {
+                .move_reg => |m| if (m.class == .gp and (m.src == pair.r_tmp or m.dst == pair.r_tmp)) return null,
+                .load_spill => |l| if (l.class == .gp and l.dst == pair.r_tmp) return null,
+                .store_spill => |s| if ((s.class == .gp and s.src == pair.r_tmp) or s.slot == ld_slot) return null,
+                .remat => |r| if (r.class == .gp and r.dst == pair.r_tmp) return null,
+            }
+        }
+
+        // Find matching `store_spill(r_tmp, ld_slot, bs)` in `after_edits` with no intervening
+        // read/write of `r_tmp` or `ld_slot`.
+        var st_idx_opt: ?usize = null;
+        for (after_edits, 0..) |ae, ai| {
+            switch (ae) {
+                .store_spill => |s| {
+                    if (s.class == .gp and s.slot == ld_slot and s.src == pair.r_tmp and s.byte_size == bs) {
+                        st_idx_opt = ai;
+                        break;
+                    }
+                    if ((s.class == .gp and s.src == pair.r_tmp) or s.slot == ld_slot) return null;
+                },
+                .load_spill => |l| if ((l.class == .gp and l.dst == pair.r_tmp) or l.slot == ld_slot) return null,
+                .move_reg => |m| if (m.class == .gp and (m.src == pair.r_tmp or m.dst == pair.r_tmp)) return null,
+                .remat => |r| if (r.class == .gp and r.dst == pair.r_tmp) return null,
+            }
+        }
+        const st_idx = st_idx_opt orelse return null;
+        if (st_idx >= 64) return null;
+
+        // `r_tmp` MUST be dead immediately after `after_edits[st_idx]`!
+        if (!self.isGpRegDeadAfter(blk_insts, inst_i, after_edits[st_idx + 1 ..], pair.r_tmp)) return null;
+
+        return .{
+            .load_edit_idx = ld_idx,
+            .store_edit_idx = st_idx,
+            .rhs_reg = pair.r_other,
+            .disp = self.spill_disps[ld_slot.index()],
+            .byte_size = bs,
+        };
+    }
+
+    /// Plans per-block spill memory-operand folds (`FoldedSpill`), spill-slot RMW folds
+    /// (`FoldedRmw`), and post-fold no-op save+restore pair cancellation.
+    ///
+    /// Why: `legalizeInst` reserves and saves/restores an evicted register BEFORE `emit_mir`
+    /// folds a spilled operand directly into `[rbp+disp]` (e.g. `addl -0x48(%rbp), %eax` or
+    /// `xorl %r13d, -0x48(%rbp)`). Once the operand folds, the saved register is never modified
+    /// by the instruction: cancelling the redundant `after_inst` restore and (when the save
+    /// slot is dead afterwards) the `before_inst` save eliminates the entire no-op save/restore
+    /// pair without risking miscompilation if `runForwardSpillCachePass` reused the save slot later.
+    fn planBlockSpillFolds(
+        self: *const Emitter,
+        bid: MBlockId,
+        blk: *const mach.MBlock,
+        folded_src: *std.ArrayListUnmanaged(?FoldedSpill),
+        folded_rmw: *std.ArrayListUnmanaged(?FoldedRmw),
+        before_skip: *std.ArrayListUnmanaged(u64),
+        after_skip: *std.ArrayListUnmanaged(u64),
+        slot_dead_w: []u8,
+    ) Allocator.Error!void {
+        const vfunc = &self.isel_res.vfunc;
+        const n_insts = blk.insts.items.len;
+        folded_src.clearRetainingCapacity();
+        folded_rmw.clearRetainingCapacity();
+        before_skip.clearRetainingCapacity();
+        after_skip.clearRetainingCapacity();
+        if (n_insts == 0) return;
+
+        try folded_src.appendNTimes(self.gpa, null, n_insts);
+        try folded_rmw.appendNTimes(self.gpa, null, n_insts);
+        try before_skip.appendNTimes(self.gpa, 0, n_insts);
+        try after_skip.appendNTimes(self.gpa, 0, n_insts);
+
+        var any_folded = false;
+        var any_rmw = false;
+
+        for (blk.insts.items, 0..) |iid, k| {
+            if (self.alloc.isInstRematSkipped(vfunc, iid)) continue;
+            const before_edits = self.alloc.beforeInstEdits(iid);
+            const after_edits = self.alloc.afterInstEdits(iid);
+            if (self.tryMatchFoldRmw(blk.insts.items, k, iid, before_edits, after_edits)) |rmw| {
+                folded_rmw.items[k] = rmw;
+                before_skip.items[k] |= (@as(u64, 1) << @intCast(rmw.load_edit_idx));
+                after_skip.items[k] |= (@as(u64, 1) << @intCast(rmw.store_edit_idx));
+                any_folded = true;
+                any_rmw = true;
+            } else if (self.findFoldableSpill(iid, before_edits, after_edits)) |f| {
+                if (f.edit_idx < 64) {
+                    folded_src.items[k] = f;
+                    before_skip.items[k] |= (@as(u64, 1) << @intCast(f.edit_idx));
+                    any_folded = true;
+                }
+            }
+        }
+
+        if (!any_folded) return;
+
+        // Pass 1: Cancel any `after_inst` `load_spill(rc, r, save_s, w)` that restores a register
+        // saved in `before_inst` `store_spill(rc, save_s, r, w)` when `r` was never modified in between!
+        var any_restore_cancelled = false;
+        for (blk.insts.items, 0..) |iid, k| {
+            if (folded_src.items[k] == null and folded_rmw.items[k] == null) continue;
+            const before_edits = self.alloc.beforeInstEdits(iid);
+            const after_edits = self.alloc.afterInstEdits(iid);
+            if (before_edits.len == 0 or after_edits.len == 0) continue;
+
+            const inst = vfunc.insts.items[iid.index()];
+            const op_range = inst.operands;
+            const ops = vfunc.operands.items[op_range.start .. op_range.start + op_range.len];
+            const regs = self.alloc.operand_regs[op_range.start .. op_range.start + op_range.len];
+            const is_rmw = folded_rmw.items[k] != null;
+
+            for (after_edits, 0..) |ae, li| {
+                if (li >= 64 or (after_skip.items[k] & (@as(u64, 1) << @intCast(li))) != 0) continue;
+                if (ae != .load_spill) continue;
+                const l = ae.load_spill;
+
+                // 1) Check if `VInst` writes or clobbers `(l.class, l.dst)`.
+                var inst_writes_r = false;
+                if (!is_rmw) {
+                    const clob_m = if (l.class == .gp)
+                        inst.clobbers_gp
+                    else
+                        (inst.clobbers_fp | (if (inst.flags.is_call and l.byte_size > 8) vfunc.target.fp_call_clobbers_wide else 0));
+                    if ((clob_m & l.dst.mask()) != 0) inst_writes_r = true;
+                    if (!inst_writes_r) {
+                        for (ops, regs) |op, pr| {
+                            if (op.kind != .use and vfunc.vregInfo(op.vreg).class == l.class and pr == l.dst) {
+                                inst_writes_r = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (inst_writes_r) continue;
+
+                // 2) Verify no earlier non-skipped edit in `after_edits[0..li]` modifies `l.dst` or `l.slot`.
+                var clean_after = true;
+                for (after_edits[0..li], 0..) |prev_a, pi| {
+                    if (pi < 64 and (after_skip.items[k] & (@as(u64, 1) << @intCast(pi))) != 0) continue;
+                    switch (prev_a) {
+                        .move_reg => |m| if (m.class == l.class and m.dst == l.dst) {
+                            clean_after = false;
+                            break;
+                        },
+                        .load_spill => |l2| if (l2.class == l.class and l2.dst == l.dst) {
+                            clean_after = false;
+                            break;
+                        },
+                        .store_spill => |s| if (s.slot == l.slot) {
+                            clean_after = false;
+                            break;
+                        },
+                        .remat => |rm| if (rm.class == l.class and rm.dst == l.dst) {
+                            clean_after = false;
+                            break;
+                        },
+                    }
+                }
+                if (!clean_after) continue;
+
+                // 3) Scan `before_edits` backwards for the matching `store_spill(l.class, l.slot, l.dst, l.byte_size)`
+                //    with no intervening non-skipped edit writing `l.dst` or `l.slot`.
+                var matched_save = false;
+                var si: usize = before_edits.len;
+                while (si > 0) {
+                    si -= 1;
+                    if (si < 64 and (before_skip.items[k] & (@as(u64, 1) << @intCast(si))) != 0) continue;
+                    const be = before_edits[si];
+                    switch (be) {
+                        .store_spill => |s| {
+                            if (s.class == l.class and s.slot == l.slot and s.src == l.dst and s.byte_size == l.byte_size) {
+                                matched_save = true;
+                                break;
+                            }
+                            if (s.slot == l.slot) break;
+                        },
+                        .move_reg => |m| if (m.class == l.class and m.dst == l.dst) break,
+                        .load_spill => |l2| if (l2.class == l.class and l2.dst == l.dst) break,
+                        .remat => |rm| if (rm.class == l.class and rm.dst == l.dst) break,
+                    }
+                }
+                if (matched_save) {
+                    after_skip.items[k] |= (@as(u64, 1) << @intCast(li));
+                    any_restore_cancelled = true;
+                }
+            }
+        }
+
+        // Pass 2: Backward dead `store_spill` elimination over remaining non-skipped edits.
+        // Deletes the matching `before_inst` save-store ONLY if `save_slot` is dead afterwards
+        // (preserving it if `runForwardSpillCachePass` elided a later store to `save_slot`!).
+        if ((any_restore_cancelled or any_rmw) and slot_dead_w.len > 0) {
+            const home_bound = @min(@as(usize, self.alloc.num_home_slots), slot_dead_w.len);
+            @memset(slot_dead_w[0..home_bound], 0);
+            if (home_bound < slot_dead_w.len) {
+                @memset(slot_dead_w[home_bound..], 255);
+            }
+
+            var k: usize = n_insts;
+            while (k > 0) {
+                k -= 1;
+                const iid = blk.insts.items[k];
+                if (self.alloc.isInstRematSkipped(vfunc, iid)) continue;
+                const inst = vfunc.insts.items[iid.index()];
+
+                const after_edits = self.alloc.afterInstEdits(iid);
+                var ai: usize = after_edits.len;
+                while (ai > 0) {
+                    ai -= 1;
+                    if (ai < 64 and (after_skip.items[k] & (@as(u64, 1) << @intCast(ai))) != 0) continue;
+                    switch (after_edits[ai]) {
+                        .load_spill => |l| slot_dead_w[l.slot.index()] = 0,
+                        .store_spill => |s| {
+                            const si = s.slot.index();
+                            if (ai < 64 and slot_dead_w[si] >= s.byte_size) {
+                                after_skip.items[k] |= (@as(u64, 1) << @intCast(ai));
+                            } else {
+                                slot_dead_w[si] = @max(slot_dead_w[si], s.byte_size);
+                            }
+                        },
+                        .move_reg, .remat => {},
+                    }
+                }
+
+                const before_edits = self.alloc.beforeInstEdits(iid);
+                // `VInst k` itself now reads any folded spill slot directly from `[rbp+disp]`
+                // (even though the original `load_spill` edit in `before_edits` is skipped), so
+                // mark that slot live before scanning `before_edits` and earlier instructions.
+                if (folded_src.items[k]) |f| {
+                    const f_slot = before_edits[f.edit_idx].load_spill.slot;
+                    slot_dead_w[f_slot.index()] = 0;
+                }
+                if (folded_rmw.items[k]) |rmw| {
+                    const r_slot = before_edits[rmw.load_edit_idx].load_spill.slot;
+                    slot_dead_w[r_slot.index()] = 0;
+                }
+                var bi: usize = before_edits.len;
+                while (bi > 0) {
+                    bi -= 1;
+                    if (bi < 64 and (before_skip.items[k] & (@as(u64, 1) << @intCast(bi))) != 0) continue;
+                    switch (before_edits[bi]) {
+                        .load_spill => |l| slot_dead_w[l.slot.index()] = 0,
+                        .store_spill => |s| {
+                            const si = s.slot.index();
+                            if (bi < 64 and slot_dead_w[si] >= s.byte_size) {
+                                before_skip.items[k] |= (@as(u64, 1) << @intCast(bi));
+                            } else {
+                                slot_dead_w[si] = @max(slot_dead_w[si], s.byte_size);
+                            }
+                        },
+                        .move_reg, .remat => {},
+                    }
+                }
+
+                if (inst.flags.is_terminator and blk.succs.items.len == 1 and
+                    regalloc.AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
+                {
+                    @memset(slot_dead_w, 0);
+                }
+            }
+        }
+    }
 
     /// Checks all soundness guards for folding `before_edits[ei]` (`load_spill`) into operand
     /// `cand_op_idx` of `iid`:
@@ -1023,6 +1539,12 @@ const Emitter = struct {
                 if (bs != 4 and bs != 8) break :blk null;
                 break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, bs, false);
             },
+            .rorx_imm => blk: {
+                // BMI2 `rorx r32/r64, m32/m64, imm8` natively accepts a memory source operand!
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs != 4 and bs != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, bs, false);
+            },
             .icmp => blk: {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 if (c.byte_size != 1 and c.byte_size != 2 and c.byte_size != 4 and c.byte_size != 8) break :blk null;
@@ -1097,6 +1619,12 @@ const Emitter = struct {
                 }
                 break :blk null;
             },
+            .fp_min, .fp_max => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs != 4 and bs != 8) break :blk null;
+                // Non-commutative on NaN / +-0.0: ONLY `src2` (`op_idx = 2`) may be the memory operand!
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 2, .fp, bs, false);
+            },
             .fcmp, .br_if_fcmp => blk: {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 if (c.byte_size != 4 and c.byte_size != 8) break :blk null;
@@ -1116,12 +1644,12 @@ const Emitter = struct {
     }
 
     fn emitEdits(self: *Emitter, edits: []const Edit) Allocator.Error!void {
-        return self.emitEditsSkipping(edits, null);
+        return self.emitEditsSkipping(edits, 0);
     }
 
-    fn emitEditsSkipping(self: *Emitter, edits: []const Edit, skip_idx: ?usize) Allocator.Error!void {
+    fn emitEditsSkipping(self: *Emitter, edits: []const Edit, skip_mask: u64) Allocator.Error!void {
         for (edits, 0..) |ed, ei| {
-            if (skip_idx != null and ei == skip_idx.?) continue;
+            if (ei < 64 and (skip_mask & (@as(u64, 1) << @intCast(ei))) != 0) continue;
             switch (ed) {
                 .move_reg => |m| switch (m.class) {
                     .gp => {
@@ -1264,6 +1792,7 @@ const Emitter = struct {
         iid: mach.VInstId,
         next_bid: ?MBlockId,
         folded: ?FoldedSpill,
+        folded_rmw: ?FoldedRmw,
         patches: *std.ArrayListUnmanaged(JmpPatch),
         table_patches: *std.ArrayListUnmanaged(TablePatch),
     ) Allocator.Error!void {
@@ -1342,7 +1871,35 @@ const Emitter = struct {
                         assert(self.slot_disps[m.slot.index()] < 0);
                         break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
                     },
-                    .load_sib => sibMem(
+                    .load_sib => if (m.uav_id != isel.NONE_UAV) blk_uav: {
+                        const uav_entry = self.ssa_func.uavs.items[m.uav_id];
+                        break :blk_uav bits.Memory{
+                            .base = .{ .uav = .{
+                                .val = @fromBackingInt(uav_entry.val),
+                                .orig_ty = @fromBackingInt(uav_entry.orig_ty),
+                            } },
+                            .mod = .{ .rm = .{
+                                .size = xtarget.memSize(m.byte_size),
+                                .index = xtarget.gpReg64(regs[1]),
+                                .scale = bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                                .disp = m.disp,
+                            } },
+                        };
+                    } else if (m.nav_id != isel.NONE_UAV) bits.Memory{
+                        .base = .{ .nav = @fromBackingInt(m.nav_id) },
+                        .mod = .{ .rm = .{
+                            .size = xtarget.memSize(m.byte_size),
+                            .index = xtarget.gpReg64(regs[1]),
+                            .scale = bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                            .disp = m.disp,
+                        } },
+                    } else if (m.slot != .none) self.stackSibMem(
+                        m.slot,
+                        xtarget.gpReg64(regs[1]),
+                        bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                        m.disp,
+                        xtarget.memSize(m.byte_size),
+                    ) else sibMem(
                         xtarget.gpReg64(regs[1]),
                         xtarget.gpReg64(regs[2]),
                         bits.Memory.Scale.fromFactor(@intCast(m.scale)),
@@ -1373,7 +1930,13 @@ const Emitter = struct {
                         assert(self.slot_disps[m.slot.index()] < 0);
                         break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
                     },
-                    .store_sib => sibMem(
+                    .store_sib => if (m.slot != .none) self.stackSibMem(
+                        m.slot,
+                        xtarget.gpReg64(regs[0]),
+                        bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                        m.disp,
+                        xtarget.memSize(m.byte_size),
+                    ) else sibMem(
                         xtarget.gpReg64(regs[0]),
                         xtarget.gpReg64(regs[1]),
                         bits.Memory.Scale.fromFactor(@intCast(m.scale)),
@@ -1384,7 +1947,7 @@ const Emitter = struct {
                 };
                 const val_pr = switch (xop) {
                     .store_slot => regs[0],
-                    .store_sib => regs[2],
+                    .store_sib => if (m.slot != .none) regs[1] else regs[2],
                     else => regs[1],
                 };
                 if (m.is_fp) {
@@ -1409,7 +1972,9 @@ const Emitter = struct {
             .lea_add => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const dst_r = xtarget.gpReg(regs[0], bs);
-                if (folded) |f| {
+                if (folded_rmw) |rmw| {
+                    try self.asmMR(.{ ._, .add }, rbpMem(rmw.disp, xtarget.memSize(rmw.byte_size)), xtarget.gpReg(rmw.rhs_reg, rmw.byte_size));
+                } else if (folded) |f| {
                     try self.asmRM(.{ ._, .add }, dst_r, rbpMem(f.disp, xtarget.memSize(bs)));
                 } else if (regs[0] == regs[1]) {
                     try self.asmRR(.{ ._, .add }, dst_r, xtarget.gpReg(regs[2], bs));
@@ -1468,6 +2033,10 @@ const Emitter = struct {
                 };
                 try self.asmRR(tag, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs));
             },
+            .bextr => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmRRR(.{ ._, .bextr }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), xtarget.gpReg(regs[2], bs));
+            },
             .gp_alu_mem, .gp_alu_sib => {
                 const am = self.isel_res.gp_alu_mem_ops.items[inst.payload];
                 const bs = am.mem.byte_size;
@@ -1479,7 +2048,35 @@ const Emitter = struct {
                     .bit_xor => .{ ._, .xor },
                 };
                 const mem: bits.Memory = if (xop == .gp_alu_sib)
-                    sibMem(
+                    if (am.mem.uav_id != isel.NONE_UAV) blk_uav: {
+                        const uav_entry = self.ssa_func.uavs.items[am.mem.uav_id];
+                        break :blk_uav bits.Memory{
+                            .base = .{ .uav = .{
+                                .val = @fromBackingInt(uav_entry.val),
+                                .orig_ty = @fromBackingInt(uav_entry.orig_ty),
+                            } },
+                            .mod = .{ .rm = .{
+                                .size = xtarget.memSize(bs),
+                                .index = xtarget.gpReg64(regs[2]),
+                                .scale = bits.Memory.Scale.fromFactor(@intCast(am.mem.scale)),
+                                .disp = am.mem.disp,
+                            } },
+                        };
+                    } else if (am.mem.nav_id != isel.NONE_UAV) bits.Memory{
+                        .base = .{ .nav = @fromBackingInt(am.mem.nav_id) },
+                        .mod = .{ .rm = .{
+                            .size = xtarget.memSize(bs),
+                            .index = xtarget.gpReg64(regs[2]),
+                            .scale = bits.Memory.Scale.fromFactor(@intCast(am.mem.scale)),
+                            .disp = am.mem.disp,
+                        } },
+                    } else if (am.mem.slot != .none) self.stackSibMem(
+                        am.mem.slot,
+                        xtarget.gpReg64(regs[2]),
+                        bits.Memory.Scale.fromFactor(@intCast(am.mem.scale)),
+                        am.mem.disp,
+                        xtarget.memSize(bs),
+                    ) else sibMem(
                         xtarget.gpReg64(regs[2]),
                         xtarget.gpReg64(regs[3]),
                         bits.Memory.Scale.fromFactor(@intCast(am.mem.scale)),
@@ -1492,6 +2089,40 @@ const Emitter = struct {
                 } else regMem(xtarget.gpReg64(regs[2]), am.mem.disp, xtarget.memSize(bs));
                 try self.asmRM(tag, xtarget.gpReg(regs[0], bs), mem);
             },
+            .gp_rmw_mem, .gp_rmw_sib => {
+                const rmw = self.isel_res.gp_rmw_mem_ops.items[inst.payload];
+                const bs = rmw.mem.byte_size;
+                const tag: Mir.Inst.FixedTag = switch (rmw.kind) {
+                    .add => .{ ._, .add },
+                    .sub => .{ ._, .sub },
+                    .bit_and => .{ ._, .@"and" },
+                    .bit_or => .{ ._, .@"or" },
+                    .bit_xor => .{ ._, .xor },
+                };
+                const mem: bits.Memory = if (xop == .gp_rmw_sib)
+                    if (rmw.mem.slot != .none) self.stackSibMem(
+                        rmw.mem.slot,
+                        xtarget.gpReg64(regs[0]),
+                        bits.Memory.Scale.fromFactor(@intCast(rmw.mem.scale)),
+                        rmw.mem.disp,
+                        xtarget.memSize(bs),
+                    ) else sibMem(
+                        xtarget.gpReg64(regs[0]),
+                        xtarget.gpReg64(regs[1]),
+                        bits.Memory.Scale.fromFactor(@intCast(rmw.mem.scale)),
+                        rmw.mem.disp,
+                        xtarget.memSize(bs),
+                    )
+                else if (rmw.mem.slot != .none) blk_s: {
+                    assert(self.slot_disps[rmw.mem.slot.index()] < 0);
+                    break :blk_s rbpMem(self.slot_disps[rmw.mem.slot.index()] + rmw.mem.disp, xtarget.memSize(bs));
+                } else regMem(xtarget.gpReg64(regs[0]), rmw.mem.disp, xtarget.memSize(bs));
+                if (rmw.is_imm) {
+                    try self.asmMI_s(tag, mem, rmw.imm32);
+                } else {
+                    try self.asmMR(tag, mem, xtarget.gpReg(regs[regs.len - 1], bs));
+                }
+            },
             .add, .sub, .bit_and, .bit_or, .bit_xor => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const tag: Mir.Inst.FixedTag = switch (xop) {
@@ -1502,7 +2133,9 @@ const Emitter = struct {
                     .bit_xor => .{ ._, .xor },
                     else => unreachable,
                 };
-                if (folded) |f| {
+                if (folded_rmw) |rmw| {
+                    try self.asmMR(tag, rbpMem(rmw.disp, xtarget.memSize(rmw.byte_size)), xtarget.gpReg(rmw.rhs_reg, rmw.byte_size));
+                } else if (folded) |f| {
                     try self.asmRM(tag, xtarget.gpReg(regs[0], bs), rbpMem(f.disp, xtarget.memSize(bs)));
                 } else {
                     try self.asmRR(tag, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[2], bs));
@@ -1573,7 +2206,11 @@ const Emitter = struct {
             },
             .rorx_imm => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
-                try self.asmRRI_u(.{ ._rx, .ro }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), inst.payload);
+                if (folded) |f| {
+                    try self.asmRMI_u(.{ ._rx, .ro }, xtarget.gpReg(regs[0], bs), rbpMem(f.disp, xtarget.memSize(bs)), inst.payload);
+                } else {
+                    try self.asmRRI_u(.{ ._rx, .ro }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), inst.payload);
+                }
             },
             .shlx, .shrx, .sarx => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -1684,8 +2321,14 @@ const Emitter = struct {
                     // movzx r32, r8/r16 automatically zero-extends to 64 bits too!
                     try self.asmRR(.{ ._, .movzx }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], c.src_bytes));
                 } else if (c.src_bytes == 4) {
-                    // mov r32, r32 zero-extends 32 -> 64!
-                    try self.asmRR(.{ ._, .mov }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], 4));
+                    // When the producer is proven to have already written a 32-bit GP register
+                    // (which architecturally zeros bits [63:32]) and `regalloc` coalesced
+                    // `dst == src`, no `movl r32, r32` is needed. (4B `load_spill` also uses
+                    // `movl r32, mem`, and `move_reg` copies all 64 bits via `movq`, so zero-
+                    // extension is preserved across spills and register moves.)
+                    if (!(c.src_zero_ext_32 and regs[0] == regs[1])) {
+                        try self.asmRR(.{ ._, .mov }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], 4));
+                    }
                 } else {
                     if (regs[0] != regs[1]) {
                         try self.asmRR(.{ ._, .mov }, xtarget.gpReg64(regs[0]), xtarget.gpReg64(regs[1]));
@@ -1838,6 +2481,27 @@ const Emitter = struct {
                         try self.asmRRM(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(other_pr), mem);
                     } else {
                         assert(f.op_idx == 2);
+                        const fix: Mir.Inst.Fixes = if (bs == 4) ._ss else ._sd;
+                        try self.asmRM(.{ fix, t }, xtarget.fpReg(regs[0]), mem);
+                    }
+                } else if (self.has_avx) {
+                    const fix: Mir.Inst.Fixes = if (bs == 4) .v_ss else .v_sd;
+                    try self.asmRRR(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[1]), xtarget.fpReg(regs[2]));
+                } else {
+                    const fix: Mir.Inst.Fixes = if (bs == 4) ._ss else ._sd;
+                    try self.asmRR(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]));
+                }
+            },
+            .fp_min, .fp_max => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const t: Mir.Inst.Tag = if (xop == .fp_min) .min else .max;
+                if (folded) |f| {
+                    assert(f.op_idx == 2);
+                    const mem = rbpMem(f.disp, xtarget.memSize(bs));
+                    if (self.has_avx) {
+                        const fix: Mir.Inst.Fixes = if (bs == 4) .v_ss else .v_sd;
+                        try self.asmRRM(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[1]), mem);
+                    } else {
                         const fix: Mir.Inst.Fixes = if (bs == 4) ._ss else ._sd;
                         try self.asmRM(.{ fix, t }, xtarget.fpReg(regs[0]), mem);
                     }
@@ -2041,7 +2705,13 @@ const Emitter = struct {
             .vbin_mem, .vbin_sib => {
                 const vm = self.isel_res.vbin_mem_ops.items[inst.payload];
                 const mem: bits.Memory = if (xop == .vbin_sib)
-                    sibMem(
+                    if (vm.mem.slot != .none) self.stackSibMem(
+                        vm.mem.slot,
+                        xtarget.gpReg64(regs[2]),
+                        bits.Memory.Scale.fromFactor(@intCast(vm.mem.scale)),
+                        vm.mem.disp,
+                        .yword,
+                    ) else sibMem(
                         xtarget.gpReg64(regs[2]),
                         xtarget.gpReg64(regs[3]),
                         bits.Memory.Scale.fromFactor(@intCast(vm.mem.scale)),
@@ -2435,7 +3105,13 @@ const Emitter = struct {
                 const dst = xtarget.fpRegWidth(regs[0], dst_bs);
                 const msz = xtarget.memSize(vl.mem.byte_size);
                 const mem: bits.Memory = if (xop == .vload_ext_sib)
-                    sibMem(
+                    if (vl.mem.slot != .none) self.stackSibMem(
+                        vl.mem.slot,
+                        xtarget.gpReg64(regs[1]),
+                        bits.Memory.Scale.fromFactor(@intCast(vl.mem.scale)),
+                        vl.mem.disp,
+                        msz,
+                    ) else sibMem(
                         xtarget.gpReg64(regs[1]),
                         xtarget.gpReg64(regs[2]),
                         bits.Memory.Scale.fromFactor(@intCast(vl.mem.scale)),
@@ -2698,22 +3374,26 @@ const Emitter = struct {
                 try self.asmR(.{ ._, .call }, xtarget.gpReg64(regs[def_count]));
             },
             .jmp => {
-                const tgt = vfunc.blockConst(bid).succs.items[0].target;
+                const tgt = self.resolveBypass(vfunc.blockConst(bid).succs.items[0].target);
                 if (next_bid == null or next_bid.? != tgt) {
                     const j_idx = try self.asmJmpPlaceholder();
                     try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = tgt });
                 }
             },
             .br_if => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
                 if (folded) |f| {
                     try self.asmMI_s(.{ ._, .cmp }, rbpMem(f.disp, .byte), 0);
                 } else {
                     const c8 = xtarget.gpReg(regs[0], 1);
                     try self.asmRR(.{ ._, .@"test" }, c8, c8);
                 }
-                try self.emitCondBranch(bid, .nz, next_bid, patches);
+                try self.emitCondBranch(bid, .nz, next_bid, patches, !hoisted_before);
             },
             .br_if_icmp => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 if (folded) |f| {
                     const mem = rbpMem(f.disp, xtarget.memSize(c.byte_size));
@@ -2726,25 +3406,37 @@ const Emitter = struct {
                 } else {
                     try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), xtarget.gpReg(regs[1], c.byte_size));
                 }
-                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches, !hoisted_before);
             },
             .br_if_icmp_imm => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 const cc = if (folded) |f| blk: {
                     try self.asmMI_s(.{ ._, .cmp }, rbpMem(f.disp, xtarget.memSize(c.byte_size)), c.imm32);
                     break :blk icmpToCond(c.icond);
                 } else try self.emitICmpImmCond(c, regs[0]);
-                try self.emitCondBranch(bid, cc, next_bid, patches);
+                try self.emitCondBranch(bid, cc, next_bid, patches, !hoisted_before);
             },
             .br_if_icmp_mem => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 const mem = regMem(xtarget.gpReg64(regs[1]), c.imm32, xtarget.memSize(c.byte_size));
                 try self.asmRM(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), mem);
-                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches, !hoisted_before);
             },
             .br_if_icmp_sib => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const mem = sibMem(
+                const mem = if (c.slot != .none) self.stackSibMem(
+                    c.slot,
+                    xtarget.gpReg64(regs[1]),
+                    bits.Memory.Scale.fromFactor(@intCast(c.scale)),
+                    c.imm32,
+                    xtarget.memSize(c.byte_size),
+                ) else sibMem(
                     xtarget.gpReg64(regs[1]),
                     xtarget.gpReg64(regs[2]),
                     bits.Memory.Scale.fromFactor(@intCast(c.scale)),
@@ -2752,15 +3444,66 @@ const Emitter = struct {
                     xtarget.memSize(c.byte_size),
                 );
                 try self.asmRM(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), mem);
-                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches, !hoisted_before);
+            },
+            .br_if_icmp_mem_imm => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const mem = if (c.slot != .none) blk: {
+                    assert(self.slot_disps[c.slot.index()] < 0);
+                    break :blk rbpMem(self.slot_disps[c.slot.index()] + c.disp, xtarget.memSize(c.byte_size));
+                } else regMem(xtarget.gpReg64(regs[0]), c.disp, xtarget.memSize(c.byte_size));
+                try self.asmMI_s(.{ ._, .cmp }, mem, c.imm32);
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches, !hoisted_before);
+            },
+            .br_if_icmp_sib_imm => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const mem = if (c.slot != .none) self.stackSibMem(
+                    c.slot,
+                    xtarget.gpReg64(regs[0]),
+                    bits.Memory.Scale.fromFactor(@intCast(c.scale)),
+                    c.disp,
+                    xtarget.memSize(c.byte_size),
+                ) else sibMem(
+                    xtarget.gpReg64(regs[0]),
+                    xtarget.gpReg64(regs[1]),
+                    bits.Memory.Scale.fromFactor(@intCast(c.scale)),
+                    c.disp,
+                    xtarget.memSize(c.byte_size),
+                );
+                try self.asmMI_s(.{ ._, .cmp }, mem, c.imm32);
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches, !hoisted_before);
+            },
+            .br_if_test_imm => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const r = xtarget.gpReg(regs[0], c.byte_size);
+                const cc: Condition = if (c.is_sign_bit) blk: {
+                    try self.asmRR(.{ ._, .@"test" }, r, r);
+                    break :blk if (c.icond == .eq) .ns else .s;
+                } else blk: {
+                    if (c.byte_size == 8) {
+                        try self.asmRI_s(.{ ._, .@"test" }, r, c.imm32);
+                    } else {
+                        try self.asmRI_u(.{ ._, .@"test" }, r, @bitCast(c.imm32));
+                    }
+                    break :blk icmpToCond(c.icond);
+                };
+                try self.emitCondBranch(bid, cc, next_bid, patches, !hoisted_before);
             },
             .br_if_fcmp => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 const cc = if (folded) |f|
                     try self.emitUcomiFolded(c.byte_size, c.fcond, regs[0], regs[1], f.op_idx == 0, f.disp)
                 else
                     try self.emitUcomi(c.byte_size, c.fcond, regs[0], regs[1]);
-                try self.emitCondBranch(bid, cc, next_bid, patches);
+                try self.emitCondBranch(bid, cc, next_bid, patches, !hoisted_before);
             },
             .br_if_bt => {
                 // Fused 64-bit bitmask membership branch:
@@ -2774,7 +3517,7 @@ const Emitter = struct {
                 const ja_else = try self.asmJccPlaceholder(.a);
                 try patches.append(self.gpa, .{ .mir_idx = ja_else, .target = else_bb });
                 try self.asmRR(.{ ._, .bt }, xtarget.gpReg64(regs[1]), xtarget.gpReg64(regs[0]));
-                try self.emitCondBranch(bid, .c, next_bid, patches);
+                try self.emitCondBranch(bid, .c, next_bid, patches, true);
             },
             .lea_table_base => {
                 // Only emit the RIP-relative table base when jump tables are enabled;
@@ -2807,20 +3550,45 @@ const Emitter = struct {
                     const disp_bytes: u64 = @as(u64, table_start) * 4;
                     if (disp_bytes > std.math.maxInt(i32)) break :jt;
 
-                    // Zero-extend `val_pr` into reserved scratch `r10`.
-                    switch (tbl.byte_size) {
-                        1 => try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(val_pr, 1)),
-                        2 => try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(val_pr, 2)),
-                        4 => try self.asmRR(.{ ._, .mov }, .r10d, xtarget.gpReg(val_pr, 4)),
-                        8 => if (val_pr != xtarget.gp.r10) {
+                    // Compute `index = zext(val) - min_lo` into reserved scratch `r10`,
+                    // then range-check `index <= table_len - 1`.
+                    //
+                    // When `tbl.byte_size <= 4` and `val_pr` is ALREADY proven zero-extended
+                    // to 64 bits (always true for `byte_size == 4`, and proven for `1`/`2` when
+                    // defined in `bid` by a zero-extending GP `load`/`load_slot`/`load_sib`),
+                    // `leal -min_lo(%val), %r10d` fuses the move + subtract + 32->64 zero-extend
+                    // into a single instruction! Otherwise keep an explicit `movzx` so dirty
+                    // upper bits of `i8`/`i16` values (from `add`/`sub`/`trunc`/ABI args) can
+                    // never corrupt the jump-table index.
+                    const val_zext32 = tbl.byte_size == 4 or
+                        ((tbl.byte_size == 1 or tbl.byte_size == 2) and self.isBlockLoadZeroExtGP(bid, ops[0].vreg, tbl.byte_size));
+                    if (tbl.byte_size <= 4) {
+                        if (val_zext32 and min_lo != 0) {
+                            // `shouldUseJumpTable` guarantees `min_lo <= maxInt(i32)`, so `-min_lo`
+                            // always fits in `i32` (`-maxInt(i32) == minInt(i32) + 1`).
+                            const neg_lo: i32 = -@as(i32, @intCast(min_lo));
+                            try self.asmRM(.{ ._, .lea }, .r10d, regMem(xtarget.gpReg64(val_pr), neg_lo, .qword));
+                        } else {
+                            switch (tbl.byte_size) {
+                                1 => try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(val_pr, 1)),
+                                2 => try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(val_pr, 2)),
+                                4 => try self.asmRR(.{ ._, .mov }, .r10d, xtarget.gpReg(val_pr, 4)),
+                                else => unreachable,
+                            }
+                            if (min_lo != 0) {
+                                try self.asmRI_s(.{ ._, .sub }, .r10d, @intCast(min_lo));
+                            }
+                        }
+                        try self.asmRI_s(.{ ._, .cmp }, .r10d, @intCast(table_len - 1));
+                    } else {
+                        if (min_lo != 0) {
+                            const neg_lo: i32 = -@as(i32, @intCast(min_lo));
+                            try self.asmRM(.{ ._, .lea }, .r10, regMem(xtarget.gpReg64(val_pr), neg_lo, .qword));
+                        } else if (val_pr != xtarget.gp.r10) {
                             try self.asmRR(.{ ._, .mov }, .r10, xtarget.gpReg64(val_pr));
-                        },
-                        else => break :jt,
+                        }
+                        try self.asmRI_s(.{ ._, .cmp }, .r10, @intCast(table_len - 1));
                     }
-                    if (min_lo != 0) {
-                        try self.asmRI_s(.{ ._, .sub }, .r10, @intCast(min_lo));
-                    }
-                    try self.asmRI_s(.{ ._, .cmp }, .r10, @intCast(table_len - 1));
                     const j_def = try self.asmJccPlaceholder(.a);
                     try patches.append(self.gpa, .{ .mir_idx = j_def, .target = default_bb });
 
@@ -2926,22 +3694,23 @@ const Emitter = struct {
 
                     if (best_succ) |s| {
                         bt_skip_succ = s;
-                        const bt_tgt = succs[s].target;
+                        const bt_tgt = self.resolveBypass(succs[s].target);
+                        const def_resolved = self.resolveBypass(default_bb);
                         if (best_count == cases.len) {
                             try self.asmRI_s(.{ ._, .cmp }, val_reg, @intCast(best_max_hi));
                             const ja_def = try self.asmJccPlaceholder(.a);
-                            try patches.append(self.gpa, .{ .mir_idx = ja_def, .target = default_bb });
+                            try patches.append(self.gpa, .{ .mir_idx = ja_def, .target = def_resolved });
                             try self.emitMovImmGp(xtarget.gp.r10, best_mask, 8);
                             try self.asmRR(.{ ._, .bt }, .r10, xtarget.gpReg64(eff_pr));
                             if (next_bid != null and next_bid.? == bt_tgt) {
                                 const jnc_def = try self.asmJccPlaceholder(.nc);
-                                try patches.append(self.gpa, .{ .mir_idx = jnc_def, .target = default_bb });
+                                try patches.append(self.gpa, .{ .mir_idx = jnc_def, .target = def_resolved });
                             } else {
                                 const jc_hit = try self.asmJccPlaceholder(.c);
                                 try patches.append(self.gpa, .{ .mir_idx = jc_hit, .target = bt_tgt });
-                                if (next_bid == null or next_bid.? != default_bb) {
+                                if (next_bid == null or next_bid.? != def_resolved) {
                                     const j_def = try self.asmJmpPlaceholder();
-                                    try patches.append(self.gpa, .{ .mir_idx = j_def, .target = default_bb });
+                                    try patches.append(self.gpa, .{ .mir_idx = j_def, .target = def_resolved });
                                 }
                             }
                             return;
@@ -3092,7 +3861,7 @@ const Emitter = struct {
                 if (stashed_rax) {
                     try self.asmR(.{ ._, .pop }, .rax);
                 }
-                const def_tgt = succs[0].target;
+                const def_tgt = self.resolveBypass(succs[0].target);
                 if (next_bid == null or next_bid.? != def_tgt) {
                     const j_idx = try self.asmJmpPlaceholder();
                     try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = def_tgt });
@@ -3279,33 +4048,104 @@ const Emitter = struct {
         };
     }
 
-    fn emitCondBranch(
-        self: *Emitter,
+    /// Builds a frame-pointer-based SIB operand `[rbp + index*scale + (slot_disp + disp)]`.
+    /// `isel.matchStackBase` caps `|disp| <= 16 MiB` and `frame_layout` caps frames at 256 KiB,
+    /// so `slot_disp + disp` is guaranteed to fit in signed `i32` without needing `r10`.
+    fn stackSibMem(
+        self: *const Emitter,
+        slot: ir.SlotId,
+        index: Register,
+        scale: bits.Memory.Scale,
+        disp: i32,
+        size: bits.Memory.Size,
+    ) bits.Memory {
+        const base_disp = self.slot_disps[slot.index()];
+        assert(base_disp < 0);
+        assert(index != .rsp);
+        const total_disp = std.math.add(i32, base_disp, disp) catch unreachable;
+        return sibMem(.rbp, index, scale, total_disp, size);
+    }
+
+    /// Returns true iff `vreg` is defined in `bid` by a non-FP `.load`/`.load_slot`/`.load_sib`
+    /// of exact width `byte_size` (`1` or `2`). Because `emitVInst` lowers all narrow GP loads
+    /// via `movzx r32, mem` (zero-extending to 64 bits) and regalloc's `move_reg`/`load_spill`
+    /// preserve zero-extension, the physical register's upper bits are guaranteed zero.
+    fn isBlockLoadZeroExtGP(self: *const Emitter, bid: MBlockId, vreg: mach.VReg, byte_size: u8) bool {
+        const vfunc = &self.isel_res.vfunc;
+        const blk = vfunc.blockConst(bid);
+        for (blk.insts.items) |iid| {
+            const vi = vfunc.insts.items[iid.index()];
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            switch (xop) {
+                .load, .load_slot, .load_sib => {
+                    const vi_ops = vfunc.instOperands(iid);
+                    if (vi_ops.len > 0 and vi_ops[0].vreg == vreg) {
+                        const m = self.isel_res.mem_ops.items[vi.payload];
+                        return !m.is_fp and m.byte_size == byte_size;
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// Returns true iff `bid` has hoisted `move_reg` edits and NONE of them write a physical
+    /// register read by the branch's compare instruction (`ops`/`regs`, excluding any folded
+    /// spill operand). When true, emitting the hoisted moves BEFORE `cmp`/`test`/`ucomi` is
+    /// semantically identical to emitting them after, while keeping `cmp`/`test` immediately
+    /// adjacent to `jcc` so x86-64 CPUs macro-fuse the pair into a single uop.
+    fn canEmitHoistedBeforeCmp(
+        self: *const Emitter,
         bid: MBlockId,
-        cc: Condition,
-        next_bid: ?MBlockId,
-        patches: *std.ArrayListUnmanaged(JmpPatch),
-    ) Allocator.Error!void {
-        // Emit any common flag-preserving `move_reg` edits hoisted from both branch trampolines.
-        // Because `mov`/`movdqa`/`movsd` never modify EFLAGS, placing them here after `cmp`/`test`
-        // and before `jcc` preserves the comparison result while emptying backedge trampolines.
+        ops: []const mach.Operand,
+        regs: []const PhysReg,
+        folded: ?FoldedSpill,
+    ) bool {
+        const hr = self.hoist_starts[bid.index()];
+        if (hr.len == 0) return false;
+        const vfunc = &self.isel_res.vfunc;
+        const hoisted = self.hoisted_pool[hr.start .. hr.start + hr.len];
+        for (hoisted) |ed| {
+            if (ed != .move_reg) return false;
+            const m = ed.move_reg;
+            for (ops, 0..) |op, oi| {
+                if (folded != null and folded.?.op_idx == oi) continue;
+                const op_class = vfunc.vregInfo(op.vreg).class;
+                if (m.class == op_class and m.dst == regs[oi]) return false;
+            }
+        }
+        return true;
+    }
+
+    fn emitHoistedEdits(self: *Emitter, bid: MBlockId) Allocator.Error!void {
         const hr = self.hoist_starts[bid.index()];
         if (hr.len > 0) {
             const hoisted = self.hoisted_pool[hr.start .. hr.start + hr.len];
             try self.emitEdits(hoisted);
             if (editsTouchYmm(hoisted)) self.ymm_dirty = true;
         }
+    }
+
+    fn emitCondBranch(
+        self: *Emitter,
+        bid: MBlockId,
+        cc: Condition,
+        next_bid: ?MBlockId,
+        patches: *std.ArrayListUnmanaged(JmpPatch),
+        emit_hoisted: bool,
+    ) Allocator.Error!void {
+        // Emit any remaining flag-preserving `move_reg` edits hoisted from both branch
+        // trampolines (only when they clobber a compare input register; disjoint edits were
+        // already emitted before `cmp`/`test` to preserve x86-64 `cmp+jcc` macro-fusion).
+        if (emit_hoisted) {
+            try self.emitHoistedEdits(bid);
+        }
         const succs = self.isel_res.vfunc.blockConst(bid).succs.items;
         const raw_then = succs[0].target;
         const raw_else = succs[1].target;
-        const then_bb = if (self.bypass_target[raw_then.index()] != .none)
-            self.bypass_target[raw_then.index()]
-        else
-            raw_then;
-        const else_bb = if (self.bypass_target[raw_else.index()] != .none)
-            self.bypass_target[raw_else.index()]
-        else
-            raw_else;
+        const then_bb = self.resolveBypass(raw_then);
+        const else_bb = self.resolveBypass(raw_else);
         if (next_bid != null and next_bid.? == else_bb) {
             const j_idx = try self.asmJccPlaceholder(cc);
             try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = then_bb });
@@ -3313,10 +4153,42 @@ const Emitter = struct {
             const j_idx = try self.asmJccPlaceholder(cc.negate());
             try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = else_bb });
         } else {
-            const j1 = try self.asmJccPlaceholder(cc);
-            try patches.append(self.gpa, .{ .mir_idx = j1, .target = then_bb });
-            const j2 = try self.asmJmpPlaceholder();
-            try patches.append(self.gpa, .{ .mir_idx = j2, .target = else_bb });
+            // Neither target is fallthrough (`next_bid`). When `else_bb` is a hot loop backedge
+            // (or strictly deeper loop block) while `then_bb` is a forward exit, invert `jcc exit;
+            // jmp hdr` -> `jcc_inv hdr; jmp exit` so the hot loop iteration executes ONE branch
+            // instead of TWO!
+            //
+            // Soundness: Restrict inversion to single-`jcc` conditions (`cc != .z_and_np` and
+            // `cc != .nz_or_p`). For all single-`jcc` conditions (including single-`jcc` FP `ucomi`
+            // conditions `a/na`, `ae/nae`, `b/nb`, `be/nbe`, `e/ne`, `p/np`), `cc.negate()` is the
+            // exact EFLAGS complement and preserves full IEEE 754 NaN semantics.
+            const cur_pos = self.block_emit_pos[bid.index()];
+            const then_pos = self.block_emit_pos[then_bb.index()];
+            const else_pos = self.block_emit_pos[else_bb.index()];
+            const is_single_jcc = (cc != .z_and_np and cc != .nz_or_p);
+            const valid_pos = (cur_pos != std.math.maxInt(u32) and
+                then_pos != std.math.maxInt(u32) and
+                else_pos != std.math.maxInt(u32));
+            const else_is_backedge = valid_pos and else_pos <= cur_pos;
+            const then_is_forward = valid_pos and then_pos > cur_pos;
+            const then_is_backedge = valid_pos and then_pos <= cur_pos;
+            const else_is_forward = valid_pos and else_pos > cur_pos;
+            const else_deeper = self.isel_res.vfunc.blockConst(else_bb).loop_depth >
+                self.isel_res.vfunc.blockConst(then_bb).loop_depth;
+            const invert_to_else = is_single_jcc and ((else_is_backedge and then_is_forward) or
+                (else_deeper and !(then_is_backedge and else_is_forward)));
+
+            if (invert_to_else) {
+                const j1 = try self.asmJccPlaceholder(cc.negate());
+                try patches.append(self.gpa, .{ .mir_idx = j1, .target = else_bb });
+                const j2 = try self.asmJmpPlaceholder();
+                try patches.append(self.gpa, .{ .mir_idx = j2, .target = then_bb });
+            } else {
+                const j1 = try self.asmJccPlaceholder(cc);
+                try patches.append(self.gpa, .{ .mir_idx = j1, .target = then_bb });
+                const j2 = try self.asmJmpPlaceholder();
+                try patches.append(self.gpa, .{ .mir_idx = j2, .target = else_bb });
+            }
         }
     }
 
@@ -3455,8 +4327,12 @@ fn computeBlockEmitOrder(
 
     const resolve = struct {
         inline fn get(bt: []const MBlockId, b: MBlockId) MBlockId {
-            const t = bt[b.index()];
-            return if (t != .none) t else b;
+            var cur = b;
+            var steps: usize = 0;
+            while (bt[cur.index()] != .none and steps < bt.len) : (steps += 1) {
+                cur = bt[cur.index()];
+            }
+            return cur;
         }
     }.get;
 
@@ -3612,12 +4488,40 @@ fn computeBlockEmitOrder(
         }
     }
 
-    // Helper: score an in-loop successor candidate `cand` for fallthrough placement.
+    // Helper: score an in-loop successor candidate `cand` (relative to sibling `other`) for
+    // fallthrough placement.
+    //
+    // Why: Blindly penalizing every `succs.len >= 2` block with `-80` broke short-circuit guard
+    // chains inside loops (`if (b < 0x20 or b == '"' or b == '\\') count += 1;` in
+    // `json_escape_scan`), pushing the 99%-taken predicate chain out-of-line and putting the rare
+    // `count += 1` action block inline as fallthrough (2 taken branches per normal ASCII byte!).
+    // How: Inspects the mutual edge topology between `cand` and `other`:
+    // - Direct loop-header latches (`hits_hdr`) remain highest priority (+100, preserving
+    //   `fnv1a_json_scan` hot-arm fallthrough over cold nested escape handlers).
+    // - A multi-branch guard continuation targeting `other` (`is_guard_chain`, e.g. `check_b ->
+    //   {action, check_c}`) scores +40 so chained `or`/`and` guards stay straight-line fallthrough.
+    // - At the end of a triangle (`if (c) arm; join`), the join continuation (`is_triangle_join`)
+    //   scores +20 and the 1-succ conditional side-arm (`is_triangle_arm`) scores -20, keeping
+    //   normal execution 0-branch fallthrough and deferring rare action blocks out-of-line.
+    // - At a 1-succ diamond (`cand -> J`, `other -> J`) at the tail of an `or`-guard chain
+    //   (e.g. when `ifConvertPureBranches` folded the final predicate into `cmov`, making `cand`
+    //   a 4-inst block and shared action `other` a 2-inst block), `other` has `in_deg > 1`
+    //   (shared short-circuit target) while `cand` has `in_deg == 1` (unique continuation),
+    //   so `cand` scores +30 to keep the entire normal path 0-branch fallthrough!
     const scoreInLoopArm = struct {
+        fn hasSucc(vf: *const mach.VFunc, bt: []const MBlockId, from: MBlockId, tgt: MBlockId) bool {
+            for (vf.blockConst(from).succs.items) |e| {
+                if (resolve(bt, e.target) == tgt) return true;
+            }
+            return false;
+        }
+
         fn score(
             vf: *const mach.VFunc,
             bt: []const MBlockId,
+            poff: []const u32,
             cand: MBlockId,
+            other: MBlockId,
             hdr: MBlockId,
         ) i32 {
             const blk = vf.blockConst(cand);
@@ -3625,16 +4529,30 @@ fn computeBlockEmitOrder(
                 const tgt = resolve(bt, blk.succs.items[0].target);
                 return if (tgt == hdr) 200 else 20;
             }
-            var hits_hdr = false;
-            for (blk.succs.items) |e| {
-                if (resolve(bt, e.target) == hdr) {
-                    hits_hdr = true;
-                    break;
-                }
-            }
+            const hits_hdr = hasSucc(vf, bt, cand, hdr);
+            const hits_other = hasSucc(vf, bt, cand, other);
+            const other_blk = vf.blockConst(other);
+            const other_hits_cand = hasSucc(vf, bt, other, cand);
+            const is_guard_chain = blk.succs.items.len >= 2 and hits_other and !other_hits_cand;
+            const is_triangle_join = other_blk.succs.items.len == 1 and other_hits_cand and !hits_other;
+            const is_triangle_arm = blk.succs.items.len == 1 and hits_other and !other_hits_cand;
+            const same_single_join = blk.succs.items.len == 1 and other_blk.succs.items.len == 1 and
+                resolve(bt, blk.succs.items[0].target) == resolve(bt, other_blk.succs.items[0].target);
+            const cand_in_deg = poff[cand.index() + 1] - poff[cand.index()];
+            const other_in_deg = poff[other.index() + 1] - poff[other.index()];
+            const is_unique_diamond_cont = same_single_join and cand_in_deg == 1 and other_in_deg > 1;
+
             var s: i32 = 0;
             if (hits_hdr) {
                 s += 100;
+            } else if (is_guard_chain) {
+                s += 40;
+            } else if (is_unique_diamond_cont) {
+                s += 30;
+            } else if (is_triangle_join) {
+                s += 20;
+            } else if (is_triangle_arm) {
+                s -= 20;
             } else if (blk.succs.items.len >= 2) {
                 // Nested-branch cold handler inside loop (e.g. escape sequence).
                 s -= 80;
@@ -3688,8 +4606,8 @@ fn computeBlockEmitOrder(
                 } else if (in1 and !in0) {
                     next_pick = s1;
                 } else if (in0 and in1) {
-                    const sc0 = scoreInLoopArm(vfunc, bypass_target, s0, cur_hdr);
-                    const sc1 = scoreInLoopArm(vfunc, bypass_target, s1, cur_hdr);
+                    const sc0 = scoreInLoopArm(vfunc, bypass_target, pred_off, s0, s1, cur_hdr);
+                    const sc1 = scoreInLoopArm(vfunc, bypass_target, pred_off, s1, s0, cur_hdr);
                     if (sc1 > sc0) {
                         next_pick = s1;
                     } else if (sc0 > sc1) {
@@ -3761,7 +4679,12 @@ fn instTouchesYmm(vfunc: *const mach.VFunc, iid: mach.VInstId) bool {
 /// Returns true iff any register-allocator edit in `edits` moves, spills, reloads, or
 /// rematerializes a 256-bit (32-byte) YMM register.
 fn editsTouchYmm(edits: []const Edit) bool {
-    for (edits) |ed| {
+    return editsTouchYmmSkipping(edits, 0);
+}
+
+fn editsTouchYmmSkipping(edits: []const Edit, skip_mask: u64) bool {
+    for (edits, 0..) |ed, ei| {
+        if (ei < 64 and (skip_mask & (@as(u64, 1) << @intCast(ei))) != 0) continue;
         const bs: u8 = switch (ed) {
             .move_reg => |m| m.byte_size,
             .load_spill => |l| l.byte_size,
@@ -4695,5 +5618,1684 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
         var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
         defer emit_res.mir.deinit(gpa);
         try testing.expect(emit_res.mir.instructions.len > 0);
+    }
+}
+
+test "perf-hillclimb Rank 4: pre-cmp hoisted-move placement preserves macro-fusion and interference safety" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+
+    // Helper: builds a loop whose conditional backedge has hoisted `move_reg` edits:
+    //   `bb_hdr(i, acc)`: `i1 = i + 1; acc1 = acc + 1; br_if (i1 < len) -> bb_hdr(i1, acc1) else bb_exit(i1, acc1)`
+    // Both trampolines pass `(i1, acc1)`. When `cmp(i1, len)` is disjoint from the hoisted
+    // move's destination (`acc`), the hoisted `mov` MUST be emitted BEFORE `cmp` so `cmp`
+    // is immediately adjacent to `jcc` (`cmp_idx + 1 == jcc_idx`).
+    {
+        var f = ir.Func.init("rank4_hoist_disjoint_macro_fuse", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const len = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const idx1 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const acc1 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = acc, .b = c3 } });
+        // Use `i` AFTER `idx1` so `idx1` cannot coalesce with `i` and both branches must move `idx1 -> i` (or `acc1 -> acc`).
+        const acc2 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = acc1, .b = i } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = idx1, .b = len } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{ idx1, acc2 }, bb_exit, &.{ idx1, acc2 });
+
+        const ei = try f.addBlockParam(gpa, bb_exit, .i64);
+        const ea = try f.addBlockParam(gpa, bb_exit, .i64);
+        const ret_v = try f.appendInst(gpa, bb_exit, .add, .i64, .{ .bin = .{ .a = ei, .b = ea } });
+        _ = try f.addRet(gpa, bb_exit, &.{ret_v});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        // Every `cmp` feeding a conditional jump in this function must be IMMEDIATELY adjacent
+        // to its `jcc` (no hoisted `mov` wedged between `cmp` and `jcc`).
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        var saw_cmp_jcc = false;
+        for (0..tags.len) |mi| {
+            if (tags[mi] == .cmp and mi + 1 < tags.len) {
+                if (tags[mi + 1] == .j and ops_arr[mi + 1] == .inst) {
+                    saw_cmp_jcc = true;
+                } else {
+                    // Fail if a `mov` was wedged between `cmp` and `jcc` when disjoint!
+                    if (mi + 2 < tags.len and tags[mi + 1] == .mov and tags[mi + 2] == .j) {
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+        }
+        try testing.expect(saw_cmp_jcc);
+    }
+
+    // Interference safety: craft a VFunc directly where the hoisted `move_reg` writes into
+    // `rax` (`mov rax, rcx`) while `br_if_icmp` compares `rax` vs `rdx`. The emitter MUST
+    // keep `mov rax, rcx` AFTER `cmp rax, rdx` and BEFORE `jcc` so `cmp` reads the old `rax`!
+    {
+        var f = ir.Func.init("rank4_hoist_interfering_stays_after_cmp", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addRet(gpa, bb0, &.{p0});
+
+        var isel_res: isel.IselResult = .{
+            .vfunc = mach.VFunc.init(f.name, xtarget.auto_target_desc),
+        };
+        defer isel_res.deinit(gpa);
+        const vf = &isel_res.vfunc;
+        // Interference safety: construct a CFG where `b_cmp` executes `br_if_icmp(p_a, vr_b)`
+        // with `p_a` in `rax` (`cmp rax, rdx`), and BOTH branch trampolines `bt` and `bf`
+        // carry the identical edge edit `move_reg(dst=rax, src=rcx)` (moving `vr_c` into `rax`).
+        // The emitter MUST keep `mov rax, rcx` AFTER `cmp rax, rdx` and BEFORE `jcc`!
+        const b_entry = try vf.addBlock(gpa);
+        const b_cmp = try vf.addBlock(gpa);
+        const bt = try vf.addBlock(gpa);
+        const bf = try vf.addBlock(gpa);
+        const b_exit = try vf.addBlock(gpa);
+        vf.block(bt).is_trampoline = true;
+        vf.block(bf).is_trampoline = true;
+
+        const vr_a = try vf.addVReg(gpa, .gp, 8);
+        const vr_b = try vf.addVReg(gpa, .gp, 8);
+        const vr_c = try vf.addVReg(gpa, .gp, 8);
+        const vr_flag = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, b_entry, @backingInt(X86Op.entry_args), &.{
+            .{ .vreg = vr_a, .kind = .def, .constraint = .{ .fixed = xtarget.gp.rax } },
+            .{ .vreg = vr_b, .kind = .def, .constraint = .{ .fixed = xtarget.gp.rdx } },
+            .{ .vreg = vr_c, .kind = .def, .constraint = .{ .fixed = xtarget.gp.rcx } },
+            .{ .vreg = vr_flag, .kind = .def, .constraint = .{ .fixed = xtarget.gp.rsi } },
+        }, .{});
+        try isel_res.cmp_ops.append(gpa, .{ .is_fp = false, .icond = .ne, .byte_size = 8, .imm32 = 0 });
+        _ = try vf.appendInst(gpa, b_entry, @backingInt(X86Op.br_if_icmp_imm), &.{
+            .{ .vreg = vr_flag, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true }, .payload = 0 });
+
+        const p_a = try vf.addBlockParam(gpa, b_cmp, .gp, 8);
+        const p_exit = try vf.addBlockParam(gpa, b_exit, .gp, 8);
+        // `b_entry` passes `vr_a` (`rax`) to BOTH `b_cmp` and `b_exit`, so regalloc assigns
+        // both `p_a` and `p_exit` to `rax` (while `vr_c` stays in `rcx` across `b_cmp`).
+        try vf.addEdge(gpa, b_entry, b_cmp, &.{vr_a});
+        try vf.addEdge(gpa, b_entry, b_exit, &.{vr_a});
+
+        try isel_res.cmp_ops.append(gpa, .{ .is_fp = false, .icond = .ult, .byte_size = 8 });
+        _ = try vf.appendInst(gpa, b_cmp, @backingInt(X86Op.br_if_icmp), &.{
+            .{ .vreg = p_a, .kind = .use },
+            .{ .vreg = vr_b, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true }, .payload = 1 });
+        try vf.addEdge(gpa, b_cmp, bt, &.{});
+        try vf.addEdge(gpa, b_cmp, bf, &.{});
+
+        // Both trampolines pass `vr_c` (`rcx`) into `p_a` / `p_exit` (`rax`), producing the
+        // identical hoisted edit `move_reg(dst=rax, src=rcx)` that clobbers `cmp`'s `rax`!
+        try vf.addEdge(gpa, bt, b_cmp, &.{vr_c});
+        try vf.addEdge(gpa, bf, b_exit, &.{vr_c});
+
+        _ = try vf.appendInst(gpa, b_exit, @backingInt(X86Op.ret), &.{
+            .{ .vreg = p_exit, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rax } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, vf);
+        defer alloc.deinit(gpa);
+        // Confirm our test setup genuinely produced the interfering `move_reg(dst=rax)` on both trampolines!
+        const e_bt = alloc.edgeEdits(bt, 0);
+        const e_bf = alloc.edgeEdits(bf, 0);
+        try testing.expect(e_bt.len == 1 and e_bt[0] == .move_reg and e_bt[0].move_reg.dst == xtarget.gp.rax);
+        try testing.expect(e_bf.len == 1 and e_bf[0] == .move_reg and e_bf[0].move_reg.dst == xtarget.gp.rax);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const data_arr = emit_res.mir.instructions.items(.data);
+        var saw_cmp_then_mov_rax = false;
+        for (0..tags.len) |mi| {
+            if (tags[mi] == .cmp and mi + 2 < tags.len and tags[mi + 1] == .mov and tags[mi + 2] == .j) {
+                if (data_arr[mi + 1].rr.r1 == .rax) saw_cmp_then_mov_rax = true;
+            }
+        }
+        try testing.expect(saw_cmp_then_mov_rax);
+    }
+}
+
+test "perf-hillclimb Rank 4: br_table uses leal for load-zext u8 and preserves movzbl for dirty u8" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+
+    const buildSwitch = struct {
+        fn run(alloc: Allocator, from_load: bool) !Mir {
+            var f = ir.Func.init("rank4_br_table", .{ .ptr_bits = 64, .endian = .little });
+            defer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+
+            const bb0 = try f.addBlock(alloc);
+            const b_def = try f.addBlock(alloc);
+            var arms: [6]ir.BlockId = undefined;
+            for (0..6) |k| arms[k] = try f.addBlock(alloc);
+
+            const val = if (from_load) blk: {
+                const ptr = try f.addBlockParam(alloc, bb0, .ptr);
+                break :blk try f.appendInst(alloc, bb0, .load, .i8, .{
+                    .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) },
+                });
+            } else try f.addBlockParam(alloc, bb0, .i8);
+
+            const case_vals = [6]u64{ 9, 10, 13, 32, 34, 58 };
+            var cases: [6]ir.Func.SwitchCaseInput = undefined;
+            for (0..6) |k| {
+                cases[k] = .{ .lo = case_vals[k], .hi = case_vals[k], .target = arms[k], .args = &.{} };
+            }
+            _ = try f.addBrTable(alloc, bb0, val, b_def, &.{}, &cases);
+
+            const rd = try f.addIconst(alloc, b_def, .i64, 0);
+            _ = try f.addRet(alloc, b_def, &.{rd});
+            for (0..6) |k| {
+                const rv = try f.addIconst(alloc, arms[k], .i64, k + 1);
+                _ = try f.addRet(alloc, arms[k], &.{rv});
+            }
+
+            var cfg = try cfg_mod.Cfg.compute(alloc, &f);
+            defer cfg.deinit(alloc);
+            var isel_res = try isel.select(alloc, &f, &cfg, .{});
+            defer isel_res.deinit(alloc);
+            _ = try mach.splitCriticalEdges(alloc, &isel_res.vfunc);
+            var alloc_res = try regalloc.allocate(alloc, &isel_res.vfunc);
+            defer alloc_res.deinit(alloc);
+            const emit_res = try emitMir(alloc, &f, &isel_res, &alloc_res, false, true, false, true);
+            return emit_res.mir;
+        }
+    }.run;
+
+    // 1. Load-defined `u8`: upper bits are guaranteed zero by `movzbl (%ptr), %reg`, so
+    //    `br_table` emits `leal -9(%reg), %r10d` + `cmpl` with ZERO reg-to-reg `movzx`!
+    {
+        var mir = try buildSwitch(gpa, true);
+        defer mir.deinit(gpa);
+        const tags = mir.instructions.items(.tag);
+        const ops_arr = mir.instructions.items(.ops);
+        const data_arr = mir.instructions.items(.data);
+        var saw_leal_r10d = false;
+        var saw_rr_movzx_r10d = false;
+        for (0..tags.len) |mi| {
+            if (tags[mi] == .lea and ops_arr[mi] == .rm and data_arr[mi].rx.r1 == .r10d) {
+                saw_leal_r10d = true;
+            }
+            if (tags[mi] == .movzx and ops_arr[mi] == .rr and data_arr[mi].rr.r1 == .r10d) {
+                saw_rr_movzx_r10d = true;
+            }
+        }
+        try testing.expect(saw_leal_r10d);
+        try testing.expect(!saw_rr_movzx_r10d);
+    }
+
+    // 2. Entry-param `u8`: upper bits are NOT proven zero, so `br_table` MUST emit `movzx %val8, %r10d`!
+    {
+        var mir = try buildSwitch(gpa, false);
+        defer mir.deinit(gpa);
+        const tags = mir.instructions.items(.tag);
+        const ops_arr = mir.instructions.items(.ops);
+        const data_arr = mir.instructions.items(.data);
+        var saw_rr_movzx_r10d = false;
+        for (0..tags.len) |mi| {
+            if (tags[mi] == .movzx and ops_arr[mi] == .rr and data_arr[mi].rr.r1 == .r10d) {
+                saw_rr_movzx_r10d = true;
+            }
+        }
+        try testing.expect(saw_rr_movzx_r10d);
+    }
+}
+
+test "phase2 rank7: Emit.isReachableWithinTail distinguishes real loops and br_table cycles from cold-branch merges" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const Emit = @import("../../../codegen/x86_64/Emit.zig");
+
+    const nop_inst: Mir.Inst = .{ .tag = .nop, .ops = .none, .data = .{ .none = .{ .fixes = ._ } } };
+    const ret_inst: Mir.Inst = .{ .tag = .ret, .ops = .none, .data = .{ .none = .{ .fixes = ._ } } };
+    const mkJmp = struct {
+        fn f(target: Mir.Inst.Index) Mir.Inst {
+            return .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = ._mp, .inst = target } } };
+        }
+    }.f;
+    const mkJcc = struct {
+        fn f(target: Mir.Inst.Index) Mir.Inst {
+            return .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = ._b, .inst = target } } };
+        }
+    }.f;
+
+    var work: std.ArrayListUnmanaged(Mir.Inst.Index) = .empty;
+    defer work.deinit(gpa);
+
+    // 1. Cold out-of-line branch inside an outer loop:
+    //    0: outer loop header (nop)
+    //    1: jb 5 (cold swap arm)
+    //    2: merge block (nop)  <-- targeted by backward `jmp 2` at index 6!
+    //    3: jb 0 (real outer loop backedge!)
+    //    4: ret
+    //    5: cold arm (nop)
+    //    6: jmp 2 (backward jump to merge block!)
+    {
+        var insts: std.MultiArrayList(Mir.Inst) = .empty;
+        defer insts.deinit(gpa);
+        for ([_]Mir.Inst{
+            nop_inst, // 0: outer loop header
+            mkJcc(5), // 1: branch to cold arm
+            nop_inst, // 2: straight-line merge block
+            mkJcc(0), // 3: real outer loop backedge
+            ret_inst, // 4: exit
+            nop_inst, // 5: cold arm
+            mkJmp(2), // 6: backward rejoin to merge block
+        }) |mi| try insts.append(gpa, mi);
+        const mir: Mir = .{
+            .instructions = insts.slice(),
+            .extra = &.{},
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = &.{},
+            .frame_locs = .empty,
+        };
+        var visited: [7]u32 = @splat(0);
+        // Real outer loop header (3 -> 0) MUST be recognized!
+        try testing.expect(try Emit.isReachableWithinTail(mir, 0, 3, &visited, 1, &work, gpa));
+        // Cold-branch merge (6 -> 2) MUST NOT be marked as a loop header!
+        try testing.expect(!try Emit.isReachableWithinTail(mir, 2, 6, &visited, 2, &work, gpa));
+    }
+
+    // 2. Round 1 Finding 2: `br_table` dispatch loop where table entry points directly to
+    //    `target_i = jmp start_r` (so `resolveJumpTarget(entry)` follows past `target_i` to `start_r`).
+    //    0: dispatch header (nop)
+    //    1: jmp %rax (indirect switch jump via table [2, 3])
+    //    2: ret
+    //    3: jmp 0 (backedge!)
+    {
+        var insts: std.MultiArrayList(Mir.Inst) = .empty;
+        defer insts.deinit(gpa);
+        for ([_]Mir.Inst{
+            nop_inst, // 0: dispatch header
+            .{ .tag = .j, .ops = .r, .data = .{ .r = .{ .fixes = ._mp, .r1 = .rax } } }, // 1: indirect jump
+            ret_inst, // 2: exit arm
+            mkJmp(0), // 3: backedge arm
+        }) |mi| try insts.append(gpa, mi);
+        const tbl = [_]Mir.Inst.Index{ 2, 3 };
+        const mir: Mir = .{
+            .instructions = insts.slice(),
+            .extra = &.{},
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = &tbl,
+            .frame_locs = .empty,
+        };
+        var visited: [4]u32 = @splat(0);
+        try testing.expect(try Emit.isReachableWithinTail(mir, 0, 3, &visited, 1, &work, gpa));
+    }
+}
+
+test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion, zext32 elision, and or-guard layout" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+
+    // 1. Rank 1C: BMI2 `rorx_imm` folds a spilled 32-bit or 64-bit operand directly into `.rmi_u`.
+    {
+        var f = ir.Func.init("rank1c_rorx_fold", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        // Create 18 live 32-bit values so at least one spills before `rotr(v, 16)`.
+        const p0 = try f.addBlockParam(gpa, bb0, .i32);
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        var vals: [18]ir.InstId = undefined;
+        for (0..18) |i| {
+            const ci = try f.addIconst(gpa, bb0, .i32, @intCast(i + 3));
+            vals[i] = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = p0, .b = ci } });
+        }
+        var acc = vals[0];
+        for (vals) |v| {
+            const r = try f.appendInst(gpa, bb0, .rotr, .i32, .{ .bin = .{ .a = v, .b = c16 } });
+            acc = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = acc, .b = r } });
+        }
+        _ = try f.addRet(gpa, bb0, &.{acc});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_rorx_mem = false;
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        for (tags, ops_arr, datas) |t, o, d| {
+            if (t == .ro and o == .rmi_u and d.rx.fixes == ._rx) {
+                saw_rorx_mem = true;
+                break;
+            }
+        }
+        try testing.expect(saw_rorx_mem);
+    }
+
+    // 2. Rank 2: When neither target is `next_bid`, invert `jcc exit; jmp hdr` -> `jcc_inv hdr; jmp exit`
+    //    for single-jcc integer conditions, while keeping NaN-sensitive `fcmp .oeq` (`.z_and_np`) intact.
+    {
+        var f = ir.Func.init("rank2_backedge_invert", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_mid = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const piv = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const init_cmp = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = piv, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, init_cmp, bb_mid, &.{c0}, bb_loop, &.{c0});
+
+        // `bb_loop`: if `a[i] >= piv` goto `bb_exit` (forward) else goto `bb_loop` (self-backedge)!
+        const iv = try f.addBlockParam(gpa, bb_loop, .i64);
+        const iv1 = try f.appendInst(gpa, bb_loop, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        const off = try f.appendInst(gpa, bb_loop, .shl, .i64, .{ .bin = .{ .a = iv1, .b = c3 } });
+        const ep = try f.appendInst(gpa, bb_loop, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = off } });
+        const val = try f.appendInst(gpa, bb_loop, .load, .i64, .{ .load = .{ .ptr = ep, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const done = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = val, .b = piv } });
+        _ = try f.addBrIf(gpa, bb_loop, done, bb_exit, &.{iv1}, bb_loop, &.{iv1});
+
+        // `bb_mid` sits between `bb_loop` and `bb_exit` so neither `bb_exit` nor `bb_loop` is `next_bid`!
+        const mv = try f.addBlockParam(gpa, bb_mid, .i64);
+        const m1 = try f.appendInst(gpa, bb_mid, .add, .i64, .{ .bin = .{ .a = mv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_mid, bb_exit, &.{m1});
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        // Verify `bb_loop`'s `uge` exit branch (possibly operand-swapped to `ule` by SIB compare
+        // fusion!) was INVERTED into a single-branch backward `jb`/`jnae`/`ja`/`jnbe` to `bb_loop`!
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        var saw_inverted_back_jcc = false;
+        var saw_uninverted_exit_jcc_then_back_jmp = false;
+        for (tags, ops_arr, datas, 0..) |t, o, d, idx| {
+            if (t == .j and o == .inst and d.inst.fixes != ._mp) {
+                if ((d.inst.fixes == ._nae or d.inst.fixes == ._b or d.inst.fixes == ._nbe or d.inst.fixes == ._a) and
+                    d.inst.inst <= idx)
+                {
+                    saw_inverted_back_jcc = true;
+                }
+                if ((d.inst.fixes == ._ae or d.inst.fixes == ._be) and idx + 1 < tags.len and
+                    tags[idx + 1] == .j and ops_arr[idx + 1] == .inst and
+                    datas[idx + 1].inst.fixes == ._mp and datas[idx + 1].inst.inst <= idx + 1)
+                {
+                    saw_uninverted_exit_jcc_then_back_jmp = true;
+                }
+            }
+        }
+        try testing.expect(saw_inverted_back_jcc);
+        try testing.expect(!saw_uninverted_exit_jcc_then_back_jmp);
+    }
+
+    // 2b. Rank 2 negative (IEEE 754 NaN `fcmp .oeq`): MUST keep `.pseudo_j_z_and_np_inst` (no unsound inversion).
+    {
+        var f = ir.Func.init("rank2_fcmp_oeq_nan_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_mid = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const x = try f.addBlockParam(gpa, bb0, .f64);
+        const y = try f.addBlockParam(gpa, bb0, .f64);
+        const c = try f.addBlockParam(gpa, bb0, .i1);
+        _ = try f.addBrIf(gpa, bb0, c, bb_mid, &.{x}, bb_loop, &.{x});
+
+        const lv = try f.addBlockParam(gpa, bb_loop, .f64);
+        const lv1 = try f.appendInst(gpa, bb_loop, .fadd, .f64, .{ .bin = .{ .a = lv, .b = y } });
+        const oeq = try f.appendInst(gpa, bb_loop, .fcmp, .i1, .{ .fcmp = .{ .cond = .oeq, .a = lv1, .b = y } });
+        _ = try f.addBrIf(gpa, bb_loop, oeq, bb_exit, &.{lv1}, bb_loop, &.{lv1});
+
+        const mv = try f.addBlockParam(gpa, bb_mid, .f64);
+        _ = try f.addJmp(gpa, bb_mid, bb_exit, &.{mv});
+
+        const rv = try f.addBlockParam(gpa, bb_exit, .f64);
+        _ = try f.addRet(gpa, bb_exit, &.{rv});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_z_and_np = false;
+        for (emit_res.mir.instructions.items(.ops)) |o| {
+            if (o == .pseudo_j_z_and_np_inst) saw_z_and_np = true;
+        }
+        try testing.expect(saw_z_and_np);
+    }
+
+    // 3. Rank 4: `and(i32, 0x3f)` -> `zext(i32 -> i64)` emits ZERO redundant `movl r32, r32`,
+    //    while `trunc(i64 -> i32)` -> `zext(i32 -> i64)` and `param(i32)` -> `zext(i32 -> i64)`
+    //    MUST still emit a 32-bit `movl` to clear upper 32 bits!
+    {
+        var f = ir.Func.init("rank4_elide_movl", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .i32);
+        const c3f = try f.addIconst(gpa, bb0, .i32, 0x3f);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = p, .b = c3f } });
+        const z = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = masked } });
+        _ = try f.addRet(gpa, bb0, &.{z});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        for (tags, ops_arr, datas) |t, o, d| {
+            if (t == .mov and o == .rr and d.rr.r1.size() == .dword and d.rr.r1 == d.rr.r2) {
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    {
+        var f = ir.Func.init("rank4_keep_movl_arg_u32", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .i32);
+        const z = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = p } });
+        _ = try f.addRet(gpa, bb0, &.{z});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_mov32 = false;
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        for (tags, ops_arr, datas) |t, o, d| {
+            if (t == .mov and o == .rr and d.rr.r1.size() == .dword) saw_mov32 = true;
+        }
+        try testing.expect(saw_mov32);
+    }
+    {
+        var f = ir.Func.init("rank4_keep_movl_trunc_i64", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const p64 = try f.addBlockParam(gpa, bb0, .i64);
+        const tr = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = p64 } });
+        const z = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tr } });
+        _ = try f.addRet(gpa, bb0, &.{z});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+
+        var mov32_count: usize = 0;
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        for (tags, ops_arr, datas) |t, o, d| {
+            if (t == .mov and o == .rr and d.rr.r1.size() == .dword) mov32_count += 1;
+        }
+        try testing.expect(mov32_count >= 2);
+    }
+
+    // 4. Rank 5: Chained `or`-guard inside a loop (`if (b < 0x20 or b == '"' or b == '\\') cnt += 1;`)
+    //    must keep `bb_hdr -> bb_chk2 -> bb_chk3 -> bb_join` straight-line fallthrough and defer
+    //    `bb_act` out-of-line after `bb_join`!
+    {
+        var f = ir.Func.init("rank5_or_guard_chain_layout", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_act = try f.addBlock(gpa);
+        const bb_chk2 = try f.addBlock(gpa);
+        const bb_chk3 = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const buf = try f.addBlockParam(gpa, bb0, .ptr);
+        const len = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c20 = try f.addIconst(gpa, bb0, .i8, 0x20);
+        const cq = try f.addIconst(gpa, bb0, .i8, '"');
+        const cbs = try f.addIconst(gpa, bb0, .i8, '\\');
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const pi = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const pcnt = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const ptr = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = buf, .b = pi } });
+        const b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const lt20 = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = b, .b = c20 } });
+        _ = try f.addBrIf(gpa, bb_hdr, lt20, bb_act, &.{}, bb_chk2, &.{});
+
+        const cnt1 = try f.appendInst(gpa, bb_act, .add, .i64, .{ .bin = .{ .a = pcnt, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_act, bb_join, &.{cnt1});
+
+        const is_q = try f.appendInst(gpa, bb_chk2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = b, .b = cq } });
+        _ = try f.addBrIf(gpa, bb_chk2, is_q, bb_act, &.{}, bb_chk3, &.{});
+
+        const is_bs = try f.appendInst(gpa, bb_chk3, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = b, .b = cbs } });
+        _ = try f.addBrIf(gpa, bb_chk3, is_bs, bb_act, &.{}, bb_join, &.{pcnt});
+
+        const jcnt = try f.addBlockParam(gpa, bb_join, .i64);
+        const idx_next = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = pi, .b = c1 } });
+        const more = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = idx_next, .b = len } });
+        _ = try f.addBrIf(gpa, bb_join, more, bb_hdr, &.{ idx_next, jcnt }, bb_exit, &.{jcnt});
+
+        const ecnt = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{ecnt});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const nb = isel_res.vfunc.blocks.items.len;
+        const bypass = try gpa.alloc(MBlockId, nb);
+        defer gpa.free(bypass);
+        @memset(bypass, .none);
+        const skip = try gpa.alloc(bool, nb);
+        defer gpa.free(skip);
+        @memset(skip, false);
+        for (alloc.rpo_blocks) |mb| {
+            const blk = isel_res.vfunc.blockConst(mb);
+            if (blk.is_trampoline and blk.insts.items.len == 0 and blk.params.items.len == 0 and
+                blk.succs.items.len == 1 and alloc.edgeEdits(mb, 0).len == 0)
+            {
+                bypass[mb.index()] = blk.succs.items[0].target;
+                skip[mb.index()] = true;
+            }
+        }
+        const order = try computeBlockEmitOrder(gpa, &isel_res.vfunc, alloc.rpo_blocks, bypass, skip);
+        defer gpa.free(order);
+
+        var pos_hdr: usize = 0;
+        var pos_act: usize = 0;
+        var pos_chk2: usize = 0;
+        var pos_chk3: usize = 0;
+        var pos_join: usize = 0;
+        for (order, 0..) |mb, oi| {
+            if (mb == MBlockId.fromIndex(bb_hdr.index())) pos_hdr = oi;
+            if (mb == MBlockId.fromIndex(bb_act.index())) pos_act = oi;
+            if (mb == MBlockId.fromIndex(bb_chk2.index())) pos_chk2 = oi;
+            if (mb == MBlockId.fromIndex(bb_chk3.index())) pos_chk3 = oi;
+            if (mb == MBlockId.fromIndex(bb_join.index())) pos_join = oi;
+        }
+        // Straight-line normal path: hdr -> chk2 -> chk3 -> join, with `act` deferred after `join`!
+        try testing.expect(pos_hdr < pos_chk2);
+        try testing.expect(pos_chk2 < pos_chk3);
+        try testing.expect(pos_chk3 < pos_join);
+        try testing.expect(pos_join < pos_act);
+    }
+
+    // 4b. Rank 5 diamond tail: when the 3rd check is `select`/`cmov`-folded (`bb_chk3` -> `bb_join`
+    //     with 4 insts, while shared `bb_act` -> `bb_join` has 2 insts and `in_deg == 2`),
+    //     `computeBlockEmitOrder` MUST STILL place `bb_hdr -> bb_chk2 -> bb_chk3 -> bb_join`
+    //     straight-line and defer `bb_act` out-of-line!
+    {
+        var f = ir.Func.init("rank5_or_guard_cmov_diamond", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_act = try f.addBlock(gpa);
+        const bb_chk2 = try f.addBlock(gpa);
+        const bb_chk3 = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const buf = try f.addBlockParam(gpa, bb0, .ptr);
+        const len = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c20 = try f.addIconst(gpa, bb0, .i8, 0x20);
+        const cq = try f.addIconst(gpa, bb0, .i8, '"');
+        const cbs = try f.addIconst(gpa, bb0, .i8, '\\');
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const pi = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const pcnt = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const ptr = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = buf, .b = pi } });
+        const b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const lt20 = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = b, .b = c20 } });
+        _ = try f.addBrIf(gpa, bb_hdr, lt20, bb_act, &.{}, bb_chk2, &.{});
+
+        const cnt1 = try f.appendInst(gpa, bb_act, .add, .i64, .{ .bin = .{ .a = pcnt, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_act, bb_join, &.{cnt1});
+
+        const is_q = try f.appendInst(gpa, bb_chk2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = b, .b = cq } });
+        _ = try f.addBrIf(gpa, bb_chk2, is_q, bb_act, &.{}, bb_chk3, &.{});
+
+        // `bb_chk3` is a 1-succ block with `cmov` (`select`) — longer than `bb_act`!
+        const cnt_p1 = try f.appendInst(gpa, bb_chk3, .add, .i64, .{ .bin = .{ .a = pcnt, .b = c1 } });
+        const is_bs = try f.appendInst(gpa, bb_chk3, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = b, .b = cbs } });
+        const sel_cnt = try f.appendInst(gpa, bb_chk3, .select, .i64, .{ .select = .{ .cond = is_bs, .t = cnt_p1, .f = pcnt } });
+        _ = try f.addJmp(gpa, bb_chk3, bb_join, &.{sel_cnt});
+
+        const jcnt = try f.addBlockParam(gpa, bb_join, .i64);
+        const idx_next = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = pi, .b = c1 } });
+        const more = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = idx_next, .b = len } });
+        _ = try f.addBrIf(gpa, bb_join, more, bb_hdr, &.{ idx_next, jcnt }, bb_exit, &.{jcnt});
+
+        const ecnt = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{ecnt});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        const nb = isel_res.vfunc.blocks.items.len;
+        const bypass = try gpa.alloc(MBlockId, nb);
+        defer gpa.free(bypass);
+        @memset(bypass, .none);
+        const skip = try gpa.alloc(bool, nb);
+        defer gpa.free(skip);
+        @memset(skip, false);
+        for (alloc.rpo_blocks) |mb| {
+            const blk = isel_res.vfunc.blockConst(mb);
+            if (blk.is_trampoline and blk.insts.items.len == 0 and blk.params.items.len == 0 and
+                blk.succs.items.len == 1 and alloc.edgeEdits(mb, 0).len == 0)
+            {
+                bypass[mb.index()] = blk.succs.items[0].target;
+                skip[mb.index()] = true;
+            }
+        }
+        const order = try computeBlockEmitOrder(gpa, &isel_res.vfunc, alloc.rpo_blocks, bypass, skip);
+        defer gpa.free(order);
+
+        var pos_hdr: usize = 0;
+        var pos_act: usize = 0;
+        var pos_chk2: usize = 0;
+        var pos_chk3: usize = 0;
+        var pos_join: usize = 0;
+        for (order, 0..) |mb, oi| {
+            if (mb == MBlockId.fromIndex(bb_hdr.index())) pos_hdr = oi;
+            if (mb == MBlockId.fromIndex(bb_act.index())) pos_act = oi;
+            if (mb == MBlockId.fromIndex(bb_chk2.index())) pos_chk2 = oi;
+            if (mb == MBlockId.fromIndex(bb_chk3.index())) pos_chk3 = oi;
+            if (mb == MBlockId.fromIndex(bb_join.index())) pos_join = oi;
+        }
+        try testing.expect(pos_hdr < pos_chk2);
+        try testing.expect(pos_chk2 < pos_chk3);
+        try testing.expect(pos_chk3 < pos_join);
+        try testing.expect(pos_join < pos_act);
+    }
+}
+
+test "Phase 3C Ranks 6B/6C and 8: spill-slot RMW, post-fold no-op save+restore cancellation, movzbl, mem RMW, and uav SIB" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const gpa = testing.allocator;
+
+    // 1. Rank 6B: Post-fold no-op save+restore cancellation (positive AND negative).
+    //    Synthetic VFunc with `add(eax, edx)` where `edx` was saved to `save_slot` (slot 1 >= num_home_slots=1),
+    //    loaded from `home_slot` (slot 0, foldable=true), and restored from `save_slot` in `after_inst`.
+    //    - Positive: `save_slot` is dead after the instruction -> BOTH save and restore vanish!
+    //    - Negative: a later instruction reads `save_slot` -> restore vanishes, save MUST remain!
+    inline for (.{ false, true }) |save_read_later| {
+        var f = ir.Func.init("rank6b_noop_save_restore", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const pa = try f.addBlockParam(gpa, bb0, .i32);
+        _ = try f.addRet(gpa, bb0, &.{pa});
+
+        var isel_res: isel.IselResult = .{ .vfunc = mach.VFunc.init("rank6b_noop_save_restore", xtarget.auto_target_desc) };
+        defer isel_res.deinit(gpa);
+        const mb0 = try isel_res.vfunc.addBlock(gpa);
+        const v_dst = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v_lhs = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v_rhs = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v_ret = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+
+        const iid_add = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.add), &.{
+            .{ .vreg = v_dst, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v_lhs, .kind = .use },
+            .{ .vreg = v_rhs, .kind = .use },
+        }, .{});
+        const iid_ret = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.ret), &.{
+            .{ .vreg = v_ret, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+        _ = iid_add;
+        _ = iid_ret;
+
+        // Build manual AllocResult with slot 0 = home slot, slot 1 = save slot (`num_home_slots = 1`).
+        const home_slot = mach.SpillSlot.fromIndex(0);
+        const save_slot = mach.SpillSlot.fromIndex(1);
+        var edits_list: std.ArrayListUnmanaged(Edit) = .empty;
+        defer edits_list.deinit(gpa);
+        try edits_list.appendSlice(gpa, &.{
+            .{ .store_spill = .{ .class = .gp, .slot = save_slot, .src = xtarget.gp.rdx, .byte_size = 8 } },
+            .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rdx, .slot = home_slot, .byte_size = 4, .foldable = true } },
+            .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rdx, .slot = save_slot, .byte_size = 8, .foldable = false } },
+        });
+        if (save_read_later) {
+            try edits_list.append(gpa, .{
+                .load_spill = .{ .class = .gp, .dst = xtarget.gp.rbx, .slot = save_slot, .byte_size = 8, .foldable = false },
+            });
+        }
+
+        const rpo = try gpa.dupe(MBlockId, &.{mb0});
+        const op_regs = try gpa.dupe(PhysReg, &.{ xtarget.gp.rax, xtarget.gp.rax, xtarget.gp.rdx, xtarget.gp.rax });
+        const homes = try gpa.dupe(regalloc.Location, &.{ .{ .reg = xtarget.gp.rax }, .{ .reg = xtarget.gp.rax }, .{ .spill = home_slot }, .{ .reg = xtarget.gp.rax } });
+        const slots = try gpa.dupe(regalloc.SpillSlotInfo, &.{ .{ .size = 4, .alignment = 4 }, .{ .size = 8, .alignment = 8 } });
+        const before_inst = try gpa.dupe(mach.ExtraRange, &.{
+            .{ .start = 0, .len = 2 },
+            if (save_read_later) .{ .start = 3, .len = 1 } else .{},
+        });
+        const after_inst = try gpa.dupe(mach.ExtraRange, &.{ .{ .start = 2, .len = 1 }, .{} });
+        const edge_edits = try gpa.alloc(mach.ExtraRange, 0);
+        const blk_edge_base = try gpa.dupe(u32, &.{0});
+
+        var alloc: regalloc.AllocResult = .{
+            .rpo_blocks = rpo,
+            .operand_regs = op_regs,
+            .vreg_homes = homes,
+            .spill_slots = slots,
+            .num_home_slots = 1,
+            .edits = try edits_list.toOwnedSlice(gpa),
+            .before_inst = before_inst,
+            .after_inst = after_inst,
+            .edge_edits = edge_edits,
+            .block_edge_base = blk_edge_base,
+            .used_callee_saved_gp = 0,
+            .used_callee_saved_fp = 0,
+        };
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        var saw_add_rm = false;
+        var rdx_save_stores: usize = 0;
+        var rdx_restore_loads: usize = 0;
+        for (tags, ops_arr, datas) |t, o, d| {
+            if (t == .add and o == .rm) saw_add_rm = true;
+            if (t == .mov and o == .mr and d.rx.r1 == .rdx) rdx_save_stores += 1;
+            if (t == .mov and o == .rm and d.rx.r1 == .rdx) rdx_restore_loads += 1;
+        }
+        try testing.expect(saw_add_rm);
+        try testing.expectEqual(@as(usize, 0), rdx_restore_loads);
+        try testing.expectEqual(@as(usize, if (save_read_later) 1 else 0), rdx_save_stores);
+    }
+
+    // 2. Rank 6C: Spill-slot memory-destination RMW (`load [s], eax; xor r13d, eax; store eax, [s]`)
+    //    wrapped in `save(rax) ... restore(rax)`:
+    //    - Positive (`eax` overwritten by restore): collapses all 5 ops into ONE `xorl %r13d, [rbp+disp]`!
+    //    - Negative (`eax` read by `ret` after store, no restore): MUST NOT fold to RMW (`xor .mr`)!
+    inline for (.{ true, false }) |eax_dead_after| {
+        var f = ir.Func.init("rank6c_spill_rmw", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const pa = try f.addBlockParam(gpa, bb0, .i32);
+        _ = try f.addRet(gpa, bb0, &.{pa});
+
+        var isel_res: isel.IselResult = .{ .vfunc = mach.VFunc.init("rank6c_spill_rmw", xtarget.auto_target_desc) };
+        defer isel_res.deinit(gpa);
+        const mb0 = try isel_res.vfunc.addBlock(gpa);
+        const v_dst = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v_lhs = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v_rhs = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v_ret = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+
+        _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.bit_xor), &.{
+            .{ .vreg = v_dst, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v_lhs, .kind = .use },
+            .{ .vreg = v_rhs, .kind = .use },
+        }, .{});
+        _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.ret), &.{
+            .{ .vreg = v_ret, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        const home_slot = mach.SpillSlot.fromIndex(0);
+        const save_slot = mach.SpillSlot.fromIndex(1);
+        var edits_list: std.ArrayListUnmanaged(Edit) = .empty;
+        defer edits_list.deinit(gpa);
+        if (eax_dead_after) {
+            try edits_list.appendSlice(gpa, &.{
+                .{ .store_spill = .{ .class = .gp, .slot = save_slot, .src = xtarget.gp.rax, .byte_size = 8 } },
+                .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rax, .slot = home_slot, .byte_size = 4, .foldable = true } },
+                .{ .store_spill = .{ .class = .gp, .slot = home_slot, .src = xtarget.gp.rax, .byte_size = 4 } },
+                .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rax, .slot = save_slot, .byte_size = 8, .foldable = false } },
+            });
+        } else {
+            try edits_list.appendSlice(gpa, &.{
+                .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rax, .slot = home_slot, .byte_size = 4, .foldable = true } },
+                .{ .store_spill = .{ .class = .gp, .slot = home_slot, .src = xtarget.gp.rax, .byte_size = 4 } },
+            });
+        }
+
+        const rpo = try gpa.dupe(MBlockId, &.{mb0});
+        const op_regs = try gpa.dupe(PhysReg, &.{ xtarget.gp.rax, xtarget.gp.rax, xtarget.gp.rcx, xtarget.gp.rax });
+        const homes = try gpa.dupe(regalloc.Location, &.{ .{ .spill = home_slot }, .{ .spill = home_slot }, .{ .reg = xtarget.gp.rcx }, .{ .reg = xtarget.gp.rax } });
+        const slots = try gpa.dupe(regalloc.SpillSlotInfo, &.{ .{ .size = 4, .alignment = 4 }, .{ .size = 8, .alignment = 8 } });
+        const before_inst = try gpa.dupe(mach.ExtraRange, &.{
+            if (eax_dead_after) .{ .start = 0, .len = 2 } else .{ .start = 0, .len = 1 },
+            .{},
+        });
+        const after_inst = try gpa.dupe(mach.ExtraRange, &.{
+            if (eax_dead_after) .{ .start = 2, .len = 2 } else .{ .start = 1, .len = 1 },
+            .{},
+        });
+        const edge_edits = try gpa.alloc(mach.ExtraRange, 0);
+        const blk_edge_base = try gpa.dupe(u32, &.{0});
+
+        var alloc: regalloc.AllocResult = .{
+            .rpo_blocks = rpo,
+            .operand_regs = op_regs,
+            .vreg_homes = homes,
+            .spill_slots = slots,
+            .num_home_slots = 1,
+            .edits = try edits_list.toOwnedSlice(gpa),
+            .before_inst = before_inst,
+            .after_inst = after_inst,
+            .edge_edits = edge_edits,
+            .block_edge_base = blk_edge_base,
+            .used_callee_saved_gp = 0,
+            .used_callee_saved_fp = 0,
+        };
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        var saw_xor_mr = false;
+        var spill_mov_count: usize = 0;
+        for (tags, ops_arr) |t, o| {
+            if (t == .xor and o == .mr) saw_xor_mr = true;
+            if (t == .mov and (o == .rm or o == .mr)) spill_mov_count += 1;
+        }
+        if (eax_dead_after) {
+            try testing.expect(saw_xor_mr);
+            try testing.expectEqual(@as(usize, 0), spill_mov_count);
+        } else {
+            try testing.expect(!saw_xor_mr);
+            try testing.expect(spill_mov_count >= 2);
+        }
+    }
+
+    // 3. Rank 8A/8B/8C MIR verification:
+    //    - `(x & 0xff)` emits `movzx r32, r8` (0 `and` instructions!)
+    //    - `counts[idx] += 1` emits `add dword [base + idx*4], 1` (`ops == .mi_s`)
+    //    - `load [uav#0 + idx*4]` + `xor acc, load [uav#1 + idx*4]` with `allow_abs_sym_sib=true`
+    //      emits `.uav` SIB memory operands directly with 0 `lea`!
+    {
+        var f = ir.Func.init("rank8_mir_check", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const uav0 = try f.addUav(gpa, 100, 200);
+        const uav1 = try f.addUav(gpa, 101, 201);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const counts = try f.addBlockParam(gpa, bb0, .ptr);
+        const cff = try f.addIconst(gpa, bb0, .i32, 0xff);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = x, .b = cff } });
+        const idx = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = masked } });
+        const scaled = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c2 } });
+
+        // Memory RMW: counts[idx] += 1
+        const cptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = counts, .b = scaled } });
+        const old_c = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = cptr, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const new_c = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = old_c, .b = c1 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = cptr, .val = new_c, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+
+        // Direct UAV SIB lookup + fused xor
+        const sym0 = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav0 } });
+        const sym1 = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav1 } });
+        const p0 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sym0, .b = scaled } });
+        const p1 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sym1, .b = scaled } });
+        const v0 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p0, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const v1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const res = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = v0, .b = v1 } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .allow_abs_sym_sib = true });
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        var saw_movzx_rr = false;
+        var saw_and = false;
+        var saw_add_mi = false;
+        var saw_uav_mov_sib = false;
+        var saw_uav_xor_sib = false;
+        var saw_lea = false;
+        for (tags, ops_arr, datas) |t, o, d| {
+            if (t == .movzx and o == .rr) saw_movzx_rr = true;
+            if (t == .@"and") saw_and = true;
+            if (t == .add and o == .mi_s) saw_add_mi = true;
+            if (t == .lea) saw_lea = true;
+            if ((t == .mov or t == .xor) and o == .rm) {
+                const info: Mir.Memory.Info = @bitCast(emit_res.mir.extra[d.rx.payload]);
+                if (info.base == .uav and info.index != .none) {
+                    if (t == .mov) saw_uav_mov_sib = true;
+                    if (t == .xor) saw_uav_xor_sib = true;
+                }
+            }
+        }
+        try testing.expect(saw_movzx_rr);
+        try testing.expect(!saw_and);
+        try testing.expect(saw_add_mi);
+        try testing.expect(saw_uav_mov_sib);
+        try testing.expect(saw_uav_xor_sib);
+        try testing.expect(!saw_lea);
+    }
+}
+
+test "Phase 3C R1 Defect 1: planBlockSpillFolds Pass 2 preserves store_spill read by folded_src and folded_rmw" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // Test both folded_src (with cancelled save+restore triggering Pass 2) and folded_rmw:
+    //   Inst 0: writes `home_slot` via `after_inst[0] = [store_spill(ebx -> home_slot)]`
+    //   Inst 1: folds `home_slot` directly into `[rbp+disp]` (skipping its `before_inst` `load_spill`)
+    //   Inst 2: overwrites `home_slot` via `after_inst[2] = [store_spill(ebx -> home_slot)]`
+    //   Inst 3: ret
+    // Pass 2 MUST mark `home_slot` live at Inst 1 so Inst 0's `store_spill` is NOT deleted!
+    inline for (.{ false, true }) |is_rmw| {
+        var f = ir.Func.init("r1_defect1_folded_read_liveness", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const pa = try f.addBlockParam(gpa, bb0, .i32);
+        _ = try f.addRet(gpa, bb0, &.{pa});
+
+        var isel_res: isel.IselResult = .{ .vfunc = mach.VFunc.init("r1_defect1_folded_read_liveness", xtarget.auto_target_desc) };
+        defer isel_res.deinit(gpa);
+        const mb0 = try isel_res.vfunc.addBlock(gpa);
+
+        const v0_d = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v0_a = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v0_b = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+
+        const v1_d = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v1_a = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v1_b = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+
+        const v2_d = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v2_a = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+        const v2_b = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+
+        const v_ret = try isel_res.vfunc.addVReg(gpa, .gp, 4);
+
+        // Inst 0: eax += ecx; after_inst stores ebx -> home_slot
+        _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.add), &.{
+            .{ .vreg = v0_d, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v0_a, .kind = .use },
+            .{ .vreg = v0_b, .kind = .use },
+        }, .{});
+
+        // Inst 1: either folded_src (`add eax, edx`) or folded_rmw (`xor eax, ecx`)
+        _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(if (is_rmw) X86Op.bit_xor else X86Op.add), &.{
+            .{ .vreg = v1_d, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v1_a, .kind = .use },
+            .{ .vreg = v1_b, .kind = .use },
+        }, .{});
+
+        // Inst 2: eax += ecx; after_inst overwrites ebx -> home_slot
+        _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.add), &.{
+            .{ .vreg = v2_d, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = v2_a, .kind = .use },
+            .{ .vreg = v2_b, .kind = .use },
+        }, .{});
+
+        // Inst 3: ret eax
+        _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.ret), &.{
+            .{ .vreg = v_ret, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        const home_slot = mach.SpillSlot.fromIndex(0);
+        const save_slot = mach.SpillSlot.fromIndex(1);
+        var edits_list: std.ArrayListUnmanaged(Edit) = .empty;
+        defer edits_list.deinit(gpa);
+
+        // Edit 0: after_inst[0]: store ebx -> home_slot (LIVE! Read by Inst 1!)
+        try edits_list.append(gpa, .{
+            .store_spill = .{ .class = .gp, .slot = home_slot, .src = xtarget.gp.rbx, .byte_size = 4 },
+        });
+        const before1_start: u32 = @intCast(edits_list.items.len);
+        const after1_start: u32 = before1_start + 2;
+        if (!is_rmw) {
+            try edits_list.appendSlice(gpa, &.{
+                .{ .store_spill = .{ .class = .gp, .slot = save_slot, .src = xtarget.gp.rdx, .byte_size = 8 } },
+                .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rdx, .slot = home_slot, .byte_size = 4, .foldable = true } },
+                .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rdx, .slot = save_slot, .byte_size = 8, .foldable = false } },
+            });
+        } else {
+            try edits_list.appendSlice(gpa, &.{
+                .{ .store_spill = .{ .class = .gp, .slot = save_slot, .src = xtarget.gp.rax, .byte_size = 8 } },
+                .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rax, .slot = home_slot, .byte_size = 4, .foldable = true } },
+                .{ .store_spill = .{ .class = .gp, .slot = home_slot, .src = xtarget.gp.rax, .byte_size = 4 } },
+                .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rax, .slot = save_slot, .byte_size = 8, .foldable = false } },
+            });
+        }
+        const after2_start: u32 = @intCast(edits_list.items.len);
+        // after_inst[2]: overwrite home_slot with ebx
+        try edits_list.append(gpa, .{
+            .store_spill = .{ .class = .gp, .slot = home_slot, .src = xtarget.gp.rbx, .byte_size = 4 },
+        });
+
+        const rpo = try gpa.dupe(MBlockId, &.{mb0});
+        const op_regs = try gpa.dupe(PhysReg, &.{
+            xtarget.gp.rax, xtarget.gp.rax, xtarget.gp.rcx, // Inst 0
+            xtarget.gp.rax, xtarget.gp.rax, if (is_rmw) xtarget.gp.rcx else xtarget.gp.rdx, // Inst 1
+            xtarget.gp.rax, xtarget.gp.rax, xtarget.gp.rcx, // Inst 2
+            xtarget.gp.rax, // Inst 3
+        });
+        const homes = try gpa.dupe(regalloc.Location, &.{
+            .{ .reg = xtarget.gp.rax }, .{ .reg = xtarget.gp.rax }, .{ .reg = xtarget.gp.rcx },
+            .{ .reg = xtarget.gp.rax }, .{ .reg = xtarget.gp.rax }, .{ .spill = home_slot },
+            .{ .reg = xtarget.gp.rax }, .{ .reg = xtarget.gp.rax }, .{ .reg = xtarget.gp.rcx },
+            .{ .reg = xtarget.gp.rax },
+        });
+        const slots = try gpa.dupe(regalloc.SpillSlotInfo, &.{ .{ .size = 4, .alignment = 4 }, .{ .size = 8, .alignment = 8 } });
+        const before_inst = try gpa.dupe(mach.ExtraRange, &.{
+            .{},
+            .{ .start = before1_start, .len = 2 },
+            .{},
+            .{},
+        });
+        const after_inst = try gpa.dupe(mach.ExtraRange, &.{
+            .{ .start = 0, .len = 1 },
+            .{ .start = after1_start, .len = if (is_rmw) 2 else 1 },
+            .{ .start = after2_start, .len = 1 },
+            .{},
+        });
+        const edge_edits = try gpa.alloc(mach.ExtraRange, 0);
+        const blk_edge_base = try gpa.dupe(u32, &.{0});
+
+        var alloc: regalloc.AllocResult = .{
+            .rpo_blocks = rpo,
+            .operand_regs = op_regs,
+            .vreg_homes = homes,
+            .spill_slots = slots,
+            .num_home_slots = 1,
+            .edits = try edits_list.toOwnedSlice(gpa),
+            .before_inst = before_inst,
+            .after_inst = after_inst,
+            .edge_edits = edge_edits,
+            .block_edge_base = blk_edge_base,
+            .used_callee_saved_gp = 0,
+            .used_callee_saved_fp = 0,
+        };
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        var saw_fold = false;
+        var ebx_home_stores: usize = 0;
+        for (tags, ops_arr, datas) |t, o, d| {
+            if (!is_rmw and t == .add and o == .rm) saw_fold = true;
+            if (is_rmw and t == .xor and o == .mr) saw_fold = true;
+            if (t == .mov and o == .mr and d.rx.r1 == .ebx) ebx_home_stores += 1;
+        }
+        try testing.expect(saw_fold);
+        // BOTH Inst 0's store_spill (live into Inst 1's folded memory operand!) and Inst 2's
+        // store_spill MUST be emitted!
+        try testing.expectEqual(@as(usize, 2), ebx_home_stores);
+    }
+}
+
+test "Phase 3C R1 Defect 2: tryMatchFoldRmw does not panic on 0-operand call_nav with save/restore edits" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = ir.Func.init("r1_defect2_zero_op_call_nav", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    var isel_res: isel.IselResult = .{ .vfunc = mach.VFunc.init("r1_defect2_zero_op_call_nav", xtarget.auto_target_desc) };
+    defer isel_res.deinit(gpa);
+    try isel_res.call_navs.append(gpa, 0);
+    const mb0 = try isel_res.vfunc.addBlock(gpa);
+
+    // 0-operand `void` `call_nav` with non-empty `before_edits` and `after_edits`.
+    _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.call_nav), &.{}, .{
+        .payload = 0,
+        .flags = .{ .is_call = true },
+    });
+    _ = try isel_res.vfunc.appendInst(gpa, mb0, @backingInt(X86Op.ret), &.{}, .{
+        .flags = .{ .is_terminator = true, .is_ret = true },
+    });
+
+    const save_slot = mach.SpillSlot.fromIndex(0);
+    const edits = try gpa.dupe(Edit, &.{
+        .{ .store_spill = .{ .class = .gp, .slot = save_slot, .src = xtarget.gp.rcx, .byte_size = 8 } },
+        .{ .load_spill = .{ .class = .gp, .dst = xtarget.gp.rcx, .slot = save_slot, .byte_size = 8, .foldable = false } },
+    });
+    const rpo = try gpa.dupe(MBlockId, &.{mb0});
+    const op_regs = try gpa.alloc(PhysReg, 0);
+    const homes = try gpa.alloc(regalloc.Location, 0);
+    const slots = try gpa.dupe(regalloc.SpillSlotInfo, &.{.{ .size = 8, .alignment = 8 }});
+    const before_inst = try gpa.dupe(mach.ExtraRange, &.{ .{ .start = 0, .len = 1 }, .{} });
+    const after_inst = try gpa.dupe(mach.ExtraRange, &.{ .{ .start = 1, .len = 1 }, .{} });
+    const edge_edits = try gpa.alloc(mach.ExtraRange, 0);
+    const blk_edge_base = try gpa.dupe(u32, &.{0});
+
+    var alloc: regalloc.AllocResult = .{
+        .rpo_blocks = rpo,
+        .operand_regs = op_regs,
+        .vreg_homes = homes,
+        .spill_slots = slots,
+        .num_home_slots = 0,
+        .edits = edits,
+        .before_inst = before_inst,
+        .after_inst = after_inst,
+        .edge_edits = edge_edits,
+        .block_edge_base = blk_edge_base,
+        .used_callee_saved_gp = 0,
+        .used_callee_saved_fp = 0,
+    };
+    defer alloc.deinit(gpa);
+
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+    defer emit_res.mir.deinit(gpa);
+
+    var saw_call = false;
+    for (emit_res.mir.instructions.items(.tag)) |t| {
+        if (t == .call) saw_call = true;
+    }
+    try testing.expect(saw_call);
+}
+
+test "Phase 4B Rank 1: emitMir lowers stack-base SIB to [rbp + idx*scale + disp] with zero lea" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = ir.Func.init("phase4b_rank1_emit_stack_sib", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i32);
+    const cfg_mod = @import("../../cfg.zig");
+    const slot = try f.addSlot(gpa, .{ .size = 64, .alignment = 4 });
+
+    const bb0 = try f.addBlock(gpa);
+    const idx = try f.addBlockParam(gpa, bb0, .i64);
+    const acc0 = try f.addBlockParam(gpa, bb0, .i32);
+    const sa = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+    const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+    const sh2 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c2 } });
+    const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sa, .b = sh2 } });
+
+    // `store_sib` (stack base)
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = acc0, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    // `gp_rmw_sib` (stack base): `slot[idx] += 1`
+    const ld_r = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    const add_r = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = ld_r, .b = c1 } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = add_r, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    // `gp_alu_sib` (stack base): `acc0 + slot[idx]`
+    const ld_a = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+    const sum = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = acc0, .b = ld_a } });
+    _ = try f.addRet(gpa, bb0, &.{sum});
+
+    var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var isel_res = try isel.select(gpa, &f, &cfg, .{});
+    defer isel_res.deinit(gpa);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+    defer emit_res.mir.deinit(gpa);
+
+    const tags = emit_res.mir.instructions.items(.tag);
+    const ops_arr = emit_res.mir.instructions.items(.ops);
+    const datas = emit_res.mir.instructions.items(.data);
+    var lea_count: usize = 0;
+    var rbp_sib_mov_store: usize = 0;
+    var rbp_sib_add_rmw: usize = 0;
+    var rbp_sib_add_alu: usize = 0;
+    for (tags, ops_arr, datas) |t, o, d| {
+        if (t == .lea) lea_count += 1;
+        const payload_opt: ?u32 = switch (o) {
+            .rm, .mr => d.rx.payload,
+            .mi_s => d.x.payload + 1,
+            else => null,
+        };
+        if (payload_opt) |pl| {
+            const mem = emit_res.mir.extraData(Mir.Memory, pl).data;
+            if (mem.info.base == .reg and mem.base == @backingInt(Register.rbp) and
+                mem.info.scale == .@"4" and mem.info.index != .none)
+            {
+                if (t == .mov and o == .mr) rbp_sib_mov_store += 1;
+                if (t == .add and o == .mi_s) rbp_sib_add_rmw += 1;
+                if (t == .add and o == .rm) rbp_sib_add_alu += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), lea_count);
+    try testing.expectEqual(@as(usize, 1), rbp_sib_mov_store);
+    try testing.expectEqual(@as(usize, 1), rbp_sib_add_rmw);
+    try testing.expectEqual(@as(usize, 1), rbp_sib_add_alu);
+}
+
+test "Phase 4C Ranks 4A, 5, 6, 7: emitMir lowers nav SIB disp, cmp mem imm, (v)max/min, testb jns, bextr" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+
+    // 1. Rank 4A: `.nav` SIB load with non-zero disp=4 -> zero `lea`, `.nav` Mir.Memory with disp=4.
+    {
+        var f = ir.Func.init("phase4c_emit_nav_sib", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+        const nav_sym = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .nav, .id = 55 } });
+        const row = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = nav_sym, .b = idx } });
+        const p4 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = row, .b = c4 } });
+        const ld = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p4, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const zx = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = ld } });
+        _ = try f.addRet(gpa, bb0, &.{zx});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .allow_abs_sym_sib = true });
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_nav_sib = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |t, o, d| {
+            try testing.expect(t != .lea);
+            if (t == .movzx and o == .rm) {
+                const mem = emit_res.mir.extraData(Mir.Memory, d.rx.payload).data;
+                if (mem.info.base == .nav and mem.base == 55 and mem.off == 4 and mem.info.index != .none) {
+                    saw_nav_sib = true;
+                }
+            }
+        }
+        try testing.expect(saw_nav_sib);
+    }
+
+    // 2. Rank 5: `br_if_icmp_sib_imm` emits `cmp .mi_s` directly on SIB memory operand!
+    {
+        var f = ir.Func.init("phase4c_emit_cmp_sib_imm", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = idx } });
+        const ch = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const nl = try f.addIconst(gpa, bb0, .i8, '\n');
+        const eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ch, .b = nl } });
+        _ = try f.addBrIf(gpa, bb0, eq, bb1, &.{}, bb2, &.{});
+        const r1 = try f.addIconst(gpa, bb1, .i64, 1);
+        _ = try f.addRet(gpa, bb1, &.{r1});
+        const r0 = try f.addIconst(gpa, bb2, .i64, 0);
+        _ = try f.addRet(gpa, bb2, &.{r0});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_cmp_mi = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |t, o, d| {
+            try testing.expect(t != .movzx);
+            if (t == .cmp and o == .mi_s) {
+                const imm = emit_res.mir.extraData(Mir.Imm32, d.x.payload).data.imm;
+                const mem = emit_res.mir.extraData(Mir.Memory, d.x.payload + 1).data;
+                if (imm == '\n' and mem.info.size == .byte and mem.info.index != .none) {
+                    saw_cmp_mi = true;
+                }
+            }
+        }
+        try testing.expect(saw_cmp_mi);
+    }
+
+    // 3. Rank 6: `fp_max`/`fp_min` emit `vmaxss`/`vminss` (AVX) and `maxss`/`minss` (SSE2).
+    for ([_]bool{ false, true }) |has_avx| {
+        var f = ir.Func.init("phase4c_emit_fp_minmax", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .f64);
+        const b = try f.addBlockParam(gpa, bb0, .f64);
+        const c1 = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = a, .b = b } });
+        const mx = try f.appendInst(gpa, bb0, .select, .f64, .{ .select = .{ .cond = c1, .t = a, .f = b } });
+        const c2 = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .olt, .a = mx, .b = a } });
+        const mn = try f.appendInst(gpa, bb0, .select, .f64, .{ .select = .{ .cond = c2, .t = mx, .f = a } });
+        _ = try f.addRet(gpa, bb0, &.{mn});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_avx = has_avx });
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, has_avx, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_max = false;
+        var saw_min = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops)) |t, o| {
+            try testing.expect(t != .ucomi);
+            if (t == .max and o == (if (has_avx) Mir.Inst.Ops.rrr else Mir.Inst.Ops.rr)) saw_max = true;
+            if (t == .min and o == (if (has_avx) Mir.Inst.Ops.rrr else Mir.Inst.Ops.rr)) saw_min = true;
+        }
+        try testing.expect(saw_max);
+        try testing.expect(saw_min);
+    }
+
+    // 4. Rank 7: `br_if_test_imm` sign-bit emits `test r8, r8; jns/js` (0 `and`), and `bextr` emits `.bextr .rrr`.
+    {
+        var f = ir.Func.init("phase4c_emit_testb_sign", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const b = try f.addBlockParam(gpa, bb0, .i8);
+        const c80 = try f.addIconst(gpa, bb0, .i8, 0x80);
+        const c0 = try f.addIconst(gpa, bb0, .i8, 0);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = b, .b = c80 } });
+        const eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = masked, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, eq, bb1, &.{}, bb2, &.{});
+        const r1 = try f.addIconst(gpa, bb1, .i64, 1);
+        _ = try f.addRet(gpa, bb1, &.{r1});
+        const r0 = try f.addIconst(gpa, bb2, .i64, 0);
+        _ = try f.addRet(gpa, bb2, &.{r0});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_test_rr = false;
+        var saw_j_sign = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |t, o, d| {
+            try testing.expect(t != .@"and");
+            if (t == .@"test" and o == .rr) saw_test_rr = true;
+            if (t == .j and o == .inst and (d.inst.fixes == ._ns or d.inst.fixes == ._s)) saw_j_sign = true;
+        }
+        try testing.expect(saw_test_rr);
+        try testing.expect(saw_j_sign);
+    }
+
+    // 5. Rank 7: BMI1 `bextr` emits `.bextr .rrr` in a loop.
+    {
+        var f = ir.Func.init("phase4c_emit_bextr", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const a0 = try f.addBlockParam(gpa, bb0, .i32);
+        const n0 = try f.addBlockParam(gpa, bb0, .i32);
+        const c8 = try f.addIconst(gpa, bb0, .i32, 8);
+        const cff = try f.addIconst(gpa, bb0, .i32, 0xff);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{ a0, n0 });
+
+        const pa = try f.addBlockParam(gpa, bb1, .i32);
+        const pn = try f.addBlockParam(gpa, bb1, .i32);
+        const sh = try f.appendInst(gpa, bb1, .shr_u, .i32, .{ .bin = .{ .a = pa, .b = c8 } });
+        const ex = try f.appendInst(gpa, bb1, .bit_and, .i32, .{ .bin = .{ .a = sh, .b = cff } });
+        const next_a = try f.appendInst(gpa, bb1, .add, .i32, .{ .bin = .{ .a = pa, .b = ex } });
+        const next_n = try f.appendInst(gpa, bb1, .sub, .i32, .{ .bin = .{ .a = pn, .b = c1 } });
+        const keep = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = next_n, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb1, keep, bb1, &.{ next_a, next_n }, bb2, &.{next_a});
+
+        const rv = try f.addBlockParam(gpa, bb2, .i32);
+        _ = try f.addRet(gpa, bb2, &.{rv});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_bmi = true, .has_bmi2 = true });
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_bextr = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops)) |t, o| {
+            if (t == .bextr and o == .rrr) saw_bextr = true;
+        }
+        try testing.expect(saw_bextr);
+    }
+}
+
+test "Phase 4C R1 Defect 1: shared trampoline move_reg hoisting & bypass for br_if_icmp_{mem,sib}_imm and br_if_test_imm" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+
+    // Helper: constructs a synthetic VFunc with `br_if_icmp_mem_imm`, `br_if_icmp_sib_imm`, or
+    // `br_if_test_imm` branching to TWO pure trampolines (`mb_t0`, `mb_t1`) that BOTH execute
+    // the exact same `move_reg (r8 <- r9)` edge edit before jumping to `mb_a` / `mb_b`.
+    // When `is_single_jcc` includes the terminator, `emitMir` MUST hoist the single `mov %r9, %r8`
+    // once before `cmp`/`test` and bypass BOTH empty trampolines (emitting only ONE `mov %r9, %r8`
+    // and ZERO duplicate trampoline `mov`s / `jmp`s)!
+    const cases = [_]isel.X86Op{ .br_if_icmp_mem_imm, .br_if_icmp_sib_imm, .br_if_test_imm };
+    for (cases) |term_xop| {
+        var f = ir.Func.init("phase4c_r1_hoist_single_jcc", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        var isel_res: isel.IselResult = .{ .vfunc = mach.VFunc.init("phase4c_r1_hoist_single_jcc", xtarget.auto_target_desc) };
+        defer isel_res.deinit(gpa);
+        const vf = &isel_res.vfunc;
+
+        const mb_entry = try vf.addBlock(gpa);
+        const mb_t0 = try vf.addBlock(gpa);
+        const mb_t1 = try vf.addBlock(gpa);
+        const mb_a = try vf.addBlock(gpa);
+        const mb_b = try vf.addBlock(gpa);
+        vf.blocks.items[mb_t0.index()].is_trampoline = true;
+        vf.blocks.items[mb_t1.index()].is_trampoline = true;
+
+        const v_base = try vf.addVReg(gpa, .gp, 8);
+        const v_idx = try vf.addVReg(gpa, .gp, 8);
+        const v_ret = try vf.addVReg(gpa, .gp, 8);
+        const cmp_idx: u32 = @intCast(isel_res.cmp_ops.items.len);
+        try isel_res.cmp_ops.append(gpa, .{
+            .icond = .eq,
+            .byte_size = 1,
+            .scale = 1,
+            .disp = 0,
+            .imm32 = if (term_xop == .br_if_test_imm) 0 else '\n',
+            .is_sign_bit = term_xop == .br_if_test_imm,
+        });
+
+        const term_ops: []const mach.Operand = switch (term_xop) {
+            .br_if_icmp_sib_imm => &.{
+                .{ .vreg = v_base, .kind = .use },
+                .{ .vreg = v_idx, .kind = .use },
+            },
+            .br_if_icmp_mem_imm, .br_if_test_imm => &.{
+                .{ .vreg = v_base, .kind = .use },
+            },
+            else => unreachable,
+        };
+        _ = try vf.appendInst(gpa, mb_entry, @backingInt(term_xop), term_ops, .{
+            .flags = .{ .is_terminator = true },
+            .payload = cmp_idx,
+        });
+        try vf.addEdge(gpa, mb_entry, mb_t0, &.{});
+        try vf.addEdge(gpa, mb_entry, mb_t1, &.{});
+        try vf.addEdge(gpa, mb_t0, mb_a, &.{});
+        try vf.addEdge(gpa, mb_t1, mb_b, &.{});
+        _ = try vf.appendInst(gpa, mb_a, @backingInt(isel.X86Op.ret), &.{
+            .{ .vreg = v_ret, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rax } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+        _ = try vf.appendInst(gpa, mb_b, @backingInt(isel.X86Op.ret), &.{
+            .{ .vreg = v_ret, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rax } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        const shared_move: Edit = .{ .move_reg = .{
+            .class = .gp,
+            .dst = xtarget.gp.r8,
+            .src = xtarget.gp.r9,
+            .byte_size = 8,
+        } };
+        // Both trampolines have identical single edge edit `r8 <- r9` (disjoint from rdi/rsi in cmp/test).
+        const edits = try gpa.dupe(Edit, &.{ shared_move, shared_move });
+        const rpo = try gpa.dupe(MBlockId, &.{ mb_entry, mb_t0, mb_t1, mb_a, mb_b });
+        const op_regs = switch (term_xop) {
+            .br_if_icmp_sib_imm => try gpa.dupe(PhysReg, &.{ xtarget.gp.rdi, xtarget.gp.rsi, xtarget.gp.rax, xtarget.gp.rax }),
+            else => try gpa.dupe(PhysReg, &.{ xtarget.gp.rdi, xtarget.gp.rax, xtarget.gp.rax }),
+        };
+        const homes = try gpa.alloc(regalloc.Location, 3);
+        @memset(homes, .{ .reg = xtarget.gp.rax });
+        const slots = try gpa.alloc(regalloc.SpillSlotInfo, 0);
+        const before_inst = try gpa.alloc(mach.ExtraRange, vf.insts.items.len);
+        @memset(before_inst, .{});
+        const after_inst = try gpa.alloc(mach.ExtraRange, vf.insts.items.len);
+        @memset(after_inst, .{});
+        // Edges in block order: entry(0,1), t0(2 -> edit 0), t1(3 -> edit 1), a(), b().
+        const edge_edits = try gpa.dupe(mach.ExtraRange, &.{
+            .{},
+            .{},
+            .{ .start = 0, .len = 1 },
+            .{ .start = 1, .len = 1 },
+        });
+        const blk_edge_base = try gpa.dupe(u32, &.{ 0, 2, 3, 4, 4 });
+
+        var alloc: regalloc.AllocResult = .{
+            .rpo_blocks = rpo,
+            .operand_regs = op_regs,
+            .vreg_homes = homes,
+            .spill_slots = slots,
+            .num_home_slots = 0,
+            .edits = edits,
+            .before_inst = before_inst,
+            .after_inst = after_inst,
+            .edge_edits = edge_edits,
+            .block_edge_base = blk_edge_base,
+            .used_callee_saved_gp = 0,
+            .used_callee_saved_fp = 0,
+        };
+        defer alloc.deinit(gpa);
+
+        _ = cfg_mod;
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        // Count `mov %r9, %r8` instructions: MUST be hoisted to exactly 1 (before cmp/test),
+        // NOT duplicated as 2 separate trampoline moves!
+        var r8_from_r9_moves: usize = 0;
+        var move_idx: ?usize = null;
+        var cmp_or_test_idx: ?usize = null;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data), 0..) |t, o, d, mi| {
+            if (t == .mov and o == .rr and d.rr.r1 == .r8 and d.rr.r2 == .r9) {
+                r8_from_r9_moves += 1;
+                move_idx = mi;
+            }
+            if (t == .cmp or t == .@"test") cmp_or_test_idx = mi;
+        }
+        try testing.expectEqual(@as(usize, 1), r8_from_r9_moves);
+        try testing.expect(move_idx.? < cmp_or_test_idx.?);
     }
 }

@@ -24,10 +24,11 @@ const MAX_CONST_ARG_INLINE_INSTS: usize = 768;
 const MAX_SAFE_CONST_ARG_HOT_INSTS: usize = 1280;
 const MAX_RAW_CONST_ARG_INSTS: usize = 2400;
 const MAX_INLINE_DEPTH: usize = 12;
+const MAX_TINY_LEAF_EXTRA_DEPTH: usize = 4;
 const MAX_INLINE_GROWTH: usize = 5120;
 const MAX_TINY_GROWTH: usize = 1024;
 const MAX_TRIVIAL_LEAF_INSTS: usize = 16;
-const MAX_TRIVIAL_LEAF_INLINES: usize = 128;
+const MAX_TRIVIAL_LEAF_INLINES: usize = 512;
 const MAX_PREPARE_DEPTH: u32 = 14;
 
 threadlocal var prepare_depth: u32 = 0;
@@ -1205,7 +1206,7 @@ const InlineCtx = struct {
     remaining_budget: usize,
     remaining_tiny_budget: usize,
     remaining_trivial_inlines: usize,
-    stack: [MAX_INLINE_DEPTH + 1]InternPool.Index,
+    stack: [MAX_INLINE_DEPTH + MAX_TINY_LEAF_EXTRA_DEPTH + 1]InternPool.Index,
 
     fn inStack(ctx: *const InlineCtx, depth: usize, func_index: InternPool.Index) bool {
         for (ctx.stack[0 .. depth + 1]) |f| {
@@ -1330,15 +1331,21 @@ const InlineCtx = struct {
             const tag = ctx.air.instructions.items(.tag)[@backingInt(inst)];
             switch (tag) {
                 .call => {
-                    if (depth >= MAX_INLINE_DEPTH) continue;
+                    if (depth >= MAX_INLINE_DEPTH + MAX_TINY_LEAF_EXTRA_DEPTH) continue;
                     const call = ctx.air.unwrapCall(inst);
                     const callee_func_index = call.callee.toInterned() orelse continue;
                     if (ctx.inStack(depth, callee_func_index)) continue;
 
                     const cached = ctx.zcu.zest_inline_cache.get(io, callee_func_index) orelse continue;
                     const is_tiny = cached.non_dbg_len <= MAX_TINY_INLINE_INSTS;
-                    const is_trivial_leaf = in_loop and !in_cold and !cached.has_loop and !cached.has_any_call and
-                        !cached.is_error_union_ret and cached.non_dbg_len <= MAX_TRIVIAL_LEAF_INSTS;
+                    // Truly tiny leaf helpers (`<= 16` non-debug AIR insts, zero calls, zero loops —
+                    // e.g. `HashMap.header`, `SafetyLock.lock`/`unlock`, pointer/field accessors) can
+                    // never trigger recursive expansion, so they bypass `MAX_INLINE_GROWTH` /
+                    // `MAX_TINY_GROWTH` (with a small bounded extra depth cap and `MAX_TRIVIAL_LEAF_INLINES`
+                    // safety cap, still respecting recursion guards and `noinline`).
+                    const is_trivial_leaf = !cached.has_loop and !cached.has_any_call and
+                        cached.non_dbg_len <= MAX_TRIVIAL_LEAF_INSTS;
+                    if (depth >= MAX_INLINE_DEPTH and !is_trivial_leaf) continue;
                     if (call.args.len != cached.call_arg_count) continue;
                     if (ctx.air.typeOfIndex(inst, ip).toIntern() != cached.ret_ty) continue;
 

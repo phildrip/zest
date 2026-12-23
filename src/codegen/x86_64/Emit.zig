@@ -274,6 +274,101 @@ fn tableHasTargetInRange(table: []const Mir.Inst.Index, lo_exclusive: Mir.Inst.I
     return false;
 }
 
+/// Returns true iff `mi` is an unconditional `jmp` (direct `.inst`, indirect `.r`, or `.m`).
+/// Note: symbol-reloc tail jumps use `.extern_func`/`.nav`/`.uav`/`.lazy_sym` with `fixes == ._`.
+fn isMirUncondJmp(mi: Mir.Inst) bool {
+    if (mi.tag != .j) return false;
+    return switch (mi.ops) {
+        .inst => mi.data.inst.fixes == ._mp,
+        .r => mi.data.r.fixes == ._mp,
+        .m => mi.data.x.fixes == ._mp,
+        else => false,
+    };
+}
+
+/// Returns true iff `mi` unconditionally terminates linear fallthrough to `cur + 1`
+/// (unconditional jump, `ret`, `ud2`, or `int3` trap).
+fn isMirNoFallthrough(mi: Mir.Inst) bool {
+    if (isMirUncondJmp(mi)) return true;
+    return switch (mi.tag) {
+        .ret, .ud => true,
+        .int => mi.ops == .none,
+        else => false,
+    };
+}
+
+/// Returns true iff backward-jump source `target_i` (`start_r <= target_i`) is reachable
+/// from `start_r` in the MIR CFG while staying strictly within `[start_r, mir_len)`.
+///
+/// Why this distinguishes real loop headers from cold-branch merge blocks:
+/// - In any real natural loop laid out header-first, every loop block lies at `>= start_r`,
+///   so the latch `target_i` is reachable from `start_r` without ever jumping `< start_r`.
+/// - When an out-of-line cold `if`-arm (entered from `< start_r`) rejoins a straight-line
+///   merge block `start_r` via a backward `jmp`, `target_i` is NOT reachable from `start_r`
+///   without first exiting `< start_r` (e.g. via an enclosing outer loop header). Rejecting
+///   those false backward edges eliminates 15–31B fallthrough NOP pads on hot straight-line
+///   paths while keeping every real loop header 32B-aligned.
+/// - Checking `raw == target_i or t == target_i or t == start_r` ensures jump-chain latches
+///   (e.g. a `br_table` entry pointing directly to `target_i = jmp start_r`, where
+///   `resolveJumpTarget` follows past `target_i` back to `start_r`) are still recognized.
+pub fn isReachableWithinTail(
+    mir: Mir,
+    start_r: Mir.Inst.Index,
+    target_i: Mir.Inst.Index,
+    visited_gen: []u32,
+    gen: u32,
+    work: *std.ArrayListUnmanaged(Mir.Inst.Index),
+    gpa: std.mem.Allocator,
+) error{OutOfMemory}!bool {
+    if (start_r == target_i) return true;
+    const mir_len: Mir.Inst.Index = @intCast(mir.instructions.len);
+    work.clearRetainingCapacity();
+    visited_gen[start_r] = gen;
+    try work.append(gpa, start_r);
+
+    // Bounded instruction budget keeps worst-case compile time O(1) on giant CFGs.
+    var budget: usize = 4096;
+    while (work.items.len > 0 and budget > 0) {
+        var cur = work.pop().?;
+        while (cur < mir_len and budget > 0) {
+            if (cur == target_i) return true;
+            budget -= 1;
+            const mi = mir.instructions.get(cur);
+            switch (mi.ops) {
+                .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
+                    const raw = mi.data.inst.inst;
+                    const t = resolveJumpTarget(mir, raw);
+                    if (raw == target_i or t == target_i or t == start_r) return true;
+                    if (t >= start_r and t < mir_len and visited_gen[t] != gen) {
+                        visited_gen[t] = gen;
+                        try work.append(gpa, t);
+                    }
+                    if (isMirUncondJmp(mi)) break;
+                },
+                else => {
+                    if (isMirUncondJmp(mi) and mir.table.len > 0) {
+                        for (mir.table) |entry| {
+                            const t = resolveJumpTarget(mir, entry);
+                            if (entry == target_i or t == target_i or t == start_r) return true;
+                            if (t >= start_r and t < mir_len and visited_gen[t] != gen) {
+                                visited_gen[t] = gen;
+                                try work.append(gpa, t);
+                            }
+                        }
+                        break;
+                    }
+                    if (isMirNoFallthrough(mi)) break;
+                },
+            }
+            cur += 1;
+            if (cur >= mir_len) break;
+            if (visited_gen[cur] == gen) break;
+            visited_gen[cur] = gen;
+        }
+    }
+    return false;
+}
+
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
@@ -292,6 +387,13 @@ pub fn emitMir(emit: *Emit) Error!void {
         const r = resolveJumpTarget(emit.lower.mir, entry);
         if (r < mir_len) jump_targets.set(r);
     }
+    const visited_gen = try gpa.alloc(u32, mir_len);
+    defer gpa.free(visited_gen);
+    @memset(visited_gen, 0);
+    var gen: u32 = 0;
+    var reach_work: std.ArrayListUnmanaged(Mir.Inst.Index) = .empty;
+    defer reach_work.deinit(gpa);
+
     for (0..mir_len) |i| {
         const mi = emit.lower.mir.instructions.get(@intCast(i));
         switch (mi.ops) {
@@ -299,14 +401,24 @@ pub fn emitMir(emit: *Emit) Error!void {
                 const r = resolveJumpTarget(emit.lower.mir, mi.data.inst.inst);
                 if (r < mir_len) {
                     jump_targets.set(r);
-                    if (r <= i) loop_headers.set(r);
+                    if (r <= i and !loop_headers.isSet(r)) {
+                        gen += 1;
+                        if (try isReachableWithinTail(emit.lower.mir, r, @intCast(i), visited_gen, gen, &reach_work, gpa)) {
+                            loop_headers.set(r);
+                        }
+                    }
                 }
             },
             .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
                 const r = resolveJumpTarget(emit.lower.mir, mi.data.inst.inst);
                 if (r < mir_len) {
                     jump_targets.set(r);
-                    if (r <= i) loop_headers.set(r);
+                    if (r <= i and !loop_headers.isSet(r)) {
+                        gen += 1;
+                        if (try isReachableWithinTail(emit.lower.mir, r, @intCast(i), visited_gen, gen, &reach_work, gpa)) {
+                            loop_headers.set(r);
+                        }
+                    }
                 }
                 if (i + 1 < mir_len) {
                     const rn = resolveJumpTarget(emit.lower.mir, @intCast(i + 1));
