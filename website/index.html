@@ -88,7 +88,7 @@ pub fn main() !void {
     </section>
 
     <section class="page-section">
-      <h2>Benchmarks vs Zig &amp; Rust</h2>
+      <h2>Benchmarks vs C, Rust &amp; Zig</h2>
       <p>
         Build times, runtime speed, and server RAM (RSS) under 2,048 concurrent connections.
       </p>
@@ -101,64 +101,73 @@ pub fn main() !void {
             <tr>
               <th>Benchmark</th>
               <th class="num">Zest</th>
-              <th class="num">Zig</th>
+              <th class="num">Pure C</th>
               <th class="num">Rust</th>
+              <th class="num">Zig</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td>HTTP server build (clean)</td>
-              <td class="num"><strong>0.90 s</strong></td>
-              <td class="num">12.61 s</td>
+              <td class="num">0.90 s</td>
+              <td class="num"><strong>0.13 s</strong></td>
               <td class="num">2.29 s</td>
+              <td class="num">12.61 s</td>
             </tr>
             <tr>
               <td>1-fn edit release rebuild</td>
               <td class="num"><strong>1.46 s</strong> (22 ms <code>--watch</code>)</td>
-              <td class="num">12.24 s</td>
+              <td class="num">&mdash;</td>
               <td class="num">2.26 s</td>
+              <td class="num">12.24 s</td>
             </tr>
             <tr>
               <td>Self-host compiler build</td>
               <td class="num"><strong>~35 s</strong></td>
-              <td class="num">13m 21s</td>
               <td class="num">&mdash;</td>
+              <td class="num">&mdash;</td>
+              <td class="num">13m 21s</td>
             </tr>
             <tr>
               <td>10 CPU benchmarks</td>
-              <td class="num"><strong>129.3 ms</strong></td>
-              <td class="num">163.3 ms</td>
+              <td class="num">129.3 ms</td>
+              <td class="num"><strong>126.1 ms</strong></td>
               <td class="num">148.4 ms</td>
+              <td class="num">163.3 ms</td>
             </tr>
             <tr>
               <td>Async channel ring (200k hops)</td>
               <td class="num"><strong>11.3 ms</strong></td>
+              <td class="num">102.9 ms</td>
+              <td class="num">12.6 ms</td>
               <td class="num">105.6 ms</td>
-              <td class="num">12.5 ms</td>
             </tr>
             <tr>
               <td>Async task fanout (50k tasks)</td>
-              <td class="num"><strong>11.9 ms</strong></td>
-              <td class="num">15.1 ms</td>
+              <td class="num">11.9 ms</td>
+              <td class="num"><strong>8.0 ms</strong></td>
               <td class="num">18.9 ms</td>
+              <td class="num">15.1 ms</td>
             </tr>
             <tr>
               <td>HTTP/1.1 C=2048 p99 / RSS</td>
               <td class="num"><strong>13.8 ms</strong> / <strong>12.3 MiB</strong></td>
-              <td class="num">15.0 ms / 536.9 MiB</td>
+              <td class="num">16.6 ms / 17.7 MiB</td>
               <td class="num">15.1 ms / 13.1 MiB</td>
+              <td class="num">15.0 ms / 536.9 MiB</td>
             </tr>
             <tr>
               <td>HTTP/1.1 throughput (C=2048)</td>
               <td class="num"><strong>255.8k/s</strong></td>
-              <td class="num">210.6k/s</td>
+              <td class="num">247.5k/s</td>
               <td class="num">253.5k/s</td>
+              <td class="num">210.6k/s</td>
             </tr>
           </tbody>
         </table>
       </div>
       <p class="muted">
-        Zest uses <code>ZestSSA</code> and Linux <code>io_uring</code>; Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile); Rust uses <code>rustc 1.99.1</code> (<code>-O3</code> / <code>tokio</code> ThinLTO); Pure C (<code>gcc -O3</code>) runs the 10 CPU benchmarks in 126.1 ms. <a href="benchmarks.html">Full 4-way &amp; 5-way results &rarr;</a>
+        Zest uses <code>ZestSSA</code> and Linux <code>io_uring</code>; Pure C uses <code>gcc 15.2</code> (<code>-O3</code>, <code>pthreads</code> / <code>epoll</code>); Rust uses <code>rustc 1.99.1</code> (<code>-O3</code> / <code>tokio</code> ThinLTO); Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile). <a href="benchmarks.html">Full 4-way &amp; 5-way results &rarr;</a>
       </p>
     </section>
 
@@ -178,11 +187,11 @@ pub fn main() !void {
         <li class="platform-row">
           <span class="platform-target">macOS Apple Silicon</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">native async I/O (<code>kqueue</code>), NEON SIMD auto-vectorization; large struct returns (<code>sret</code>) in progress</span>
+          <span class="platform-detail">native async I/O (<code>kqueue</code>) and ARM64 SIMD vectorization</span>
         </li>
       </ul>
       <p class="muted">
-        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. Experimental zero-LLVM GPU compute (<code>std.zest.gpu</code> &amp; <code>std.zest.gpu.trace</code>) ships in <code>v0.2.0</code> for <code>SimGpu</code> (CPU), Vulkan 1.2+, and bare-metal AMD <code>/dev/kfd</code> (<code>gfx90c</code>), with NVIDIA PTX and Apple Metal planned.
+        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. Experimental GPU compute (<code>std.zest.gpu</code>) ships in <code>v0.2.0</code> for CPU simulation (<code>SimGpu</code>), Vulkan 1.2+, and direct Linux AMD GPUs, with NVIDIA and Apple Metal planned.
       </p>
     </section>
 
@@ -195,7 +204,7 @@ pub fn main() !void {
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Compiler backend numbers vs LLVM &amp; Rust, async I/O, build times, and known gaps.</span>
+          <span class="nav-card-desc">Head-to-head speed and build times vs C, Rust, Go, and Zig, plus async I/O and known gaps.</span>
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>

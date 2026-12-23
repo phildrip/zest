@@ -289,7 +289,6 @@ a:hover {
 .hero .lead {
   font-size: 1.08rem;
   line-height: 1.55;
-  max-width: 62ch;
   margin: 0;
   color: var(--text);
 }
@@ -351,7 +350,6 @@ a:hover {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-width: none;
 }
 
 .stat-chip {
@@ -428,13 +426,11 @@ h3 {
 
 p {
   margin: 0 0 1.05rem;
-  max-width: 70ch;
 }
 
 .lead {
   font-size: 1.0625rem;
   color: var(--text);
-  max-width: 66ch;
   margin-bottom: 1.5rem;
 }
 
@@ -447,7 +443,6 @@ ul,
 ol {
   margin: 0 0 1.2rem;
   padding-left: 1.35rem;
-  max-width: 70ch;
 }
 
 li {
@@ -594,7 +589,6 @@ pre code {
   margin: 1rem 0 1.25rem;
   padding: 0;
   list-style: none;
-  max-width: none;
 }
 
 .platform-row {

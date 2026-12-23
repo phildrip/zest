@@ -354,7 +354,7 @@
           </table>
         </div>
         <p class="muted">
-          <strong><code>SimIo</code> (<code>async_simio_demo.zest</code>):</strong> Replaces real sockets and clocks with an in-memory fault-injecting simulator that replays deterministically from a seed. 50 randomized failure seeds &times; 24 virtual hours across 300 fibers and 15,684 context switches complete in <strong>14.16&ndash;15.27 ms</strong> with exact seed replay and 7,648 B peak fiber stack usage.
+          <strong><code>SimIo</code> (<code>async_simio_demo.zest</code>):</strong> Replaces real sockets and clocks with an in-memory fault-injecting simulator that replays deterministically from a seed. 50 randomized failure seeds &times; 24 virtual hours across 300 fibers complete in <strong>13.12 ms</strong> with exact seed replay and 4,000 B (3.91 KiB) peak fiber stack usage.
         </p>
       </div>
     </details>
@@ -373,19 +373,19 @@
             <tbody>
               <tr>
                 <td class="mono">x86_64-linux</td>
-                <td>ELF / SysV ABI. 10/10 bit-exact CPU benchmarks. BLAKE3 incremental cache cuts rebuild codegen by 35%, 22 ms with <code>-fincremental</code>.</td>
+                <td>10/10 bit-exact CPU benchmarks. Incremental function caching cuts rebuild codegen by 35% (22 ms with <code>-fincremental</code>).</td>
               </tr>
               <tr>
                 <td class="mono">x86_64-windows</td>
-                <td>COFF / Win64 ABI. 1,485 functions compiled in <code>kernels.exe</code>. 10/10 CPU benchmarks bit-exact.</td>
+                <td>Native Windows executables with 10/10 bit-exact CPU benchmarks.</td>
               </tr>
               <tr>
                 <td class="mono">aarch64-linux / macos</td>
-                <td>ELF and Mach-O / AAPCS64. NEON <code>v128</code> auto-vectorization beats LLVM on Cortex-A76 Linux hardware (<strong>338.6 ms</strong> vs 354.3 ms), with platform register <code>x18</code> reserved for macOS ABI.</td>
+                <td>Native Linux ARM64 and Apple Silicon binaries. ARM64 SIMD vectorization beats LLVM on Cortex-A76 hardware (<strong>338.6 ms</strong> vs 354.3 ms).</td>
               </tr>
               <tr>
-                <td class="mono">GPU (SPIR-V 1.6 / AMDGCN)</td>
-                <td>Experimental zero-LLVM compute backend. Bare-metal AMD <code>/dev/kfd</code> (<code>gfx90c</code>) runs 30-layer Gemma-4 26B-A4B MoE decode at <strong>14.19 tok/s</strong> (<code>42.66 GB/s</code> LM head, <code>cos = 1.0</code>) vs 13.68 tok/s under Mesa RADV + LLVM.</td>
+                <td class="mono">GPU (Vulkan / AMD)</td>
+                <td>Experimental zero-LLVM GPU compute. On Linux AMD hardware, runs a 26B MoE model decode at <strong>14.19 tok/s</strong> vs 13.68 tok/s on Mesa Vulkan + LLVM with identical outputs.</td>
               </tr>
             </tbody>
           </table>
@@ -397,9 +397,9 @@
       <summary>Where LLVM Still Wins</summary>
       <div class="disclosure-body">
         <ul>
-          <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.3.0</code>.</li>
-          <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
-          <li><strong>Large struct returns on <code>aarch64</code> (<code>sret</code>):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
+          <li><strong>Binary size:</strong> Compiled binaries are currently larger than LLVM's because Zest inlines aggressively and doesn't deduplicate shared code paths yet (planned for <code>v0.3.0</code>).</li>
+          <li><strong>Source lexing:</strong> Zest's own source-code lexer currently runs ~7% slower than LLVM (<code>795 ms</code> vs <code>741 ms</code>).</li>
+          <li><strong>ARM64 large returns:</strong> Functions returning large structs by value on ARM64 work via the fallback path, but aren't fully optimized yet.</li>
         </ul>
       </div>
     </details>

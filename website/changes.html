@@ -59,7 +59,7 @@
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Self-hosted optimizing backend <code>ZestSSA</code> written in Zest, with a BLAKE3 incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.26&times; faster on 10 CPU benchmarks and 14.0&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (NEON auto-vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS <code>aarch64</code>, and experimental GPU compute (SPIR-V 1.6 &amp; bare-metal AMD <code>gfx90c</code> <code>.hsaco</code>). WebAssembly (<code>wasm32</code>) and other architectures use the built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
+                <td>Self-hosted optimizing backend (<code>ZestSSA</code>) written in Zest, with incremental function caching and no LLVM. Targets Linux <code>x86_64</code> (1.26&times; faster on 10 CPU benchmarks and 14.0&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (ARM64 SIMD vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS Apple Silicon, and experimental GPU compute (Vulkan/SPIR-V and direct Linux AMD GPUs). WebAssembly (<code>wasm32</code>) and other architectures use built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
@@ -71,11 +71,11 @@
               </tr>
               <tr>
                 <td><strong>Formal Proofs</strong></td>
-                <td><code>proofs/lean4/</code> contains 50 Lean 4 theorems with 0 <code>sorry</code> placeholders, 233/233 differential <code>ZestSSA</code> backend tests, and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
+                <td><code>proofs/lean4/</code> contains 50 Lean 4 theorems with zero skipped or unfinished proofs, 233/233 differential <code>ZestSSA</code> backend tests, and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
               <tr>
                 <td><strong>Shared-Library Exports</strong></td>
-                <td>Fixed ELF symbol visibility so shared libraries only expose intended public functions instead of leaking internal helpers, cutting dynamic exports from 111 to 14 with 0 leaked <code>compiler_rt</code> symbols.</td>
+                <td>Fixed ELF symbol visibility so shared libraries only expose intended public functions instead of leaking internal helpers, cutting dynamic exports from 111 to 14 with 0 leaked internal runtime symbols.</td>
               </tr>
               <tr>
                 <td><strong>Versioning</strong></td>
@@ -90,11 +90,11 @@
     <h2>What Is Still Rough</h2>
     <p>Known gaps in <code>v0.2.0</code>:</p>
     <ul>
-      <li><strong>Large struct returns on <code>aarch64</code> (<code>sret</code>):</strong> NEON auto-vectorization has shipped (<code>338.6 ms</code> vs LLVM <code>354.3 ms</code> on Cortex-A76); large by-value struct returns remain in progress.</li>
-      <li><strong>Standalone <code>.c</code> files without LLVM:</strong> <code>-Duse-llvm=false</code> builds compile <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) requires an LLVM-enabled compiler or external C compiler (<code>aro</code> does not yet emit C object files).</li>
-      <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
-      <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
-      <li><strong>GPU backends:</strong> Experimental <code>std.zest.gpu</code> (SPIR-V 1.6, bare-metal AMD <code>/dev/kfd</code> <code>gfx90c</code>, <code>SimGpu</code>, and <code>std.zest.gpu.trace</code>) ships as a preview; NVIDIA PTX and Apple Metal backends are planned.</li>
+      <li><strong>ARM64 large returns:</strong> Functions returning large structs by value on ARM64 work via the fallback path, but aren't fully optimized yet.</li>
+      <li><strong>Compiling standalone <code>.c</code> source files without LLVM:</strong> Builds without LLVM handle <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) still requires an external C compiler.</li>
+      <li><strong>Binary size:</strong> Compiled binaries are currently larger than LLVM's; size optimizations and deduplication are planned for <code>v0.3.0</code>.</li>
+      <li><strong>Source lexing:</strong> Zest's own source-code lexer currently runs ~7% slower than LLVM (<code>795 ms</code> vs <code>741 ms</code>).</li>
+      <li><strong>GPU backends:</strong> Experimental GPU compute (<code>std.zest.gpu</code>) supports CPU simulation (<code>SimGpu</code>), Vulkan 1.2+, and direct Linux AMD GPUs; NVIDIA and Apple Metal backends are planned.</li>
     </ul>
 
     <h2>Roadmap</h2>
@@ -113,14 +113,14 @@
       <li>Compile-time memory safety in <code>.zest</code> files with a strict <code>.zest</code> / <code>.zig</code> boundary.</li>
       <li>Native <code>ZestSSA</code> backend on Linux <code>x86_64</code>/<code>aarch64</code> (AVX2 &amp; NEON auto-vectorization), Windows <code>x86_64</code>, and macOS <code>aarch64</code>.</li>
       <li><code>std.zest</code> standard library: <code>Arena</code>, <code>SlotMap</code>, <code>io_uring</code>/<code>IOCP</code>/<code>kqueue</code>, <code>SimIo</code>, <code>pprof</code>, and experimental <code>std.zest.gpu</code> + <code>std.zest.gpu.trace</code> preview.</li>
-      <li>50 Lean 4 theorems with 0 <code>sorry</code> placeholders and 233/233 differential backend tests.</li>
+      <li>50 Lean 4 theorems with zero skipped or unfinished proofs and 233/233 differential backend tests.</li>
     </ul>
 
     <h3><code>v0.3.0</code> &mdash; GPU Backends &amp; Scale <span class="badge badge-wip">Next</span></h3>
     <ul>
-      <li>Expand <code>std.zest.gpu</code> beyond SPIR-V and AMD <code>/dev/kfd</code> to NVIDIA PTX and Apple Metal.</li>
-      <li>Finish <code>aarch64</code> large struct returns (<code>sret</code>), shrink <code>.text</code> code size toward LLVM parity, and close the <code>Tokenizer.next</code> gap.</li>
-      <li>Add a parallel cold linker, fast incremental relinking, and expand standalone static <code>libc</code> without <code>-lc</code> to full <code>libm</code>, <code>string</code>, <code>stdlib</code>, and <code>stdio</code> verified against <code>libc-test</code>.</li>
+      <li>Expand GPU compute support to NVIDIA and Apple Metal.</li>
+      <li>Shrink compiled binary sizes toward LLVM parity and optimize remaining ARM64 edge cases.</li>
+      <li>Add a faster parallel linker, incremental relinking, and broader standalone C library support.</li>
     </ul>
 
     <h3><code>v1.0</code> &mdash; Self-Hosted Verified Toolchain <span class="badge badge-wip">Target</span></h3>

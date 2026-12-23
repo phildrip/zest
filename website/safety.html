@@ -215,7 +215,7 @@
           <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed. Tasks use <code>std.zest.Scope</code>, <code>TaskGroup</code>, <code>Future</code>, or <code>Channel</code> so they cannot outlive borrowed data.</li>
           <li><strong>Synchronized mutable globals:</strong> Mutable globals must use <code>std.atomic.Value</code> or <code>std.zest.Mutex(T)</code>.</li>
           <li><strong>File boundary:</strong> Checked <code>.zest</code> files cannot call <code>extern</code>, C bindings, or unchecked <code>.zig</code> directly.</li>
-          <li><strong>Fail-closed checker:</strong> Any language construct or IR operation not explicitly proven safe is rejected.</li>
+          <li><strong>Strict by default:</strong> Any expression the compiler cannot prove safe is rejected.</li>
         </ol>
         <div class="note">
           <strong>Runtime checks and scope:</strong> Null dereferences, slice bounds, integer overflow, and union tags are checked at runtime in <code>Debug</code> and <code>ReleaseSafe</code> builds, and elided by <code>ZestSSA</code> when proven safe. <code>ReleaseFast</code> disables those runtime checks. Deadlocks, out-of-memory aborts, logic errors, and unchecked <code>.zig</code> FFI code are outside the compile-time proof.
@@ -228,12 +228,12 @@
       <code>proofs/lean4/</code> holds 50 machine-checked Lean 4 theorems proving that Zest's core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key <code>ZestSSA</code> optimizer rewrites preserve exact program behavior.
     </p>
     <p>
-      Zest has zero <code>sorry</code> placeholders (unfinished proofs). <code>zest_verify</code> seals verified build artifacts with a BLAKE3 proof receipt.
+      All 50 proofs are complete, with zero skipped or unfinished proofs. <code>zest_verify</code> seals verified build artifacts with a BLAKE3 proof receipt.
     </p>
 
     <ul class="stat-chips" aria-label="Lean 4 verification metrics">
       <li class="stat-chip"><strong>50</strong><span>Lean 4 theorems</span></li>
-      <li class="stat-chip"><strong>0</strong><span><code>sorry</code> placeholders</span></li>
+      <li class="stat-chip"><strong>0</strong><span>unfinished proofs</span></li>
       <li class="stat-chip"><strong>233 / 233</strong><span>differential tests (<code>ZestSSA</code> vs reference evaluator)</span></li>
       <li class="stat-chip"><strong>BLAKE3</strong><span>proof receipts (<code>zest_verify</code>)</span></li>
     </ul>
