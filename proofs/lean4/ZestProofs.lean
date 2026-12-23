@@ -6,3 +6,5 @@ import ZestProofs.SsaIr
 import ZestProofs.SsaValidation
 import ZestProofs.Generated
 import ZestProofs.GeneratedProofs
+import ZestProofs.Http1Generated
+import ZestProofs.Http1Proofs

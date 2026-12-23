@@ -1,0 +1,669 @@
+//! Zero-copy, zero-allocation, `-fzest`-verified HTTP/1.1 parser built directly
+//! on top of the Lean-4-verified `http1_rules.zest` state machines.
+//!
+//! Why: Bridges machine-checked RFC 9110/9112 anti-smuggling proofs directly to
+//! native machine speed (`ZestSSA`, zero LLVM, zero raw pointers, zero heap).
+//!
+//! How:
+//! - Comptime `[256]u8` bitmask table (`char_flags`) is derived directly from
+//!   `rules.isTchar`, `rules.isFieldValueByte`, `rules.isRequestTargetByte`,
+//!   `rules.isReasonPhraseByte`, `rules.isDigit`, and `rules.hexDigitVal` so the
+//!   single-load hot-path scan is identical to the Lean-verified functions by
+//!   construction.
+//! - Zero-copy outputs store compact `(start: u32, len: u32)` `Span` index
+//!   ranges instead of raw slices (`Header` = 16 bytes, 4 headers per 64-byte
+//!   cache line, non-dangling, Core-Zest `type_wall`-clean). Call `.slice(buf)`
+//!   to project any `Span` back into `[]const u8`.
+//! - Line endings and header-name transitions delegate to `rules.stepLineByte`
+//!   and `rules.stepHeaderNameByte`; framing delegates to `rules.stepContentLength`,
+//!   `rules.stepTeHeaderStart`, `rules.stepTeCoding`, `rules.stepTeHeaderEnd`,
+//!   `rules.finalizeRequestFraming`, and `rules.classifyResponseFraming`.
+
+pub const rules = @import("http1_rules.zest");
+
+/// Maximum single HTTP/1.1 head buffer length indexable by `u32` `Span` offsets.
+pub const max_buf_len: usize = 0xFFFF_FFFF;
+
+const flag_tchar: u8 = 1 << 0;
+const flag_field_val: u8 = 1 << 1;
+const flag_target: u8 = 1 << 2;
+const flag_reason: u8 = 1 << 3;
+const flag_digit: u8 = 1 << 4;
+const flag_hex: u8 = 1 << 5;
+const flag_ows: u8 = 1 << 6;
+
+/// Single-load byte classification table derived at comptime directly from the
+/// Lean-4-exported predicates in `http1_rules.zest`.
+const char_flags: [256]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var tbl: [256]u8 = undefined;
+    var i: usize = 0;
+    while (i < 256) : (i += 1) {
+        const b: u8 = @intCast(i);
+        var f: u8 = 0;
+        if (rules.isTchar(b)) f |= flag_tchar;
+        if (rules.isFieldValueByte(b)) f |= flag_field_val;
+        if (rules.isRequestTargetByte(b)) f |= flag_target;
+        if (rules.isReasonPhraseByte(b)) f |= flag_reason;
+        if (rules.isDigit(b)) f |= flag_digit;
+        if (rules.hexDigitVal(b) != null) f |= flag_hex;
+        if (b == ' ' or b == '\t') f |= flag_ows;
+        tbl[i] = f;
+    }
+    break :blk tbl;
+};
+
+/// Branchless ASCII lowercasing table (identity outside `'A'..'Z'`, never aliases punctuation).
+const lower_lut: [256]u8 = blk: {
+    @setEvalBranchQuota(4000);
+    var tbl: [256]u8 = undefined;
+    var i: usize = 0;
+    while (i < 256) : (i += 1) {
+        const b: u8 = @intCast(i);
+        tbl[i] = if (b >= 'A' and b <= 'Z') b + 32 else b;
+    }
+    break :blk tbl;
+};
+
+/// Compact 8-byte zero-copy byte range into the caller's input buffer.
+/// Never stores a pointer, so it cannot dangle and satisfies Core Zest's `type_wall`.
+pub const Span = struct {
+    start: u32,
+    len: u32,
+
+    pub inline fn slice(self: Span, buf: []const u8) []const u8 {
+        const s: usize = @intCast(self.start);
+        const l: usize = @intCast(self.len);
+        return buf[s .. s + l];
+    }
+};
+
+pub const empty_span: Span = .{ .start = 0, .len = 0 };
+
+/// Compact 16-byte header entry (4 entries per 64-byte cache line) storing
+/// `(name, value)` byte spans into the input buffer.
+pub const Header = struct {
+    name_span: Span,
+    value_span: Span,
+
+    pub inline fn name(self: Header, buf: []const u8) []const u8 {
+        return self.name_span.slice(buf);
+    }
+
+    pub inline fn value(self: Header, buf: []const u8) []const u8 {
+        return self.value_span.slice(buf);
+    }
+};
+
+pub const empty_header: Header = .{
+    .name_span = empty_span,
+    .value_span = empty_span,
+};
+
+/// Outcome of a streaming parse attempt: complete (`ok`), truncated TCP read
+/// (`need_more`), or malformed / smuggling input (`err`).
+pub const ParseStatus = enum(u8) {
+    ok,
+    need_more,
+    err,
+};
+
+/// Supported HTTP/1.x wire versions (strict case-sensitive match).
+pub const HttpVersion = enum(u8) {
+    http_1_0,
+    http_1_1,
+};
+
+/// Parsed `Connection` persistence directive.
+pub const ConnectionKind = enum(u8) {
+    default,
+    close,
+    keep_alive,
+};
+
+/// Parsed HTTP/1.x request head metadata (zero-copy `Span` ranges into input `buf`).
+pub const Request = struct {
+    method: Span,
+    target: Span,
+    version: HttpVersion,
+    header_count: usize,
+    bytes_consumed: usize,
+    framing: rules.RequestFramingKind,
+    content_length: u64,
+    connection: ConnectionKind,
+    has_host: bool,
+};
+
+pub const RequestParseResult = struct {
+    status: ParseStatus,
+    request: Request,
+};
+
+/// Parsed HTTP/1.x response head metadata (zero-copy `Span` ranges into input `buf`).
+pub const Response = struct {
+    version: HttpVersion,
+    status_code: u16,
+    reason: Span,
+    header_count: usize,
+    bytes_consumed: usize,
+    framing: rules.ResponseFramingKind,
+    content_length: u64,
+    connection: ConnectionKind,
+};
+
+pub const ResponseParseResult = struct {
+    status: ParseStatus,
+    response: Response,
+};
+
+/// Outcome of parsing zero or more `1xx` interim responses (e.g. `103 Early Hints`)
+/// followed by a final response (or `101 Switching Protocols`).
+pub const ResponseChainResult = struct {
+    status: ParseStatus,
+    interim_count: usize,
+    final_response: Response,
+    total_bytes_consumed: usize,
+};
+
+/// Parsed HTTP/1.1 chunk header line (`<hex-size>[;<chunk-ext>]\r\n`).
+pub const ChunkHeader = struct {
+    size: u64,
+    ext: Span,
+    bytes_consumed: usize,
+};
+
+pub const ChunkHeaderResult = struct {
+    status: ParseStatus,
+    chunk: ChunkHeader,
+};
+
+const empty_req: Request = .{
+    .method = empty_span,
+    .target = empty_span,
+    .version = .http_1_1,
+    .header_count = 0,
+    .bytes_consumed = 0,
+    .framing = .reject,
+    .content_length = 0,
+    .connection = .default,
+    .has_host = false,
+};
+
+const empty_resp: Response = .{
+    .version = .http_1_1,
+    .status_code = 0,
+    .reason = empty_span,
+    .header_count = 0,
+    .bytes_consumed = 0,
+    .framing = .reject,
+    .content_length = 0,
+    .connection = .default,
+};
+
+const empty_chunk: ChunkHeader = .{
+    .size = 0,
+    .ext = empty_span,
+    .bytes_consumed = 0,
+};
+
+inline fn makeSpan(start: usize, end: usize) Span {
+    return .{
+        .start = @intCast(start),
+        .len = @intCast(end - start),
+    };
+}
+
+inline fn eqIgnoreCaseLower(input: []const u8, comptime lower_lit: []const u8) bool {
+    if (input.len != lower_lit.len) return false;
+    var i: usize = 0;
+    while (i < lower_lit.len) : (i += 1) {
+        if (lower_lut[input[i]] != lower_lit[i]) return false;
+    }
+    return true;
+}
+
+inline fn trimOwsBounds(buf: []const u8, start_in: usize, end_in: usize) struct { start: usize, end: usize } {
+    var start = start_in;
+    var end = end_in;
+    while (start < end and (char_flags[buf[start]] & flag_ows) != 0) : (start += 1) {}
+    while (end > start and (char_flags[buf[end - 1]] & flag_ows) != 0) : (end -= 1) {}
+    return .{ .start = start, .end = end };
+}
+
+inline fn trimOws(slice: []const u8) []const u8 {
+    const b = trimOwsBounds(slice, 0, slice.len);
+    return slice[b.start..b.end];
+}
+
+/// Validates and consumes a strict CRLF terminator using `rules.stepLineByte`.
+/// Assumes `pos < buf.len` and `buf[pos]` is not a valid in-line byte.
+inline fn consumeCrlf(buf: []const u8, pos: usize) ParseStatus {
+    const s1 = rules.stepLineByte(.in_line, buf[pos]);
+    if (s1 != .saw_cr) return .err;
+    if (pos + 1 >= buf.len) return .need_more;
+    const s2 = rules.stepLineByte(s1, buf[pos + 1]);
+    return if (s2 == .done) .ok else .err;
+}
+
+/// Parses strict exact `"HTTP/1.1"` or `"HTTP/1.0"` starting at `pos`.
+inline fn parseVersion(buf: []const u8, pos: usize) struct { status: ParseStatus, ver: HttpVersion } {
+    const rem = buf.len - pos;
+    if (rem < 8) {
+        const ref = "HTTP/1.";
+        var i: usize = 0;
+        while (i < rem) : (i += 1) {
+            if (i < 7 and buf[pos + i] != ref[i]) return .{ .status = .err, .ver = .http_1_1 };
+        }
+        return .{ .status = .need_more, .ver = .http_1_1 };
+    }
+    if (buf[pos] != 'H' or buf[pos + 1] != 'T' or buf[pos + 2] != 'T' or buf[pos + 3] != 'P' or
+        buf[pos + 4] != '/' or buf[pos + 5] != '1' or buf[pos + 6] != '.')
+    {
+        return .{ .status = .err, .ver = .http_1_1 };
+    }
+    if (buf[pos + 7] == '1') return .{ .status = .ok, .ver = .http_1_1 };
+    if (buf[pos + 7] == '0') return .{ .status = .ok, .ver = .http_1_0 };
+    return .{ .status = .err, .ver = .http_1_1 };
+}
+
+fn parseStrictContentLength(val: []const u8) ?u64 {
+    if (val.len == 0) return null;
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < val.len) : (i += 1) {
+        acc = rules.accumDecimalLen(acc, val[i]) orelse return null;
+    }
+    return acc;
+}
+
+fn parseTeCodingToken(tok: []const u8) rules.TeCoding {
+    if (tok.len == 7 and eqIgnoreCaseLower(tok, "chunked")) return .chunked;
+    if (tok.len == 4 and eqIgnoreCaseLower(tok, "gzip")) return .gzip;
+    if (tok.len == 7 and eqIgnoreCaseLower(tok, "deflate")) return .deflate;
+    if (tok.len == 8 and eqIgnoreCaseLower(tok, "compress")) return .compress;
+    return .invalid;
+}
+
+fn applyTransferEncoding(st: rules.FramingState, raw_val: []const u8) rules.FramingState {
+    var cur = rules.stepTeHeaderStart(st);
+    if (cur.invalid) return cur;
+
+    var start: usize = 0;
+    var i: usize = 0;
+    while (true) {
+        if (i == raw_val.len or raw_val[i] == ',') {
+            const tok = trimOws(raw_val[start..i]);
+            if (tok.len == 0) return rules.invalidFraming();
+            cur = rules.stepTeCoding(cur, parseTeCodingToken(tok));
+            if (cur.invalid) return cur;
+            if (i == raw_val.len) break;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return rules.stepTeHeaderEnd(cur);
+}
+
+fn applyConnectionHeader(cur: ConnectionKind, raw_val: []const u8) ConnectionKind {
+    var out = cur;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (true) {
+        if (i == raw_val.len or raw_val[i] == ',') {
+            const tok = trimOws(raw_val[start..i]);
+            if (tok.len == 5 and eqIgnoreCaseLower(tok, "close")) {
+                out = .close;
+            } else if (tok.len == 10 and eqIgnoreCaseLower(tok, "keep-alive") and out != .close) {
+                out = .keep_alive;
+            }
+            if (i == raw_val.len) break;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+const HeaderLoopResult = struct {
+    status: ParseStatus,
+    pos: usize,
+    header_count: usize,
+    framing: rules.FramingState,
+    connection: ConnectionKind,
+    has_host: bool,
+};
+
+/// Validates a complete `Host` header value against the Lean-verified
+/// RFC 9110 §7.2 `rules.stepHostByte` / `rules.finalizeHost` FSM.
+///
+/// Why: Rejects authority-confusion attacks (`user@host`, `host/path`, `host?q`),
+/// unclosed/nested IPv6 brackets, empty hosts/ports, and ports `> 65535`.
+inline fn isValidHostValue(val: []const u8) bool {
+    var st = rules.initHost();
+    var i: usize = 0;
+    while (i < val.len) : (i += 1) {
+        st = rules.stepHostByte(st, val[i]);
+        if (st.phase == .err) return false;
+    }
+    return rules.finalizeHost(st);
+}
+
+/// Shared strict header-block parser for both requests and responses.
+/// Enforces `rules.stepHeaderNameByte`, `rules.stepLineByte`, bounded
+/// `headers_out`, strict `Host` (requests), `Content-Length`, and `Transfer-Encoding`.
+/// All emitted `Span` offsets are relative to `buf` (not `start_pos`).
+fn parseHeaders(
+    buf: []const u8,
+    start_pos: usize,
+    is_request: bool,
+    headers_out: []Header,
+) HeaderLoopResult {
+    var pos = start_pos;
+    var count: usize = 0;
+    var framing = rules.initFraming();
+    var conn: ConnectionKind = .default;
+    var has_host = false;
+
+    while (true) {
+        if (pos >= buf.len) {
+            return .{ .status = .need_more, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+        const first = buf[pos];
+        if (first == '\r') {
+            const crlf = consumeCrlf(buf, pos);
+            if (crlf != .ok) {
+                return .{ .status = crlf, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+            }
+            return .{ .status = .ok, .pos = pos + 2, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+        // First byte must satisfy `stepHeaderNameByte(.start, b) == .in_name`.
+        if ((char_flags[first] & flag_tchar) == 0) {
+            return .{ .status = .err, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+
+        const name_start = pos;
+        pos += 1;
+        while (pos < buf.len and (char_flags[buf[pos]] & flag_tchar) != 0) : (pos += 1) {}
+        if (pos >= buf.len) {
+            return .{ .status = .need_more, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+        if (rules.stepHeaderNameByte(.in_name, buf[pos]) != .after_colon) {
+            return .{ .status = .err, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+        const name_end = pos;
+        const name = buf[name_start..name_end];
+        pos += 1; // skip ':'
+
+        const raw_val_start = pos;
+        while (pos < buf.len and (char_flags[buf[pos]] & flag_field_val) != 0) : (pos += 1) {}
+        if (pos >= buf.len) {
+            return .{ .status = .need_more, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+        const raw_val_end = pos;
+        const crlf = consumeCrlf(buf, pos);
+        if (crlf != .ok) {
+            return .{ .status = crlf, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+        pos += 2;
+
+        const vb = trimOwsBounds(buf, raw_val_start, raw_val_end);
+        const val = buf[vb.start..vb.end];
+
+        // Length-switched dispatch avoids string comparisons on unrelated headers.
+        switch (name.len) {
+            4 => {
+                if (is_request and eqIgnoreCaseLower(name, "host")) {
+                    if (has_host or !isValidHostValue(val)) {
+                        return .{ .status = .err, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+                    }
+                    has_host = true;
+                }
+            },
+            10 => {
+                if (eqIgnoreCaseLower(name, "connection")) {
+                    conn = applyConnectionHeader(conn, val);
+                }
+            },
+            14 => {
+                if (eqIgnoreCaseLower(name, "content-length")) {
+                    const cl = parseStrictContentLength(val) orelse {
+                        return .{ .status = .err, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+                    };
+                    framing = rules.stepContentLength(framing, cl);
+                    if (framing.invalid) {
+                        return .{ .status = .err, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+                    }
+                }
+            },
+            17 => {
+                if (eqIgnoreCaseLower(name, "transfer-encoding")) {
+                    framing = applyTransferEncoding(framing, val);
+                    if (framing.invalid) {
+                        return .{ .status = .err, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+                    }
+                }
+            },
+            else => {},
+        }
+
+        if (count >= headers_out.len) {
+            return .{ .status = .err, .pos = pos, .header_count = count, .framing = framing, .connection = conn, .has_host = has_host };
+        }
+        headers_out[count] = .{
+            .name_span = makeSpan(name_start, name_end),
+            .value_span = makeSpan(vb.start, vb.end),
+        };
+        count += 1;
+    }
+}
+
+/// Parses a single HTTP/1.x request head strictly and zero-copy into `headers_out`.
+pub fn parseRequest(buf: []const u8, headers_out: []Header) RequestParseResult {
+    if (buf.len > max_buf_len) return .{ .status = .err, .request = empty_req };
+    var pos: usize = 0;
+    if (pos >= buf.len) return .{ .status = .need_more, .request = empty_req };
+
+    const method_start = pos;
+    while (pos < buf.len and (char_flags[buf[pos]] & flag_tchar) != 0) : (pos += 1) {}
+    if (pos >= buf.len) return .{ .status = .need_more, .request = empty_req };
+    if (pos == method_start or buf[pos] != ' ') return .{ .status = .err, .request = empty_req };
+    const method_end = pos;
+    pos += 1;
+
+    const target_start = pos;
+    while (pos < buf.len and (char_flags[buf[pos]] & flag_target) != 0) : (pos += 1) {}
+    if (pos >= buf.len) return .{ .status = .need_more, .request = empty_req };
+    if (pos == target_start or buf[pos] != ' ') return .{ .status = .err, .request = empty_req };
+    const target_end = pos;
+    pos += 1;
+
+    const ver_res = parseVersion(buf, pos);
+    if (ver_res.status != .ok) return .{ .status = ver_res.status, .request = empty_req };
+    pos += 8;
+
+    if (pos >= buf.len) return .{ .status = .need_more, .request = empty_req };
+    const crlf = consumeCrlf(buf, pos);
+    if (crlf != .ok) return .{ .status = crlf, .request = empty_req };
+    pos += 2;
+
+    const hres = parseHeaders(buf, pos, true, headers_out);
+    if (hres.status != .ok) return .{ .status = hres.status, .request = empty_req };
+
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one non-empty Host.
+    if (ver_res.ver == .http_1_1 and !hres.has_host) {
+        return .{ .status = .err, .request = empty_req };
+    }
+
+    const framing_kind = rules.finalizeRequestFraming(ver_res.ver == .http_1_0, hres.framing);
+    if (framing_kind == .reject) {
+        return .{ .status = .err, .request = empty_req };
+    }
+
+    return .{
+        .status = .ok,
+        .request = .{
+            .method = makeSpan(method_start, method_end),
+            .target = makeSpan(target_start, target_end),
+            .version = ver_res.ver,
+            .header_count = hres.header_count,
+            .bytes_consumed = hres.pos,
+            .framing = framing_kind,
+            .content_length = if (hres.framing.has_cl) hres.framing.content_length else 0,
+            .connection = hres.connection,
+            .has_host = hres.has_host,
+        },
+    };
+}
+
+/// Parses a single HTTP/1.x response head starting at `start_pos` inside `buf`.
+///
+/// Why: Keeping `buf` un-sliced ensures every emitted `Span` (`reason`,
+/// `headers_out[i].name_span`, `headers_out[i].value_span`) stays indexed
+/// relative to the caller's original `buf` even when `parseResponseChain` skips
+/// one or more `1xx` interim responses. `bytes_consumed` reports only the
+/// bytes consumed by this single response (`hres.pos - start_pos`).
+///
+/// How: Accepts optional second `SP` after the 3-digit status code per RFC 9112 §4
+/// (`HTTP/1.1 200\r\n` yields empty `reason` span; anything other than `' '` or
+/// `'\r'` fails with `.err`). Delegates framing rules to `rules.classifyResponseFraming`.
+pub fn parseResponseAt(buf: []const u8, start_pos: usize, is_head_req: bool, headers_out: []Header) ResponseParseResult {
+    if (buf.len > max_buf_len or start_pos > buf.len) return .{ .status = .err, .response = empty_resp };
+    var pos: usize = start_pos;
+    const ver_res = parseVersion(buf, pos);
+    if (ver_res.status != .ok) return .{ .status = ver_res.status, .response = empty_resp };
+    pos += 8;
+
+    if (pos >= buf.len) return .{ .status = .need_more, .response = empty_resp };
+    if (buf[pos] != ' ') return .{ .status = .err, .response = empty_resp };
+    pos += 1;
+
+    if (buf.len - pos < 3) {
+        var i: usize = pos;
+        while (i < buf.len) : (i += 1) {
+            if ((char_flags[buf[i]] & flag_digit) == 0) return .{ .status = .err, .response = empty_resp };
+        }
+        return .{ .status = .need_more, .response = empty_resp };
+    }
+    const d0 = buf[pos];
+    const d1 = buf[pos + 1];
+    const d2 = buf[pos + 2];
+    if ((char_flags[d0] & flag_digit) == 0 or
+        (char_flags[d1] & flag_digit) == 0 or
+        (char_flags[d2] & flag_digit) == 0)
+    {
+        return .{ .status = .err, .response = empty_resp };
+    }
+    const status_code: u16 = @as(u16, d0 - '0') * 100 + @as(u16, d1 - '0') * 10 + @as(u16, d2 - '0');
+    if (status_code < 100 or status_code > 599) return .{ .status = .err, .response = empty_resp };
+    pos += 3;
+
+    if (pos >= buf.len) return .{ .status = .need_more, .response = empty_resp };
+    var reason_span: Span = empty_span;
+    if (buf[pos] == ' ') {
+        pos += 1;
+        const reason_start = pos;
+        while (pos < buf.len and (char_flags[buf[pos]] & flag_reason) != 0) : (pos += 1) {}
+        if (pos >= buf.len) return .{ .status = .need_more, .response = empty_resp };
+        reason_span = makeSpan(reason_start, pos);
+    } else if (buf[pos] != '\r') {
+        return .{ .status = .err, .response = empty_resp };
+    }
+
+    const crlf = consumeCrlf(buf, pos);
+    if (crlf != .ok) return .{ .status = crlf, .response = empty_resp };
+    pos += 2;
+
+    const hres = parseHeaders(buf, pos, false, headers_out);
+    if (hres.status != .ok) return .{ .status = hres.status, .response = empty_resp };
+
+    const framing_kind = rules.classifyResponseFraming(ver_res.ver == .http_1_0, status_code, is_head_req, hres.framing);
+    if (framing_kind == .reject) {
+        return .{ .status = .err, .response = empty_resp };
+    }
+
+    return .{
+        .status = .ok,
+        .response = .{
+            .version = ver_res.ver,
+            .status_code = status_code,
+            .reason = reason_span,
+            .header_count = hres.header_count,
+            .bytes_consumed = hres.pos - start_pos,
+            .framing = framing_kind,
+            .content_length = if (hres.framing.has_cl) hres.framing.content_length else 0,
+            .connection = hres.connection,
+        },
+    };
+}
+
+/// Parses a single HTTP/1.x response head strictly and zero-copy into `headers_out`.
+pub fn parseResponse(buf: []const u8, is_head_req: bool, headers_out: []Header) ResponseParseResult {
+    return parseResponseAt(buf, 0, is_head_req, headers_out);
+}
+
+/// Parses zero or more `1xx` interim responses (such as `100 Continue` or
+/// `103 Early Hints`) followed by the final response (or `101 Switching Protocols`).
+/// All returned `Span`s are indexed relative to `buf`.
+pub fn parseResponseChain(buf: []const u8, is_head_req: bool, headers_out: []Header) ResponseChainResult {
+    if (buf.len > max_buf_len) {
+        return .{ .status = .err, .interim_count = 0, .final_response = empty_resp, .total_bytes_consumed = 0 };
+    }
+    var offset: usize = 0;
+    var interim_count: usize = 0;
+    while (true) {
+        const res = parseResponseAt(buf, offset, is_head_req, headers_out);
+        if (res.status != .ok) {
+            return .{ .status = res.status, .interim_count = interim_count, .final_response = empty_resp, .total_bytes_consumed = offset };
+        }
+        offset += res.response.bytes_consumed;
+        if (res.response.framing == .interim_no_body and res.response.status_code != 101) {
+            interim_count += 1;
+            continue;
+        }
+        return .{
+            .status = .ok,
+            .interim_count = interim_count,
+            .final_response = res.response,
+            .total_bytes_consumed = offset,
+        };
+    }
+}
+
+/// Parses a strict HTTP/1.1 chunk-size header (`<hex-size>[;<chunk-ext>]\r\n`).
+/// Rejects empty sizes, signs, overflow past `max_body_len`, bare CR/LF, and CTL/NUL in extensions.
+pub fn parseChunkHeader(buf: []const u8) ChunkHeaderResult {
+    if (buf.len == 0 or buf.len > max_buf_len) {
+        const st: ParseStatus = if (buf.len == 0) .need_more else .err;
+        return .{ .status = st, .chunk = empty_chunk };
+    }
+    if ((char_flags[buf[0]] & flag_hex) == 0) return .{ .status = .err, .chunk = empty_chunk };
+
+    var size: u64 = 0;
+    var pos: usize = 0;
+    while (pos < buf.len and (char_flags[buf[pos]] & flag_hex) != 0) : (pos += 1) {
+        size = rules.accumChunkHex(size, buf[pos]) orelse {
+            return .{ .status = .err, .chunk = empty_chunk };
+        };
+    }
+    if (pos >= buf.len) return .{ .status = .need_more, .chunk = empty_chunk };
+
+    var ext: Span = empty_span;
+    if (buf[pos] == ';') {
+        pos += 1;
+        const ext_start = pos;
+        while (pos < buf.len and (char_flags[buf[pos]] & flag_field_val) != 0) : (pos += 1) {}
+        if (pos >= buf.len) return .{ .status = .need_more, .chunk = empty_chunk };
+        ext = makeSpan(ext_start, pos);
+    }
+
+    const crlf = consumeCrlf(buf, pos);
+    if (crlf != .ok) return .{ .status = crlf, .chunk = empty_chunk };
+    return .{
+        .status = .ok,
+        .chunk = .{
+            .size = size,
+            .ext = ext,
+            .bytes_consumed = pos + 2,
+        },
+    };
+}
