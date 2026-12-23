@@ -65,6 +65,7 @@ fn isPureForGvn(op: Opcode) bool {
         .vselect,
         .vmovemask,
         .vshufb,
+        .vshift_imm,
         .stack_addr,
         .sym_addr,
         .arg_addr,
@@ -225,6 +226,12 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .ty = inst.ty,
             .a = inst.data.bin.a.index(),
             .b = inst.data.bin.b.index(),
+        },
+        .vshift_imm => .{
+            .op = .vshift_imm,
+            .ty = inst.ty,
+            .extra = (@as(u16, @backingInt(inst.data.vshift_imm.op)) << 12) | (@as(u16, @backingInt(inst.data.vshift_imm.elem)) << 8) | inst.data.vshift_imm.amt,
+            .a = inst.data.vshift_imm.a.index(),
         },
         .stack_addr => .{
             .op = .stack_addr,

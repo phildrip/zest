@@ -1814,6 +1814,7 @@ const Ctx = struct {
 
             // x86-specific SIMD ops and GPU compute ops are not lowered on AArch64.
             .vshufb,
+            .vshift_imm,
             .gpu_builtin,
             .gpu_push_const,
             .gpu_shared_ptr,
@@ -1934,6 +1935,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },
+        .vshift_imm => counts[inst.data.vshift_imm.a.index()] += 1,
         .gpu_subgroup => counts[inst.data.gpu_subgroup.a.index()] += 1,
         .gpu_atomic => {
             counts[inst.data.gpu_atomic.ptr.index()] += 1;

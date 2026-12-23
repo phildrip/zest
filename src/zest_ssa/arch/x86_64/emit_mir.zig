@@ -3258,6 +3258,36 @@ const Emitter = struct {
                     try self.asmRR(.{ .p_b, .shuf }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]));
                 }
             },
+            .vshift_imm => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const op: ir.VecShiftOp = @fromBackingInt(@as(u8, @truncate(inst.payload >> 16)));
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @truncate(inst.payload >> 8)));
+                const amt: u8 = @truncate(inst.payload & 0xff);
+                assert(!(op == .shr_s and elem == .i64));
+                const use_vex = bs == 32 or self.has_avx;
+                const fix: Mir.Inst.Fixes = switch (elem) {
+                    .i16 => if (use_vex) .vp_w else .p_w,
+                    .i32 => if (use_vex) .vp_d else .p_d,
+                    .i64 => if (use_vex) .vp_q else .p_q,
+                    else => unreachable,
+                };
+                const tag: Mir.Inst.Tag = switch (op) {
+                    .shl => .sll,
+                    .shr_u => .srl,
+                    .shr_s => .sra,
+                };
+                if (use_vex) {
+                    try self.asmRRI_u(
+                        .{ fix, tag },
+                        xtarget.fpRegWidth(regs[0], bs),
+                        xtarget.fpRegWidth(regs[1], bs),
+                        amt,
+                    );
+                } else {
+                    assert(regs[0] == regs[1]);
+                    try self.asmRI_u(.{ fix, tag }, xtarget.fpReg(regs[0]), amt);
+                }
+            },
             .icmp => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 if (folded) |f| {
@@ -7297,5 +7327,181 @@ test "Phase 4C R1 Defect 1: shared trampoline move_reg hoisting & bypass for br_
         }
         try testing.expectEqual(@as(usize, 1), r8_from_r9_moves);
         try testing.expect(move_idx.? < cmp_or_test_idx.?);
+    }
+}
+
+test "vshift_imm: emitMir encodes SSE2 psll/psrl/psra and AVX/AVX2 vpsll/vpsrl/vpsra" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+
+    // 1. SSE2 baseline (.v128, has_avx = false): 2-op ri_u (.p_w/.p_d/.p_q + .sll/.srl/.sra)
+    {
+        var f = ir.Func.init("emit_vshift_sse2", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v0 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const s1 = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shl, .elem = .i16, .amt = 3, .a = v0 } });
+        const s2 = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i32, .amt = 17, .a = s1 } });
+        const s3 = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shr_s, .elem = .i32, .amt = 5, .a = s2 } });
+        const s4 = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shl, .elem = .i64, .amt = 7, .a = s3 } });
+        _ = try f.addRet(gpa, bb0, &.{s4});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_psllw = false;
+        var saw_psrld = false;
+        var saw_psrad = false;
+        var saw_psllq = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (ops == .ri_u) {
+                if (tag == .sll and data.ri.fixes == .p_w and data.ri.i == 3) saw_psllw = true;
+                if (tag == .srl and data.ri.fixes == .p_d and data.ri.i == 17) saw_psrld = true;
+                if (tag == .sra and data.ri.fixes == .p_d and data.ri.i == 5) saw_psrad = true;
+                if (tag == .sll and data.ri.fixes == .p_q and data.ri.i == 7) saw_psllq = true;
+            }
+        }
+        try testing.expect(saw_psllw and saw_psrld and saw_psrad and saw_psllq);
+    }
+
+    // 2. AVX2 (.v256, has_avx = true, has_avx2 = true): 3-op rri_u (.vp_w/.vp_d/.vp_q + .sll/.srl/.sra)
+    {
+        var f = ir.Func.init("emit_vshift_avx2", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v256);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v0 = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const s1 = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i32, .amt = 17, .a = v0 } });
+        const s2 = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shr_s, .elem = .i16, .amt = 4, .a = s1 } });
+        const s3 = try f.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i64, .amt = 9, .a = s2 } });
+        _ = try f.addRet(gpa, bb0, &.{s3});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_avx = true, .has_avx2 = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_vpsrld = false;
+        var saw_vpsraw = false;
+        var saw_vpsrlq = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (ops == .rri_u) {
+                if (tag == .srl and data.rri.fixes == .vp_d and data.rri.i == 17) saw_vpsrld = true;
+                if (tag == .sra and data.rri.fixes == .vp_w and data.rri.i == 4) saw_vpsraw = true;
+                if (tag == .srl and data.rri.fixes == .vp_q and data.rri.i == 9) saw_vpsrlq = true;
+            }
+        }
+        try testing.expect(saw_vpsrld and saw_vpsraw and saw_vpsrlq);
+    }
+
+    // 3. SSE2 (.tied = 1) with live source `v0` across `vshift_imm`: must preserve `v0`
+    //    (dst != src or copy inserted before psrld so `v0 + (v0 >> 17)` is intact).
+    {
+        var f = ir.Func.init("emit_vshift_sse2_live_src", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v0 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const s = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i32, .amt = 17, .a = v0 } });
+        const out = try f.appendInst(gpa, bb0, .vbin, .v128, .{ .vbin = .{ .op = .add, .elem = .i32, .a = s, .b = v0 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var psrld_reg: ?Register = null;
+        var saw_paddd_distinct = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (ops == .ri_u and tag == .srl and data.ri.fixes == .p_d and data.ri.i == 17) {
+                psrld_reg = data.ri.r1;
+            }
+            if (ops == .rr and tag == .add and data.rr.fixes == .p_d) {
+                if (data.rr.r1 != data.rr.r2) saw_paddd_distinct = true;
+            }
+        }
+        try testing.expect(psrld_reg != null);
+        try testing.expect(saw_paddd_distinct);
+    }
+
+    // 4. AVX1-only .v128 (`has_avx = true, has_avx2 = false`): emits 3-op `rri_u` on `xmm`.
+    {
+        var f = ir.Func.init("emit_vshift_avx1_v128", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .v128);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v0 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const s = try f.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shr_u, .elem = .i32, .amt = 17, .a = v0 } });
+        _ = try f.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_avx = true, .has_avx2 = false });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_vpsrld_xmm = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (ops == .rri_u and tag == .srl and data.rri.fixes == .vp_d and data.rri.i == 17) {
+                saw_vpsrld_xmm = true;
+            }
+        }
+        try testing.expect(saw_vpsrld_xmm);
+    }
+
+    // 5. Negative x86_64 isel gating: .v256 requires has_avx2, and .shr_s + .i64 is unsupported.
+    {
+        var f_v256 = ir.Func.init("isel_reject_v256_no_avx2", .{ .ptr_bits = 64, .endian = .little });
+        defer f_v256.deinit(gpa);
+        try f_v256.addRetType(gpa, .v256);
+        const bb0 = try f_v256.addBlock(gpa);
+        const v = try f_v256.addBlockParam(gpa, bb0, .v256);
+        const s = try f_v256.appendInst(gpa, bb0, .vshift_imm, .v256, .{ .vshift_imm = .{ .op = .shl, .elem = .i32, .amt = 3, .a = v } });
+        _ = try f_v256.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f_v256);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, isel.select(gpa, &f_v256, &cfg, .{ .has_avx = true, .has_avx2 = false }));
+    }
+    {
+        var f_sra64 = ir.Func.init("isel_reject_shrs_i64", .{ .ptr_bits = 64, .endian = .little });
+        defer f_sra64.deinit(gpa);
+        try f_sra64.addRetType(gpa, .v128);
+        const bb0 = try f_sra64.addBlock(gpa);
+        const v = try f_sra64.addBlockParam(gpa, bb0, .v128);
+        const s = try f_sra64.appendInst(gpa, bb0, .vshift_imm, .v128, .{ .vshift_imm = .{ .op = .shr_s, .elem = .i64, .amt = 5, .a = v } });
+        _ = try f_sra64.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f_sra64);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, isel.select(gpa, &f_sra64, &cfg, .{ .has_avx = true, .has_avx2 = true }));
     }
 }

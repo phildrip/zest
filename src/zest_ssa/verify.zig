@@ -385,6 +385,16 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 return error.TypeMismatch;
             }
         },
+        .vshift_imm => {
+            const vs = inst.data.vshift_imm;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vs.a).ty != inst.ty) return error.TypeMismatch;
+            switch (vs.elem) {
+                .i16, .i32, .i64 => {},
+                else => return error.TypeMismatch,
+            }
+            if (vs.amt >= vs.elem.bitWidth()) return error.InvalidImmediate;
+        },
         .undef => {
             if (inst.ty == .void) return error.TypeMismatch;
         },

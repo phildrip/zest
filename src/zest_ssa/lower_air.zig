@@ -2284,17 +2284,18 @@ const LowerCtx = struct {
                             return .{ .scalar = id };
                         }
                     }
-                    // Materialize non-zero 16-byte SIMD vector constants from a `.rodata` UAV
-                    // via `.sym_addr` + `.load .v128` (endian-exact across all element types and
+                    // Materialize non-zero 16-byte / 32-byte SIMD vector constants from a `.rodata` UAV
+                    // via `.sym_addr` + `.load .v128/.v256` (endian-exact across all element types and
                     // aggregate storages: `.repeated_elem`, `.elems`, `.bytes`).
-                    if (sty == .v128 and !val.isUndef(zcu) and ty.abiSize(zcu) == 16) {
+                    if (((sty == .v128 and ty.abiSize(zcu) == 16) or (sty == .v256 and ty.abiSize(zcu) == 32)) and !val.isUndef(zcu)) {
                         const orig_ptr_ty = try self.pt.singleConstPtrType(ty);
                         const uav_idx = try self.func.addUav(self.gpa, @backingInt(val_ip), @backingInt(orig_ptr_ty.toIntern()));
                         const uav_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
                             .sym = .{ .kind = .uav, .id = uav_idx },
                         });
-                        const al = ty.abiAlignment(zcu).toByteUnits() orelse 16;
-                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .load, .v128, .{
+                        const default_al: u32 = if (sty == .v256) 32 else 16;
+                        const al = ty.abiAlignment(zcu).toByteUnits() orelse default_al;
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
                             .load = .{ .ptr = uav_ptr, .off = 0, .flags = memFlagsForAlign(al, false) },
                         });
                         return .{ .scalar = id };
@@ -3069,7 +3070,13 @@ const LowerCtx = struct {
                         continue;
                     }
                     if (self.mapVectorType(ty)) |vt| {
-                        if (tag == .mul or tag == .mul_wrap or tag == .mul_optimized) {
+                        const target = zcu.getTarget();
+                        const vec_mul_ok = target.cpu.arch == .x86_64 and switch (vt.elem) {
+                            .f32, .f64, .i16 => true,
+                            .i32 => vt.sty == .v256 or target.cpu.has(.x86, .sse4_1) or target.cpu.has(.x86, .avx),
+                            else => false,
+                        };
+                        if ((tag == .mul or tag == .mul_wrap or tag == .mul_optimized) and !vec_mul_ok) {
                             const len: usize = @intCast(ty.vectorLen(zcu));
                             const elem_sty = vt.elem.scalarType();
                             const elem_bytes = vt.elem.byteSize();
@@ -3102,6 +3109,7 @@ const LowerCtx = struct {
                         const vop: ir.VecBinOp = switch (tag) {
                             .add, .add_wrap, .add_optimized => .add,
                             .sub, .sub_wrap, .sub_optimized => .sub,
+                            .mul, .mul_wrap, .mul_optimized => .mul,
                             else => unreachable,
                         };
                         const a = try self.lowerScalarRef(bin.lhs);
@@ -9113,11 +9121,12 @@ const LowerCtx = struct {
         return .{ .scalar = p };
     }
 
-    /// Lowers `.shl`/`.shl_exact`/`.shr`/`.shr_exact` on a 128-bit integer `@Vector`
-    /// (e.g. `math.rotr(@Vector(4, u32), x, r)` in `crypto.blake3.roundFnVec`) lane-by-lane
-    /// via `vextract` + scalar shift + `vinsert`. Supports interned constant shift vectors
-    /// (including `@splat(c)` of narrower `Log2Int(Elem)` type) and matching `.v128` shift
-    /// vectors; leaves dynamic mismatched-width or `.v256` vector shifts fail-closed.
+    /// Lowers `.shl`/`.shl_exact`/`.shr`/`.shr_exact` on a 128-bit or 256-bit integer `@Vector`.
+    /// Uniform compile-time constant shifts on supported integer elements (`.i16`/`.i32`, plus
+    /// `.i64` for `shl`/`shr_u`) lower directly to a single `.vshift_imm` (`[v]psll/psrl/psra`)
+    /// on x86_64 (or identity for `amt == 0`). Non-uniform or `.i8`/AArch64 `.v128` shifts fall
+    /// back to lane-by-lane `vextract` + scalar shift + `vinsert`; unsupported `.v256` shifts
+    /// fail closed.
     fn lowerVecShift(
         self: *LowerCtx,
         tag: Air.Inst.Tag,
@@ -9126,24 +9135,89 @@ const LowerCtx = struct {
         rhs_ref: Air.Inst.Ref,
     ) LowerError!LoweredVal {
         const vt = self.mapVectorType(lhs_ty) orelse return self.fail("shift_nonint");
-        if (vt.sty != .v128) return self.fail("shift_nonint");
+        if (vt.sty != .v128 and vt.sty != .v256) return self.fail("shift_nonint");
         const zcu = self.zcu;
         const elem_ty = lhs_ty.childType(zcu);
         const elem_sty = vt.elem.scalarType();
-        const len: usize = 16 / vt.elem.byteSize();
+        const vec_bytes: usize = if (vt.sty == .v256) 32 else 16;
+        const len: usize = vec_bytes / vt.elem.byteSize();
         const op: ir.Opcode = switch (tag) {
             .shl, .shl_exact => .shl,
             .shr, .shr_exact => if (self.isSignedIntType(elem_ty)) .shr_s else .shr_u,
             else => unreachable,
         };
         const rhs_ty = self.air.typeOf(rhs_ref, self.ip);
+        if (!rhs_ty.isVector(zcu)) return self.fail("shift_nonint");
         const rhs_elem_ty = rhs_ty.childType(zcu);
         const a_vec = try self.lowerScalarRef(lhs_ref);
-        var res = a_vec;
         if (rhs_ref.toInterned()) |rip| {
             const key = self.ip.indexToKey(rip);
             if (key != .aggregate) return self.fail("shift_nonint");
             const rhs_elem_sty = self.mapScalarType(rhs_elem_ty) orelse return self.fail("shift_nonint");
+            var uniform_amt: ?u64 = null;
+            var all_same = true;
+            switch (key.aggregate.storage) {
+                .repeated_elem => |elem| {
+                    uniform_amt = try self.intConstBits(Value.fromInterned(elem), rhs_elem_ty, rhs_elem_sty);
+                },
+                .elems => |elems| {
+                    for (0..len) |idx| {
+                        const amt_i = try self.intConstBits(Value.fromInterned(elems[idx]), rhs_elem_ty, rhs_elem_sty);
+                        if (uniform_amt) |prev| {
+                            if (amt_i != prev) {
+                                all_same = false;
+                                break;
+                            }
+                        } else {
+                            uniform_amt = amt_i;
+                        }
+                    }
+                },
+                .bytes => |bytes| {
+                    if (rhs_elem_ty.bitSize(zcu) > 8) return self.fail("shift_nonint");
+                    const slice = bytes.toSlice(len, self.ip);
+                    for (0..len) |idx| {
+                        const amt_i: u64 = slice[idx];
+                        if (uniform_amt) |prev| {
+                            if (amt_i != prev) {
+                                all_same = false;
+                                break;
+                            }
+                        } else {
+                            uniform_amt = amt_i;
+                        }
+                    }
+                },
+            }
+            if (all_same) {
+                const shift_amt = uniform_amt.?;
+                if (shift_amt == 0) return .{ .scalar = a_vec };
+                const shift_op: ir.VecShiftOp = switch (op) {
+                    .shl => .shl,
+                    .shr_u => .shr_u,
+                    .shr_s => .shr_s,
+                    else => unreachable,
+                };
+                const arch = zcu.getTarget().cpu.arch;
+                const elem_ok = switch (vt.elem) {
+                    .i16, .i32 => true,
+                    .i64 => shift_op != .shr_s,
+                    else => false,
+                };
+                if (arch == .x86_64 and elem_ok and shift_amt < vt.elem.bitWidth()) {
+                    const res_v = try self.func.appendInst(self.gpa, self.cur_bb, .vshift_imm, vt.sty, .{
+                        .vshift_imm = .{
+                            .op = shift_op,
+                            .elem = vt.elem,
+                            .amt = @intCast(shift_amt),
+                            .a = a_vec,
+                        },
+                    });
+                    return .{ .scalar = res_v };
+                }
+            }
+            if (vt.sty != .v128) return self.fail("shift_nonint");
+            var res = a_vec;
             for (0..len) |idx| {
                 const shift_amt: u64 = switch (key.aggregate.storage) {
                     .elems => |elems| try self.intConstBits(Value.fromInterned(elems[idx]), rhs_elem_ty, rhs_elem_sty),
@@ -9163,6 +9237,8 @@ const LowerCtx = struct {
             }
             return .{ .scalar = res };
         }
+        if (vt.sty != .v128) return self.fail("shift_nonint");
+        var res = a_vec;
         if (self.mapVectorType(rhs_ty)) |rvt| {
             if (rvt.sty == .v128 and rvt.elem == vt.elem) {
                 const b_vec = try self.lowerScalarRef(rhs_ref);

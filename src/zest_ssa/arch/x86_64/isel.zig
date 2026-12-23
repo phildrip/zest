@@ -148,6 +148,7 @@ pub const X86Op = enum(u16) {
     vselect, // def0(vec) = blend(mask=use0, t=use1, f=use2)
     vmovemask, // def0(gp i32) = [v]pmovmskb(use0(vec)) (SSE2/AVX v128, AVX2 v256)
     vshufb, // def0(vec) = [v]pshufb(use0(vec), use1(vec)) (SSSE3/AVX v128, AVX2 v256)
+    vshift_imm, // def0(vec) = [v]psll/psrl/psra(use0(vec), imm8) (SSE2/AVX v128, AVX2 v256)
 
     // Comparisons & select
     icmp, // def0(i1) = cmp(use0, use1)
@@ -3737,6 +3738,22 @@ const Ctx = struct {
                     .{ .vreg = a_v, .kind = .use },
                     .{ .vreg = b_v, .kind = .use },
                 }, .{});
+            },
+            .vshift_imm => {
+                // `.v256` requires AVX2; SSE2/AVX2 lack `psraq`/`vpsraq` for signed `.i64` shifts.
+                // VEX (`has_avx` or `.v256`) uses non-destructive 3-op `.any`; SSE2 uses 2-op `.tied = 1`.
+                const vs = inst.data.vshift_imm;
+                if (inst.ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
+                if (vs.op == .shr_s and vs.elem == .i64) return error.Unsupported;
+                const use_vex = inst.ty == .v256 or self.opts.has_avx;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(vs.a);
+                const def_c: mach.RegConstraint = if (use_vex) .any else .{ .tied = 1 };
+                const payload: u32 = (@as(u32, @backingInt(vs.op)) << 16) | (@as(u32, @backingInt(vs.elem)) << 8) | vs.amt;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vshift_imm), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = def_c },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
             },
             .undef => {
                 const dst = self.vregOf(iid);

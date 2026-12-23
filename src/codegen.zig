@@ -86,8 +86,9 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         => |backend| {
             dev.check(devFeatureForBackend(backend));
             if (backend == .stage2_x86_64 and ZestSsa.isEnabledFor(zcu, nav_index)) {
-                // Keep `cmp_vector` and padded-element `bit_cast` (`@as(u16/u32, @bitCast(bool_vec))`)
-                // unscalarized so ZestSSA can lower them to hardware SIMD (`vpcmpeq*` + `vpmovmskb`).
+                // Keep `cmp_vector`, padded-element `bit_cast` (`@as(u16/u32, @bitCast(bool_vec))`),
+                // and vector `shl`/`shr` unscalarized so ZestSSA can lower them to hardware SIMD
+                // (`vpcmpeq*` + `vpmovmskb`, `[v]psll/psrl/psra`).
                 // If ZestSSA falls back to `CodeGen.generate`, `generateFunction` runs the deferred
                 // scalarization passes on-demand.
                 return comptime blk: {
@@ -95,6 +96,10 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
                     f.remove(.scalarize_cmp_vector);
                     f.remove(.scalarize_cmp_vector_optimized);
                     f.remove(.scalarize_bit_cast_padded_elems);
+                    f.remove(.scalarize_shr);
+                    f.remove(.scalarize_shr_exact);
+                    f.remove(.scalarize_shl);
+                    f.remove(.scalarize_shl_exact);
                     const result = f;
                     break :blk &result;
                 };
@@ -213,10 +218,10 @@ pub fn generateFunction(
                     return .{ .x86_64 = ssa_mir };
                 }
                 // ZestSSA fell back to legacy `x86_64/CodeGen.zig`.
-                // If ZestSSA was enabled, `legalizeFeatures` deferred `cmp_vector` and
-                // padded-element `bit_cast` scalarization, so run those passes on-demand
-                // before computing/refreshing liveness. Null out `liveness.*` before
-                // re-analyzing so an OOM in `Liveness.analyze` cannot double-free via
+                // If ZestSSA was enabled, `legalizeFeatures` deferred `cmp_vector`,
+                // padded-element `bit_cast`, and vector `shl`/`shr` scalarization, so run those
+                // passes on-demand before computing/refreshing liveness. Null out `liveness.*`
+                // before re-analyzing so an OOM in `Liveness.analyze` cannot double-free via
                 // `PerThread`'s defer.
                 if (ZestSsa.isEnabledFor(zcu, func.owner_nav)) {
                     if (mem.indexOfAny(Air.Inst.Tag, air.instructions.items(.tag), &.{
@@ -224,11 +229,19 @@ pub fn generateFunction(
                         .cmp_vector_optimized,
                         .bit_cast,
                         .bit_cast_safe,
+                        .shr,
+                        .shr_exact,
+                        .shl,
+                        .shl_exact,
                     }) != null) {
                         try air.legalize(pt, comptime &.initMany(&.{
                             .scalarize_cmp_vector,
                             .scalarize_cmp_vector_optimized,
                             .scalarize_bit_cast_padded_elems,
+                            .scalarize_shr,
+                            .scalarize_shr_exact,
+                            .scalarize_shl,
+                            .scalarize_shl_exact,
                         }));
                         if (liveness.*) |*old_l| {
                             old_l.deinit(zcu.gpa);
