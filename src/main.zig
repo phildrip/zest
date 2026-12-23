@@ -90,6 +90,7 @@ const normal_usage =
     \\  run              Create executable and run immediately
     \\
     \\  ast-check        Look for simple compile errors in any set of files
+    \\  cache            Inspect, clean, or LRU-prune build caches
     \\  doctor           Check toolchain, async I/O, cache, workspace, and GPU health
     \\  explain          Explain a Zest diagnostic code with before/after fixes
     \\  fmt              Reformat Zig source into canonical form
@@ -266,6 +267,7 @@ const Cmd = enum {
     @"translate-c",
     @"translate-cpp",
     rc,
+    cache,
     doctor,
     explain,
     fmt,
@@ -415,6 +417,10 @@ fn mainArgs(
                 .prepend_zig_lib_dir_path = true,
                 .server = use_server,
             });
+        },
+        .cache => {
+            dev.check(.cache_command);
+            return @import("zest_cache.zig").run(gpa, arena, io, cmd_args, environ_map);
         },
         .doctor => {
             dev.check(.doctor_command);
@@ -3443,6 +3449,14 @@ fn buildOutputType(
         .cwd = cwd_path,
     });
     defer dirs.deinit(io);
+
+    // Opportunistic rate-limited auto-prune (at most once per hour; ZEST_CACHE_MAX_GB=0 disables).
+    if (dirs.local_cache.path) |lp| {
+        @import("zest_cache.zig").autoPruneIfDue(gpa, io, environ_map, lp);
+    }
+    if (dirs.global_cache.path) |gp| {
+        @import("zest_cache.zig").autoPruneIfDue(gpa, io, environ_map, gp);
+    }
 
     if (linker_optimization) |o| warn("ignoring deprecated linker optimization setting {q}", .{o});
 
