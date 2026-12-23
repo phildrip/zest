@@ -344,6 +344,10 @@ pub const IselOptions = struct {
     /// only, where `Emit.zig` lowers `.uav` SIB operands to `R_X86_64_32S` disp32 relocations).
     allow_abs_sym_sib: bool = false,
     use_sysv_auto_regs: bool = false,
+    /// When `false` (e.g. `-sse2` / `+soft_float` kernel code), `isel` avoids all XMM/YMM/FP
+    /// register usage: 16B/32B inline copies/zero-inits lower to GP `movq` chunks, and any
+    /// reachable float/vector SSA value rejects cleanly with `error.Unsupported`.
+    has_sse2: bool = true,
 };
 
 pub const IselResult = struct {
@@ -571,6 +575,34 @@ pub fn select(
         if (func.ret_types.items[0] != .ptr or func.ret_types.items[1] != .i64) return error.Unsupported;
     } else if (func.ret_types.items.len == 1) {
         if (scalarRegClass(func.ret_types.items[0]) == null) return error.Unsupported;
+    }
+
+    // Kernel GP-only mode (`-sse2` / `+soft_float`): reject any reachable float/vector IR
+    // cleanly so downstream regalloc/emit_mir never touch XMM/YMM/x87 state.
+    if (!opts.has_sse2) {
+        for (func.ret_types.items) |rt| {
+            if (rt.isFloat() or rt.isVector()) return error.Unsupported;
+        }
+        for (cfg.rpo) |bid| {
+            const blk = func.blockConst(bid);
+            for (blk.params.items) |pid| {
+                const pty = func.instConst(pid).ty;
+                if (pty.isFloat() or pty.isVector()) return error.Unsupported;
+            }
+            for (blk.insts.items) |iid| {
+                const inst = func.instConst(iid);
+                if (inst.ty.isFloat() or inst.ty.isVector()) return error.Unsupported;
+                const FpChecker = struct {
+                    f: *const Func,
+                    fn visit(c: *@This(), ref: InstId) error{Unsupported}!void {
+                        const rty = c.f.instConst(ref).ty;
+                        if (rty.isFloat() or rty.isVector()) return error.Unsupported;
+                    }
+                };
+                var chk: FpChecker = .{ .f = func };
+                try func.forEachOperand(inst, &chk, error{Unsupported}, FpChecker.visit);
+            }
+        }
     }
 
     const target_desc = switch (func.abi_cc) {
@@ -4029,9 +4061,9 @@ const Ctx = struct {
                     var off: u32 = 0;
                     while (off < m.len) {
                         const rem = m.len - off;
-                        const chunk: u8 = if (rem >= 32 and self.opts.has_avx2)
+                        const chunk: u8 = if (rem >= 32 and self.opts.has_sse2 and self.opts.has_avx2)
                             32
-                        else if (rem >= 16)
+                        else if (rem >= 16 and self.opts.has_sse2)
                             16
                         else if (rem >= 8)
                             8
@@ -4067,9 +4099,9 @@ const Ctx = struct {
                     // or 8/4/2/1B GP stores for tiny buffers) to avoid `rep stosb`'s microcode startup
                     // penalty on small stack-array zero-inits (e.g. `var w: [64]u32 = @splat(0)`).
                     const addr = m.addr;
-                    const chunk: u32 = if (len >= 32 and self.opts.has_avx2)
+                    const chunk: u32 = if (len >= 32 and self.opts.has_sse2 and self.opts.has_avx2)
                         32
-                    else if (len >= 16)
+                    else if (len >= 16 and self.opts.has_sse2)
                         16
                     else if (len >= 8)
                         8
@@ -8513,5 +8545,80 @@ test "Phase 5 Rank 5.3A: vectorized inline constant-size memcpy (AVX2/SSE2) and 
             if (@as(X86Op, @fromBackingInt(@intCast(vinst.arch_op))) == .rep_movsb) saw_rep = true;
         }
         try testing.expect(saw_rep);
+    }
+}
+
+test "isel: has_sse2=false compiles 16B memcpy and 64B memset strictly with GP ops" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 16-byte struct copy
+    {
+        var f = Func.init("gp_only_memcpy16", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const src = try f.addBlockParam(gpa, bb0, .ptr);
+        const len = try f.addIconst(gpa, bb0, .i64, 16);
+        _ = try f.appendInst(gpa, bb0, .memcpy, .void, .{
+            .mem_op = .{ .dst = dst, .src_or_byte = src, .len = len, .flags = .{} },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .has_sse2 = false, .has_avx2 = true });
+        defer res.deinit(gpa);
+
+        for (res.vfunc.vregs.items) |vr| {
+            try testing.expect(vr.class != .fp);
+        }
+        for (res.mem_ops.items) |mo| {
+            try testing.expect(!mo.is_fp);
+            try testing.expect(mo.byte_size <= 8);
+        }
+    }
+
+    // 64-byte zero memset
+    {
+        var f = Func.init("gp_only_memset64", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const byte = try f.addIconst(gpa, bb0, .i8, 0);
+        const len = try f.addIconst(gpa, bb0, .i64, 64);
+        _ = try f.appendInst(gpa, bb0, .memset, .void, .{
+            .mem_op = .{ .dst = dst, .src_or_byte = byte, .len = len, .flags = .{} },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .has_sse2 = false, .has_avx2 = true });
+        defer res.deinit(gpa);
+
+        for (res.vfunc.vregs.items) |vr| {
+            try testing.expect(vr.class != .fp);
+        }
+        for (res.mem_ops.items) |mo| {
+            try testing.expect(!mo.is_fp);
+            try testing.expect(mo.byte_size <= 8);
+        }
+    }
+
+    // Reachable float IR rejects cleanly when !has_sse2
+    {
+        var f = Func.init("gp_only_reject_f64", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .f64);
+        const b = try f.addBlockParam(gpa, bb0, .f64);
+        const s = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, select(gpa, &f, &cfg, .{ .has_sse2 = false }));
     }
 }

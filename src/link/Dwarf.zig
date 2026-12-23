@@ -2321,7 +2321,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .debug_abbrev = .{ .section = Section.init },
         .debug_aranges = .{ .section = Section.init },
         .debug_frame = .{
-            .header = if (target.cpu.arch == .x86_64 and target.ofmt == .elf) header: {
+            .header = if (target.cpu.arch == .x86_64 and target.ofmt == .elf and comp.config.any_unwind_tables) header: {
                 const Register = @import("../codegen/x86_64/bits.zig").Register;
                 break :header comptime .{
                     .format = .eh_frame,
@@ -2438,18 +2438,18 @@ pub fn initMetadata(dwarf: *Dwarf) UpdateError!void {
             &dwarf.debug_loclists.section,
             &dwarf.debug_rnglists.section,
             &dwarf.debug_str.section,
-        }, [_]u32{
+        }, [_]?u32{
             zo.debug_abbrev_index.?,
             zo.debug_aranges_index.?,
-            zo.eh_frame_index.?,
+            zo.eh_frame_index,
             zo.debug_info_index.?,
             zo.debug_line_index.?,
             zo.debug_line_str_index.?,
             zo.debug_loclists_index.?,
             zo.debug_rnglists_index.?,
             zo.debug_str_index.?,
-        }) |sec, sym_index| {
-            sec.index = sym_index;
+        }) |sec, maybe_sym_index| {
+            sec.index = maybe_sym_index orelse continue;
         }
     }
     dwarf.reloadSectionMetadata();

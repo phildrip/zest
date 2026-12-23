@@ -27775,3 +27775,24 @@ test "func_cache: use_ibt and use_sysv_auto_regs differentiate cache key" {
     try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_sysv.digest));
     try testing.expect(!std.mem.eql(u8, &key_ibt.digest, &key_sysv.digest));
 }
+
+test "func_cache: has_sse2 differentiates cache key" {
+    const gpa = testing.allocator;
+    var f = Func.init("sse2_cache_key", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const c = try f.addIconst(gpa, bb0, .i64, 9);
+    _ = try f.addRet(gpa, bb0, &.{c});
+
+    const cfg_on = defaultTestCacheConfig();
+    var key_on = try func_cache.computeKey(gpa, &f, cfg_on);
+    defer key_on.deinit(gpa);
+
+    var cfg_off = cfg_on;
+    cfg_off.isel_opts.has_sse2 = false;
+    var key_off = try func_cache.computeKey(gpa, &f, cfg_off);
+    defer key_off.deinit(gpa);
+
+    try testing.expect(!std.mem.eql(u8, &key_on.digest, &key_off.digest));
+}

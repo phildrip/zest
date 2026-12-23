@@ -72,12 +72,9 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
     switch (target_res.cpu.arch) {
         .x86_64 => {
             if (mod.optimize_mode == .debug) return false;
-            if (target_res.cpu.has(.x86, .soft_float) or
-                !target_res.cpu.has(.x86, .sse2) or
-                !target_res.cpu.has(.x86, .cmov))
-            {
-                return false;
-            }
+            // Allow GP-only targets (`-sse2` / `+soft_float`, e.g. Linux kernel objects):
+            // `isel` lowers copies/zero-inits with GP `movq` and falls back only on FP/vector IR.
+            if (!target_res.cpu.has(.x86, .cmov)) return false;
             return true;
         },
         .aarch64 => {
@@ -102,6 +99,9 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
 fn vecConfigForTarget(target: std.Target) vec_loop.VecConfig {
     return switch (target.cpu.arch) {
         .x86_64 => blk: {
+            if (!target.cpu.has(.x86, .sse2) or target.cpu.has(.x86, .soft_float)) {
+                break :blk .{};
+            }
             const has_avx2 = target.cpu.has(.x86, .avx2);
             const has_sse4_1 = target.cpu.has(.x86, .sse4_1);
             break :blk .{
@@ -167,8 +167,9 @@ pub fn tryGenerateX86_64(
         false;
     const budget_mode = stackBudgetMode(comp.environ_map);
 
-    const has_avx2 = target_res.cpu.has(.x86, .avx2);
-    const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);
+    const has_sse2 = target_res.cpu.has(.x86, .sse2) and !target_res.cpu.has(.x86, .soft_float);
+    const has_avx2 = has_sse2 and target_res.cpu.has(.x86, .avx2);
+    const has_sse4_1 = has_sse2 and target_res.cpu.has(.x86, .sse4_1);
 
     var lower_why: ?[]const u8 = null;
     var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
@@ -210,14 +211,15 @@ pub fn tryGenerateX86_64(
         .has_bmi = target_res.cpu.has(.x86, .bmi),
         .has_bmi2 = target_res.cpu.has(.x86, .bmi2),
         .has_popcnt = target_res.cpu.has(.x86, .popcnt),
-        .has_ssse3 = target_res.cpu.has(.x86, .ssse3),
+        .has_ssse3 = has_sse2 and target_res.cpu.has(.x86, .ssse3),
         .has_sse4_1 = has_sse4_1,
-        .has_avx = target_res.cpu.has(.x86, .avx),
+        .has_avx = has_sse2 and target_res.cpu.has(.x86, .avx),
         .has_avx2 = has_avx2,
-        .has_fma = target_res.cpu.has(.x86, .fma),
+        .has_fma = has_sse2 and target_res.cpu.has(.x86, .fma),
         .needs_stack_probe = target_res.os.tag == .windows,
         .allow_abs_sym_sib = allow_abs_sym_sib,
         .use_sysv_auto_regs = x86_64_abi.useKernelSysvAutoRegs(target_res),
+        .has_sse2 = has_sse2,
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
@@ -277,6 +279,7 @@ pub fn tryGenerateX86_64(
                 .needs_stack_probe = isel_opts.needs_stack_probe,
                 .allow_abs_sym_sib = isel_opts.allow_abs_sym_sib,
                 .use_sysv_auto_regs = isel_opts.use_sysv_auto_regs,
+                .has_sse2 = isel_opts.has_sse2,
             },
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
