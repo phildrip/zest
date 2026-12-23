@@ -297,6 +297,16 @@ const JsonCursor = struct {
         return std.fmt.parseInt(i64, src[r.start..r.end], 10);
     }
 
+    fn parseU64(self: *JsonCursor, src: []const u8) !u64 {
+        const r = try self.parseNumberSlice(src);
+        return std.fmt.parseInt(u64, src[r.start..r.end], 10);
+    }
+
+    fn parseFloat(self: *JsonCursor, src: []const u8) !f64 {
+        const r = try self.parseNumberSlice(src);
+        return std.fmt.parseFloat(f64, src[r.start..r.end]);
+    }
+
     fn parseMicrosToNs(self: *JsonCursor, src: []const u8) !i64 {
         const r = try self.parseNumberSlice(src);
         const f = try std.fmt.parseFloat(f64, src[r.start..r.end]);
@@ -772,15 +782,15 @@ test "Perfetto JSON has zero partial overlaps for concurrent waves, same-slot ji
 // Protobuf Wire Decoder & Perfetto Binary / Gzip / Diagnostics Tests
 // ============================================================================
 
+/// Pure Value protobuf wire cursor (Core Zest `-fzest`-safe: no borrowed slice fields).
 const PbReader = struct {
-    buf: []const u8,
     pos: usize = 0,
 
-    fn readVarint(self: *PbReader) !u64 {
+    fn readVarint(self: *PbReader, buf: []const u8) !u64 {
         var result: u64 = 0;
         var shift: u6 = 0;
-        while (self.pos < self.buf.len) {
-            const b = self.buf[self.pos];
+        while (self.pos < buf.len) {
+            const b = buf[self.pos];
             self.pos += 1;
             result |= (@as(u64, b & 0x7f) << shift);
             if ((b & 0x80) == 0) return result;
@@ -790,33 +800,33 @@ const PbReader = struct {
         return error.UnexpectedEof;
     }
 
-    fn readFixed64(self: *PbReader) !u64 {
-        if (self.pos + 8 > self.buf.len) return error.UnexpectedEof;
-        const val = std.mem.readInt(u64, self.buf[self.pos..][0..8], .little);
+    fn readFixed64(self: *PbReader, buf: []const u8) !u64 {
+        if (self.pos + 8 > buf.len) return error.UnexpectedEof;
+        const val = std.mem.readInt(u64, buf[self.pos..][0..8], .little);
         self.pos += 8;
         return val;
     }
 
-    fn readBytes(self: *PbReader) ![]const u8 {
-        const len = try self.readVarint();
+    fn readBytesRange(self: *PbReader, buf: []const u8) !struct { start: usize, end: usize } {
+        const len = try self.readVarint(buf);
         const len_usize = std.math.cast(usize, len) orelse return error.InvalidLength;
-        const end = self.pos + len_usize;
-        if (end > self.buf.len) return error.UnexpectedEof;
-        const slice = self.buf[self.pos..end];
+        const start = self.pos;
+        const end = start + len_usize;
+        if (end > buf.len) return error.UnexpectedEof;
         self.pos = end;
-        return slice;
+        return .{ .start = start, .end = end };
     }
 
-    fn skipField(self: *PbReader, wire_type: u3) !void {
+    fn skipField(self: *PbReader, buf: []const u8, wire_type: u3) !void {
         switch (wire_type) {
-            0 => _ = try self.readVarint(),
+            0 => _ = try self.readVarint(buf),
             1 => {
-                if (self.pos + 8 > self.buf.len) return error.UnexpectedEof;
+                if (self.pos + 8 > buf.len) return error.UnexpectedEof;
                 self.pos += 8;
             },
-            2 => _ = try self.readBytes(),
+            2 => _ = try self.readBytesRange(buf),
             5 => {
-                if (self.pos + 4 > self.buf.len) return error.UnexpectedEof;
+                if (self.pos + 4 > buf.len) return error.UnexpectedEof;
                 self.pos += 4;
             },
             else => return error.UnsupportedWireType,
@@ -827,13 +837,7 @@ const PbReader = struct {
 const DecodedTrackDesc = struct {
     uuid: u64 = 0,
     parent_uuid: u64 = 0,
-    name: []const u8 = "",
     has_counter: bool = false,
-};
-
-const DecodedEventName = struct {
-    iid: u64 = 0,
-    name: []const u8 = "",
 };
 
 const DecodedTrackEvent = struct {
@@ -866,33 +870,34 @@ const DecodedStats = struct {
 
 fn decodeAndVerifyPerfettoProto(gpa: std.mem.Allocator, data: []const u8) !DecodedStats {
     var stats: DecodedStats = .{};
-    var tracks: std.ArrayListUnmanaged(DecodedTrackDesc) = .empty;
-    defer tracks.deinit(gpa);
     var track_uuids: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer track_uuids.deinit(gpa);
-    var interned_names: std.ArrayListUnmanaged(DecodedEventName) = .empty;
-    defer interned_names.deinit(gpa);
+    var interned_name_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer interned_name_hashes.deinit(gpa);
     var interned_iids: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer interned_iids.deinit(gpa);
     var last_track_ts: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     defer last_track_ts.deinit(gpa);
     var started_flows: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer started_flows.deinit(gpa);
+    var started_flow_list: std.ArrayListUnmanaged(u64) = .empty;
+    defer started_flow_list.deinit(gpa);
     var terminated_flows: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer terminated_flows.deinit(gpa);
 
-    var r = PbReader{ .buf = data };
-    while (r.pos < r.buf.len) {
-        const tag = try r.readVarint();
+    var r = PbReader{};
+    while (r.pos < data.len) {
+        const tag = try r.readVarint(data);
         const field_num = tag >> 3;
         const wire_type: u3 = @truncate(tag);
         try testing.expectEqual(@as(u64, 1), field_num); // Trace.packet
         try testing.expectEqual(@as(u3, 2), wire_type);
 
-        const pkt_bytes = try r.readBytes();
+        const pkt_r = try r.readBytesRange(data);
+        const pkt_bytes = data[pkt_r.start..pkt_r.end];
         stats.packet_count += 1;
 
-        var pr = PbReader{ .buf = pkt_bytes };
+        var pr = PbReader{};
         var ts: u64 = 0;
         var has_ts = false;
         var seq_id: u64 = 0;
@@ -901,155 +906,164 @@ fn decodeAndVerifyPerfettoProto(gpa: std.mem.Allocator, data: []const u8) !Decod
         var has_track_event = false;
         var te: DecodedTrackEvent = .{};
 
-        while (pr.pos < pr.buf.len) {
-            const ptag = try pr.readVarint();
+        while (pr.pos < pkt_bytes.len) {
+            const ptag = try pr.readVarint(pkt_bytes);
             const pfield = ptag >> 3;
             const pwt: u3 = @truncate(ptag);
             switch (pfield) {
                 8 => {
                     try testing.expectEqual(@as(u3, 0), pwt);
-                    ts = try pr.readVarint();
+                    ts = try pr.readVarint(pkt_bytes);
                     has_ts = true;
                 },
                 10 => {
                     try testing.expectEqual(@as(u3, 0), pwt);
-                    seq_id = try pr.readVarint();
+                    seq_id = try pr.readVarint(pkt_bytes);
                 },
                 11 => {
                     try testing.expectEqual(@as(u3, 2), pwt);
                     has_track_event = true;
-                    const te_bytes = try pr.readBytes();
-                    var tr = PbReader{ .buf = te_bytes };
-                    while (tr.pos < tr.buf.len) {
-                        const ttag = try tr.readVarint();
+                    const te_r = try pr.readBytesRange(pkt_bytes);
+                    const te_bytes = pkt_bytes[te_r.start..te_r.end];
+                    var tr = PbReader{};
+                    while (tr.pos < te_bytes.len) {
+                        const ttag = try tr.readVarint(te_bytes);
                         const tfield = ttag >> 3;
                         const twt: u3 = @truncate(ttag);
                         switch (tfield) {
                             9 => {
                                 try testing.expectEqual(@as(u3, 0), twt);
-                                te.event_type = try tr.readVarint();
+                                te.event_type = try tr.readVarint(te_bytes);
                             },
                             10 => {
                                 try testing.expectEqual(@as(u3, 0), twt);
-                                te.name_iid = try tr.readVarint();
+                                te.name_iid = try tr.readVarint(te_bytes);
                             },
                             11 => {
                                 try testing.expectEqual(@as(u3, 0), twt);
-                                te.track_uuid = try tr.readVarint();
+                                te.track_uuid = try tr.readVarint(te_bytes);
                             },
                             30 => {
                                 try testing.expectEqual(@as(u3, 0), twt);
-                                te.counter_value = @bitCast(try tr.readVarint());
+                                te.counter_value = @bitCast(try tr.readVarint(te_bytes));
                                 te.has_counter_value = true;
                             },
                             47 => {
                                 // TrackEvent.flow_ids is fixed64 (wire type 1, 8-byte LE).
                                 try testing.expectEqual(@as(u3, 1), twt);
-                                const fid = try tr.readFixed64();
+                                const fid = try tr.readFixed64(te_bytes);
                                 if (te.flow_count == 0) te.first_flow_id = fid;
                                 te.flow_count += 1;
                                 try started_flows.put(gpa, fid, {});
+                                try started_flow_list.append(gpa, fid);
                             },
                             48 => {
                                 // TrackEvent.terminating_flow_ids is fixed64 (wire type 1, 8-byte LE).
                                 try testing.expectEqual(@as(u3, 1), twt);
-                                const fid = try tr.readFixed64();
+                                const fid = try tr.readFixed64(te_bytes);
                                 if (te.term_flow_count == 0) te.first_term_flow_id = fid;
                                 te.term_flow_count += 1;
                                 try terminated_flows.put(gpa, fid, {});
                             },
-                            else => try tr.skipField(twt),
+                            else => try tr.skipField(te_bytes, twt),
                         }
                     }
                 },
                 12 => {
                     try testing.expectEqual(@as(u3, 2), pwt);
                     has_interned = true;
-                    const id_bytes = try pr.readBytes();
-                    var ir = PbReader{ .buf = id_bytes };
-                    while (ir.pos < ir.buf.len) {
-                        const itag = try ir.readVarint();
+                    const id_r = try pr.readBytesRange(pkt_bytes);
+                    const id_bytes = pkt_bytes[id_r.start..id_r.end];
+                    var ir = PbReader{};
+                    while (ir.pos < id_bytes.len) {
+                        const itag = try ir.readVarint(id_bytes);
                         const ifield = itag >> 3;
                         const iwt: u3 = @truncate(itag);
                         if (ifield == 2) {
                             try testing.expectEqual(@as(u3, 2), iwt);
-                            const en_bytes = try ir.readBytes();
-                            var er = PbReader{ .buf = en_bytes };
-                            var en: DecodedEventName = .{};
-                            while (er.pos < er.buf.len) {
-                                const etag = try er.readVarint();
+                            const en_r = try ir.readBytesRange(id_bytes);
+                            const en_bytes = id_bytes[en_r.start..en_r.end];
+                            var er = PbReader{};
+                            var en_iid: u64 = 0;
+                            var en_nr: StrRange = .{};
+                            while (er.pos < en_bytes.len) {
+                                const etag = try er.readVarint(en_bytes);
                                 const efield = etag >> 3;
                                 const ewt: u3 = @truncate(etag);
                                 switch (efield) {
                                     1 => {
                                         try testing.expectEqual(@as(u3, 0), ewt);
-                                        en.iid = try er.readVarint();
+                                        en_iid = try er.readVarint(en_bytes);
                                     },
                                     2 => {
                                         try testing.expectEqual(@as(u3, 2), ewt);
-                                        en.name = try er.readBytes();
+                                        const nr = try er.readBytesRange(en_bytes);
+                                        en_nr = .{ .start = nr.start, .end = nr.end };
                                     },
-                                    else => try er.skipField(ewt),
+                                    else => try er.skipField(en_bytes, ewt),
                                 }
                             }
-                            try testing.expect(en.iid >= 1);
-                            try testing.expect(en.name.len > 0);
-                            for (interned_names.items) |prev| {
-                                try testing.expect(prev.iid != en.iid);
-                                try testing.expect(!std.mem.eql(u8, prev.name, en.name));
-                            }
-                            try interned_names.append(gpa, en);
-                            try interned_iids.put(gpa, en.iid, {});
+                            const en_name = en_bytes[en_nr.start..en_nr.end];
+                            try testing.expect(en_iid >= 1);
+                            try testing.expect(en_name.len > 0);
+                            const name_hash = std.hash.Wyhash.hash(0, en_name);
+                            try testing.expect(!interned_iids.contains(en_iid));
+                            try testing.expect(!interned_name_hashes.contains(name_hash));
+                            try interned_iids.put(gpa, en_iid, {});
+                            try interned_name_hashes.put(gpa, name_hash, {});
                         } else {
-                            try ir.skipField(iwt);
+                            try ir.skipField(id_bytes, iwt);
                         }
                     }
                 },
                 13 => {
                     try testing.expectEqual(@as(u3, 0), pwt);
-                    seq_flags = try pr.readVarint();
+                    seq_flags = try pr.readVarint(pkt_bytes);
                 },
                 60 => {
                     try testing.expectEqual(@as(u3, 2), pwt);
-                    const td_bytes = try pr.readBytes();
-                    var dr = PbReader{ .buf = td_bytes };
+                    const td_r = try pr.readBytesRange(pkt_bytes);
+                    const td_bytes = pkt_bytes[td_r.start..td_r.end];
+                    var dr = PbReader{};
                     var td: DecodedTrackDesc = .{};
-                    while (dr.pos < dr.buf.len) {
-                        const dtag = try dr.readVarint();
+                    var td_nr: StrRange = .{};
+                    while (dr.pos < td_bytes.len) {
+                        const dtag = try dr.readVarint(td_bytes);
                         const dfield = dtag >> 3;
                         const dwt: u3 = @truncate(dtag);
                         switch (dfield) {
                             1 => {
                                 try testing.expectEqual(@as(u3, 0), dwt);
-                                td.uuid = try dr.readVarint();
+                                td.uuid = try dr.readVarint(td_bytes);
                             },
                             2 => {
                                 try testing.expectEqual(@as(u3, 2), dwt);
-                                td.name = try dr.readBytes();
+                                const tnr = try dr.readBytesRange(td_bytes);
+                                td_nr = .{ .start = tnr.start, .end = tnr.end };
                             },
                             5 => {
                                 try testing.expectEqual(@as(u3, 0), dwt);
-                                td.parent_uuid = try dr.readVarint();
+                                td.parent_uuid = try dr.readVarint(td_bytes);
                             },
                             8 => {
                                 try testing.expectEqual(@as(u3, 2), dwt);
-                                _ = try dr.readBytes();
+                                _ = try dr.readBytesRange(td_bytes);
                                 td.has_counter = true;
                             },
-                            else => try dr.skipField(dwt),
+                            else => try dr.skipField(td_bytes, dwt),
                         }
                     }
+                    const td_name = td_bytes[td_nr.start..td_nr.end];
                     try testing.expect(td.uuid != 0);
-                    try testing.expect(td.name.len > 0);
+                    try testing.expect(td_name.len > 0);
                     try testing.expect(!track_uuids.contains(td.uuid));
                     try track_uuids.put(gpa, td.uuid, {});
-                    if (std.mem.eql(u8, td.name, "Host")) stats.has_host_track = true;
-                    if (std.mem.eql(u8, td.name, "GPU Dispatches")) stats.has_gpu_disp_track = true;
-                    if (std.mem.startsWith(u8, td.name, "CU")) stats.wave_track_count += 1;
+                    if (std.mem.eql(u8, td_name, "Host")) stats.has_host_track = true;
+                    if (std.mem.eql(u8, td_name, "GPU Dispatches")) stats.has_gpu_disp_track = true;
+                    if (std.mem.startsWith(u8, td_name, "CU")) stats.wave_track_count += 1;
                     if (td.has_counter) stats.counter_track_count += 1;
-                    try tracks.append(gpa, td);
                 },
-                else => try pr.skipField(pwt),
+                else => try pr.skipField(pkt_bytes, pwt),
             }
         }
 
@@ -1089,9 +1103,8 @@ fn decodeAndVerifyPerfettoProto(gpa: std.mem.Allocator, data: []const u8) !Decod
         }
     }
     try testing.expectEqual(started_flows.count(), terminated_flows.count());
-    var flow_it = started_flows.keyIterator();
-    while (flow_it.next()) |fk| {
-        try testing.expect(terminated_flows.contains(fk.*));
+    for (started_flow_list.items) |fk| {
+        try testing.expect(terminated_flows.contains(fk));
     }
     return stats;
 }
@@ -1183,9 +1196,10 @@ test "writePerfettoProto and writePerfettoProtoGz encode valid Perfetto protobuf
 
     // Decompress with std.compress.flate.Decompress(.gzip) and assert byte-for-byte parity.
     var gz_reader = std.Io.Reader.fixed(gz_bytes);
-    const decomp_win = try gpa.alloc(u8, std.compress.flate.max_window_len);
-    defer gpa.free(decomp_win);
-    var decomp = std.compress.flate.Decompress.init(&gz_reader, .gzip, decomp_win);
+    var decomp_win_list: std.ArrayListUnmanaged(u8) = .empty;
+    defer decomp_win_list.deinit(gpa);
+    try decomp_win_list.appendNTimes(gpa, 0, std.compress.flate.max_window_len);
+    var decomp = std.compress.flate.Decompress.init(&gz_reader, .gzip, decomp_win_list.items);
     var out_buf = std.Io.Writer.Allocating.init(gpa);
     defer out_buf.deinit();
     _ = try decomp.reader.streamRemaining(&out_buf.writer);
@@ -1229,6 +1243,243 @@ test "TraceOptions dispatch_only skips wave draining and allocation" {
     try testing.expectEqual(@as(usize, 2), stats.slice_begin_count); // Host Enqueue + GPU Dispatch
 }
 
+const StrRange = struct {
+    start: usize = 0,
+    end: usize = 0,
+};
+
+const DiagBubble = struct {
+    prev_kernel: StrRange = .{},
+    next_kernel: StrRange = .{},
+    gap_ns: u64 = 0,
+};
+
+const DiagStraggler = struct {
+    kernel: StrRange = .{},
+    dispatch_id: u32 = 0,
+    median_ns: u64 = 0,
+    max_ns: u64 = 0,
+    skew_ratio: f64 = 0.0,
+};
+
+const ParsedDiagnostics = struct {
+    total_dispatches: u32 = 0,
+    total_waves: u64 = 0,
+    gpu_busy_ns: u64 = 0,
+    gpu_bubble_ns: u64 = 0,
+    utilization_pct: f64 = 0.0,
+    zero_cu_pct: f64 = 0.0,
+    one_cu_pct: f64 = 0.0,
+    mid_cu_pct: f64 = 0.0,
+    full_cu_pct: f64 = 0.0,
+    bubbles: std.ArrayListUnmanaged(DiagBubble) = .empty,
+    stragglers: std.ArrayListUnmanaged(DiagStraggler) = .empty,
+
+    fn deinit(self: ParsedDiagnostics, gpa: std.mem.Allocator) void {
+        var s = self;
+        s.bubbles.deinit(gpa);
+        s.stragglers.deinit(gpa);
+    }
+};
+
+fn unescapeJsonRange(gpa: std.mem.Allocator, src: []const u8, r: StrRange, out: *std.ArrayListUnmanaged(u8)) !void {
+    const raw = src[r.start..r.end];
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] != '\\') {
+            try out.append(gpa, raw[i]);
+            continue;
+        }
+        i += 1;
+        if (i >= raw.len) return error.InvalidJson;
+        switch (raw[i]) {
+            '"', '\\', '/' => try out.append(gpa, raw[i]),
+            'n' => try out.append(gpa, '\n'),
+            'r' => try out.append(gpa, '\r'),
+            't' => try out.append(gpa, '\t'),
+            'b' => try out.append(gpa, 0x08),
+            'f' => try out.append(gpa, 0x0c),
+            'u' => {
+                if (i + 4 >= raw.len) return error.InvalidJson;
+                const cp = try std.fmt.parseInt(u21, raw[i + 1 .. i + 5], 16);
+                var utf8_buf: [4]u8 = @splat(0);
+                const n = try std.unicode.utf8Encode(cp, &utf8_buf);
+                try out.appendSlice(gpa, utf8_buf[0..n]);
+                i += 4;
+            },
+            else => return error.InvalidJson,
+        }
+    }
+}
+
+fn parseDiagnosticsJson(gpa: std.mem.Allocator, src: []const u8, out: *ParsedDiagnostics) !void {
+    var cur: JsonCursor = .{};
+    try cur.expectByte(src, '{');
+    cur.skipWs(src);
+    if (cur.pos < src.len and src[cur.pos] == '}') {
+        cur.pos += 1;
+        return;
+    }
+
+    while (true) {
+        const kr = try cur.parseStringRange(src);
+        const key = src[kr.start..kr.end];
+        try cur.expectByte(src, ':');
+
+        if (std.mem.eql(u8, key, "total_dispatches")) {
+            out.total_dispatches = @intCast(try cur.parseU64(src));
+        } else if (std.mem.eql(u8, key, "total_waves")) {
+            out.total_waves = try cur.parseU64(src);
+        } else if (std.mem.eql(u8, key, "gpu_busy_ns")) {
+            out.gpu_busy_ns = try cur.parseU64(src);
+        } else if (std.mem.eql(u8, key, "gpu_bubble_ns")) {
+            out.gpu_bubble_ns = try cur.parseU64(src);
+        } else if (std.mem.eql(u8, key, "utilization_pct")) {
+            out.utilization_pct = try cur.parseFloat(src);
+        } else if (std.mem.eql(u8, key, "cu_utilization_histogram")) {
+            try cur.expectByte(src, '{');
+            cur.skipWs(src);
+            if (cur.pos < src.len and src[cur.pos] == '}') {
+                cur.pos += 1;
+            } else {
+                while (true) {
+                    const hkr = try cur.parseStringRange(src);
+                    const hkey = src[hkr.start..hkr.end];
+                    try cur.expectByte(src, ':');
+                    if (std.mem.eql(u8, hkey, "zero_cu_pct")) {
+                        out.zero_cu_pct = try cur.parseFloat(src);
+                    } else if (std.mem.eql(u8, hkey, "one_cu_pct")) {
+                        out.one_cu_pct = try cur.parseFloat(src);
+                    } else if (std.mem.eql(u8, hkey, "mid_cu_pct")) {
+                        out.mid_cu_pct = try cur.parseFloat(src);
+                    } else if (std.mem.eql(u8, hkey, "full_cu_pct")) {
+                        out.full_cu_pct = try cur.parseFloat(src);
+                    } else {
+                        try cur.skipValue(src);
+                    }
+                    cur.skipWs(src);
+                    if (cur.pos < src.len and src[cur.pos] == ',') {
+                        cur.pos += 1;
+                        continue;
+                    }
+                    try cur.expectByte(src, '}');
+                    break;
+                }
+            }
+        } else if (std.mem.eql(u8, key, "top_bubbles")) {
+            try cur.expectByte(src, '[');
+            cur.skipWs(src);
+            if (cur.pos < src.len and src[cur.pos] == ']') {
+                cur.pos += 1;
+            } else {
+                while (true) {
+                    try cur.expectByte(src, '{');
+                    var b: DiagBubble = .{};
+                    cur.skipWs(src);
+                    if (cur.pos < src.len and src[cur.pos] == '}') {
+                        cur.pos += 1;
+                    } else {
+                        while (true) {
+                            const bkr = try cur.parseStringRange(src);
+                            const bkey = src[bkr.start..bkr.end];
+                            try cur.expectByte(src, ':');
+                            if (std.mem.eql(u8, bkey, "prev_kernel")) {
+                                const sr = try cur.parseStringRange(src);
+                                b.prev_kernel = .{ .start = sr.start, .end = sr.end };
+                            } else if (std.mem.eql(u8, bkey, "next_kernel")) {
+                                const sr = try cur.parseStringRange(src);
+                                b.next_kernel = .{ .start = sr.start, .end = sr.end };
+                            } else if (std.mem.eql(u8, bkey, "gap_ns")) {
+                                b.gap_ns = try cur.parseU64(src);
+                            } else {
+                                try cur.skipValue(src);
+                            }
+                            cur.skipWs(src);
+                            if (cur.pos < src.len and src[cur.pos] == ',') {
+                                cur.pos += 1;
+                                continue;
+                            }
+                            try cur.expectByte(src, '}');
+                            break;
+                        }
+                    }
+                    try out.bubbles.append(gpa, b);
+                    cur.skipWs(src);
+                    if (cur.pos < src.len and src[cur.pos] == ',') {
+                        cur.pos += 1;
+                        continue;
+                    }
+                    try cur.expectByte(src, ']');
+                    break;
+                }
+            }
+        } else if (std.mem.eql(u8, key, "top_stragglers")) {
+            try cur.expectByte(src, '[');
+            cur.skipWs(src);
+            if (cur.pos < src.len and src[cur.pos] == ']') {
+                cur.pos += 1;
+            } else {
+                while (true) {
+                    try cur.expectByte(src, '{');
+                    var st: DiagStraggler = .{};
+                    cur.skipWs(src);
+                    if (cur.pos < src.len and src[cur.pos] == '}') {
+                        cur.pos += 1;
+                    } else {
+                        while (true) {
+                            const skr = try cur.parseStringRange(src);
+                            const skey = src[skr.start..skr.end];
+                            try cur.expectByte(src, ':');
+                            if (std.mem.eql(u8, skey, "kernel")) {
+                                const sr = try cur.parseStringRange(src);
+                                st.kernel = .{ .start = sr.start, .end = sr.end };
+                            } else if (std.mem.eql(u8, skey, "dispatch_id")) {
+                                st.dispatch_id = @intCast(try cur.parseU64(src));
+                            } else if (std.mem.eql(u8, skey, "median_ns")) {
+                                st.median_ns = try cur.parseU64(src);
+                            } else if (std.mem.eql(u8, skey, "max_ns")) {
+                                st.max_ns = try cur.parseU64(src);
+                            } else if (std.mem.eql(u8, skey, "skew_ratio")) {
+                                st.skew_ratio = try cur.parseFloat(src);
+                            } else {
+                                try cur.skipValue(src);
+                            }
+                            cur.skipWs(src);
+                            if (cur.pos < src.len and src[cur.pos] == ',') {
+                                cur.pos += 1;
+                                continue;
+                            }
+                            try cur.expectByte(src, '}');
+                            break;
+                        }
+                    }
+                    try out.stragglers.append(gpa, st);
+                    cur.skipWs(src);
+                    if (cur.pos < src.len and src[cur.pos] == ',') {
+                        cur.pos += 1;
+                        continue;
+                    }
+                    try cur.expectByte(src, ']');
+                    break;
+                }
+            }
+        } else {
+            try cur.skipValue(src);
+        }
+
+        cur.skipWs(src);
+        if (cur.pos < src.len and src[cur.pos] == ',') {
+            cur.pos += 1;
+            continue;
+        }
+        try cur.expectByte(src, '}');
+        break;
+    }
+
+    cur.skipWs(src);
+    if (cur.pos != src.len) return error.InvalidJson;
+}
+
 test "writeDiagnosticsJson produces compact agent-friendly JSON with exact metrics" {
     const gpa = testing.allocator;
     var sess = trace.TraceSession.init(gpa, trace.ClockCalib.measureOrDefault(100_000_000));
@@ -1270,35 +1521,9 @@ test "writeDiagnosticsJson produces compact agent-friendly JSON with exact metri
     const diag_json = diag_buf.written();
     try testing.expect(diag_json.len < 15 * 1024);
 
-    const DiagSchema = struct {
-        total_dispatches: u32,
-        total_waves: u64,
-        gpu_busy_ns: u64,
-        gpu_bubble_ns: u64,
-        utilization_pct: f64,
-        cu_utilization_histogram: struct {
-            zero_cu_pct: f64,
-            one_cu_pct: f64,
-            mid_cu_pct: f64,
-            full_cu_pct: f64,
-        },
-        top_bubbles: []const struct {
-            prev_kernel: []const u8,
-            next_kernel: []const u8,
-            gap_ns: u64,
-        },
-        top_stragglers: []const struct {
-            kernel: []const u8,
-            dispatch_id: u32,
-            median_ns: u64,
-            max_ns: u64,
-            skew_ratio: f64,
-        },
-    };
-
-    const parsed = try std.json.parseFromSlice(DiagSchema, gpa, diag_json, .{});
-    defer parsed.deinit();
-    const v = parsed.value;
+    var v: ParsedDiagnostics = .{};
+    defer v.deinit(gpa);
+    try parseDiagnosticsJson(gpa, diag_json, &v);
 
     // Total span: 20_000 ns (10us..30us). Busy: 15_000 ns, Bubble: 5_000 ns, Util: 75%.
     try testing.expectEqual(@as(u32, 2), v.total_dispatches);
@@ -1308,22 +1533,22 @@ test "writeDiagnosticsJson produces compact agent-friendly JSON with exact metri
     try testing.expectApproxEqAbs(@as(f64, 75.0), v.utilization_pct, 0.01);
 
     // Histogram: zero=5us(25%), one=5us+5us=10us(50%), mid=5us(25%, 3 CUs < 8), full=0%.
-    try testing.expectApproxEqAbs(@as(f64, 25.0), v.cu_utilization_histogram.zero_cu_pct, 0.01);
-    try testing.expectApproxEqAbs(@as(f64, 50.0), v.cu_utilization_histogram.one_cu_pct, 0.01);
-    try testing.expectApproxEqAbs(@as(f64, 25.0), v.cu_utilization_histogram.mid_cu_pct, 0.01);
-    try testing.expectApproxEqAbs(@as(f64, 0.0), v.cu_utilization_histogram.full_cu_pct, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 25.0), v.zero_cu_pct, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 50.0), v.one_cu_pct, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 25.0), v.mid_cu_pct, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), v.full_cu_pct, 0.01);
 
-    try testing.expectEqual(@as(usize, 1), v.top_bubbles.len);
-    try testing.expectEqualStrings("gemv_straggler", v.top_bubbles[0].prev_kernel);
-    try testing.expectEqualStrings("rmsnorm", v.top_bubbles[0].next_kernel);
-    try testing.expectEqual(@as(u64, 5_000), v.top_bubbles[0].gap_ns);
+    try testing.expectEqual(@as(usize, 1), v.bubbles.items.len);
+    try testing.expectEqualStrings("gemv_straggler", diag_json[v.bubbles.items[0].prev_kernel.start..v.bubbles.items[0].prev_kernel.end]);
+    try testing.expectEqualStrings("rmsnorm", diag_json[v.bubbles.items[0].next_kernel.start..v.bubbles.items[0].next_kernel.end]);
+    try testing.expectEqual(@as(u64, 5_000), v.bubbles.items[0].gap_ns);
 
-    try testing.expect(v.top_stragglers.len >= 1);
-    try testing.expectEqualStrings("gemv_straggler", v.top_stragglers[0].kernel);
-    try testing.expectEqual(@as(u32, 0), v.top_stragglers[0].dispatch_id);
-    try testing.expectEqual(@as(u64, 5_000), v.top_stragglers[0].median_ns);
-    try testing.expectEqual(@as(u64, 10_000), v.top_stragglers[0].max_ns);
-    try testing.expectApproxEqAbs(@as(f64, 2.0), v.top_stragglers[0].skew_ratio, 0.01);
+    try testing.expect(v.stragglers.items.len >= 1);
+    try testing.expectEqualStrings("gemv_straggler", diag_json[v.stragglers.items[0].kernel.start..v.stragglers.items[0].kernel.end]);
+    try testing.expectEqual(@as(u32, 0), v.stragglers.items[0].dispatch_id);
+    try testing.expectEqual(@as(u64, 5_000), v.stragglers.items[0].median_ns);
+    try testing.expectEqual(@as(u64, 10_000), v.stragglers.items[0].max_ns);
+    try testing.expectApproxEqAbs(@as(f64, 2.0), v.stragglers.items[0].skew_ratio, 0.01);
 }
 
 test "empty TraceSession and multi-wave wire size comparison (JSON vs .pftrace vs .pftrace.gz)" {
@@ -1369,7 +1594,7 @@ test "empty TraceSession and multi-wave wire size comparison (JSON vs .pftrace v
             .t_enqueue_ns = t * 10,
             .t_submit_ns = t * 10 + 200,
         });
-        var ring: [25]trace.WaveRecord = undefined;
+        var ring: [25]trace.WaveRecord = @splat(.{ .dispatch_id = 0, .wg_id = 0, .hw_id = 0, .wave_in_wg = 0, .t_start = 0, .t_end = 0 });
         for (0..25) |wi| {
             ring[wi] = .{
                 .dispatch_id = d_id,
@@ -1405,9 +1630,10 @@ test "empty TraceSession and multi-wave wire size comparison (JSON vs .pftrace v
     // Empty-session .pftrace.gz round-trip via std.compress.flate.Decompress(.gzip)
     {
         var gz_reader = std.Io.Reader.fixed(empty_gz.written());
-        const win = try gpa.alloc(u8, std.compress.flate.max_window_len);
-        defer gpa.free(win);
-        var decomp = std.compress.flate.Decompress.init(&gz_reader, .gzip, win);
+        var win_list: std.ArrayListUnmanaged(u8) = .empty;
+        defer win_list.deinit(gpa);
+        try win_list.appendNTimes(gpa, 0, std.compress.flate.max_window_len);
+        var decomp = std.compress.flate.Decompress.init(&gz_reader, .gzip, win_list.items);
         var out_buf = std.Io.Writer.Allocating.init(gpa);
         defer out_buf.deinit();
         _ = try decomp.reader.streamRemaining(&out_buf.writer);
@@ -1455,12 +1681,14 @@ test "regression: UUID namespace partitioning, <unknown> dedup, dispatch_only wa
         var diag_buf = std.Io.Writer.Allocating.init(gpa);
         defer diag_buf.deinit();
         try sess.writeDiagnosticsJson(gpa, &diag_buf.writer, .{});
-        const EscSchema = struct {
-            top_stragglers: []const struct { kernel: []const u8 },
-        };
-        const parsed = try std.json.parseFromSlice(EscSchema, gpa, diag_buf.written(), .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try testing.expectEqualStrings("k\"quoted\\slash\nctrl\x07", parsed.value.top_stragglers[0].kernel);
+        var parsed: ParsedDiagnostics = .{};
+        defer parsed.deinit(gpa);
+        try parseDiagnosticsJson(gpa, diag_buf.written(), &parsed);
+        try testing.expect(parsed.stragglers.items.len >= 1);
+        var decoded_k_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer decoded_k_buf.deinit(gpa);
+        try unescapeJsonRange(gpa, diag_buf.written(), parsed.stragglers.items[0].kernel, &decoded_k_buf);
+        try testing.expectEqualStrings("k\"quoted\\slash\nctrl\x07", decoded_k_buf.items);
     }
 
     // 2. Leading & trailing zero-duration waves: CU utilization histogram must still sum to 100.0%.
@@ -1479,17 +1707,9 @@ test "regression: UUID namespace partitioning, <unknown> dedup, dispatch_only wa
         var diag_buf = std.Io.Writer.Allocating.init(gpa);
         defer diag_buf.deinit();
         try sess.writeDiagnosticsJson(gpa, &diag_buf.writer, .{ .total_cus = 8 });
-        const HistSchema = struct {
-            cu_utilization_histogram: struct {
-                zero_cu_pct: f64,
-                one_cu_pct: f64,
-                mid_cu_pct: f64,
-                full_cu_pct: f64,
-            },
-        };
-        const parsed = try std.json.parseFromSlice(HistSchema, gpa, diag_buf.written(), .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        const h = parsed.value.cu_utilization_histogram;
+        var h: ParsedDiagnostics = .{};
+        defer h.deinit(gpa);
+        try parseDiagnosticsJson(gpa, diag_buf.written(), &h);
         const sum_pct = h.zero_cu_pct + h.one_cu_pct + h.mid_cu_pct + h.full_cu_pct;
         try testing.expectApproxEqAbs(@as(f64, 100.0), sum_pct, 0.01);
         try testing.expectApproxEqAbs(@as(f64, 50.0), h.zero_cu_pct, 0.01);
@@ -1502,7 +1722,7 @@ test "regression: UUID namespace partitioning, <unknown> dedup, dispatch_only wa
         defer sess.deinit();
         const k = try sess.internName("big_trace_kernel");
         const d0 = try sess.recordDispatch(.{ .name_id = k, .grid_x = 64 * 1200, .wg_size_x = 64, .base_slot = 0, .wave_count = 1200 });
-        var ring: [1200]trace.WaveRecord = undefined;
+        var ring: [1200]trace.WaveRecord = @splat(.{ .dispatch_id = 0, .wg_id = 0, .hw_id = 0, .wave_in_wg = 0, .t_start = 0, .t_end = 0 });
         for (0..1200) |i| {
             ring[i] = .{
                 .dispatch_id = d0,
@@ -1526,9 +1746,10 @@ test "regression: UUID namespace partitioning, <unknown> dedup, dispatch_only wa
         try testing.expect(gz_buf.written().len * 3 < pb_buf.written().len); // >3x compression!
 
         var gz_reader = std.Io.Reader.fixed(gz_buf.written());
-        const win = try gpa.alloc(u8, std.compress.flate.max_window_len);
-        defer gpa.free(win);
-        var decomp = std.compress.flate.Decompress.init(&gz_reader, .gzip, win);
+        var win_list: std.ArrayListUnmanaged(u8) = .empty;
+        defer win_list.deinit(gpa);
+        try win_list.appendNTimes(gpa, 0, std.compress.flate.max_window_len);
+        var decomp = std.compress.flate.Decompress.init(&gz_reader, .gzip, win_list.items);
         var out_buf = std.Io.Writer.Allocating.init(gpa);
         defer out_buf.deinit();
         _ = try decomp.reader.streamRemaining(&out_buf.writer);
