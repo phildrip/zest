@@ -1,0 +1,306 @@
+//! Pure Core Zest (`.zest`) LRU eviction, recency guard, rate-limit, and
+//! configuration policy for `zest cache`.
+//!
+//! Why: Separating all eviction arithmetic, timestamp guards, integer parsing,
+//! and human-readable byte formatting into a 100% Core `.zest` module lets
+//! `-fzest` statically verify bounds and integer safety with zero raw pointers
+//! and zero heap allocations.
+//!
+//! How:
+//! - `planLruEviction` operates on caller-owned struct-of-arrays slices
+//!   (`sizes`, `mtimes_ns`, `order`, `evict_flags`) for cache-friendly,
+//!   zero-allocation LRU selection.
+//! - Uses iterative heapsort (O(n log n), O(1) extra space, zero recursion) to
+//!   order entries strictly oldest-first before marking evictions.
+//! - Entries touched within `min_entry_age_ns` (default 60 s) or with future
+//!   mtimes are never evicted so concurrent builds stay safe.
+
+inline fn assert(ok: bool) void {
+    if (!ok) unreachable;
+}
+
+/// Default soft cap for automatic cache pruning (8 GiB).
+pub const default_max_gb: u64 = 8;
+
+/// Bytes per GiB (1024^3).
+pub const bytes_per_gib: u64 = 1024 * 1024 * 1024;
+
+/// Default minimum age before a cache entry may be evicted (60 seconds).
+/// Protects concurrent builds from losing in-flight artifacts.
+pub const default_min_entry_age_ns: i128 = 60 * 1_000_000_000;
+
+/// Minimum elapsed time between opportunistic auto-prune checks (1 hour).
+pub const auto_prune_interval_ns: i128 = 3600 * 1_000_000_000;
+
+/// Summary produced by `planLruEviction`.
+pub const PrunePlan = struct {
+    /// Sum of sizes of all scanned entries before eviction.
+    total_bytes: u64,
+    /// Projected total size after evicting marked entries.
+    remaining_bytes: u64,
+    /// Total bytes marked for deletion.
+    evict_bytes: u64,
+    /// Number of entries marked for deletion.
+    evict_count: usize,
+    /// Number of entries skipped due to the recency safety guard while still over cap.
+    protected_count: usize,
+};
+
+/// Converts a GiB count to bytes with saturation on `u64` overflow.
+pub fn gbToBytesSaturating(gb: u64) u64 {
+    const max_u64: u64 = ~@as(u64, 0);
+    const prod = @mulWithOverflow(gb, bytes_per_gib);
+    return if (prod[1] != 0) max_u64 else prod[0];
+}
+
+/// Parses a non-negative base-10 integer (ignoring surrounding ASCII whitespace).
+/// Returns `null` on empty input, invalid characters, or `u64` overflow.
+pub fn parseMaxGb(raw: []const u8) ?u64 {
+    var start: usize = 0;
+    var end: usize = raw.len;
+    while (start < end and isAsciiSpace(raw[start])) : (start += 1) {}
+    while (end > start and isAsciiSpace(raw[end - 1])) : (end -= 1) {}
+    if (start == end) return null;
+
+    var acc: u64 = 0;
+    var i: usize = start;
+    while (i < end) : (i += 1) {
+        const c = raw[i];
+        if (c < '0' or c > '9') return null;
+        const digit: u64 = @intCast(c - '0');
+        const mul = @mulWithOverflow(acc, 10);
+        if (mul[1] != 0) return null;
+        const add = @addWithOverflow(mul[0], digit);
+        if (add[1] != 0) return null;
+        acc = add[0];
+    }
+    return acc;
+}
+
+/// Parses a signed nanosecond Unix timestamp (ignoring surrounding ASCII whitespace).
+/// Rejects empty strings, invalid characters, and overflow.
+pub fn parseTimestampNs(raw: []const u8) ?i128 {
+    var start: usize = 0;
+    var end: usize = raw.len;
+    while (start < end and isAsciiSpace(raw[start])) : (start += 1) {}
+    while (end > start and isAsciiSpace(raw[end - 1])) : (end -= 1) {}
+    if (start == end) return null;
+
+    var i: usize = start;
+    if (raw[i] == '-') return null;
+    var acc: i128 = 0;
+    while (i < end) : (i += 1) {
+        const c = raw[i];
+        if (c < '0' or c > '9') return null;
+        const digit: i128 = @intCast(c - '0');
+        const mul = @mulWithOverflow(acc, 10);
+        if (mul[1] != 0) return null;
+        const add = @addWithOverflow(mul[0], digit);
+        if (add[1] != 0) return null;
+        acc = add[0];
+    }
+    return acc;
+}
+
+fn isAsciiSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+/// Returns `true` when enough time has elapsed since `last_run_ns` to trigger
+/// an opportunistic auto-prune check. Returns `false` on backward clock jumps
+/// so clock skew never causes repeated prune storms.
+pub fn shouldRunAutoPrune(now_ns: i128, last_run_ns: i128, interval_ns: i128) bool {
+    if (interval_ns < 0) return false;
+    if (last_run_ns <= 0) return true;
+    if (now_ns < last_run_ns) return false;
+    return (now_ns - last_run_ns) >= interval_ns;
+}
+
+/// Returns `true` iff an entry with modification time `entry_mtime_ns` is old
+/// enough to safely delete at `now_ns` under `min_age_ns`.
+/// Future timestamps (`entry_mtime_ns > now_ns`) are always treated as protected.
+pub fn isEligibleForEviction(entry_mtime_ns: i128, now_ns: i128, min_age_ns: i128) bool {
+    if (min_age_ns < 0) return false;
+    if (entry_mtime_ns > now_ns) return false;
+    const diff = @subWithOverflow(now_ns, entry_mtime_ns);
+    return if (diff[1] != 0) true else diff[0] >= min_age_ns;
+}
+
+/// Returns `true` iff entry `a` should be placed before entry `b` in oldest-first LRU order.
+fn isOlder(mtimes_ns: []const i128, a: usize, b: usize) bool {
+    if (mtimes_ns[a] != mtimes_ns[b]) return mtimes_ns[a] < mtimes_ns[b];
+    return a < b;
+}
+
+/// Restores max-heap order (newest at root) in `order[0..heap_len]` starting at `root_in`.
+fn siftDown(mtimes_ns: []const i128, order: []usize, root_in: usize, heap_len: usize) void {
+    var root = root_in;
+    while (true) {
+        const left = root * 2 + 1;
+        if (left >= heap_len) break;
+        var largest = root;
+        if (isOlder(mtimes_ns, order[largest], order[left])) {
+            largest = left;
+        }
+        const right = left + 1;
+        if (right < heap_len and isOlder(mtimes_ns, order[largest], order[right])) {
+            largest = right;
+        }
+        if (largest == root) break;
+        const tmp = order[root];
+        order[root] = order[largest];
+        order[largest] = tmp;
+        root = largest;
+    }
+}
+
+/// Selects the oldest eligible entries to evict until `remaining_bytes <= max_bytes`.
+///
+/// Preconditions:
+/// - `sizes`, `mtimes_ns`, `order`, and `evict_flags` all have equal length `n`.
+/// - On return, `order[0..n]` is sorted oldest-first and `evict_flags[i]` is `true`
+///   iff entry `i` should be deleted.
+pub fn planLruEviction(
+    sizes: []const u64,
+    mtimes_ns: []const i128,
+    order: []usize,
+    evict_flags: []bool,
+    max_bytes: u64,
+    now_ns: i128,
+    min_age_ns: i128,
+) PrunePlan {
+    const n = sizes.len;
+    assert(mtimes_ns.len == n);
+    assert(order.len == n);
+    assert(evict_flags.len == n);
+
+    var total_bytes: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        order[i] = i;
+        evict_flags[i] = false;
+        total_bytes +|= sizes[i];
+    }
+
+    // Iterative heapsort ascending by (mtime_ns, index).
+    if (n > 1) {
+        var start: usize = n / 2;
+        while (start > 0) {
+            start -= 1;
+            siftDown(mtimes_ns, order, start, n);
+        }
+        var end: usize = n;
+        while (end > 1) {
+            end -= 1;
+            const tmp = order[0];
+            order[0] = order[end];
+            order[end] = tmp;
+            siftDown(mtimes_ns, order, 0, end);
+        }
+    }
+
+    var remaining = total_bytes;
+    var evict_bytes: u64 = 0;
+    var evict_count: usize = 0;
+    var protected_count: usize = 0;
+
+    if (remaining > max_bytes) {
+        var k: usize = 0;
+        while (k < n and remaining > max_bytes) : (k += 1) {
+            const idx = order[k];
+            if (!isEligibleForEviction(mtimes_ns[idx], now_ns, min_age_ns)) {
+                protected_count += 1;
+                continue;
+            }
+            evict_flags[idx] = true;
+            const sz = sizes[idx];
+            if (sz >= remaining) {
+                remaining = 0;
+            } else {
+                remaining -= sz;
+            }
+            evict_bytes +|= sz;
+            evict_count += 1;
+        }
+    }
+
+    return .{
+        .total_bytes = total_bytes,
+        .remaining_bytes = remaining,
+        .evict_bytes = evict_bytes,
+        .evict_count = evict_count,
+        .protected_count = protected_count,
+    };
+}
+
+test "cache_policy: parseMaxGb, timestamps, recency guard, and rate limit" {
+    assert(parseMaxGb("8").? == 8);
+    assert(parseMaxGb(" 0 \n").? == 0);
+    assert(parseMaxGb("128").? == 128);
+    assert(parseMaxGb("") == null);
+    assert(parseMaxGb("  ") == null);
+    assert(parseMaxGb("-1") == null);
+    assert(parseMaxGb("4g") == null);
+    assert(parseMaxGb("99999999999999999999999") == null);
+
+    assert(gbToBytesSaturating(0) == 0);
+    assert(gbToBytesSaturating(1) == bytes_per_gib);
+    assert(gbToBytesSaturating(8) == 8 * bytes_per_gib);
+    assert(gbToBytesSaturating(1_000_000_000_000) == ~@as(u64, 0));
+
+    assert(parseTimestampNs("123456789\n").? == 123456789);
+    assert(parseTimestampNs("-5") == null);
+    assert(parseTimestampNs("abc") == null);
+
+    const now: i128 = 10_000 * 1_000_000_000;
+    assert(shouldRunAutoPrune(now, 0, auto_prune_interval_ns));
+    assert(!shouldRunAutoPrune(now, now - 100, auto_prune_interval_ns));
+    assert(shouldRunAutoPrune(now, now - auto_prune_interval_ns, auto_prune_interval_ns));
+    assert(!shouldRunAutoPrune(now, now + 100, auto_prune_interval_ns));
+
+    assert(!isEligibleForEviction(now - 30 * 1_000_000_000, now, default_min_entry_age_ns));
+    assert(isEligibleForEviction(now - 60 * 1_000_000_000, now, default_min_entry_age_ns));
+    assert(isEligibleForEviction(now - 600 * 1_000_000_000, now, default_min_entry_age_ns));
+    assert(!isEligibleForEviction(now + 10 * 1_000_000_000, now, default_min_entry_age_ns));
+    const min_i128: i128 = @as(i128, -1) << 127;
+    assert(isEligibleForEviction(min_i128, now, default_min_entry_age_ns));
+}
+
+test "cache_policy: planLruEviction evicts oldest-first and respects recency guard" {
+    const now: i128 = 1000 * 1_000_000_000;
+    const min_age: i128 = 60 * 1_000_000_000;
+
+    // Entry 0: 500 bytes, 10s old (protected!)
+    // Entry 1: 400 bytes, 200s old (oldest eligible)
+    // Entry 2: 300 bytes, 120s old (2nd oldest eligible)
+    // Entry 3: 200 bytes, 90s old (newest eligible)
+    const sizes = [_]u64{ 500, 400, 300, 200 };
+    const mtimes = [_]i128{
+        now - 10 * 1_000_000_000,
+        now - 200 * 1_000_000_000,
+        now - 120 * 1_000_000_000,
+        now - 90 * 1_000_000_000,
+    };
+    var order: [4]usize = @splat(0);
+    var flags: [4]bool = @splat(false);
+
+    // Total = 1400, cap = 800 -> need to free >= 600 -> evict #1 (400) + #2 (300) = 700.
+    const plan = planLruEviction(&sizes, &mtimes, &order, &flags, 800, now, min_age);
+    assert(plan.total_bytes == 1400);
+    assert(plan.evict_count == 2);
+    assert(plan.evict_bytes == 700);
+    assert(plan.remaining_bytes == 700);
+    assert(plan.protected_count == 0);
+    assert(!flags[0]);
+    assert(flags[1]);
+    assert(flags[2]);
+    assert(!flags[3]);
+
+    // Impossible cap of 100: entry #0 stays protected even though remaining > cap.
+    const plan2 = planLruEviction(&sizes, &mtimes, &order, &flags, 100, now, min_age);
+    assert(plan2.evict_count == 3);
+    assert(plan2.protected_count == 1);
+    assert(plan2.remaining_bytes == 500);
+    assert(!flags[0]);
+    assert(flags[1] and flags[2] and flags[3]);
+}
