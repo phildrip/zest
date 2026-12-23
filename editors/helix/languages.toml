@@ -1,0 +1,23 @@
+# Zest language configuration for Helix (~/.config/helix/languages.toml)
+#
+# Copy the sections below into your Helix `languages.toml` to enable:
+# - `.zest` file recognition with Zig Tree-sitter highlighting
+# - Built-in `zest lsp` diagnostics, hover, go-to-definition, symbols, and quick-fixes
+# - Canonical formatting via `zest fmt --stdin`
+
+[language-server.zest-lsp]
+command = "zest"
+args = ["lsp"]
+
+[[language]]
+name = "zest"
+scope = "source.zest"
+injection-regex = "zest"
+file-types = ["zest"]
+roots = ["build.zig.zon", "build.zig", ".git"]
+comment-token = "//"
+language-servers = ["zest-lsp"]
+formatter = { command = "zest", args = ["fmt", "--stdin"] }
+auto-format = true
+indent = { tab-width = 4, unit = "    " }
+grammar = "zig"

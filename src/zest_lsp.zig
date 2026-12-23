@@ -13,8 +13,9 @@
 //!   XDG/env cache directory — never `/tmp`).
 //! - Sub-millisecond in-process AST IDE features: `formatting`, `documentSymbol`,
 //!   `hover` (with Core `.zest` `Owner`/`Linear`/`View`/`Value` badges and `///` doc
-//!   comments), `definition`, and `codeAction` quick-fixes for `zest.core.leak` and
-//!   `zest.raw.provided_packet_leak`.
+//!   comments), `definition`, and `codeAction` quick-fixes for `zest.core.leak`,
+//!   `zest.core.double_free`, `zest.raw.ptr_cast`, and `zest.uninit.read` (backed by
+//!   `zest_diag_catalog.zig`).
 
 const std = @import("std");
 const Io = std.Io;
@@ -25,6 +26,7 @@ const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 const Blake3 = std.crypto.hash.Blake3;
+const diag_catalog = @import("zest_diag_catalog.zig");
 
 const usage_lsp =
     \\Usage: zest lsp [options]
@@ -1625,18 +1627,217 @@ fn rangesOverlap(a: Range, b: Range) bool {
     return true;
 }
 
-/// Extracts a `zest.core.*` or `zest.raw.*` diagnostic code prefix from a compiler message.
+/// Extracts a Zest diagnostic code prefix (`zest.core.*`, `zest.uninit.*`,
+/// `zest.raw.*`, `zest.pod.*`, or `zest.gpu.*`) from a compiler message.
+///
+/// Validates that the code segment before `:` contains only `[A-Za-z0-9_.]` with
+/// non-empty dot-separated identifiers so free-form text before a colon is never
+/// misparsed as a diagnostic code.
 pub fn extractZestCode(message: []const u8) ?[]const u8 {
-    if (!mem.startsWith(u8, message, "zest.core.") and !mem.startsWith(u8, message, "zest.raw.")) {
-        return null;
+    const prefixes = [_][]const u8{
+        "zest.core.",
+        "zest.uninit.",
+        "zest.raw.",
+        "zest.pod.",
+        "zest.gpu.",
+    };
+    var matched_prefix_len: usize = 0;
+    for (prefixes) |prefix| {
+        if (mem.startsWith(u8, message, prefix)) {
+            matched_prefix_len = prefix.len;
+            break;
+        }
     }
+    if (matched_prefix_len == 0) return null;
     const colon = mem.indexOfScalar(u8, message, ':') orelse return null;
-    if (colon <= 10) return null;
+    if (colon <= matched_prefix_len) return null;
+
+    const suffix = message[matched_prefix_len..colon];
+    if (suffix[0] == '.' or suffix[suffix.len - 1] == '.') return null;
+    var prev_dot = false;
+    for (suffix) |c| {
+        if (c == '.') {
+            if (prev_dot) return null;
+            prev_dot = true;
+        } else if (std.ascii.isAlphanumeric(c) or c == '_') {
+            prev_dot = false;
+        } else {
+            return null;
+        }
+    }
     return message[0..colon];
 }
 
-/// Synthesizes quick-fix `CodeAction`s for `zest.core.leak` and
-/// `zest.raw.provided_packet_leak` diagnostics overlapping `range`.
+/// Exact AST location of a simple scalar `= undefined` initializer eligible for a
+/// direct zero/false literal replacement quick-fix.
+const UndefinedScalarInit = struct {
+    undef_tok: Ast.TokenIndex,
+    literal: []const u8,
+};
+
+/// Maps an exact primitive scalar type identifier token (e.g. `u32`, `f64`, `bool`)
+/// to its safe zero/false literal. Returns `null` for compound/container types.
+fn scalarZeroLiteral(type_name: []const u8) ?[]const u8 {
+    if (mem.eql(u8, type_name, "bool")) return "false";
+    const zero_types = [_][]const u8{
+        "usize", "isize",
+        "u8",    "u16",   "u32", "u64", "u128",
+        "i8",    "i16",   "i32", "i64", "i128",
+        "f16",   "f32",   "f64", "f128",
+    };
+    for (zero_types) |ty| {
+        if (mem.eql(u8, type_name, ty)) return "0";
+    }
+    return null;
+}
+
+/// Walks the parsed AST to find a variable declaration on `target_line` whose
+/// type annotation is a simple scalar identifier and whose initializer is literally
+/// the `undefined` identifier token.
+///
+/// Why: AST inspection avoids corrupting comments, string literals, identifiers
+/// containing `"undefined"` (like `my_undefined`), or compound types (`[16]u8`,
+/// `[]const u8`, `*u32`, `Box(u32)`). Uses full-line byte interval overlap
+/// `[line_start, line_end]` so single-line statements followed by `;` or `//`
+/// comments are never skipped.
+fn findUndefinedScalarInit(tree: *const Ast, target_line: u32) ?UndefinedScalarInit {
+    const line_start = positionToByteOffset(tree.source, .{ .line = target_line, .character = 0 });
+    const line_end = positionToByteOffset(tree.source, .{ .line = target_line, .character = std.math.maxInt(u32) });
+    return findUndefinedScalarInitInMembers(tree, tree.rootDecls(), line_start, line_end, target_line);
+}
+
+fn spansOverlap(span_start: usize, span_end: usize, range_start: usize, range_end: usize) bool {
+    return span_end >= range_start and span_start <= range_end;
+}
+
+fn findUndefinedScalarInitInMembers(
+    tree: *const Ast,
+    members: []const Ast.Node.Index,
+    line_start: usize,
+    line_end: usize,
+    target_line: u32,
+) ?UndefinedScalarInit {
+    for (members) |member| {
+        const span = nodeByteSpan(tree, member);
+        if (!spansOverlap(span.start, span.end, line_start, line_end)) continue;
+        switch (tree.nodeTag(member)) {
+            .fn_decl => {
+                const body_node = tree.nodeData(member).node_and_node[1];
+                return findUndefinedScalarInitInBlock(tree, body_node, line_start, line_end, target_line);
+            },
+            .test_decl => {
+                const body_node = tree.nodeData(member).opt_token_and_node[1];
+                return findUndefinedScalarInitInBlock(tree, body_node, line_start, line_end, target_line);
+            },
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                if (matchUndefinedScalarVarDecl(tree, member, target_line)) |hit| return hit;
+                if (tree.fullVarDecl(member)) |vd| {
+                    if (vd.ast.init_node.unwrap()) |init_node| {
+                        var cbuf: [2]Ast.Node.Index = undefined;
+                        if (tree.fullContainerDecl(&cbuf, init_node)) |cdecl| {
+                            return findUndefinedScalarInitInMembers(tree, cdecl.ast.members, line_start, line_end, target_line);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn findUndefinedScalarInitInBlock(
+    tree: *const Ast,
+    block_node: Ast.Node.Index,
+    line_start: usize,
+    line_end: usize,
+    target_line: u32,
+) ?UndefinedScalarInit {
+    var stmt_buf: [2]Ast.Node.Index = undefined;
+    const stmts = tree.blockStatements(&stmt_buf, block_node) orelse return null;
+
+    for (stmts) |stmt| {
+        if (matchUndefinedScalarVarDecl(tree, stmt, target_line)) |hit| return hit;
+        const span = nodeByteSpan(tree, stmt);
+        if (spansOverlap(span.start, span.end, line_start, line_end)) {
+            if (findUndefinedScalarInitInNestedStmt(tree, stmt, line_start, line_end, target_line)) |inner| {
+                return inner;
+            }
+        }
+    }
+    return null;
+}
+
+fn findUndefinedScalarInitInNestedStmt(
+    tree: *const Ast,
+    stmt: Ast.Node.Index,
+    line_start: usize,
+    line_end: usize,
+    target_line: u32,
+) ?UndefinedScalarInit {
+    switch (tree.nodeTag(stmt)) {
+        .block, .block_semicolon, .block_two, .block_two_semicolon => {
+            return findUndefinedScalarInitInBlock(tree, stmt, line_start, line_end, target_line);
+        },
+        .if_simple, .@"if" => {
+            const full_if = tree.fullIf(stmt) orelse return null;
+            const then_span = nodeByteSpan(tree, full_if.ast.then_expr);
+            if (spansOverlap(then_span.start, then_span.end, line_start, line_end)) {
+                if (findUndefinedScalarInitInNestedStmt(tree, full_if.ast.then_expr, line_start, line_end, target_line)) |hit| return hit;
+            }
+            if (full_if.ast.else_expr.unwrap()) |else_node| {
+                const else_span = nodeByteSpan(tree, else_node);
+                if (spansOverlap(else_span.start, else_span.end, line_start, line_end)) {
+                    if (findUndefinedScalarInitInNestedStmt(tree, else_node, line_start, line_end, target_line)) |hit| return hit;
+                }
+            }
+            return null;
+        },
+        .while_simple, .while_cont, .@"while" => {
+            const full_w = tree.fullWhile(stmt) orelse return null;
+            const then_span = nodeByteSpan(tree, full_w.ast.then_expr);
+            if (spansOverlap(then_span.start, then_span.end, line_start, line_end)) {
+                return findUndefinedScalarInitInNestedStmt(tree, full_w.ast.then_expr, line_start, line_end, target_line);
+            }
+            return null;
+        },
+        .for_simple, .@"for" => {
+            const full_f = tree.fullFor(stmt) orelse return null;
+            const then_span = nodeByteSpan(tree, full_f.ast.then_expr);
+            if (spansOverlap(then_span.start, then_span.end, line_start, line_end)) {
+                return findUndefinedScalarInitInNestedStmt(tree, full_f.ast.then_expr, line_start, line_end, target_line);
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn matchUndefinedScalarVarDecl(tree: *const Ast, stmt: Ast.Node.Index, target_line: u32) ?UndefinedScalarInit {
+    const vd = tree.fullVarDecl(stmt) orelse return null;
+    const stmt_range = nodeRange(tree, stmt);
+    if (target_line < stmt_range.start.line or target_line > stmt_range.end.line) return null;
+
+    const init_node = vd.ast.init_node.unwrap() orelse return null;
+    if (tree.nodeTag(init_node) != .identifier) return null;
+    const init_tok = tree.nodeMainToken(init_node);
+    if (!mem.eql(u8, tree.tokenSlice(init_tok), "undefined")) return null;
+
+    const type_node = vd.ast.type_node.unwrap() orelse return null;
+    if (tree.nodeTag(type_node) != .identifier) return null;
+    const type_tok = tree.nodeMainToken(type_node);
+    const literal = scalarZeroLiteral(tree.tokenSlice(type_tok)) orelse return null;
+
+    return .{
+        .undef_tok = init_tok,
+        .literal = literal,
+    };
+}
+
+/// Synthesizes quick-fix `CodeAction`s for overlapping Zest diagnostics, including
+/// `zest.core.leak`, `zest.core.double_free`, `zest.raw.ptr_cast`, and
+/// `zest.uninit.read` (backed by `zest_diag_catalog.zig`), while retaining legacy
+/// `zest.raw.provided_packet_leak` compatibility.
 pub fn codeActionsAtRange(
     gpa: Allocator,
     uri: []const u8,
@@ -1680,7 +1881,36 @@ pub fn codeActionsAtRange(
                     .new_text = new_text,
                 },
             });
+        } else if (mem.eql(u8, code, "zest.uninit.read")) {
+            const target_line = diag.init_line orelse diag.range.start.line;
+            if (findUndefinedScalarInit(&tree, target_line)) |hit| {
+                const title = try std.fmt.allocPrint(gpa, "Initialize to '{s}' (zest.uninit.read)", .{hit.literal});
+                errdefer gpa.free(title);
+                const new_text = try gpa.dupe(u8, hit.literal);
+                errdefer gpa.free(new_text);
+                const uri_copy = try gpa.dupe(u8, uri);
+                errdefer gpa.free(uri_copy);
+
+                try actions.append(gpa, .{
+                    .title = title,
+                    .kind = "quickfix",
+                    .uri = uri_copy,
+                    .edit = .{
+                        .range = tokenRange(&tree, hit.undef_tok),
+                        .new_text = new_text,
+                    },
+                });
+                continue;
+            }
+            if (diag_catalog.lookup(code)) |entry| {
+                try appendCatalogGuidanceAction(gpa, &actions, uri, source, target_line, entry);
+            }
+        } else if (mem.eql(u8, code, "zest.core.double_free") or mem.eql(u8, code, "zest.raw.ptr_cast")) {
+            if (diag_catalog.lookup(code)) |entry| {
+                try appendCatalogGuidanceAction(gpa, &actions, uri, source, diag.range.start.line, entry);
+            }
         } else if (mem.eql(u8, code, "zest.raw.provided_packet_leak")) {
+            // Backwards-compatible quick-fix for legacy linear packet leak diagnostics.
             const binding = findLeakedBinding(&tree, diag.range.start.line, diag.init_line, .linear) orelse continue;
             const indent = lineIndent(source, binding.decl_start_line);
             const insert_pos: Position = .{ .line = binding.decl_end_line + 1, .character = 0 };
@@ -1705,6 +1935,42 @@ pub fn codeActionsAtRange(
     }
 
     return try actions.toOwnedSlice(gpa);
+}
+
+/// Inserts a concise catalog-backed fix guidance comment directly above `line`
+/// referencing `zest explain <code>`.
+fn appendCatalogGuidanceAction(
+    gpa: Allocator,
+    actions: *std.ArrayList(CodeAction),
+    uri: []const u8,
+    source: []const u8,
+    line: u32,
+    entry: *const diag_catalog.Entry,
+) Allocator.Error!void {
+    const indent = lineIndent(source, line);
+    const insert_pos: Position = .{ .line = line, .character = 0 };
+
+    const title = try std.fmt.allocPrint(gpa, "Fix {s}: {s}", .{ entry.code, entry.title });
+    errdefer gpa.free(title);
+    const new_text = try std.fmt.allocPrint(gpa, "{s}// FIXME({s}): {s} (run `zest explain {s}`)\n", .{
+        indent,
+        entry.code,
+        entry.summary,
+        entry.code,
+    });
+    errdefer gpa.free(new_text);
+    const uri_copy = try gpa.dupe(u8, uri);
+    errdefer gpa.free(uri_copy);
+
+    try actions.append(gpa, .{
+        .title = title,
+        .kind = "quickfix",
+        .uri = uri_copy,
+        .edit = .{
+            .range = .{ .start = insert_pos, .end = insert_pos },
+            .new_text = new_text,
+        },
+    });
 }
 
 // ============================================================================
@@ -1798,6 +2064,8 @@ pub fn parseCompilerJsonDiagnostics(
                     }
                     const nmsg = if (nobj.get("message")) |nm| (if (nm == .string) nm.string else "") else "";
                     if (mem.indexOf(u8, nmsg, "initialized here") != null or
+                        mem.indexOf(u8, nmsg, "initialized to 'undefined' here") != null or
+                        mem.indexOf(u8, nmsg, "initialized with undefined") != null or
                         mem.indexOf(u8, nmsg, "allocated here") != null or
                         mem.indexOf(u8, nmsg, "acquired here") != null)
                     {
@@ -3471,4 +3739,193 @@ test "analyzeAndPublish does not double-free cached diagnostics when writer fail
 
     try std.testing.expectError(error.WriteFailed, server.handlePayload(payload, &fail_w.interface));
     // `defer server.deinit()` must free the cached entry cleanly with 0 double-frees and 0 leaks.
+}
+
+test "extractZestCode recognizes core, uninit, raw, pod, and gpu prefixes" {
+    try std.testing.expectEqualStrings("zest.core.double_free", extractZestCode("zest.core.double_free: bad").?);
+    try std.testing.expectEqualStrings("zest.uninit.read", extractZestCode("zest.uninit.read: uninit").?);
+    try std.testing.expectEqualStrings("zest.raw.ptr_cast", extractZestCode("zest.raw.ptr_cast: forbidden").?);
+    try std.testing.expectEqualStrings("zest.pod.padding", extractZestCode("zest.pod.padding: pad").?);
+    try std.testing.expectEqualStrings("zest.gpu.barrier", extractZestCode("zest.gpu.barrier: bad").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), extractZestCode("zest.core.: missing name"));
+    try std.testing.expectEqual(@as(?[]const u8, null), extractZestCode("zest.core. : bad whitespace"));
+    try std.testing.expectEqual(@as(?[]const u8, null), extractZestCode("zest.core.leak extra: bad"));
+    try std.testing.expectEqual(@as(?[]const u8, null), extractZestCode("zest.core..leak: empty segment"));
+    try std.testing.expectEqual(@as(?[]const u8, null), extractZestCode("plain error message"));
+}
+
+test "zest.uninit.read quick-fix uses AST tokens, avoids compound/identifier corruption, and parses compiler note" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\pub fn edgeCases() u32 {
+        \\    var my_undefined: u32 = undefined;
+        \\    var buf: [16]u8 = undefined;
+        \\    var flag: bool = undefined; // not u32
+        \\    return my_undefined + buf[0] + @intFromBool(flag);
+        \\}
+        \\
+    ;
+
+    // 1. Real compiler JSON note "initialized to 'undefined' here" populates init_line.
+    const compiler_json =
+        \\{"diagnostics":[
+        \\  {"severity":"error","message":"zest.uninit.read: read of uninitialized variable 'my_undefined'","file":"/a/u.zest","line":5,"column":12,"notes":[{"message":"variable 'my_undefined' initialized to 'undefined' here","file":"/a/u.zest","line":2,"column":9}]}
+        \\]}
+    ;
+    const parsed_diags = try parseCompilerJsonDiagnostics(gpa, compiler_json, src, "u.zest");
+    defer freeDiagnostics(gpa, parsed_diags);
+    try std.testing.expectEqual(@as(usize, 1), parsed_diags.len);
+    try std.testing.expectEqualStrings("zest.uninit.read", parsed_diags[0].code.?);
+    try std.testing.expectEqual(@as(?u32, 1), parsed_diags[0].init_line);
+
+    // 2. `var my_undefined: u32 = undefined;` replaces ONLY the `undefined` token at col 28..37!
+    const a1 = try codeActionsAtRange(gpa, "file:///u.zest", src, parsed_diags[0].range, parsed_diags);
+    defer {
+        for (a1) |*a| a.deinit(gpa);
+        gpa.free(a1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), a1.len);
+    try std.testing.expectEqualStrings("0", a1[0].edit.new_text);
+    try std.testing.expectEqual(@as(u32, 1), a1[0].edit.range.start.line);
+    try std.testing.expectEqual(@as(u32, 28), a1[0].edit.range.start.character);
+    try std.testing.expectEqual(@as(u32, 37), a1[0].edit.range.end.character);
+
+    // 3. Compound array `[16]u8 = undefined` MUST NOT be rewritten to `= 0` — falls back to catalog comment.
+    const arr_diags = [_]Diagnostic{.{
+        .range = .{ .start = .{ .line = 4, .character = 26 }, .end = .{ .line = 4, .character = 29 } },
+        .severity = .err,
+        .code = @constCast("zest.uninit.read"),
+        .source = @constCast("zest"),
+        .message = @constCast("zest.uninit.read: read of uninitialized array"),
+        .init_line = 2,
+    }};
+    const a2 = try codeActionsAtRange(gpa, "file:///u.zest", src, arr_diags[0].range, &arr_diags);
+    defer {
+        for (a2) |*a| a.deinit(gpa);
+        gpa.free(a2);
+    }
+    try std.testing.expectEqual(@as(usize, 1), a2.len);
+    try std.testing.expect(mem.indexOf(u8, a2[0].edit.new_text, "zest explain zest.uninit.read") != null);
+
+    // 4. `var flag: bool = undefined; // not u32` uses AST type `bool` -> `false`.
+    const bool_diags = [_]Diagnostic{.{
+        .range = .{ .start = .{ .line = 4, .character = 48 }, .end = .{ .line = 4, .character = 52 } },
+        .severity = .err,
+        .code = @constCast("zest.uninit.read"),
+        .source = @constCast("zest"),
+        .message = @constCast("zest.uninit.read: read of uninitialized bool"),
+        .init_line = 3,
+    }};
+    const a3 = try codeActionsAtRange(gpa, "file:///u.zest", src, bool_diags[0].range, &bool_diags);
+    defer {
+        for (a3) |*a| a.deinit(gpa);
+        gpa.free(a3);
+    }
+    try std.testing.expectEqual(@as(usize, 1), a3.len);
+    try std.testing.expectEqualStrings("false", a3[0].edit.new_text);
+
+    // 5. Top-level var decl with `;` and single-line `if (...) { ... } // comment` must match via interval overlap.
+    const line_edge_src =
+        \\var top_u: u32 = undefined;
+        \\pub fn oneLine(flag: bool) void {
+        \\    if (flag) { var inner: u32 = undefined; _ = inner; } // trailing comment
+        \\}
+        \\
+    ;
+    const top_diags = [_]Diagnostic{
+        .{
+            .range = .{ .start = .{ .line = 0, .character = 17 }, .end = .{ .line = 0, .character = 26 } },
+            .severity = .err,
+            .code = @constCast("zest.uninit.read"),
+            .source = @constCast("zest"),
+            .message = @constCast("zest.uninit.read: uninitialized top-level"),
+            .init_line = 0,
+        },
+        .{
+            .range = .{ .start = .{ .line = 2, .character = 44 }, .end = .{ .line = 2, .character = 50 } },
+            .severity = .err,
+            .code = @constCast("zest.uninit.read"),
+            .source = @constCast("zest"),
+            .message = @constCast("zest.uninit.read: uninitialized inner"),
+            .init_line = 2,
+        },
+    };
+    const a4 = try codeActionsAtRange(
+        gpa,
+        "file:///edge.zest",
+        line_edge_src,
+        .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 3, .character = 0 } },
+        &top_diags,
+    );
+    defer {
+        for (a4) |*a| a.deinit(gpa);
+        gpa.free(a4);
+    }
+    try std.testing.expectEqual(@as(usize, 2), a4.len);
+    try std.testing.expectEqualStrings("0", a4[0].edit.new_text);
+    try std.testing.expectEqual(@as(u32, 0), a4[0].edit.range.start.line);
+    try std.testing.expectEqualStrings("0", a4[1].edit.new_text);
+    try std.testing.expectEqual(@as(u32, 2), a4[1].edit.range.start.line);
+}
+
+test "codeAction offers catalog-backed fixes for zest.uninit.read, zest.core.double_free, and zest.raw.ptr_cast" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\pub fn bad(b: *std.zest.Box(u32), alloc: std.mem.Allocator, bytes: []const u8) u32 {
+        \\    var total: u32 = undefined;
+        \\    b.deinit(alloc);
+        \\    const p: *const u32 = @ptrCast(@alignCast(bytes.ptr));
+        \\    return total + p.*;
+        \\}
+        \\
+    ;
+
+    const diags = [_]Diagnostic{
+        .{
+            .range = .{ .start = .{ .line = 4, .character = 11 }, .end = .{ .line = 4, .character = 16 } },
+            .severity = .err,
+            .code = @constCast("zest.uninit.read"),
+            .source = @constCast("zest"),
+            .message = @constCast("zest.uninit.read: read of uninitialized variable"),
+            .init_line = 1,
+        },
+        .{
+            .range = .{ .start = .{ .line = 2, .character = 4 }, .end = .{ .line = 2, .character = 20 } },
+            .severity = .err,
+            .code = @constCast("zest.core.double_free"),
+            .source = @constCast("zest"),
+            .message = @constCast("zest.core.double_free: cannot destroy borrowed owner"),
+        },
+        .{
+            .range = .{ .start = .{ .line = 3, .character = 26 }, .end = .{ .line = 3, .character = 34 } },
+            .severity = .err,
+            .code = @constCast("zest.raw.ptr_cast"),
+            .source = @constCast("zest"),
+            .message = @constCast("zest.raw.ptr_cast: @ptrCast is forbidden"),
+        },
+    };
+
+    const actions = try codeActionsAtRange(
+        gpa,
+        "file:///fixes.zest",
+        src,
+        .{ .start = .{ .line = 1, .character = 0 }, .end = .{ .line = 5, .character = 0 } },
+        &diags,
+    );
+    defer {
+        for (actions) |*a| a.deinit(gpa);
+        gpa.free(actions);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), actions.len);
+    // 0: scalar `= undefined` replaced directly with `0`
+    try std.testing.expectEqualStrings("Initialize to '0' (zest.uninit.read)", actions[0].title);
+    try std.testing.expectEqualStrings("0", actions[0].edit.new_text);
+    try std.testing.expectEqual(@as(u32, 1), actions[0].edit.range.start.line);
+    // 1: zest.core.double_free catalog-backed quickfix
+    try std.testing.expect(mem.indexOf(u8, actions[1].title, "zest.core.double_free") != null);
+    try std.testing.expect(mem.indexOf(u8, actions[1].edit.new_text, "zest explain zest.core.double_free") != null);
+    // 2: zest.raw.ptr_cast catalog-backed quickfix
+    try std.testing.expect(mem.indexOf(u8, actions[2].title, "zest.raw.ptr_cast") != null);
+    try std.testing.expect(mem.indexOf(u8, actions[2].edit.new_text, "zest explain zest.raw.ptr_cast") != null);
 }

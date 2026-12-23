@@ -1,0 +1,151 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Zest",
+  "scopeName": "source.zest",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#builtins" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#zest-types" },
+    { "include": "#primitive-types" },
+    { "include": "#constants" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.container.zest",
+          "match": "//!.*$"
+        },
+        {
+          "name": "comment.line.documentation.zest",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.zest",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.multiline.zest",
+          "match": "\\\\\\\\.*$"
+        },
+        {
+          "name": "string.quoted.double.zest",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.zest",
+              "match": "\\\\([nr\\\\t'\" ]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})"
+            }
+          ]
+        }
+      ]
+    },
+    "chars": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.zest",
+          "match": "'(\\\\([nr\\\\t'\"]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})|[^'\\\\])'"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.zest",
+          "match": "@[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.zest",
+          "match": "\\b0x[0-9A-Fa-f_]+(\\.[0-9A-Fa-f_]+)?([pP][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.binary.zest",
+          "match": "\\b0b[01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.zest",
+          "match": "\\b0o[0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.zest",
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+[eE][+-]?[0-9_]+|\\.[0-9_]+|[eE][+-]?[0-9_]+)\\b"
+        },
+        {
+          "name": "constant.numeric.integer.zest",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.zest",
+          "match": "\\b(if|else|switch|while|for|break|continue|return|defer|errdefer|try|catch|orelse|and|or|unreachable|resume|suspend|nosuspend|async|await)\\b"
+        },
+        {
+          "name": "keyword.declaration.zest",
+          "match": "\\b(fn|struct|enum|union|opaque|error|test|var|const|comptime)\\b"
+        },
+        {
+          "name": "storage.modifier.zest",
+          "match": "\\b(pub|inline|noinline|export|extern|packed|align|allowzero|volatile|threadlocal|linksection|callconv|noalias|addrspace)\\b"
+        }
+      ]
+    },
+    "zest-types": {
+      "patterns": [
+        {
+          "name": "support.class.zest",
+          "match": "\\b(Box|OwnedSlice|SlotMap|Handle|OutSlice|BoundedArray|Pool|PoolHandle|Arena|Mutex|AsyncMutex|Scope|TaskGroup|Channel|Future|SimIo|Uring|Iocp|Kqueue|GlobalSlice|ConstGlobalSlice|Allocator)\\b"
+        }
+      ]
+    },
+    "primitive-types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.zest",
+          "match": "\\b(bool|void|noreturn|type|anytype|anyerror|anyopaque|anyframe|comptime_int|comptime_float|usize|isize|f16|f32|f64|f80|f128|c_char|c_short|c_ushort|c_int|c_uint|c_long|c_ulong|c_longlong|c_ulonglong|c_longdouble|[iu](?:[1-9][0-9]*|0))\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.zest",
+          "match": "\\b(true|false|null|undefined)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.zest",
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.zest",
+          "match": "(\\+%|-%|\\*%|\\+\\||-\\||\\*\\||<<\\||==|!=|<=|>=|<<|>>|\\+\\+|\\*\\*|=>|\\->|\\.{2,3}|[+\\-*/%&|^~!<>?=])"
+        }
+      ]
+    }
+  }
+}

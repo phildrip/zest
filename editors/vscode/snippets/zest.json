@@ -1,0 +1,79 @@
+{
+  "OwnedSlice": {
+    "prefix": "ownedslice",
+    "body": [
+      "var ${1:buf} = try std.zest.OwnedSlice(${2:u8}).init(${3:alloc}, ${4:len});",
+      "defer ${1:buf}.deinit(${3:alloc});",
+      "$0"
+    ],
+    "description": "Allocate a managed std.zest.OwnedSlice with defer deinit"
+  },
+  "Box": {
+    "prefix": "box",
+    "body": [
+      "var ${1:item} = try std.zest.Box(${2:u32}).init(${3:alloc}, ${4:0});",
+      "defer ${1:item}.deinit(${3:alloc});",
+      "$0"
+    ],
+    "description": "Allocate a managed std.zest.Box with defer deinit"
+  },
+  "SlotMap": {
+    "prefix": "slotmap",
+    "body": [
+      "var ${1:map} = std.zest.SlotMap(${2:Item}).init();",
+      "defer ${1:map}.deinit(${3:alloc});",
+      "const ${4:handle} = try ${1:map}.insert(${3:alloc}, ${5:value});",
+      "$0"
+    ],
+    "description": "Create a generational std.zest.SlotMap with defer deinit"
+  },
+  "OutSlice": {
+    "prefix": "outslice",
+    "body": [
+      "var ${1:out} = std.zest.OutSlice(${2:u8}).init(${3:buf});",
+      "$0"
+    ],
+    "description": "Wrap an uninitialized or writable output buffer in std.zest.OutSlice"
+  },
+  "Scope": {
+    "prefix": "scope",
+    "body": [
+      "var ${1:sc} = std.zest.Scope.init();",
+      "defer ${1:sc}.deinit();",
+      "try ${1:sc}.spawn(${2:worker}, .{${3:args}});",
+      "$0"
+    ],
+    "description": "Structured concurrency block using std.zest.Scope"
+  },
+  "SimIo Test": {
+    "prefix": "simiotest",
+    "body": [
+      "test \"${1:deterministic io scenario}\" {",
+      "    var sim = std.zest.SimIo.init(std.testing.allocator, .{ .seed = ${2:42} });",
+      "    defer sim.deinit();",
+      "    const io = sim.io();",
+      "    _ = io;",
+      "    $0",
+      "}"
+    ],
+    "description": "Deterministic simulation test using std.zest.SimIo"
+  },
+  "Test Block": {
+    "prefix": "test",
+    "body": [
+      "test \"${1:description}\" {",
+      "    $0",
+      "}"
+    ],
+    "description": "Zest unit test block"
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "${1:pub }fn ${2:name}(${3:alloc: std.mem.Allocator}) ${4:!void} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Zest function declaration"
+  }
+}
