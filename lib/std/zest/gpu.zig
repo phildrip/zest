@@ -111,7 +111,7 @@ pub fn DevicePtr(comptime T: type) type {
     };
 }
 
-/// Bitmask controlling how a `GpuBuffer` is allocated and mapped.
+/// Bitmask controlling how a `Buffer` is allocated and mapped.
 pub const BufferUsage = packed struct(u32) {
     storage: bool = true,
     transfer_src: bool = true,
@@ -131,7 +131,7 @@ pub const BufferUsage = packed struct(u32) {
 ///
 /// Always release via `dev.freeBuffer(T, &buf)` or `buf.deinit(&dev)`, which
 /// resets `ptr` to null and clears `mapped` to catch accidental double-use.
-pub fn GpuBuffer(comptime T: type) type {
+pub fn Buffer(comptime T: type) type {
     return struct {
         const Self = @This();
 
@@ -154,7 +154,7 @@ pub fn GpuBuffer(comptime T: type) type {
         ///
         /// Panics if the buffer was allocated without `host_visible` mapping.
         pub inline fn mappedSlice(self: *const Self) []T {
-            return self.mapped orelse @panic("GpuBuffer is not host-mapped");
+            return self.mapped orelse @panic("gpu.Buffer is not host-mapped");
         }
 
         /// Returns the total byte capacity of the underlying allocation.
@@ -169,7 +169,10 @@ pub fn GpuBuffer(comptime T: type) type {
     };
 }
 
-/// Typed suballocation carved out of a `GpuArena` slab.
+/// Deprecated alias for `Buffer`; preserved for backwards compatibility with v0.2 callers.
+pub const GpuBuffer = Buffer;
+
+/// Typed suballocation carved out of an `Arena` slab.
 pub fn ArenaSlice(comptime T: type) type {
     return struct {
         /// 64-bit GPU device pointer aligned for `T`.
@@ -179,33 +182,33 @@ pub fn ArenaSlice(comptime T: type) type {
     };
 }
 
-/// O(1) bump suballocator layered over a single pre-allocated `GpuBuffer(u8)` slab.
+/// O(1) bump suballocator layered over a single pre-allocated `Buffer(u8)` slab.
 ///
 /// Eliminates per-tensor driver allocations and memory fragmentation by handing
 /// out naturally aligned `(DevicePtr(T), []T)` slices with a single cursor bump.
 /// Call `reset()` once all queued GPU work referencing prior slices has completed.
-pub const GpuArena = struct {
-    slab: GpuBuffer(u8),
+pub const Arena = struct {
+    slab: Buffer(u8),
     offset: usize = 0,
 
     /// Wraps an existing byte buffer slab starting at cursor offset `0`.
-    pub fn init(slab: GpuBuffer(u8)) GpuArena {
+    pub fn init(slab: Buffer(u8)) Arena {
         return .{ .slab = slab, .offset = 0 };
     }
 
-    /// Allocates a slab with explicit `slab_align` alignment and wraps it in a `GpuArena`.
+    /// Allocates a slab with explicit `slab_align` alignment and wraps it in an `Arena`.
     pub fn initAlloc(
         dev: *Device,
         capacity_bytes: usize,
         slab_align: usize,
         usage: BufferUsage,
-    ) !GpuArena {
+    ) !Arena {
         const slab = try dev.allocBufferAligned(u8, capacity_bytes, slab_align, usage);
         return .{ .slab = slab, .offset = 0 };
     }
 
     /// Frees the underlying slab back to `dev` and resets the cursor to `0`.
-    pub fn deinit(self: *GpuArena, dev: *Device) void {
+    pub fn deinit(self: *Arena, dev: *Device) void {
         dev.freeBuffer(u8, &self.slab);
         self.offset = 0;
     }
@@ -215,7 +218,7 @@ pub const GpuArena = struct {
     /// Returns `error.OutOfMemory` without modifying `self.offset` if the aligned
     /// range would overflow `usize` or exceed `slab.byteSize()`.
     pub fn alloc(
-        self: *GpuArena,
+        self: *Arena,
         comptime T: type,
         count: usize,
     ) error{OutOfMemory}!ArenaSlice(T) {
@@ -227,7 +230,7 @@ pub const GpuArena = struct {
     /// Zero-sized types and `count == 0` return immediately without advancing `offset`
     /// or consuming alignment padding, so zero-count requests succeed even at capacity.
     pub fn allocAligned(
-        self: *GpuArena,
+        self: *Arena,
         comptime T: type,
         count: usize,
         alignment: usize,
@@ -280,25 +283,28 @@ pub const GpuArena = struct {
     }
 
     /// Rewinds the bump cursor to `0` so the entire slab can be reused.
-    pub inline fn reset(self: *GpuArena) void {
+    pub inline fn reset(self: *Arena) void {
         self.offset = 0;
     }
 
     /// Returns bytes consumed so far including alignment padding.
-    pub inline fn bytesUsed(self: *const GpuArena) usize {
+    pub inline fn bytesUsed(self: *const Arena) usize {
         return self.offset;
     }
 
     /// Returns bytes remaining before the end of the slab.
-    pub inline fn bytesRemaining(self: *const GpuArena) usize {
+    pub inline fn bytesRemaining(self: *const Arena) usize {
         return self.slab.byteSize() - self.offset;
     }
 
     /// Returns total capacity of the backing slab in bytes.
-    pub inline fn capacity(self: *const GpuArena) usize {
+    pub inline fn capacity(self: *const Arena) usize {
         return self.slab.byteSize();
     }
 };
+
+/// Deprecated alias for `Arena`; preserved for backwards compatibility with v0.2 callers.
+pub const GpuArena = Arena;
 
 /// 3D dispatch grid or workgroup dimension tuple.
 pub const DispatchDims = extern struct {
@@ -490,7 +496,7 @@ pub const Device = union(BackendKind) {
         comptime T: type,
         count: usize,
         usage: BufferUsage,
-    ) !GpuBuffer(T) {
+    ) !Buffer(T) {
         return self.allocBufferAligned(T, count, @max(@alignOf(T), 1), usage);
     }
 
@@ -502,7 +508,7 @@ pub const Device = union(BackendKind) {
         count: usize,
         min_align: usize,
         usage: BufferUsage,
-    ) !GpuBuffer(T) {
+    ) !Buffer(T) {
         if (min_align == 0 or !std.math.isPowerOfTwo(min_align) or min_align < @alignOf(T)) {
             return error.UnsupportedAlignment;
         }
@@ -551,7 +557,7 @@ pub const Device = union(BackendKind) {
     /// aligned to `deviceInfo().min_host_import_align` (4096 bytes on AMD RADV), and
     /// `usage` must set both `host_visible = true` and `host_coherent = true`.
     /// The caller retains ownership of `host_slice` and must keep it mapped and
-    /// alive until after `freeBuffer` completes; freeing the `GpuBuffer` only
+    /// alive until after `freeBuffer` completes; freeing the `Buffer` only
     /// releases the backend handle and never unmaps or frees the host slice.
     ///
     /// Performance caveat: on Linux AMD RADV with `bufferDeviceAddress`, every live
@@ -564,7 +570,7 @@ pub const Device = union(BackendKind) {
         comptime T: type,
         host_slice: []T,
         usage: BufferUsage,
-    ) !GpuBuffer(T) {
+    ) !Buffer(T) {
         if (!usage.host_visible) return error.UnsupportedHostImportUsage;
         if (!usage.host_coherent) return error.UnsupportedNonCoherentMapping;
         const byte_size = std.math.mul(usize, host_slice.len, @sizeOf(T)) catch {
@@ -600,7 +606,7 @@ pub const Device = union(BackendKind) {
     }
 
     /// Releases `buf` back to the owning backend and clears all fields in `buf`.
-    pub fn freeBuffer(self: *Device, comptime T: type, buf: *GpuBuffer(T)) void {
+    pub fn freeBuffer(self: *Device, comptime T: type, buf: *Buffer(T)) void {
         if (buf.backend_handle != 0) {
             assert(buf.backend == @as(BackendKind, self.*));
             switch (self.*) {

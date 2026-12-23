@@ -79,7 +79,7 @@ const normal_usage =
     \\
     \\  build            Build project from build.zig
     \\  fetch            Copy a package into global cache and print its hash
-    \\  init             Initialize a Zig package in the current directory
+    \\  init             Initialize a Zest package in the current directory
     \\
     \\  build-exe        Create executable from source or object files
     \\  build-lib        Create library from source or object files
@@ -93,31 +93,31 @@ const normal_usage =
     \\  cache            Inspect, clean, or LRU-prune build caches
     \\  doctor           Check toolchain, async I/O, cache, workspace, and GPU health
     \\  explain          Explain a Zest diagnostic code with before/after fixes
-    \\  fmt              Reformat Zig source into canonical form
+    \\  fmt              Reformat Zest/Zig source into canonical form
     \\  lsp              Start Zest Language Server (JSON-RPC 2.0 over stdio)
     \\  reduce           Minimize a bug report
-    \\  translate-c      Convert C code to Zig code
-    \\  translate-cpp    Convert C++ code to Zig code
+    \\  translate-c      Convert C code to Zest/Zig code
+    \\  translate-cpp    Convert C++ code to Zest/Zig code
     \\
     \\  ar               Combine object files into static archive
-    \\  cc               Use Zig as a drop-in C compiler
-    \\  c++              Use Zig as a drop-in C++ compiler
-    \\  dlltool          Use Zig as a drop-in dlltool.exe
-    \\  lib              Use Zig as a drop-in lib.exe
+    \\  cc               Use Zest as a drop-in C compiler
+    \\  c++              Use Zest as a drop-in C++ compiler
+    \\  dlltool          Use Zest as a drop-in dlltool.exe
+    \\  lib              Use Zest as a drop-in lib.exe
     \\  objcopy          Manipulate executables and relocatables
     \\  objdump          Print information about executables and relocatables
-    \\  ranlib           Use Zig as a drop-in ranlib
-    \\  rc               Use Zig as a drop-in rc.exe
+    \\  ranlib           Use Zest as a drop-in ranlib
+    \\  rc               Use Zest as a drop-in rc.exe
     \\
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
-    \\  cache-cat        Print a zig-cache manifest file as zon
+    \\  cache-cat        Print a cache manifest file as zon
     \\  std              View standard library documentation in a browser
     \\  libc             Display native libc paths file or validate one
     \\  targets          List available compilation targets
     \\  update           Update Zest toolchain from GitHub Releases
     \\  version          Print version number and exit
-    \\  zen              Print Zen of Zig and exit
+    \\  zen              Print Zen of Zest and exit
     \\
     \\General Options:
     \\
@@ -993,8 +993,8 @@ fn buildOutputType(
     var version: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
     var have_version = false;
     var compatibility_version: ?std.SemanticVersion = null;
-    var function_sections = false;
-    var data_sections = false;
+    var function_sections: ?bool = null;
+    var data_sections: ?bool = null;
     var listen: Listen = .none;
     var debug_compile_errors = false;
     var debug_incremental = false;

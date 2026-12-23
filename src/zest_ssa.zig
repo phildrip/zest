@@ -226,11 +226,18 @@ pub fn tryGenerateX86_64(
     // Disable jump tables when retpoline or IBT is active:
     // - retpoline forbids indirect jumps (`MITIGATION_RETPOLINE`);
     // - IBT (`endbr64`) faults with `#CP` on indirect jumps to basic-block targets lacking `endbr64`.
-    const has_retpoline = target_res.cpu.has(.x86, .retpoline) or
+    // When `retpoline_external_thunk` is also enabled, indirect calls (and any enabled
+    // indirect branches) lower through Linux's `__x86_indirect_thunk_<reg>` symbols.
+    const has_retpoline_calls = target_res.cpu.has(.x86, .retpoline) or
+        target_res.cpu.has(.x86, .retpoline_indirect_calls);
+    const has_retpoline_branches = target_res.cpu.has(.x86, .retpoline) or
         target_res.cpu.has(.x86, .retpoline_indirect_branches);
+    const use_retpoline_extern_thunk = target_res.cpu.has(.x86, .retpoline_external_thunk);
+    const use_retpoline_calls = has_retpoline_calls and use_retpoline_extern_thunk;
+    const use_retpoline_branches = has_retpoline_branches and use_retpoline_extern_thunk;
     const use_rethunk = target_res.cpu.has(.x86, .return_thunk_extern);
     const use_ibt = target_res.cpu.has(.x86, .ibt);
-    const allow_jump_table = !has_retpoline and !use_ibt;
+    const allow_jump_table = !has_retpoline_branches and !use_ibt;
 
     // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
     // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
@@ -258,6 +265,8 @@ pub fn tryGenerateX86_64(
             .allow_jump_table = allow_jump_table,
             .use_rethunk = use_rethunk,
             .use_ibt = use_ibt,
+            .use_retpoline_calls = use_retpoline_calls,
+            .use_retpoline_branches = use_retpoline_branches,
             .needs_stack_probe = isel_opts.needs_stack_probe,
             .arch = target_res.cpu.arch,
             .os_tag = target_res.os.tag,
@@ -520,7 +529,16 @@ pub fn tryGenerateX86_64(
     };
     defer alloc.deinit(gpa);
 
-    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table, use_rethunk, use_ibt) catch |err| switch (err) {
+    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, .{
+        .has_avx = isel_opts.has_avx,
+        .strip = mod.strip,
+        .needs_stack_probe = isel_opts.needs_stack_probe,
+        .allow_jump_table = allow_jump_table,
+        .use_rethunk = use_rethunk,
+        .use_ibt = use_ibt,
+        .use_retpoline_calls = use_retpoline_calls,
+        .use_retpoline_branches = use_retpoline_branches,
+    }) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});

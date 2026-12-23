@@ -1610,6 +1610,15 @@ fn hasRetpoline(target: *const std.Target) bool {
         target.cpu.has(.x86, .retpoline_indirect_branches);
 }
 
+/// Returns `true` when indirect calls must be lowered through Linux's external
+/// `__x86_indirect_thunk_<reg>` retpoline thunks instead of `call *%reg`.
+/// Guarded to `x86_64` so 32-bit `.stage2_x86` never emits 64-bit kernel thunks.
+fn hasRetpolineCallThunk(target: *const std.Target) bool {
+    return target.cpu.arch == .x86_64 and
+        target.cpu.has(.x86, .retpoline_external_thunk) and
+        (target.cpu.has(.x86, .retpoline) or target.cpu.has(.x86, .retpoline_indirect_calls));
+}
+
 fn asmRet(self: *CodeGen) !void {
     if (self.target.cpu.has(.x86, .return_thunk_extern)) {
         try self.asmImmediate(.{ ._, .j }, .{ .extern_func = try self.addString("__x86_return_thunk") });
@@ -177142,7 +177151,12 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             assert(cg.typeOf(callee).zigTypeTag(zcu) == .pointer);
             const scratch_reg = abi.getCAbiLinkerScratchReg(fn_info.cc, cg.target);
             try cg.genSetReg(scratch_reg, .usize, .{ .air_ref = callee }, opts);
-            try cg.asmRegister(.{ ._, .call }, scratch_reg);
+            if (hasRetpolineCallThunk(cg.target)) {
+                const thunk = bits.indirectThunkName(scratch_reg) orelse unreachable;
+                try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(thunk) });
+            } else {
+                try cg.asmRegister(.{ ._, .call }, scratch_reg);
+            }
         },
         .extern_func => |extern_func| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(extern_func.sym) }),
     }
