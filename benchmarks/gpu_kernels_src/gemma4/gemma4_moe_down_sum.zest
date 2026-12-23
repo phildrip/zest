@@ -12,7 +12,7 @@
 //!
 //! Push root layout (112 bytes exact, zero implicit padding):
 //! - `packed_w`:       `ConstGlobalSlice(u32)` (16 B, offset 0)
-//! - `scales`:         `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `scales`:         `ConstGlobalSlice(u16)` (16 B, offset 16)
 //! - `act`:            `ConstGlobalSlice(f32)` (16 B, offset 32)
 //! - `top_idx`:        `ConstGlobalSlice(u32)` (16 B, offset 48)
 //! - `top_weights`:    `ConstGlobalSlice(f32)` (16 B, offset 64)
@@ -31,7 +31,7 @@ const gk = @import("std").zest.gpu.kernel;
 
 const MoeDownSumPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     act: gk.ConstGlobalSlice(f32),
     top_idx: gk.ConstGlobalSlice(u32),
     top_weights: gk.ConstGlobalSlice(f32),
@@ -132,7 +132,7 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
 
                 inline for (0..rows_per_wg) |r| {
                     const packed_q = packed_w.load(row_word_bases[r] +% w_idx);
-                    const scale = scales.load(row_blk_bases[r] +% blk);
+                    const scale = gk.Dispatch.f16ToF32U16(scales.load(row_blk_bases[r] +% blk));
                     var q_dot: f32 = 0.0;
                     inline for (0..8) |j| {
                         const q: f32 = @floatFromInt((packed_q >> @as(u5, j * 4)) & 0xf);

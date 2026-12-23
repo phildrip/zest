@@ -329,6 +329,7 @@ fn memKind(inst: *const ir.Inst) MemKind {
         .float_to_int_s,
         .float_to_int_u,
         .float_cast,
+        .f16_to_f32,
         .ptr_add,
         .ptr_to_int,
         .int_to_ptr,
@@ -352,7 +353,7 @@ fn opLatency(op: Opcode) u16 {
     return switch (op) {
         .fdiv, .fsqrt, .fexp, .div_s, .div_u, .rem_s, .rem_u => 14,
         .fmul, .fma, .mul, .load => 4,
-        .fadd, .fsub, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast => 3,
+        .fadd, .fsub, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .f16_to_f32 => 3,
         .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr => 0,
         else => 1,
     };

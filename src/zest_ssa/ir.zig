@@ -566,6 +566,7 @@ pub const Opcode = enum(u8) {
     float_to_int_s,
     float_to_int_u,
     float_cast,
+    f16_to_f32, // converts IEEE-754 binary16 in low 16 bits of i16/i32 to f32
     ptr_to_int,
     int_to_ptr,
 
@@ -1546,6 +1547,7 @@ pub const Func = struct {
             .float_to_int_s,
             .float_to_int_u,
             .float_cast,
+            .f16_to_f32,
             .ptr_to_int,
             .int_to_ptr,
             .call_ret2,

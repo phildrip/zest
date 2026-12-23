@@ -93,6 +93,20 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
             const bits = inst.ty.bitSize(func.target);
             switch (inst.op) {
                 .iconst => vals[iid.index()] = maskBits(inst.data.imm64, bits),
+                .fconst => vals[iid.index()] = maskBits(inst.data.imm64, bits),
+                .fadd => {
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => @as(u32, @bitCast(
+                            @as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.bin.a.index()])))) +
+                                @as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.bin.b.index()])))),
+                        )),
+                        .f64 => @bitCast(
+                            @as(f64, @bitCast(vals[inst.data.bin.a.index()])) +
+                                @as(f64, @bitCast(vals[inst.data.bin.b.index()])),
+                        ),
+                        else => unreachable,
+                    };
+                },
                 .add => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] +% vals[inst.data.bin.b.index()], bits),
                 .sub => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] -% vals[inst.data.bin.b.index()], bits),
                 .mul => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] *% vals[inst.data.bin.b.index()], bits),
@@ -382,6 +396,11 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                         .f64 => @bitCast(@as(f64, @floatFromInt(u))),
                         else => unreachable,
                     };
+                },
+                .f16_to_f32 => {
+                    const h_bits: u16 = @truncate(vals[inst.data.un.a.index()]);
+                    const h: f16 = @bitCast(h_bits);
+                    vals[iid.index()] = @as(u32, @bitCast(@as(f32, @floatCast(h))));
                 },
                 .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
                 else => unreachable,

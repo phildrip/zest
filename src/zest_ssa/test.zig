@@ -27796,3 +27796,138 @@ test "func_cache: has_sse2 differentiates cache key" {
 
     try testing.expect(!std.mem.eql(u8, &key_on.digest, &key_off.digest));
 }
+
+test "f16_to_f32: verify type rejections, eval edge cases, licm header rotation, and func_cache key/version" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. func_cache version bump & distinct opcode key vs float_cast/ptr_to_int.
+    try testing.expectEqual(@as(u32, 19), func_cache.CACHE_FORMAT_VERSION);
+    {
+        var f_h = Func.init("fc_f16_to_f32", t64);
+        defer f_h.deinit(gpa);
+        try f_h.addRetType(gpa, .f32);
+        const b = try f_h.addBlock(gpa);
+        const p = try f_h.addBlockParam(gpa, b, .i32);
+        const r = try f_h.appendInst(gpa, b, .f16_to_f32, .f32, .{ .un = .{ .a = p } });
+        _ = try f_h.addRet(gpa, b, &.{r});
+
+        var f_fc = Func.init("fc_f16_to_f32", t64);
+        defer f_fc.deinit(gpa);
+        try f_fc.addRetType(gpa, .f32);
+        const b2 = try f_fc.addBlock(gpa);
+        const p2 = try f_fc.addBlockParam(gpa, b2, .i32);
+        const r2 = try f_fc.appendInst(gpa, b2, .int_to_float_u, .f32, .{ .un = .{ .a = p2 } });
+        _ = try f_fc.addRet(gpa, b2, &.{r2});
+
+        const cfg = defaultTestCacheConfig();
+        var k_h = try func_cache.computeKey(gpa, &f_h, cfg);
+        defer k_h.deinit(gpa);
+        var k_fc = try func_cache.computeKey(gpa, &f_fc, cfg);
+        defer k_fc.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_h.digest, &k_fc.digest));
+    }
+
+    // 2. verify.zig rejects invalid operand/result types.
+    {
+        var f_bad = Func.init("bad_f16_ret", t64);
+        defer f_bad.deinit(gpa);
+        try f_bad.addRetType(gpa, .f64);
+        const b = try f_bad.addBlock(gpa);
+        const p = try f_bad.addBlockParam(gpa, b, .i16);
+        const r = try f_bad.appendInst(gpa, b, .f16_to_f32, .f64, .{ .un = .{ .a = p } });
+        _ = try f_bad.addRet(gpa, b, &.{r});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f_bad));
+
+        var f_bad2 = Func.init("bad_f16_arg", t64);
+        defer f_bad2.deinit(gpa);
+        try f_bad2.addRetType(gpa, .f32);
+        const b2 = try f_bad2.addBlock(gpa);
+        const p2 = try f_bad2.addBlockParam(gpa, b2, .i8);
+        const r2 = try f_bad2.appendInst(gpa, b2, .f16_to_f32, .f32, .{ .un = .{ .a = p2 } });
+        _ = try f_bad2.addRet(gpa, b2, &.{r2});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f_bad2));
+    }
+
+    // 3. eval.zig handles dirty upper 16 bits, subnormals, -0.0, +Inf/-Inf, and NaN.
+    {
+        var f_ev = Func.init("ev_f16_to_f32", t64);
+        defer f_ev.deinit(gpa);
+        try f_ev.addRetType(gpa, .f32);
+        const b = try f_ev.addBlock(gpa);
+        const p = try f_ev.addBlockParam(gpa, b, .i32);
+        const r = try f_ev.appendInst(gpa, b, .f16_to_f32, .f32, .{ .un = .{ .a = p } });
+        _ = try f_ev.addRet(gpa, b, &.{r});
+        try verify_mod.verify(gpa, &f_ev);
+
+        const cases = [_]u32{
+            0xdead_0000, // +0.0 with dirty upper 16 bits
+            0xbeef_8000, // -0.0 with dirty upper 16 bits
+            0xffff_0001, // smallest positive subnormal
+            0x1234_8001, // smallest negative subnormal
+            0xabcd_03ff, // largest positive subnormal
+            0x4321_3c00, // +1.0
+            0x5555_7c00, // +Inf
+            0xaaaa_fc00, // -Inf
+        };
+        for (cases) |raw| {
+            const expected: u32 = @bitCast(@as(f32, @floatCast(@as(f16, @bitCast(@as(u16, @truncate(raw)))))));
+            const ev = evalSsaFunc(&f_ev, &.{raw});
+            try testing.expect(ev == .ok);
+            try testing.expectEqual(expected, @as(u32, @truncate(ev.ok)));
+        }
+        const ev_nan = evalSsaFunc(&f_ev, &.{0x0000_7e00});
+        try testing.expect(ev_nan == .ok);
+        try testing.expect(std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(ev_nan.ok))))));
+    }
+
+    // 4. licm.run loop rotation with `.f16_to_f32` in loop header preserves semantics (Neon R1 #2).
+    {
+        var f_rot = Func.init("licm_rotate_f16_to_f32", t64);
+        defer f_rot.deinit(gpa);
+        try f_rot.addRetType(gpa, .f32);
+        const bb_entry = try f_rot.addBlock(gpa);
+        const bb_hdr = try f_rot.addBlock(gpa);
+        const bb_body = try f_rot.addBlock(gpa);
+        const bb_exit = try f_rot.addBlock(gpa);
+
+        const p_n = try f_rot.addBlockParam(gpa, bb_entry, .i32);
+        const p_bits = try f_rot.addBlockParam(gpa, bb_entry, .i32);
+        const c0 = try f_rot.addIconst(gpa, bb_entry, .i32, 0);
+        const c1 = try f_rot.addIconst(gpa, bb_entry, .i32, 1);
+        const c0_f = try f_rot.addFconst(gpa, bb_entry, .f32, 0);
+        _ = try f_rot.addJmp(gpa, bb_entry, bb_hdr, &.{ c0, c0_f });
+
+        // Header contains a loop-variant `.f16_to_f32` directly alongside the loop exit compare
+        // so `licm.rotateLoops` MUST clone `.f16_to_f32` via `cloneHeaderInto`.
+        const i_hdr = try f_rot.addBlockParam(gpa, bb_hdr, .i32);
+        const acc_hdr = try f_rot.addBlockParam(gpa, bb_hdr, .f32);
+        const bits = try f_rot.appendInst(gpa, bb_hdr, .add, .i32, .{ .bin = .{ .a = i_hdr, .b = p_bits } });
+        const h_val = try f_rot.appendInst(gpa, bb_hdr, .f16_to_f32, .f32, .{ .un = .{ .a = bits } });
+        const cond = try f_rot.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_hdr, .b = p_n } });
+        _ = try f_rot.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc_hdr});
+
+        const acc_next = try f_rot.appendInst(gpa, bb_body, .fadd, .f32, .{ .bin = .{ .a = acc_hdr, .b = h_val } });
+        const i_next = try f_rot.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = i_hdr, .b = c1 } });
+        _ = try f_rot.addJmp(gpa, bb_body, bb_hdr, &.{ i_next, acc_next });
+
+        const acc_out = try f_rot.addBlockParam(gpa, bb_exit, .f32);
+        _ = try f_rot.addRet(gpa, bb_exit, &.{acc_out});
+        try verify_mod.verify(gpa, &f_rot);
+
+        const ev_before = evalSsaFunc(&f_rot, &.{ 4, 0x3c00 });
+        var cfg_rot = try Cfg.compute(gpa, &f_rot);
+        defer cfg_rot.deinit(gpa);
+        const rotated = try licm.rotateLoops(gpa, &f_rot, &cfg_rot);
+        try testing.expectEqual(@as(u32, 1), rotated);
+        _ = try simplify_cfg.run(gpa, &f_rot);
+        try verify_mod.verify(gpa, &f_rot);
+        const ev_after = evalSsaFunc(&f_rot, &.{ 4, 0x3c00 });
+
+        // 0x3c00 + 0x3c01 + 0x3c02 + 0x3c03 = 4.0 + (0+1+2+3)/1024 = 4.005859375 (exact in f32).
+        const expected_sum: f32 = 4.005859375;
+        try testing.expect(ev_before == .ok and ev_after == .ok);
+        try testing.expectEqual(@as(u32, @bitCast(expected_sum)), @as(u32, @truncate(ev_before.ok)));
+        try testing.expect(ev_before.eql(ev_after));
+    }
+}

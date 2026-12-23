@@ -4773,7 +4773,7 @@ const Ctx = struct {
                     .{ .vreg = c_v, .kind = .use },
                 }, .{});
             },
-            .fexp => return error.Unsupported,
+            .fexp, .f16_to_f32 => return error.Unsupported,
             .fneg, .fabs, .fsqrt => {
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.un.a);

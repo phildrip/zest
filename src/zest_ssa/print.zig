@@ -318,6 +318,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .float_to_int_s,
         .float_to_int_u,
         .float_cast,
+        .f16_to_f32,
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,

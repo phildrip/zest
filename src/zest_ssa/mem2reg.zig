@@ -1057,6 +1057,7 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .float_to_int_s,
         .float_to_int_u,
         .float_cast,
+        .f16_to_f32,
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,

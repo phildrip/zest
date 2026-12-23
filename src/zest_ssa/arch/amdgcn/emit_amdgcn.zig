@@ -266,6 +266,7 @@ pub const enc = struct {
         pub const cvt_f32_u32: u8 = 0x06;
         pub const cvt_u32_f32: u8 = 0x07;
         pub const cvt_i32_f32: u8 = 0x08;
+        pub const cvt_f32_f16: u8 = 0x0b;
         pub const exp_f32: u8 = 0x20;
         pub const rcp_f32: u8 = 0x22;
         pub const rcp_iflag_f32: u8 = 0x23;
@@ -973,6 +974,12 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, ptr_is_shared: []cons
                     const a_ty = func.instConst(inst.data.un.a).ty;
                     if (inst.ty != .f32 or (a_ty != .i32 and a_ty != .i16 and a_ty != .i8)) {
                         return failWhy(opts, error.Unsupported, "only i8/i16/i32 -> f32 supported");
+                    }
+                },
+                .f16_to_f32 => {
+                    const a_ty = func.instConst(inst.data.un.a).ty;
+                    if (inst.ty != .f32 or (a_ty != .i16 and a_ty != .i32)) {
+                        return failWhy(opts, error.Unsupported, "f16_to_f32 requires i16/i32 -> f32");
                     }
                 },
                 .float_to_int_s, .float_to_int_u => {
@@ -1831,7 +1838,7 @@ const Compiler = struct {
                 }
                 const force_vgpr = self.val_wave_div[iid.index()] or
                     switch (inst.op) {
-                        .gpu_subgroup, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .fsqrt, .fexp, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fmin, .fmax, .div_u, .rem_u => true,
+                        .gpu_subgroup, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u, .fsqrt, .fexp, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fmin, .fmax, .div_u, .rem_u => true,
                         .mul => inst.ty == .i64,
                         .gpu_builtin => switch (inst.data.gpu_builtin) {
                             .global_id_x, .local_id_x, .subgroup_lane_id, .subgroup_id => true,
@@ -4316,7 +4323,7 @@ const Compiler = struct {
             .icmp => try self.emitICmp(inst, dst),
             .fcmp => try self.emitFCmp(inst, dst),
             .select => try self.emitSelect(inst, dst),
-            .zext, .sext, .trunc, .bitcast, .ptr_to_int, .int_to_ptr, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u => try self.emitCast(inst, dst),
+            .zext, .sext, .trunc, .bitcast, .ptr_to_int, .int_to_ptr, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u => try self.emitCast(inst, dst),
             .load => {
                 if (self.ptr_is_shared[inst.data.load.ptr.index()]) {
                     try self.emitSharedLoad(iid, inst, dst);
@@ -5340,6 +5347,19 @@ const Compiler = struct {
             .int_to_float_u => {
                 const av = try self.normalizeSub32V(a, a_ty, false, self.sc_v0);
                 try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_f32_u32, dst.reg, av));
+            },
+            .f16_to_f32 => {
+                // GFX9 `v_cvt_f32_f16_e32` reads IEEE-754 binary16 from bits [15:0] of any
+                // SGPR/VGPR/integer inline operand and ignores bits [31:16]. However, inline
+                // constant codes `240..247` (`0xf0..0xf7`) are interpreted by GFX9 as FP16
+                // values `±0.5/1.0/2.0/4.0` rather than the raw 32-bit FP32 bit patterns
+                // (`0x3f00_0000`, `0x3f80_0000`, etc.) stored by `inlineConstLoc`. Materialize
+                // those via a `B32` `v_mov_b32` so bits `[15:0]` stay exact (`0x0000`).
+                const src9 = if (a.kind == .imm_inline32 and a.reg >= 240)
+                    try self.toVgpr32(a, self.sc_v0)
+                else
+                    try self.locToSrc9(a);
+                try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_f32_f16, dst.reg, src9));
             },
             .float_to_int_s => {
                 try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_i32_f32, dst.reg, try self.locToSrc9(a)));

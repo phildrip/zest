@@ -1301,6 +1301,7 @@ const Emitter = struct {
                     try self.emitOp(&self.body, .convert_u_to_f, &.{ ty_id, dst_id, src_id });
                 }
             },
+            .f16_to_f32 => return error.Unsupported,
             .float_to_int_s => {
                 if (inst.ty == .i1) return error.Unsupported;
                 const ty_id = try self.getScalarType(inst.ty);
