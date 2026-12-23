@@ -153,6 +153,7 @@ pub const Feature = enum {
     retpoline_external_thunk,
     retpoline_indirect_branches,
     retpoline_indirect_calls,
+    return_thunk_extern,
     rtm,
     sahf,
     sbb_dep_breaking,
@@ -1060,6 +1061,11 @@ pub const all_features = blk: {
     result[@backingInt(Feature.retpoline_indirect_calls)] = .{
         .llvm_name = "retpoline-indirect-calls",
         .description = "Remove speculation of indirect calls from the generated code",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.return_thunk_extern)] = .{
+        .llvm_name = null,
+        .description = "Emit jmp __x86_return_thunk on function returns (Linux MITIGATION_RETHUNK)",
         .dependencies = featureSet(&[_]Feature{}),
     };
     result[@backingInt(Feature.rtm)] = .{

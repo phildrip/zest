@@ -57,6 +57,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
 
         try elf_file.writeMergeSections();
         try writeSyntheticSections(elf_file);
+        try elf_file.padExecSectionGaps();
         try elf_file.writeShdrTable();
         try elf_file.writeElfHeader();
 
@@ -198,6 +199,7 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
     }
 
     try writeAtoms(elf_file);
+    try elf_file.padExecSectionGaps();
     try elf_file.writeMergeSections();
     try writeSyntheticSections(elf_file);
     try elf_file.writeShdrTable();

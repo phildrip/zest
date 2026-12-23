@@ -219,7 +219,12 @@ pub fn tryGenerateX86_64(
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
-    const allow_jump_table = true;
+    // Disable jump tables when retpoline is active (e.g. Linux kernel MITIGATION_RETPOLINE)
+    // so `br_table` lowers to a compare-and-branch ladder with zero indirect jumps.
+    const has_retpoline = target_res.cpu.has(.x86, .retpoline) or
+        target_res.cpu.has(.x86, .retpoline_indirect_branches);
+    const allow_jump_table = !has_retpoline;
+    const use_rethunk = target_res.cpu.has(.x86, .return_thunk_extern);
 
     // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
     // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
@@ -245,6 +250,7 @@ pub fn tryGenerateX86_64(
             .strip = mod.strip,
             .any_error_tracing = comp.config.any_error_tracing,
             .allow_jump_table = allow_jump_table,
+            .use_rethunk = use_rethunk,
             .needs_stack_probe = isel_opts.needs_stack_probe,
             .arch = target_res.cpu.arch,
             .os_tag = target_res.os.tag,
@@ -505,7 +511,7 @@ pub fn tryGenerateX86_64(
     };
     defer alloc.deinit(gpa);
 
-    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
+    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table, use_rethunk) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});

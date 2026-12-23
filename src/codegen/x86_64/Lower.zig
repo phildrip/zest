@@ -472,7 +472,7 @@ fn generic(lower: *Lower, inst: Mir.Inst) Error!void {
         .rrmi => inst.data.rrix.fixes,
         .mi_u, .mi_s => inst.data.x.fixes,
         .m => inst.data.x.fixes,
-        .nav, .uav, .lazy_sym, .extern_func => ._,
+        .nav, .uav, .lazy_sym, .extern_func => if (inst.tag == .j) @as(Mir.Inst.Fixes, ._mp) else ._,
         else => return lower.fail("TODO lower .{s}", .{@tagName(inst.ops)}),
     };
     try lower.encode(switch (fixes) {

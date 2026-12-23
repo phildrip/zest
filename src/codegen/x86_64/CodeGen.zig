@@ -1604,6 +1604,19 @@ fn asmOpOnly(self: *CodeGen, tag: Mir.Inst.FixedTag) !void {
     });
 }
 
+fn hasRetpoline(target: *const std.Target) bool {
+    return target.cpu.has(.x86, .retpoline) or
+        target.cpu.has(.x86, .retpoline_indirect_branches);
+}
+
+fn asmRet(self: *CodeGen) !void {
+    if (self.target.cpu.has(.x86, .return_thunk_extern)) {
+        try self.asmImmediate(.{ ._, .j }, .{ .extern_func = try self.addString("__x86_return_thunk") });
+    } else {
+        try self.asmOpOnly(.{ ._, .ret });
+    }
+}
+
 fn asmPseudo(self: *CodeGen, ops: Mir.Inst.Ops) !void {
     assert(std.mem.startsWith(u8, @tagName(ops), "pseudo_") and
         std.mem.endsWith(u8, @tagName(ops), "_none"));
@@ -2200,7 +2213,7 @@ fn gen(
             const backpatch_pop_callee_preserved_regs = try self.asmPlaceholder();
             try self.asmRegister(.{ ._, .pop }, .rbp);
             try self.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
-            try self.asmOpOnly(.{ ._, .ret });
+            try self.asmRet();
             break :epilogue .{
                 .backpatch_stack_dealloc = backpatch_stack_dealloc,
                 .backpatch_pop_callee_preserved_regs = backpatch_pop_callee_preserved_regs,
@@ -2211,6 +2224,9 @@ fn gen(
         const need_frame_align = frame_layout.stack_mask != std.math.maxInt(u32);
         const need_stack_adjust = frame_layout.stack_adjust > 0;
         const need_save_reg = frame_layout.save_reg_list.count() > 0;
+        const need_stack_probe = self.mod.stack_check or
+            self.target.os.tag == .windows or
+            self.target.os.tag == .uefi;
         if (need_frame_align) {
             const page_align = @as(u32, std.math.maxInt(u32)) << 12;
             self.mir_instructions.set(backpatch_frame_align, .{
@@ -2218,10 +2234,10 @@ fn gen(
                 .ops = .ri_s,
                 .data = .{ .ri = .{
                     .r1 = .rsp,
-                    .i = @max(frame_layout.stack_mask, page_align),
+                    .i = if (need_stack_probe) @max(frame_layout.stack_mask, page_align) else frame_layout.stack_mask,
                 } },
             });
-            if (frame_layout.stack_mask < page_align) {
+            if (need_stack_probe and frame_layout.stack_mask < page_align) {
                 self.mir_instructions.set(backpatch_frame_align_extra, .{
                     .tag = .pseudo,
                     .ops = .pseudo_probe_align_ri_s,
@@ -2234,7 +2250,7 @@ fn gen(
         }
         if (need_stack_adjust) {
             const page_size: u32 = 1 << 12;
-            if (frame_layout.stack_adjust <= page_size) {
+            if (!need_stack_probe or frame_layout.stack_adjust <= page_size) {
                 self.mir_instructions.set(backpatch_stack_alloc, .{
                     .tag = .sub,
                     .ops = .ri_s,
@@ -174167,7 +174183,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
                     .{},
                 );
                 try cg.genSetReg(ret_mcv.register_pair[1], .usize, .{ .immediate = tag_name_len }, .{});
-                try cg.asmOpOnly(.{ ._, .ret });
+                try cg.asmRet();
 
                 cg.performReloc(skip_reloc);
 
@@ -174177,7 +174193,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
             }
 
             try cg.genSetReg(ret_mcv.register_pair[0], .usize, .{ .immediate = 0 }, .{});
-            try cg.asmOpOnly(.{ ._, .ret });
+            try cg.asmRet();
         },
         .error_set_type => |error_set_type| {
             const err_ty: Type = .fromInterned(lazy_sym.ty);
@@ -174222,7 +174238,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
             try cg.genCopy(.usize, ret_mcv, .{ .immediate = 0 }, .{});
             for (relocs) |reloc| cg.performReloc(reloc);
             assert(ret_mcv.register == err_mcv.register);
-            try cg.asmOpOnly(.{ ._, .ret });
+            try cg.asmRet();
         },
         else => return cg.fail(
             "TODO implement {s} for {f}",
@@ -177553,6 +177569,7 @@ fn lowerSwitchBr(
             }
         }
         // This condition also triggers for switches with no non-else prongs and switches on bool.
+        if (hasRetpoline(cg.target)) break :table;
         if (prong_items < 1 << 2 or prong_items > 1 << 8) break :table;
 
         var min_space: Value.BigIntSpace = undefined;

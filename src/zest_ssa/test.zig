@@ -27713,3 +27713,38 @@ test "vshift_imm: verify, eval, GVN, and func_cache key" {
         try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
     }
 }
+
+test "func_cache: use_rethunk differentiates cache key" {
+    const gpa = testing.allocator;
+    var f = Func.init("rethunk_cache_key", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const c = try f.addIconst(gpa, bb0, .i64, 7);
+    _ = try f.addRet(gpa, bb0, &.{c});
+
+    var cfg_off = defaultTestCacheConfig();
+    cfg_off.use_rethunk = false;
+    var key_off = try func_cache.computeKey(gpa, &f, cfg_off);
+    defer key_off.deinit(gpa);
+
+    var cfg_on = defaultTestCacheConfig();
+    cfg_on.use_rethunk = true;
+    var key_on = try func_cache.computeKey(gpa, &f, cfg_on);
+    defer key_on.deinit(gpa);
+
+    try testing.expect(!std.mem.eql(u8, &key_off.digest, &key_on.digest));
+}
+
+test "align(8192) stack local preserves 8192-byte alignment" {
+    const H = struct {
+        noinline fn checkAlign() usize {
+            var buf: [64]u8 align(8192) = undefined;
+            buf[0] = 0x5a;
+            std.mem.doNotOptimizeAway(&buf);
+            return @intFromPtr(&buf);
+        }
+    };
+    const addr = H.checkAlign();
+    try testing.expectEqual(@as(usize, 0), addr % 8192);
+}

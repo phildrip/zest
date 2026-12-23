@@ -75,6 +75,7 @@ pub fn emitMir(
     strip: bool,
     needs_stack_probe: bool,
     allow_jump_table: bool,
+    use_rethunk: bool,
 ) EmitError!EmitResult {
     const vfunc = &isel_res.vfunc;
     const num_blocks = vfunc.blocks.items.len;
@@ -453,6 +454,7 @@ pub fn emitMir(
         .has_calls = isel_res.has_calls or has_call_stack,
         .needs_dynamic_align = needs_dynamic_align,
         .allow_jump_table = allow_jump_table,
+        .use_rethunk = use_rethunk,
         .stack_align = stack_align,
         .hoisted_pool = hoisted_pool.items,
         .hoist_starts = hoist_ranges,
@@ -625,15 +627,17 @@ pub fn emitMir(
         });
     }
 
-    // Allocate/shrink `extra` and `table` BEFORE detaching `e.insts` so OOM never leaks.
+    // Allocate/shrink `extra`, `table`, and `string_bytes` BEFORE detaching `e.insts` so OOM never leaks.
     const extra_owned = try e.extra.toOwnedSlice(gpa);
     errdefer gpa.free(extra_owned);
     const table_owned = try e.table.toOwnedSlice(gpa);
+    errdefer gpa.free(table_owned);
+    const string_bytes_owned = try e.string_bytes.toOwnedSlice(gpa);
     return .{
         .mir = .{
             .instructions = e.insts.toOwnedSlice(),
             .extra = extra_owned,
-            .string_bytes = &.{},
+            .string_bytes = string_bytes_owned,
             .locals = &.{},
             .table = table_owned,
             .table_rel32 = table_owned.len > 0,
@@ -675,6 +679,7 @@ const Emitter = struct {
     has_calls: bool,
     needs_dynamic_align: bool,
     allow_jump_table: bool,
+    use_rethunk: bool,
     stack_align: u32,
     hoisted_pool: []const Edit,
     hoist_starts: []const HoistRange,
@@ -683,15 +688,18 @@ const Emitter = struct {
     /// `emitCondBranch` to detect loop backedges when neither branch target is `next_bid`.
     block_emit_pos: []const u32,
     max_transient_push_bytes: u32 = 0,
+    rethunk_str: ?Mir.NullTerminatedString = null,
 
     insts: std.MultiArrayList(Mir.Inst) = .empty,
     extra: std.ArrayListUnmanaged(u32) = .empty,
     table: std.ArrayListUnmanaged(Mir.Inst.Index) = .empty,
+    string_bytes: std.ArrayListUnmanaged(u8) = .empty,
 
     fn deinit(self: *Emitter) void {
         self.insts.deinit(self.gpa);
         self.extra.deinit(self.gpa);
         self.table.deinit(self.gpa);
+        self.string_bytes.deinit(self.gpa);
     }
 
     fn resolveBypass(self: *const Emitter, bid: MBlockId) MBlockId {
@@ -4292,7 +4300,22 @@ const Emitter = struct {
                 try self.asmNone(.{ .v_, .zeroupper });
             }
         }
-        try self.asmNone(.{ ._, .ret });
+        if (self.use_rethunk) {
+            const sym = self.rethunk_str orelse blk: {
+                const start: u32 = @intCast(self.string_bytes.items.len);
+                try self.string_bytes.appendSlice(self.gpa, "__x86_return_thunk\x00");
+                const s: Mir.NullTerminatedString = @fromBackingInt(start);
+                self.rethunk_str = s;
+                break :blk s;
+            };
+            _ = try self.addInst(.{
+                .tag = .j,
+                .ops = .extern_func,
+                .data = .{ .extern_func = sym },
+            });
+        } else {
+            try self.asmNone(.{ ._, .ret });
+        }
     }
 };
 
@@ -4933,7 +4956,7 @@ test "emit_mir: EmitResult.total_stack_bytes on frameless leaf vs framed functio
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false);
         defer emit_res.mir.deinit(gpa);
 
         try testing.expect(!emit_res.has_frame);
@@ -4991,7 +5014,7 @@ test "emit_mir: EmitResult.total_stack_bytes on frameless leaf vs framed functio
         try testing.expect(alloc.used_callee_saved_gp != 0);
         try testing.expect(alloc.spill_slots.len > 0);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false);
         defer emit_res.mir.deinit(gpa);
 
         try testing.expect(emit_res.has_frame);
@@ -5061,7 +5084,7 @@ test "zest-ahp: emitMir encodes BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/blsmsk,
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false, false);
         defer emit_res.mir.deinit(gpa);
 
         var saw_shlx = false;
@@ -5121,7 +5144,7 @@ test "zest-ahp: emitMir encodes BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/blsmsk,
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false);
         defer emit_res.mir.deinit(gpa);
 
         var saw_bsr = false;
@@ -5161,7 +5184,7 @@ test "emit_mir: conditional vzeroupper skips scalar-only functions and scalar fa
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false, false);
         defer emit_res.mir.deinit(gpa);
 
         var vzu_count: usize = 0;
@@ -5201,7 +5224,7 @@ test "emit_mir: conditional vzeroupper skips scalar-only functions and scalar fa
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false, false);
         defer emit_res.mir.deinit(gpa);
 
         var vzu_count: usize = 0;
@@ -5254,7 +5277,7 @@ test "emit_mir: br_table jump-table heuristic rejects few-target ranges and keep
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false);
         defer emit_res.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 0), emit_res.mir.table.len);
     }
@@ -5291,7 +5314,7 @@ test "emit_mir: br_table jump-table heuristic rejects few-target ranges and keep
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false);
         defer emit_res.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 6), emit_res.mir.table.len);
         try testing.expect(emit_res.mir.table_rel32);
@@ -5401,7 +5424,7 @@ test "emit_mir: P4 loop-aware hot-path layout and common edge-edit hoisting" {
     var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
     defer alloc.deinit(gpa);
 
-    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false);
     defer emit_res.mir.deinit(gpa);
 
     // Find the `cmp imm('\\')` instruction and verify:
@@ -5476,7 +5499,7 @@ test "emit_mir: P4 br_table ASCII case-pair folding and movzx deduplication" {
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false);
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -5526,7 +5549,7 @@ test "emit_mir: P4 br_table ASCII case-pair folding and movzx deduplication" {
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false);
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -5594,7 +5617,7 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
 
         var alloc = try regalloc.allocate(gpa, vf);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false);
         defer emit_res.mir.deinit(gpa);
 
         // The injected `mov $0x12345, %r11d` MUST still be present in the emitted MIR!
@@ -5645,9 +5668,39 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false);
         defer emit_res.mir.deinit(gpa);
         try testing.expect(emit_res.mir.instructions.len > 0);
+    }
+
+    // `use_rethunk = true` emits `jmp __x86_return_thunk` instead of `ret` (MITIGATION_RETHUNK).
+    {
+        var f = ir.Func.init("rethunk_test", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const c42 = try f.addIconst(gpa, bb0, .i64, 42);
+        _ = try f.addRet(gpa, bb0, &.{c42});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, true);
+        defer emit_res.mir.deinit(gpa);
+        try testing.expectEqualStrings("__x86_return_thunk\x00", emit_res.mir.string_bytes);
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops = emit_res.mir.instructions.items(.ops);
+        var found_jmp = false;
+        for (tags, ops) |t, o| {
+            try testing.expect(t != .ret);
+            if (t == .j and o == .extern_func) found_jmp = true;
+        }
+        try testing.expect(found_jmp);
     }
 }
 

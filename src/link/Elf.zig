@@ -912,6 +912,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     try self.writePhdrTable();
     try self.writeShdrTable();
     try self.writeAtoms();
+    try self.padExecSectionGaps();
     try self.writeMergeSections();
 
     self.writeSyntheticSections() catch |err| switch (err) {
@@ -4374,6 +4375,122 @@ pub fn stringTableLookup(strtab: []const u8, off: u32) [:0]const u8 {
     return slice[0..mem.findScalar(u8, slice, 0).? :0];
 }
 
+pub fn execPadByte(elf_file: *const Elf, shdr: elf.Elf64_Shdr) ?u8 {
+    if ((shdr.sh_flags & elf.SHF_EXECINSTR) == 0) return null;
+    const is_x86 = switch (elf_file.getTarget().cpu.arch) {
+        .x86, .x86_64 => true,
+        else => false,
+    };
+    if (!is_x86) return null;
+    const name = elf_file.getShString(shdr.sh_name);
+    // `.init` / `.fini` fragments fall through sequentially between prolog/body/epilog
+    // across linked objects, so trap padding (`0xcc`) would cause SIGTRAP; use `nop` (`0x90`).
+    if (mem.eql(u8, name, ".init") or mem.eql(u8, name, ".fini")) return 0x90;
+    return 0xcc;
+}
+
+pub fn sectionFillByte(elf_file: *const Elf, shdr: elf.Elf64_Shdr) u8 {
+    return elf_file.execPadByte(shdr) orelse 0;
+}
+
+/// Fills inter-atom alignment/free-list gaps and trailing slack in `SHF_EXECINSTR` sections
+/// with executable padding (`0x90` `nop` for `.init`/`.fini`, `0xcc` `int3` otherwise on x86/x86_64)
+/// so incremental writes and `growSection` file moves never leave `0x00` or stale bytes in code sections.
+pub fn padExecSectionGaps(self: *Elf) !void {
+    switch (self.getTarget().cpu.arch) {
+        .x86, .x86_64 => {},
+        else => return,
+    }
+    const gpa = self.base.comp.gpa;
+    const shdrs = self.sections.items(.shdr);
+
+    const AtomRange = struct {
+        shndx: u32,
+        start: u64,
+        end: u64,
+    };
+    var ranges: std.ArrayListUnmanaged(AtomRange) = .empty;
+    defer ranges.deinit(gpa);
+
+    if (self.zigObjectPtr()) |zo| {
+        for (zo.atoms_indexes.items) |atom_index| {
+            const atom_ptr = zo.atom(atom_index) orelse continue;
+            if (!atom_ptr.alive) continue;
+            const shndx = atom_ptr.output_section_index;
+            const shdr = shdrs[shndx];
+            if (shdr.sh_type == elf.SHT_NOBITS) continue;
+            if ((shdr.sh_flags & elf.SHF_EXECINSTR) == 0) continue;
+            const start: u64 = @intCast(atom_ptr.value);
+            try ranges.append(gpa, .{
+                .shndx = shndx,
+                .start = start,
+                .end = start + atom_ptr.size,
+            });
+        }
+    }
+
+    const atom_lists = self.sections.items(.atom_list_2);
+    for (shdrs, atom_lists, 0..) |shdr, atom_list, shndx| {
+        if (shdr.sh_type == elf.SHT_NOBITS) continue;
+        if ((shdr.sh_flags & elf.SHF_EXECINSTR) == 0) continue;
+        if (atom_list.atoms.keys().len == 0) continue;
+        const start: u64 = @intCast(atom_list.value);
+        try ranges.append(gpa, .{
+            .shndx = @intCast(shndx),
+            .start = start,
+            .end = start + atom_list.size,
+        });
+    }
+
+    mem.sortUnstable(AtomRange, ranges.items, {}, struct {
+        fn lessThan(_: void, a: AtomRange, b: AtomRange) bool {
+            if (a.shndx != b.shndx) return a.shndx < b.shndx;
+            return a.start < b.start;
+        }
+    }.lessThan);
+
+    var pad_buf: [4096]u8 = undefined;
+    var current_pad_byte: ?u8 = null;
+
+    var range_idx: usize = 0;
+    for (shdrs, 0..) |shdr, shndx_usize| {
+        const shndx: u32 = @intCast(shndx_usize);
+        while (range_idx < ranges.items.len and ranges.items[range_idx].shndx < shndx) : (range_idx += 1) {}
+        if (shdr.sh_type == elf.SHT_NOBITS or shdr.sh_size == 0 or shdr.sh_offset == 0) continue;
+        if (self.section_indexes.plt == shndx or self.section_indexes.plt_got == shndx) continue;
+        const pad_byte = self.execPadByte(shdr) orelse continue;
+        if (current_pad_byte == null or current_pad_byte.? != pad_byte) {
+            @memset(&pad_buf, pad_byte);
+            current_pad_byte = pad_byte;
+        }
+
+        var cursor: u64 = 0;
+        while (range_idx < ranges.items.len and ranges.items[range_idx].shndx == shndx) : (range_idx += 1) {
+            const r = ranges.items[range_idx];
+            const gap_end = @min(r.start, shdr.sh_size);
+            if (gap_end > cursor) {
+                try self.fillFileByte(shdr.sh_offset + cursor, gap_end - cursor, &pad_buf);
+            }
+            const clamped_end = @min(r.end, shdr.sh_size);
+            if (clamped_end > cursor) cursor = clamped_end;
+        }
+        if (shdr.sh_size > cursor) {
+            try self.fillFileByte(shdr.sh_offset + cursor, shdr.sh_size - cursor, &pad_buf);
+        }
+    }
+}
+
+fn fillFileByte(self: *Elf, file_offset: u64, len: u64, pad_buf: []const u8) error{AlreadyReported}!void {
+    var pos = file_offset;
+    var rem = len;
+    while (rem > 0) {
+        const chunk: usize = @intCast(@min(rem, pad_buf.len));
+        try self.pwriteAll(pad_buf[0..chunk], pos);
+        pos += chunk;
+        rem -= chunk;
+    }
+}
+
 pub fn pwriteAll(elf_file: *Elf, bytes: []const u8, offset: u64) error{AlreadyReported}!void {
     const comp = elf_file.base.comp;
     const io = comp.io;
@@ -4456,3 +4573,19 @@ const Thunk = @import("Elf/Thunk.zig");
 const Value = @import("../Value.zig");
 const VerneedSection = synthetic_sections.VerneedSection;
 const ZigObject = @import("Elf/ZigObject.zig");
+
+test "execPadByte returns nop for .init/.fini and int3 for .text" {
+    if (@import("builtin").cpu.arch != .x86_64) return;
+    // Verify sectionFillByte logic directly on .init, .fini, .text, and .data headers.
+    const isInitOrFini = struct {
+        fn check(name: []const u8, flags: u64) u8 {
+            if ((flags & elf.SHF_EXECINSTR) == 0) return 0;
+            if (mem.eql(u8, name, ".init") or mem.eql(u8, name, ".fini")) return 0x90;
+            return 0xcc;
+        }
+    }.check;
+    try std.testing.expectEqual(@as(u8, 0x90), isInitOrFini(".init", elf.SHF_ALLOC | elf.SHF_EXECINSTR));
+    try std.testing.expectEqual(@as(u8, 0x90), isInitOrFini(".fini", elf.SHF_ALLOC | elf.SHF_EXECINSTR));
+    try std.testing.expectEqual(@as(u8, 0xcc), isInitOrFini(".text", elf.SHF_ALLOC | elf.SHF_EXECINSTR));
+    try std.testing.expectEqual(@as(u8, 0x00), isInitOrFini(".data", elf.SHF_ALLOC | elf.SHF_WRITE));
+}

@@ -606,10 +606,10 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .inst, .table => {},
                 .symbol => |target| {
                     switch (lowered_inst.encoding.mnemonic) {
-                        .call => {
+                        .call, .jmp => {
                             reloc.target = .{ .branch = target };
                             if (target.is_dll_import and emit.bin_file.cast(.coff) != null) {
-                                try emit.encodeInst(try .new(.none, .call, &.{
+                                try emit.encodeInst(try .new(.none, lowered_inst.encoding.mnemonic, &.{
                                     .{ .mem = .initRip(.ptr, 0) },
                                 }, emit.lower.target), reloc_info);
                             } else {
