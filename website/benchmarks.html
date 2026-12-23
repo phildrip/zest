@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks — Zest</title>
-  <meta name="description" content="ZestSSA build and runtime numbers vs LLVM (Zig), Rust, Pure C, and Go, async I/O throughput, deterministic SimIo simulation, and known gaps.">
+  <meta name="description" content="Build times, CPU benchmarks, and async server numbers for Zest compared against C, Rust, Go, and Zig.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -54,7 +54,7 @@
           <tr>
             <td>10 CPU benchmarks, <code>ReleaseFast</code></td>
             <td class="num">129.3 ms / 163.3 ms</td>
-            <td><strong>1.26&times; faster</strong>, 10/10 bit-exact</td>
+            <td><strong>1.26&times; faster</strong>, all 10 bit-exact</td>
           </tr>
           <tr>
             <td>Self-host compiler build</td>
@@ -79,15 +79,15 @@
     </p>
 
     <h2>Head-to-Head vs Rust, C, Go &amp; Zig</h2>
-    <h3>10 CPU Compute Kernels (Zest <code>v0.2.0</code> vs C, Rust &amp; Zig LLVM)</h3>
+    <h3>10 CPU Benchmarks (Zest <code>v0.2.0</code> vs C, Rust &amp; Zig LLVM)</h3>
     <p class="muted">
-      1 warmup + 5 timed runs (pure compute only, median ms, <code>-mcpu=native</code> / <code>-march=native</code> / <code>-C target-cpu=native</code>), 10/10 bit-exact 64-bit checksum parity across all 4 languages.
+      1 warmup + 5 timed runs (pure compute only, median ms, <code>-mcpu=native</code> / <code>-march=native</code> / <code>-C target-cpu=native</code>).
     </p>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>Kernel</th>
+            <th>Benchmark</th>
             <th class="num">Zest <code>0.2.0</code> (ms)</th>
             <th class="num">Pure C <code>gcc -O3</code> (ms)</th>
             <th class="num">Rust <code>-O3</code> (ms)</th>
@@ -176,7 +176,7 @@
       </table>
     </div>
     <p class="muted">
-      <strong>10/10 bit-exact checksum parity across all 4 languages.</strong> Zest <code>0.2.0</code> (zero LLVM, <code>-fzest</code> enabled) is <strong>1.26&times; faster</strong> than Zig LLVM (<code>1.41&times;</code> geomean), <strong>1.15&times; faster</strong> than Rust <code>-O3</code> (<code>1.17&times;</code> geomean, winning 8/10 kernels), and within <strong>2.5%</strong> of <code>gcc -O3</code> (winning 5/10 kernels: <code>saxpy_f32</code>, <code>crc32_stream</code>, <code>fnv1a_json_scan</code>, <code>quicksort_u64</code>, <code>sha256_bench</code>).
+      <strong>All 10 benchmarks produce bit-exact checksums across all four languages.</strong> Zest <code>0.2.0</code> (no LLVM, <code>-fzest</code> enabled) is <strong>1.26&times; faster</strong> than Zig LLVM (<code>1.41&times;</code> geomean), <strong>1.15&times; faster</strong> than Rust <code>-O3</code> (<code>1.17&times;</code> geomean, faster on 8 of 10), and within <strong>2.5%</strong> of <code>gcc -O3</code> (faster on 5 of 10: <code>saxpy_f32</code>, <code>crc32_stream</code>, <code>fnv1a_json_scan</code>, <code>quicksort_u64</code>, <code>sha256_bench</code>).
     </p>
     <h3>Keep-Alive HTTP/1.1 Server (<code>C = 2048</code>)</h3>
     <p>
@@ -293,7 +293,7 @@
 
     <h2>Details &amp; Reproduction</h2>
     <p>
-      Mixed-load HTTP/1.1 tail latency and deterministic <code>SimIo</code> simulation (in-memory fault injection with exact seed replay).
+      Expand the sections below for mixed-load tail latency, cross-platform checks, current gaps, and commands to run these benchmarks yourself.
     </p>
 
     <details class="disclosure">
@@ -373,11 +373,11 @@
             <tbody>
               <tr>
                 <td class="mono">x86_64-linux</td>
-                <td>10/10 bit-exact CPU benchmarks. Incremental function caching cuts rebuild codegen by 35% (22 ms with <code>-fincremental</code>).</td>
+                <td>All 10 CPU benchmarks pass bit-exact. Incremental function caching cuts rebuild codegen by 35% (22 ms with <code>-fincremental</code>).</td>
               </tr>
               <tr>
                 <td class="mono">x86_64-windows</td>
-                <td>Native Windows executables with 10/10 bit-exact CPU benchmarks.</td>
+                <td>Native Windows executables; all 10 CPU benchmarks pass bit-exact.</td>
               </tr>
               <tr>
                 <td class="mono">aarch64-linux / macos</td>
@@ -398,8 +398,8 @@
       <div class="disclosure-body">
         <ul>
           <li><strong>Binary size:</strong> Compiled binaries are currently larger than LLVM's because Zest inlines aggressively and doesn't deduplicate shared code paths yet (planned for <code>v0.3.0</code>).</li>
-          <li><strong>Source lexing:</strong> Zest's own source-code lexer currently runs ~7% slower than LLVM (<code>795 ms</code> vs <code>741 ms</code>).</li>
-          <li><strong>ARM64 large returns:</strong> Functions returning large structs by value on ARM64 work via the fallback path, but aren't fully optimized yet.</li>
+          <li><strong>Switch-heavy state machines:</strong> Large switch-driven loops, like Zig's own source tokenizer, still run slower than LLVM.</li>
+          <li><strong>Some ARM64 float-struct returns:</strong> Returning a 3- or 4-element float or vector struct by value on ARM64 still skips Zest's optimizer and uses Zig's unoptimized code generator.</li>
         </ul>
       </div>
     </details>
@@ -413,14 +413,14 @@
             <span>shell</span>
             <span>In-repo benchmark harnesses</span>
           </div>
-          <pre><code class="lang-sh"># Full benchmark suite (compile time, 10 kernels, safety checks, SimIo)
+          <pre><code class="lang-sh"># Full benchmark suite (compile time, 10 CPU benchmarks, safety checks, SimIo)
 ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig
 
-# Fast smoke pass or single pillar
+# Fast smoke pass or single section
 ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --quick
 ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --only safety
 
-# 4-way 10-kernel CPU benchmark (Pure C &amp; Rust alongside Zest/Zig)
+# 4-way 10-benchmark CPU suite (Pure C &amp; Rust alongside Zest/Zig)
 gcc -O3 -march=native benchmarks/kernels.c -lm -o kernels_c &amp;&amp; ./kernels_c
 rustc -C opt-level=3 -C target-cpu=native benchmarks/kernels.rs -o kernels_rs &amp;&amp; ./kernels_rs
 

@@ -37,10 +37,10 @@
         <a class="btn btn-primary" href="install.html">Install v0.2.0</a>
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
-      <ul class="stat-chips" aria-label="Verified v0.2.0 measurements">
+      <ul class="stat-chips" aria-label="v0.2.0 highlights">
         <li class="stat-chip"><strong>0.90 s</strong><span>clean HTTP build (vs 12.6 s Zig)</span></li>
-        <li class="stat-chip"><strong>0</strong><span>LLVM dependencies</span></li>
-        <li class="stat-chip"><strong>8 / 8</strong><span>memory bugs caught at compile time</span></li>
+        <li class="stat-chip"><strong>No LLVM</strong><span>self-hosted ZestSSA backend</span></li>
+        <li class="stat-chip"><strong>No GC or lifetimes</strong><span>compile-time memory safety</span></li>
       </ul>
     </div>
   </section>
@@ -49,7 +49,7 @@
     <section class="page-section">
       <h2>Why Zest</h2>
       <p>
-        I forked Zig as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those lightweight restrictions also pair cleanly with a self-hosted backend (<code>ZestSSA</code>) that drops LLVM, brings clean builds under a second, and compiles straight to GPUs.
+        I forked Zig as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those same rules also make it practical to drop LLVM for a self-hosted backend (<code>ZestSSA</code>), get clean builds under a second, and compile straight to GPUs.
       </p>
       <p>
         I like where Zig has been heading, but its policy against AI-assisted contributions meant I could never meaningfully contribute there. Forking was the only way to experiment at this pace with AI-assisted development: a non-LLVM compiler, <code>io_uring</code>, experimental GPU compute, and Go-style interfaces in <code>v0.2</code>.
@@ -115,7 +115,7 @@ pub fn main() !void {
               <td class="num">12.61 s</td>
             </tr>
             <tr>
-              <td>1-fn edit release rebuild</td>
+              <td>1-function edit rebuild</td>
               <td class="num"><strong>1.46 s</strong> (22 ms <code>--watch</code>)</td>
               <td class="num">&mdash;</td>
               <td class="num">2.26 s</td>
@@ -200,19 +200,19 @@ pub fn main() !void {
       <div class="nav-cards">
         <a class="nav-card" href="safety.html">
           <span class="nav-card-title">Safety &amp; Proofs <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Compile-time memory safety, 8/8 bugs caught, 50 Lean 4 proofs, and a live browser demo.</span>
+          <span class="nav-card-desc">How <code>.zest</code> catches memory bugs and data races without lifetime annotations, with a live browser demo.</span>
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Head-to-head speed and build times vs C, Rust, Go, and Zig, plus async I/O and known gaps.</span>
+          <span class="nav-card-desc">Speed and build times measured against C, Rust, Go, and Zig, including where LLVM still wins.</span>
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">What changed from Zig, what is still rough, and the plan from <code>v0.2.0</code> to <code>v1.0</code>.</span>
+          <span class="nav-card-desc">Where Zest splits from Zig, the rough edges in <code>v0.2.0</code>, and what comes next.</span>
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Prebuilt downloads for Linux, macOS, and Windows, checksums, and building from source.</span>
+          <span class="nav-card-desc">Grab a prebuilt binary for Linux, macOS, or Windows, or build the compiler from source.</span>
         </a>
       </div>
     </section>

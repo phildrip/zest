@@ -42,7 +42,7 @@
       Existing <code>.zig</code> files, build scripts, packages, and ZLS work unchanged because <code>builtin.zig_version</code> stays compatible, so you can adopt <code>.zest</code> safety one file at a time.
     </p>
     <p>
-      Zest adds opt-in compile-time memory safety via <code>-fzest</code>, the zero-LLVM <code>ZestSSA</code> backend, the <code>std.zest</code> standard library, 50 Lean 4 proofs, and tighter ELF symbol visibility (shared libraries only expose public functions instead of leaking internal helpers), cutting dynamic exports from 111 to 14.
+      Zest adds opt-in compile-time memory safety (<code>-fzest</code>), the <code>ZestSSA</code> backend, the <code>std.zest</code> standard library, and 50 Lean 4 proofs. It also tightens shared-library symbol visibility so internal helpers are not leaked (14 exported symbols instead of 111).
     </p>
 
     <details class="disclosure">
@@ -71,11 +71,11 @@
               </tr>
               <tr>
                 <td><strong>Formal Proofs</strong></td>
-                <td><code>proofs/lean4/</code> contains 50 Lean 4 theorems with zero skipped or unfinished proofs, 233/233 differential <code>ZestSSA</code> backend tests, and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
+                <td><code>proofs/lean4/</code> contains 50 Lean 4 theorems with zero skipped or unfinished proofs, 233 differential <code>ZestSSA</code> backend tests, and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
               <tr>
                 <td><strong>Shared-Library Exports</strong></td>
-                <td>Fixed ELF symbol visibility so shared libraries only expose intended public functions instead of leaking internal helpers, cutting dynamic exports from 111 to 14 with 0 leaked internal runtime symbols.</td>
+                <td>Fixed ELF symbol visibility so shared libraries only expose intended public functions instead of leaking internal helpers, cutting dynamic exports from 111 to 14.</td>
               </tr>
               <tr>
                 <td><strong>Versioning</strong></td>
@@ -90,10 +90,10 @@
     <h2>What Is Still Rough</h2>
     <p>Known gaps in <code>v0.2.0</code>:</p>
     <ul>
-      <li><strong>ARM64 large returns:</strong> Functions returning large structs by value on ARM64 work via the fallback path, but aren't fully optimized yet.</li>
+      <li><strong>Some ARM64 float-struct returns:</strong> Returning a 3- or 4-element float or vector struct by value on ARM64 still skips Zest's optimizer and uses Zig's unoptimized code generator.</li>
       <li><strong>Compiling standalone <code>.c</code> source files without LLVM:</strong> Builds without LLVM handle <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) still requires an external C compiler.</li>
       <li><strong>Binary size:</strong> Compiled binaries are currently larger than LLVM's; size optimizations and deduplication are planned for <code>v0.3.0</code>.</li>
-      <li><strong>Source lexing:</strong> Zest's own source-code lexer currently runs ~7% slower than LLVM (<code>795 ms</code> vs <code>741 ms</code>).</li>
+      <li><strong>Switch-heavy state machines:</strong> Large switch-driven loops, like Zig's own source tokenizer, still run slower than LLVM.</li>
       <li><strong>GPU backends:</strong> Experimental GPU compute (<code>std.zest.gpu</code>) supports CPU simulation (<code>SimGpu</code>), Vulkan 1.2+, and direct Linux AMD GPUs; NVIDIA and Apple Metal backends are planned.</li>
     </ul>
 
@@ -101,7 +101,7 @@
 
     <h3><code>v0.2.0</code> &mdash; Interfaces, Tooling &amp; Backend Speed <span class="badge badge-pass">Released</span></h3>
     <ul>
-      <li>Go-style <code>interface</code> types in <code>.zest</code> for polymorphism without boilerplate, including read-only interface views, heap-boxed values (<code>Box</code>), shared reference counting (<code>Rc</code>/<code>Weak</code>), interior mutability (<code>Cell</code>/<code>RefCell</code>), and safe read-only cursors.</li>
+      <li>Go-style <code>interface</code> types in <code>.zest</code> with read-only views, plus heap-boxed values (<code>Box</code>), reference counting (<code>Rc</code>/<code>Weak</code>), interior mutability (<code>Cell</code>/<code>RefCell</code>), and safe read-only cursors.</li>
       <li>Better editor and CLI tooling: multi-file IDE support (<code>zest lsp</code>) with VS Code, Neovim, and Helix starter configs, built-in error explanations (<code>zest explain</code>), environment health checks (<code>zest doctor</code>), one-command self-updates (<code>zest update</code>), and an AI coding-agent skill.</li>
       <li>Faster compiled code: <strong>1.17&times; faster</strong> than LLVM overall across an expanded 26-benchmark CPU suite, with improved SIMD vectorization.</li>
       <li>Zero-dependency GPU timeline traces (<code>.pftrace.gz</code>) that open directly in Perfetto (<code>std.zest.gpu.trace</code>).</li>
@@ -113,7 +113,7 @@
       <li>Compile-time memory safety in <code>.zest</code> files with a strict <code>.zest</code> / <code>.zig</code> boundary.</li>
       <li>Native <code>ZestSSA</code> backend on Linux <code>x86_64</code>/<code>aarch64</code> (AVX2 &amp; NEON auto-vectorization), Windows <code>x86_64</code>, and macOS <code>aarch64</code>.</li>
       <li><code>std.zest</code> standard library: <code>Arena</code>, <code>SlotMap</code>, <code>io_uring</code>/<code>IOCP</code>/<code>kqueue</code>, <code>SimIo</code>, <code>pprof</code>, and experimental <code>std.zest.gpu</code> + <code>std.zest.gpu.trace</code> preview.</li>
-      <li>50 Lean 4 theorems with zero skipped or unfinished proofs and 233/233 differential backend tests.</li>
+      <li>50 Lean 4 theorems with zero skipped or unfinished proofs and 233 differential backend tests.</li>
     </ul>
 
     <h3><code>v0.3.0</code> &mdash; GPU Backends &amp; Scale <span class="badge badge-wip">Next</span></h3>

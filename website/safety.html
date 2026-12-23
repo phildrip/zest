@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Safety &amp; Proofs — Zest</title>
-  <meta name="description" content="Compile-time memory safety in .zest files without lifetime annotations, 8/8 safety suite results, 50 Lean 4 proofs, and a live SlotMap WebAssembly demo.">
+  <meta name="description" content="How .zest catches memory bugs and data races at compile time without lifetime annotations, backed by Lean 4 proofs and a live SlotMap WebAssembly demo.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -138,11 +138,11 @@
       The test suite checks eight common low-level bug classes: reading freed memory (use-after-free), freeing twice (double-free), leaking memory, returning a reference to dead stack data, modifying overlapping slices, reading uninitialized memory, unsynchronized shared globals (data races), and forgetting to await a background task.
     </p>
     <p>
-      Running <code>benchmarks/run_all.zig -- --only safety</code> rejects all <strong>8</strong> test bugs at compile time, compared to 0 of the 7 applicable cases in Zig's <code>ReleaseSafe</code> mode. The valid counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
+      Running <code>benchmarks/run_all.zig -- --only safety</code> checks each example: Zest rejects all eight buggy programs at compile time, whereas Zig's <code>ReleaseSafe</code> mode compiles the seven applicable ones. The fixed counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
     </p>
 
     <details class="disclosure">
-      <summary>8 / 8 Compile-Time Safety Suite (<code>benchmarks/safety_showcase/</code>)</summary>
+      <summary>Safety Showcase Test Cases (<code>benchmarks/safety_showcase/</code>)</summary>
       <div class="disclosure-body">
         <div class="table-wrap">
           <table>
@@ -234,12 +234,12 @@
     <ul class="stat-chips" aria-label="Lean 4 verification metrics">
       <li class="stat-chip"><strong>50</strong><span>Lean 4 theorems</span></li>
       <li class="stat-chip"><strong>0</strong><span>unfinished proofs</span></li>
-      <li class="stat-chip"><strong>233 / 233</strong><span>differential tests (<code>ZestSSA</code> vs reference evaluator)</span></li>
+      <li class="stat-chip"><strong>233</strong><span>differential backend tests (<code>ZestSSA</code> vs reference evaluator)</span></li>
       <li class="stat-chip"><strong>BLAKE3</strong><span>proof receipts (<code>zest_verify</code>)</span></li>
     </ul>
 
     <details class="disclosure" style="margin-top: 1rem;">
-      <summary>Proof Files (6 modules in <code>proofs/lean4/ZestProofs/</code>)</summary>
+      <summary>Proof Files (8 modules in <code>proofs/lean4/ZestProofs/</code>)</summary>
       <div class="disclosure-body">
         <div class="table-wrap">
           <table>
