@@ -123,8 +123,8 @@ pub const entries = [_]Entry{
     .{
         .code = "zest.core.const_interior_mut",
         .title = "Mutating through a read-only reference",
-        .summary = "Code attempted to mutate a value, field, or slice header accessed through a `*const` view or read-only owner.",
-        .why = "Read-only borrows guarantee that the underlying data and container metadata cannot change while shared. Request a mutable `*T` parameter or use a mutable local binding if mutation is required.",
+        .summary = "Code attempted to mutate a value, field, or interior-mutable `Cell`/`RefCell` accessed through a `*const` view, `const` local, or comptime constant.",
+        .why = "Read-only borrows (`*const`) guarantee that underlying data cannot change while shared, and comptime constants or `const` locals cannot hold mutable `Cell`/`RefCell` state. Note that `I.Const` omits `*Self` virtual methods altogether at compile time, whereas `zest.core.const_interior_mut` fires when mutating through `*const` (such as `RefCell.Ref.get()` or a `*const` container), calling a `*Self` method inside a `*const Self` default method, or mutating a `const`/comptime `Cell`/`RefCell`. Request a mutable `*T`/`I` parameter or bind to a runtime `var` or `Box`/`Rc`.",
         .fix_before =
         \\pub fn reset(b: *const std.zest.Box(u32)) void {
         \\    b.getMut().* = 0;
@@ -139,8 +139,8 @@ pub const entries = [_]Entry{
     .{
         .code = "zest.core.dangling_return",
         .title = "Returning a reference to local stack memory",
-        .summary = "A function returned a pointer, slice, allocator, or task-borrowed value backed by a local variable that dies on return.",
-        .why = "Local stack variables are destroyed as soon as the function returns. Returning a view into them leaves the caller with a dangling pointer. Return by value, write into a caller-supplied buffer, or allocate an owned result.",
+        .summary = "A function returned a pointer, slice, `*View` cursor, allocator, or task-borrowed value backed by a local variable that dies on return.",
+        .why = "Local stack variables are destroyed as soon as the function returns. Returning a view or `*View` cursor into local storage leaves the caller with a dangling pointer. Return by value, tie a `*View` cursor to parameter 0, write into a caller-supplied buffer, or allocate an owned result.",
         .fix_before =
         \\pub fn greeting() []const u8 {
         \\    var buf: [5]u8 = .{ 'h', 'e', 'l', 'l', 'o' };
@@ -174,8 +174,8 @@ pub const entries = [_]Entry{
     .{
         .code = "zest.core.stored_ref",
         .title = "Storing a borrowed reference in long-lived memory",
-        .summary = "A borrowed pointer or slice was stored into an owned struct field or non-local memory.",
-        .why = "Owned values and containers can outlive the scope that created a temporary borrow. Store an owned copy, a `std.zest.Handle`, or a numeric index/range into an owned buffer instead.",
+        .summary = "A borrowed pointer, slice, or non-owning `interface` view was stored into an owned struct field or non-local memory.",
+        .why = "Owned values and containers can outlive the scope that created a temporary borrow. Store an owned copy, `std.zest.Box(I)` / `std.zest.Rc(I)`, a `std.zest.Handle`, or a numeric index/range into an owned buffer instead.",
         .fix_before =
         \\const Holder = struct {
         \\    view: []const u8,
@@ -342,8 +342,8 @@ pub const entries = [_]Entry{
     .{
         .code = "zest.core.indirect_call",
         .title = "Indirect function-pointer call in Core Zest",
-        .summary = "Code invoked a runtime function pointer directly instead of calling a known function or tagged dispatch.",
-        .why = "Runtime function pointers hide the callee's ownership and aliasing contract from static checking. Use a `switch` on a tagged `enum`/`union` or pass a `comptime` function parameter instead.",
+        .summary = "Code invoked a runtime function pointer directly instead of calling a known function, `interface`, or tagged dispatch.",
+        .why = "Runtime function pointers hide the callee's ownership and aliasing contract from static checking. Use a structural `interface`, a `switch` on a tagged `enum`/`union`, or pass a `comptime` function parameter instead.",
         .fix_before =
         \\pub fn apply(f: *const fn (u32) u32, x: u32) u32 {
         \\    return f(x);
@@ -1031,4 +1031,22 @@ test "catalog has zero duplicates and every documented code exists in compiler s
         }
         try std.testing.expect(found);
     }
+}
+
+test "catalog explanations cover v0.2 interfaces, I.Const, Box(I)/Rc(I), Cell/RefCell, and *View cursors" {
+    const const_mut = lookup("zest.core.const_interior_mut").?;
+    try std.testing.expect(mem.indexOf(u8, const_mut.why, "I.Const") != null);
+    try std.testing.expect(mem.indexOf(u8, const_mut.why, "Cell") != null);
+    try std.testing.expect(mem.indexOf(u8, const_mut.why, "RefCell.Ref.get()") != null);
+    try std.testing.expect(mem.indexOf(u8, const_mut.why, "omits `*Self`") != null);
+
+    const stored = lookup("zest.core.stored_ref").?;
+    try std.testing.expect(mem.indexOf(u8, stored.why, "Box(I)") != null);
+    try std.testing.expect(mem.indexOf(u8, stored.why, "Rc(I)") != null);
+
+    const indirect = lookup("zest.core.indirect_call").?;
+    try std.testing.expect(mem.indexOf(u8, indirect.why, "interface") != null);
+
+    const dangling = lookup("zest.core.dangling_return").?;
+    try std.testing.expect(mem.indexOf(u8, dangling.why, "*View") != null);
 }

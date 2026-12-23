@@ -208,6 +208,63 @@ pub const HoverResult = struct {
     }
 };
 
+/// LSP `CompletionItemKind` numeric values per LSP 3.17 specification.
+pub const CompletionItemKind = enum(u8) {
+    method = 2,
+    function = 3,
+    field = 5,
+    variable = 6,
+    module = 9,
+    keyword = 14,
+    constant = 21,
+    @"struct" = 22,
+};
+
+/// Completion candidate returned by `textDocument/completion`.
+pub const CompletionItem = struct {
+    label: []u8,
+    kind: CompletionItemKind,
+    detail: ?[]u8 = null,
+
+    /// Frees all owned string allocations belonging to this completion item.
+    pub fn deinit(self: *const CompletionItem, gpa: Allocator) void {
+        gpa.free(self.label);
+        if (self.detail) |d| gpa.free(d);
+    }
+};
+
+/// Frees a slice of `CompletionItem` values and their owned strings.
+pub fn freeCompletionItems(gpa: Allocator, items: []CompletionItem) void {
+    for (items) |*item| item.deinit(gpa);
+    gpa.free(items);
+}
+
+/// LSP `InlayHintKind` numeric values per LSP 3.17 specification.
+pub const InlayHintKind = enum(u8) {
+    type = 1,
+    parameter = 2,
+};
+
+/// Inlay hint returned by `textDocument/inlayHint`.
+pub const InlayHint = struct {
+    position: Position,
+    label: []u8,
+    kind: InlayHintKind = .type,
+    padding_left: bool = false,
+    padding_right: bool = false,
+
+    /// Frees the owned label string.
+    pub fn deinit(self: *const InlayHint, gpa: Allocator) void {
+        gpa.free(self.label);
+    }
+};
+
+/// Frees a slice of `InlayHint` values and their owned labels.
+pub fn freeInlayHints(gpa: Allocator, hints: []InlayHint) void {
+    for (hints) |*h| h.deinit(gpa);
+    gpa.free(hints);
+}
+
 /// Injectable diagnostics backend. Unit tests plug in a fast in-process callback;
 /// production runs use the default `self_exe check --error-format=json` runner.
 pub const DiagnosticProvider = struct {
@@ -646,6 +703,7 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
         "Task",
         "Scope",
         "Channel",
+        "Future",
         "Mutex.Guard",
     };
     for (linear_names) |name| {
@@ -655,8 +713,12 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
     // 2. Affine heap owners (must be moved or `deinit`'d before scope exit).
     const owner_names = [_][]const u8{
         "Box",
+        "Rc",
+        "Weak",
+        "RefCell",
         "OwnedSlice",
         "SlotMap",
+        "Arena",
         "Uring",
         "ArrayListUnmanaged",
         "ArrayList",
@@ -677,6 +739,7 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
         "Iterator",
         "View",
         "Allocator",
+        "OutSlice",
     };
     for (view_names) |name| {
         if (containsWord(text, name)) return .view;
@@ -691,6 +754,8 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
 
     // 4. Plain copyable scalar values.
     const value_names = [_][]const u8{
+        "Cell",
+        "Identity",
         "bool",
         "void",
         "usize",
@@ -1699,9 +1764,13 @@ fn scalarZeroLiteral(type_name: []const u8) ?[]const u8 {
     if (mem.eql(u8, type_name, "bool")) return "false";
     const zero_types = [_][]const u8{
         "usize", "isize",
-        "u8",    "u16",   "u32", "u64", "u128",
-        "i8",    "i16",   "i32", "i64", "i128",
-        "f16",   "f32",   "f64", "f128",
+        "u8",    "u16",
+        "u32",   "u64",
+        "u128",  "i8",
+        "i16",   "i32",
+        "i64",   "i128",
+        "f16",   "f32",
+        "f64",   "f128",
     };
     for (zero_types) |ty| {
         if (mem.eql(u8, type_name, ty)) return "0";
@@ -1995,6 +2064,824 @@ fn appendCatalogGuidanceAction(
 }
 
 // ============================================================================
+// Completion (`textDocument/completion`)
+// ============================================================================
+
+const BuiltinEntry = struct {
+    label: []const u8,
+    detail: []const u8,
+};
+
+const zest_builtins = [_]BuiltinEntry{
+    .{ .label = "@import", .detail = "Import a .zest or .zig file or std module" },
+    .{ .label = "@intCast", .detail = "Convert integer with runtime safety check" },
+    .{ .label = "@as", .detail = "Explicit type coercion" },
+    .{ .label = "@min", .detail = "Minimum of two or more values" },
+    .{ .label = "@max", .detail = "Maximum of two or more values" },
+    .{ .label = "@divFloor", .detail = "Floored integer division" },
+    .{ .label = "@divTrunc", .detail = "Truncated integer division" },
+    .{ .label = "@mod", .detail = "Floored remainder" },
+    .{ .label = "@rem", .detail = "Truncated remainder" },
+    .{ .label = "@sizeOf", .detail = "Byte size of a type" },
+    .{ .label = "@alignOf", .detail = "Minimum alignment of a type" },
+    .{ .label = "@bitSizeOf", .detail = "Bit size of a type" },
+    .{ .label = "@TypeOf", .detail = "Comptime type of expression(s)" },
+    .{ .label = "@hasDecl", .detail = "Check whether a container has a pub decl" },
+    .{ .label = "@hasField", .detail = "Check whether a type has a field" },
+    .{ .label = "@field", .detail = "Access a struct/union/enum field by name" },
+    .{ .label = "@This", .detail = "Innermost enclosing struct/enum/union type" },
+    .{ .label = "@src", .detail = "Current std.builtin.SourceLocation" },
+    .{ .label = "@panic", .detail = "Invoke panic handler" },
+    .{ .label = "@compileError", .detail = "Emit a compile-time error" },
+    .{ .label = "@embedFile", .detail = "Embed a file as a comptime byte array" },
+    .{ .label = "@memcpy", .detail = "Copy non-overlapping memory" },
+    .{ .label = "@memset", .detail = "Fill slice with byte value" },
+    .{ .label = "@truncate", .detail = "Truncate integer to narrower type" },
+    .{ .label = "@floatFromInt", .detail = "Convert integer to float" },
+    .{ .label = "@intFromFloat", .detail = "Convert float to integer" },
+    .{ .label = "@enumFromInt", .detail = "Convert integer to enum" },
+    .{ .label = "@intFromEnum", .detail = "Convert enum to integer" },
+};
+
+const StdZestEntry = struct {
+    label: []const u8,
+    kind: CompletionItemKind,
+    detail: []const u8,
+};
+
+const std_zest_members = [_]StdZestEntry{
+    .{ .label = "OwnedSlice", .kind = .@"struct", .detail = "Owner: affine heap-allocated slice" },
+    .{ .label = "Box", .kind = .@"struct", .detail = "Owner: affine single-item or Box(I) heap box" },
+    .{ .label = "Rc", .kind = .@"struct", .detail = "Owner: reference-counted shared Rc(T) / Rc(I)" },
+    .{ .label = "Weak", .kind = .@"struct", .detail = "Owner: non-owning weak reference Weak(T) / Weak(I)" },
+    .{ .label = "Cell", .kind = .@"struct", .detail = "Value: zero-cost interior mutability for Value types" },
+    .{ .label = "RefCell", .kind = .@"struct", .detail = "Owner: dynamic runtime borrow-checked interior mutability" },
+    .{ .label = "Identity", .kind = .@"struct", .detail = "Value: type-safe object identity token" },
+    .{ .label = "identityOf", .kind = .function, .detail = "Compute Identity for a pointer or interface view" },
+    .{ .label = "AllocBudget", .kind = .@"struct", .detail = "Allocator wrapper with alloc-count/byte caps and leak assertions" },
+    .{ .label = "Arena", .kind = .@"struct", .detail = "Owner: arena-backed allocator" },
+    .{ .label = "SlotMap", .kind = .@"struct", .detail = "Owner: generational handle-indexed map" },
+    .{ .label = "OutSlice", .kind = .@"struct", .detail = "View: write-only output slice builder" },
+    .{ .label = "BoundedArray", .kind = .@"struct", .detail = "Value: stack-backed bounded array" },
+    .{ .label = "Pool", .kind = .@"struct", .detail = "Owner: fixed-capacity generational pool" },
+    .{ .label = "PoolHandle", .kind = .@"struct", .detail = "View: generational pool handle" },
+    .{ .label = "Handle", .kind = .@"struct", .detail = "View: generational SlotMap handle" },
+    .{ .label = "Mutex", .kind = .@"struct", .detail = "Lock-bound mutex accessed via withLock" },
+    .{ .label = "Scope", .kind = .@"struct", .detail = "Linear: structured concurrency scope" },
+    .{ .label = "TaskGroup", .kind = .@"struct", .detail = "Linear: structured task group" },
+    .{ .label = "Future", .kind = .@"struct", .detail = "Linear: asynchronous task handle" },
+    .{ .label = "Channel", .kind = .@"struct", .detail = "Linear: bounded MPSC/MPMC channel" },
+    .{ .label = "AsyncMutex", .kind = .@"struct", .detail = "Async-aware synchronization mutex" },
+    .{ .label = "selectFirst", .kind = .function, .detail = "Await the first completed future" },
+    .{ .label = "splitAt", .kind = .function, .detail = "Split slice into two disjoint mutable views" },
+    .{ .label = "pod", .kind = .module, .detail = "Safe plain-old-data byte conversions" },
+    .{ .label = "SimIo", .kind = .@"struct", .detail = "Deterministic simulated I/O backend" },
+    .{ .label = "Uring", .kind = .@"struct", .detail = "Owner: Linux io_uring I/O backend" },
+    .{ .label = "Kqueue", .kind = .@"struct", .detail = "Owner: BSD/macOS kqueue I/O backend" },
+    .{ .label = "Iocp", .kind = .@"struct", .detail = "Owner: Windows IOCP I/O backend" },
+    .{ .label = "pprof", .kind = .module, .detail = "CPU/heap profiling helpers" },
+    .{ .label = "gpu", .kind = .module, .detail = "Core .zest GPU kernel runtime" },
+};
+
+fn appendCompletionUnique(
+    gpa: Allocator,
+    out: *std.ArrayList(CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+    label: []const u8,
+    kind: CompletionItemKind,
+    detail: ?[]const u8,
+) Allocator.Error!void {
+    if (seen.contains(label)) return;
+    const label_copy = try gpa.dupe(u8, label);
+    errdefer gpa.free(label_copy);
+    const detail_copy = if (detail) |d| try gpa.dupe(u8, d) else null;
+    errdefer if (detail_copy) |d| gpa.free(d);
+    try seen.put(gpa, label_copy, {});
+    try out.append(gpa, .{
+        .label = label_copy,
+        .kind = kind,
+        .detail = detail_copy,
+    });
+}
+
+/// Computes context-aware completion candidates at `pos` for `@` builtins,
+/// `std.zest.` members, local/top-level declarations, struct members, and
+/// directly `@import("./relative.zest")`ed sibling files.
+pub fn completeAtPosition(
+    gpa: Allocator,
+    io: ?Io,
+    source: [:0]const u8,
+    pos: Position,
+    doc_path: ?[]const u8,
+) ![]CompletionItem {
+    const byte_offset = @min(positionToByteOffset(source, pos), source.len);
+    var word_start = byte_offset;
+    while (word_start > 0 and isIdentChar(source[word_start - 1])) {
+        word_start -= 1;
+    }
+    const prefix = source[word_start..byte_offset];
+
+    var out: std.ArrayList(CompletionItem) = .empty;
+    errdefer {
+        for (out.items) |*it| it.deinit(gpa);
+        out.deinit(gpa);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(gpa);
+
+    // Suppress completions inside comments, multiline strings, string literals, or char literals.
+    if (isCursorInCommentOrString(source, byte_offset)) {
+        return try out.toOwnedSlice(gpa);
+    }
+
+    // 1. `@` builtin completion.
+    if (word_start > 0 and source[word_start - 1] == '@') {
+        for (zest_builtins) |b| {
+            if (mem.startsWith(u8, b.label[1..], prefix)) {
+                try appendCompletionUnique(gpa, &out, &seen, b.label, .keyword, b.detail);
+            }
+        }
+        return try out.toOwnedSlice(gpa);
+    }
+
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    defer tree.deinit(gpa);
+
+    // 2. Member completion after `.` (`std.zest.`, sibling `@import`, or struct/var).
+    if (word_start > 0 and source[word_start - 1] == '.') {
+        const before_dot = mem.trimEnd(u8, source[0 .. word_start - 1], " \t");
+        if (mem.endsWith(u8, before_dot, "std.zest")) {
+            const prefix_idx = before_dot.len - "std.zest".len;
+            const left_ok = prefix_idx == 0 or (!isIdentChar(before_dot[prefix_idx - 1]) and before_dot[prefix_idx - 1] != '.');
+            if (left_ok) {
+                for (std_zest_members) |m| {
+                    if (mem.startsWith(u8, m.label, prefix)) {
+                        try appendCompletionUnique(gpa, &out, &seen, m.label, m.kind, m.detail);
+                    }
+                }
+                return try out.toOwnedSlice(gpa);
+            }
+        }
+
+        // Extract identifier immediately before `.`.
+        const obj_end = before_dot.len;
+        var obj_start = obj_end;
+        while (obj_start > 0 and isIdentChar(before_dot[obj_start - 1])) {
+            obj_start -= 1;
+        }
+        const obj_name = before_dot[obj_start..obj_end];
+        if (obj_name.len > 0) {
+            if (try completeMemberAccess(gpa, io, &tree, source, obj_name, prefix, doc_path, &out, &seen)) {
+                return try out.toOwnedSlice(gpa);
+            }
+        }
+        return try out.toOwnedSlice(gpa);
+    }
+
+    const zest_keywords = [_]BuiltinEntry{
+        .{ .label = "interface", .detail = "Go-style structural interface declaration" },
+        .{ .label = "struct", .detail = "Composite data structure" },
+        .{ .label = "enum", .detail = "Tagged enumeration type" },
+        .{ .label = "union", .detail = "Tagged or untagged union type" },
+        .{ .label = "comptime", .detail = "Compile-time evaluated expression or parameter" },
+        .{ .label = "defer", .detail = "Execute cleanup on scope exit" },
+        .{ .label = "errdefer", .detail = "Execute cleanup on error return" },
+    };
+
+    // 3. Bare identifier completion: local bindings in enclosing scope, top-level decls, and keywords.
+    try collectLocalCompletions(gpa, &tree, tree.rootDecls(), byte_offset, prefix, &out, &seen);
+    try collectDeclCompletions(gpa, &tree, tree.rootDecls(), false, prefix, &out, &seen);
+    for (zest_keywords) |kw| {
+        if (mem.startsWith(u8, kw.label, prefix)) {
+            try appendCompletionUnique(gpa, &out, &seen, kw.label, .keyword, kw.detail);
+        }
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+/// Returns true if `byte_offset` on its current line sits inside a `//` line comment,
+/// a `\\` multiline string literal, an unclosed `"..."` double-quoted string literal,
+/// or an unclosed `'...'` character literal (respecting backslash escapes).
+fn isCursorInCommentOrString(source: []const u8, byte_offset: usize) bool {
+    const line_start = if (mem.lastIndexOfScalar(u8, source[0..byte_offset], '\n')) |nl| nl + 1 else 0;
+    const line = source[line_start..byte_offset];
+    const trimmed = mem.trimStart(u8, line, " \t");
+    if (mem.startsWith(u8, trimmed, "//") or mem.startsWith(u8, trimmed, "\\\\")) {
+        return true;
+    }
+    var in_string = false;
+    var in_char = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (in_string) {
+            if (c == '\\') {
+                i += 1; // Skip escaped character (`\"`, `\\`, etc.).
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else if (in_char) {
+            if (c == '\\') {
+                i += 1; // Skip escaped character (`\'`, `\\`, etc.).
+            } else if (c == '\'') {
+                in_char = false;
+            }
+        } else {
+            if (c == '"') {
+                in_string = true;
+            } else if (c == '\'') {
+                in_char = true;
+            } else if (c == '/' and i + 1 < line.len and line[i + 1] == '/') {
+                return true;
+            } else if (c == '\\' and i + 1 < line.len and line[i + 1] == '\\') {
+                return true;
+            }
+        }
+    }
+    return in_string or in_char;
+}
+
+fn completeMemberAccess(
+    gpa: Allocator,
+    io: ?Io,
+    tree: *const Ast,
+    source: [:0]const u8,
+    obj_name: []const u8,
+    prefix: []const u8,
+    doc_path: ?[]const u8,
+    out: *std.ArrayList(CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+) !bool {
+    // Check if `obj_name` is a top-level `const obj_name = @import("./...");` or container.
+    for (tree.rootDecls()) |decl| {
+        switch (tree.nodeTag(decl)) {
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const vd = tree.fullVarDecl(decl) orelse continue;
+                const name_tok = vd.ast.mut_token + 1;
+                if (name_tok >= tree.tokens.len or tree.tokenTag(name_tok) != .identifier) continue;
+                if (!mem.eql(u8, tree.tokenSlice(name_tok), obj_name)) continue;
+
+                if (vd.ast.init_node.unwrap()) |init_node| {
+                    var cbuf: [2]Ast.Node.Index = undefined;
+                    if (tree.fullContainerDecl(&cbuf, init_node)) |cdecl| {
+                        try collectDeclCompletions(gpa, tree, cdecl.ast.members, true, prefix, out, seen);
+                        return true;
+                    }
+                    const init_span = nodeByteSpan(tree, init_node);
+                    const init_text = mem.trim(u8, source[init_span.start..init_span.end], " \t\r\n");
+                    if (extractRelativeImportPath(init_text)) |rel_path| {
+                        if (io != null and doc_path != null) {
+                            try collectSiblingImportCompletions(gpa, io.?, doc_path.?, rel_path, prefix, out, seen);
+                            return true;
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Fallback scan for `@import("./...")` when the current line causes a partial AST.
+    if (io != null and doc_path != null) {
+        if (findImportAliasInSource(source, obj_name)) |rel_path| {
+            try collectSiblingImportCompletions(gpa, io.?, doc_path.?, rel_path, prefix, out, seen);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Extracts a relative `.zest` or `.zig` import path from an `@import("...")` expression.
+/// Why/how: rejects absolute paths and non-Zest/Zig module names (such as `"std"`),
+/// while allowing both explicit `"./foo.zest"` and bare `"foo.zest"` sibling imports.
+fn extractRelativeImportPath(expr: []const u8) ?[]const u8 {
+    const marker = "@import(\"";
+    const start = mem.indexOf(u8, expr, marker) orelse return null;
+    const path_start = start + marker.len;
+    const path_end = mem.indexOfPos(u8, expr, path_start, "\"") orelse return null;
+    const rel = expr[path_start..path_end];
+    if (rel.len == 0 or mem.indexOfScalar(u8, rel, 0) != null) return null;
+    if (fs.path.isAbsolute(rel)) return null;
+    if (!mem.endsWith(u8, rel, ".zest") and !mem.endsWith(u8, rel, ".zig")) return null;
+    return rel;
+}
+
+/// Fallback scanner for `const <alias> = @import("...")` when incomplete syntax
+/// around the cursor prevents full AST resolution.
+/// Why/how: matches only the declared binding identifier immediately following
+/// `const` / `pub const`, ignoring comments and string contents.
+fn findImportAliasInSource(source: []const u8, alias: []const u8) ?[]const u8 {
+    var line_it = mem.splitScalar(u8, source, '\n');
+    while (line_it.next()) |line| {
+        const trimmed = mem.trim(u8, line, " \t\r");
+        var rest = if (mem.startsWith(u8, trimmed, "pub const "))
+            trimmed["pub const ".len..]
+        else if (mem.startsWith(u8, trimmed, "const "))
+            trimmed["const ".len..]
+        else
+            continue;
+        rest = mem.trimStart(u8, rest, " \t");
+        var ident_len: usize = 0;
+        while (ident_len < rest.len and isIdentChar(rest[ident_len])) : (ident_len += 1) {}
+        if (!mem.eql(u8, rest[0..ident_len], alias)) continue;
+        const after = mem.trimStart(u8, rest[ident_len..], " \t");
+        if (after.len == 0 or (after[0] != '=' and after[0] != ':')) continue;
+        if (extractRelativeImportPath(after)) |rel| return rel;
+    }
+    return null;
+}
+
+/// Resolves and parses a sibling `@import` target for `pub` member completions.
+/// Why/how: enforces workspace containment by canonicalizing both the containment root
+/// (nearest `build.zig` directory or `doc_dir`) and the resolved target path, rejecting
+/// NUL bytes, absolute paths, non-`.zest`/`.zig` extensions, root escapes, and non-regular files.
+fn collectSiblingImportCompletions(
+    gpa: Allocator,
+    io: Io,
+    doc_path: []const u8,
+    rel_path: []const u8,
+    prefix: []const u8,
+    out: *std.ArrayList(CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+) !void {
+    if (rel_path.len == 0 or mem.indexOfScalar(u8, rel_path, 0) != null) return;
+    if (fs.path.isAbsolute(rel_path)) return;
+    if (!mem.endsWith(u8, rel_path, ".zest") and !mem.endsWith(u8, rel_path, ".zig")) return;
+
+    const doc_dir = fs.path.dirname(doc_path) orelse return;
+    const root_dir = (try findNearestBuildZigDir(gpa, io, doc_dir)) orelse try gpa.dupe(u8, doc_dir);
+    defer gpa.free(root_dir);
+
+    const canon_root = Io.Dir.cwd().realPathFileAlloc(io, root_dir, gpa) catch return;
+    defer gpa.free(canon_root);
+
+    const target_path = try fs.path.resolve(gpa, &.{ doc_dir, rel_path });
+    defer gpa.free(target_path);
+
+    const canon_target = Io.Dir.cwd().realPathFileAlloc(io, target_path, gpa) catch return;
+    defer gpa.free(canon_target);
+
+    if (!mem.startsWith(u8, canon_target, canon_root)) return;
+    if (canon_target.len <= canon_root.len) return;
+    if (canon_root[canon_root.len - 1] != fs.path.sep and canon_target[canon_root.len] != fs.path.sep) return;
+
+    var file = Io.Dir.cwd().openFile(io, canon_target, .{}) catch return;
+    defer file.close(io);
+    const st = file.stat(io) catch return;
+    if (st.kind != .file) return;
+
+    const sib_bytes = Io.Dir.cwd().readFileAlloc(io, canon_target, gpa, .limited(2 * 1024 * 1024)) catch return;
+    defer gpa.free(sib_bytes);
+
+    const sib_z = try gpa.dupeSentinel(u8, sib_bytes, 0);
+    defer gpa.free(sib_z);
+
+    var sib_tree = try Ast.parse(gpa, sib_z, .{ .mode = .zig });
+    defer sib_tree.deinit(gpa);
+
+    try collectDeclCompletions(gpa, &sib_tree, sib_tree.rootDecls(), true, prefix, out, seen);
+}
+
+fn collectDeclCompletions(
+    gpa: Allocator,
+    tree: *const Ast,
+    members: []const Ast.Node.Index,
+    only_pub: bool,
+    prefix: []const u8,
+    out: *std.ArrayList(CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    for (members) |member| {
+        switch (tree.nodeTag(member)) {
+            .fn_decl, .fn_proto, .fn_proto_simple, .fn_proto_one, .fn_proto_multi => {
+                const proto_node = if (tree.nodeTag(member) == .fn_decl)
+                    tree.nodeData(member).node_and_node[0]
+                else
+                    member;
+                var buf: [1]Ast.Node.Index = undefined;
+                if (tree.fullFnProto(&buf, proto_node)) |proto| {
+                    if (only_pub and proto.visib_token == null) continue;
+                    if (proto.name_token) |name_tok| {
+                        const name = tree.tokenSlice(name_tok);
+                        if (mem.startsWith(u8, name, prefix)) {
+                            try appendCompletionUnique(gpa, out, seen, name, .function, null);
+                        }
+                    }
+                }
+            },
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                if (tree.fullVarDecl(member)) |vd| {
+                    if (only_pub and vd.visib_token == null) continue;
+                    const name_tok = vd.ast.mut_token + 1;
+                    if (name_tok < tree.tokens.len and tree.tokenTag(name_tok) == .identifier) {
+                        const name = tree.tokenSlice(name_tok);
+                        if (mem.startsWith(u8, name, prefix)) {
+                            const is_const = tree.tokenTag(vd.ast.mut_token) == .keyword_const;
+                            try appendCompletionUnique(gpa, out, seen, name, if (is_const) .constant else .variable, null);
+                        }
+                    }
+                }
+            },
+            .container_field_init, .container_field_align, .container_field => {
+                if (tree.fullContainerField(member)) |cf| {
+                    const name_tok = cf.ast.main_token;
+                    if (tree.tokenTag(name_tok) == .identifier) {
+                        const name = tree.tokenSlice(name_tok);
+                        if (mem.startsWith(u8, name, prefix)) {
+                            try appendCompletionUnique(gpa, out, seen, name, .field, null);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn collectLocalCompletions(
+    gpa: Allocator,
+    tree: *const Ast,
+    members: []const Ast.Node.Index,
+    cursor_offset: usize,
+    prefix: []const u8,
+    out: *std.ArrayList(CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    for (members) |member| {
+        const span = nodeByteSpan(tree, member);
+        if (cursor_offset < span.start or cursor_offset > span.end) continue;
+        switch (tree.nodeTag(member)) {
+            .fn_decl => {
+                const pair = tree.nodeData(member).node_and_node;
+                var buf: [1]Ast.Node.Index = undefined;
+                if (tree.fullFnProto(&buf, pair[0])) |proto| {
+                    var it = proto.iterate(tree);
+                    while (it.next()) |param| {
+                        if (param.name_token) |ntok| {
+                            const name = tree.tokenSlice(ntok);
+                            if (mem.startsWith(u8, name, prefix)) {
+                                try appendCompletionUnique(gpa, out, seen, name, .variable, null);
+                            }
+                        }
+                    }
+                }
+                try collectLocalBlockCompletions(gpa, tree, pair[1], cursor_offset, prefix, out, seen);
+            },
+            .test_decl => {
+                const body = tree.nodeData(member).opt_token_and_node[1];
+                try collectLocalBlockCompletions(gpa, tree, body, cursor_offset, prefix, out, seen);
+            },
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                if (tree.fullVarDecl(member)) |vd| {
+                    if (vd.ast.init_node.unwrap()) |init_node| {
+                        var cbuf: [2]Ast.Node.Index = undefined;
+                        if (tree.fullContainerDecl(&cbuf, init_node)) |cdecl| {
+                            try collectLocalCompletions(gpa, tree, cdecl.ast.members, cursor_offset, prefix, out, seen);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn collectLocalBlockCompletions(
+    gpa: Allocator,
+    tree: *const Ast,
+    block_node: Ast.Node.Index,
+    cursor_offset: usize,
+    prefix: []const u8,
+    out: *std.ArrayList(CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    var stmt_buf: [2]Ast.Node.Index = undefined;
+    const stmts = tree.blockStatements(&stmt_buf, block_node) orelse return;
+    for (stmts) |stmt| {
+        const span = nodeByteSpan(tree, stmt);
+        if (span.start > cursor_offset) break;
+        try collectLocalStmtCompletions(gpa, tree, stmt, cursor_offset, prefix, out, seen);
+    }
+}
+
+fn collectLocalStmtCompletions(
+    gpa: Allocator,
+    tree: *const Ast,
+    stmt: Ast.Node.Index,
+    cursor_offset: usize,
+    prefix: []const u8,
+    out: *std.ArrayList(CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    const span = nodeByteSpan(tree, stmt);
+    switch (tree.nodeTag(stmt)) {
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+            if (tree.fullVarDecl(stmt)) |vd| {
+                const name_tok = vd.ast.mut_token + 1;
+                if (name_tok < tree.tokens.len and tree.tokenTag(name_tok) == .identifier) {
+                    const name = tree.tokenSlice(name_tok);
+                    if (mem.startsWith(u8, name, prefix)) {
+                        const is_const = tree.tokenTag(vd.ast.mut_token) == .keyword_const;
+                        try appendCompletionUnique(gpa, out, seen, name, if (is_const) .constant else .variable, null);
+                    }
+                }
+            }
+        },
+        .block, .block_semicolon, .block_two, .block_two_semicolon => {
+            if (cursor_offset <= span.end) {
+                try collectLocalBlockCompletions(gpa, tree, stmt, cursor_offset, prefix, out, seen);
+            }
+        },
+        .if_simple, .@"if" => {
+            if (cursor_offset <= span.end) {
+                if (tree.fullIf(stmt)) |full_if| {
+                    const then_span = nodeByteSpan(tree, full_if.ast.then_expr);
+                    if (cursor_offset >= then_span.start and cursor_offset <= then_span.end) {
+                        try collectLocalStmtCompletions(gpa, tree, full_if.ast.then_expr, cursor_offset, prefix, out, seen);
+                    }
+                    if (full_if.ast.else_expr.unwrap()) |else_node| {
+                        const else_span = nodeByteSpan(tree, else_node);
+                        if (cursor_offset >= else_span.start and cursor_offset <= else_span.end) {
+                            try collectLocalStmtCompletions(gpa, tree, else_node, cursor_offset, prefix, out, seen);
+                        }
+                    }
+                }
+            }
+        },
+        .while_simple, .while_cont, .@"while" => {
+            if (cursor_offset <= span.end) {
+                if (tree.fullWhile(stmt)) |full_w| {
+                    const then_span = nodeByteSpan(tree, full_w.ast.then_expr);
+                    if (cursor_offset >= then_span.start and cursor_offset <= then_span.end) {
+                        try collectLocalStmtCompletions(gpa, tree, full_w.ast.then_expr, cursor_offset, prefix, out, seen);
+                    }
+                }
+            }
+        },
+        .for_simple, .@"for" => {
+            if (cursor_offset <= span.end) {
+                if (tree.fullFor(stmt)) |full_f| {
+                    const then_span = nodeByteSpan(tree, full_f.ast.then_expr);
+                    if (cursor_offset >= then_span.start and cursor_offset <= then_span.end) {
+                        try collectLocalStmtCompletions(gpa, tree, full_f.ast.then_expr, cursor_offset, prefix, out, seen);
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+// ============================================================================
+// Inlay Hints (`textDocument/inlayHint` — Core .zest Ownership Badges)
+// ============================================================================
+
+/// Maps an `OwnershipKind` to its concise inlay hint label, omitting `.value`
+/// to avoid redundant noise on plain scalars.
+fn ownershipHintLabel(kind: OwnershipKind) ?[]const u8 {
+    return switch (kind) {
+        .owner => ": Owner",
+        .linear => ": Linear",
+        .view => ": View",
+        .value => null,
+    };
+}
+
+/// Infers Core `.zest` ownership from an initializer's AST token span.
+/// Why/how: inspects `tree.tokens` directly (zero allocations) so comments,
+/// string literals, binary `*`, and `.*` dereferences never false-positive,
+/// while skipping container declarations, scalar literals, and scalar builtins.
+fn classifyInitializerTokens(tree: *const Ast, init_node: Ast.Node.Index) ?OwnershipKind {
+    var cbuf: [2]Ast.Node.Index = undefined;
+    if (tree.fullContainerDecl(&cbuf, init_node) != null) return null;
+
+    switch (tree.nodeTag(init_node)) {
+        .number_literal,
+        .char_literal,
+        .string_literal,
+        .multiline_string_literal,
+        .enum_literal,
+        => return null,
+        else => {},
+    }
+
+    const first_tok = tree.firstToken(init_node);
+    const last_tok = tree.lastToken(init_node);
+    if (first_tok > last_tok or last_tok >= tree.tokens.len) return null;
+
+    var tok = first_tok;
+    while (tok <= last_tok) : (tok += 1) {
+        const tag = tree.tokenTag(tok);
+        if (tag == .builtin) {
+            const name = tree.tokenSlice(tok);
+            const scalar_builtins = [_][]const u8{
+                "@sizeOf",       "@alignOf",      "@bitSizeOf",   "@hasDecl",
+                "@hasField",     "@intCast",      "@intFromBool", "@intFromEnum",
+                "@intFromFloat", "@floatFromInt", "@truncate",
+            };
+            for (scalar_builtins) |sb| {
+                if (mem.eql(u8, name, sb)) return null;
+            }
+        } else if (tag == .ampersand) {
+            if (tok == first_tok or (tok == first_tok + 1 and tree.tokenTag(first_tok) == .keyword_try)) {
+                return .view;
+            }
+        } else if (tag == .identifier) {
+            const ident = tree.tokenSlice(tok);
+            const linear_names = [_][]const u8{
+                "ProvidedPacket", "TaskGroup", "Task", "Scope", "Channel", "Future",
+            };
+            for (linear_names) |n| {
+                if (mem.eql(u8, ident, n)) return .linear;
+            }
+            const owner_names = [_][]const u8{
+                "Box",                    "OwnedSlice",
+                "Rc",                     "Weak",
+                "RefCell",                "SlotMap",
+                "Arena",                  "Uring",
+                "ArrayListUnmanaged",     "ArrayList",
+                "HashMapUnmanaged",       "AutoHashMapUnmanaged",
+                "StringHashMapUnmanaged", "StringArrayHashMapUnmanaged",
+                "BufSet",                 "ArenaAllocator",
+            };
+            for (owner_names) |n| {
+                if (mem.eql(u8, ident, n)) return .owner;
+            }
+            const view_names = [_][]const u8{
+                "Handle", "Iterator", "View", "Allocator", "OutSlice", "splitAt",
+            };
+            for (view_names) |n| {
+                if (mem.eql(u8, ident, n)) return .view;
+            }
+            if (mem.eql(u8, ident, "slice") and tok > first_tok and tok < last_tok) {
+                if (tree.tokenTag(tok - 1) == .period and tree.tokenTag(tok + 1) == .l_paren) {
+                    return .view;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Collects Core `.zest` ownership inlay hints (`: Owner`, `: Linear`, `: View`)
+/// for untyped variable declarations and non-scalar function parameters within `range`.
+/// Why/how: precomputes `[range_start_off, range_end_off]` once so out-of-range
+/// AST nodes are skipped in O(1) via byte spans instead of O(N) line scans.
+pub fn collectInlayHints(gpa: Allocator, source: [:0]const u8, range: Range) ![]InlayHint {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    defer tree.deinit(gpa);
+
+    const range_start_off = positionToByteOffset(source, range.start);
+    const range_end_off = positionToByteOffset(source, range.end);
+    if (range_end_off < range_start_off) return &.{};
+
+    var out: std.ArrayList(InlayHint) = .empty;
+    errdefer {
+        for (out.items) |*h| h.deinit(gpa);
+        out.deinit(gpa);
+    }
+
+    try collectInlayHintsInMembers(gpa, &tree, tree.rootDecls(), range_start_off, range_end_off, &out);
+    return try out.toOwnedSlice(gpa);
+}
+
+fn collectInlayHintsInMembers(
+    gpa: Allocator,
+    tree: *const Ast,
+    members: []const Ast.Node.Index,
+    range_start_off: usize,
+    range_end_off: usize,
+    out: *std.ArrayList(InlayHint),
+) Allocator.Error!void {
+    for (members) |member| {
+        const span = nodeByteSpan(tree, member);
+        if (span.end < range_start_off or span.start > range_end_off) continue;
+
+        switch (tree.nodeTag(member)) {
+            .fn_decl => {
+                const pair = tree.nodeData(member).node_and_node;
+                var buf: [1]Ast.Node.Index = undefined;
+                if (tree.fullFnProto(&buf, pair[0])) |proto| {
+                    var it = proto.iterate(tree);
+                    while (it.next()) |param| {
+                        const te = param.type_expr orelse continue;
+                        const te_span = nodeByteSpan(tree, te);
+                        if (te_span.end < range_start_off or te_span.end > range_end_off) continue;
+                        const te_text = tree.source[te_span.start..te_span.end];
+                        const kind = classifyOwnership(te_text) orelse continue;
+                        const label = ownershipHintLabel(kind) orelse continue;
+                        try out.append(gpa, .{
+                            .position = byteOffsetToPosition(tree.source, te_span.end),
+                            .label = try gpa.dupe(u8, label),
+                            .kind = .type,
+                        });
+                    }
+                }
+                try collectInlayHintsInStmt(gpa, tree, pair[1], range_start_off, range_end_off, out);
+            },
+            .test_decl => {
+                const body = tree.nodeData(member).opt_token_and_node[1];
+                try collectInlayHintsInStmt(gpa, tree, body, range_start_off, range_end_off, out);
+            },
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                try maybeAppendVarDeclHint(gpa, tree, member, range_start_off, range_end_off, out);
+                if (tree.fullVarDecl(member)) |vd| {
+                    if (vd.ast.init_node.unwrap()) |init_node| {
+                        var cbuf: [2]Ast.Node.Index = undefined;
+                        if (tree.fullContainerDecl(&cbuf, init_node)) |cdecl| {
+                            try collectInlayHintsInMembers(gpa, tree, cdecl.ast.members, range_start_off, range_end_off, out);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn maybeAppendVarDeclHint(
+    gpa: Allocator,
+    tree: *const Ast,
+    decl_node: Ast.Node.Index,
+    range_start_off: usize,
+    range_end_off: usize,
+    out: *std.ArrayList(InlayHint),
+) Allocator.Error!void {
+    const vd = tree.fullVarDecl(decl_node) orelse return;
+    // Skip variables that already have an explicit type annotation.
+    if (vd.ast.type_node != .none) return;
+    const init_node = vd.ast.init_node.unwrap() orelse return;
+    const name_tok = vd.ast.mut_token + 1;
+    if (name_tok >= tree.tokens.len or tree.tokenTag(name_tok) != .identifier) return;
+
+    const hint_off = tree.tokenStart(name_tok) + tree.tokenSlice(name_tok).len;
+    if (hint_off < range_start_off or hint_off > range_end_off) return;
+
+    const kind = classifyInitializerTokens(tree, init_node) orelse return;
+    const label = ownershipHintLabel(kind) orelse return;
+
+    try out.append(gpa, .{
+        .position = byteOffsetToPosition(tree.source, hint_off),
+        .label = try gpa.dupe(u8, label),
+        .kind = .type,
+    });
+}
+
+fn collectInlayHintsInBlock(
+    gpa: Allocator,
+    tree: *const Ast,
+    block_node: Ast.Node.Index,
+    range_start_off: usize,
+    range_end_off: usize,
+    out: *std.ArrayList(InlayHint),
+) Allocator.Error!void {
+    var stmt_buf: [2]Ast.Node.Index = undefined;
+    const stmts = tree.blockStatements(&stmt_buf, block_node) orelse return;
+    for (stmts) |stmt| {
+        const span = nodeByteSpan(tree, stmt);
+        if (span.end < range_start_off or span.start > range_end_off) continue;
+        try collectInlayHintsInStmt(gpa, tree, stmt, range_start_off, range_end_off, out);
+    }
+}
+
+fn collectInlayHintsInStmt(
+    gpa: Allocator,
+    tree: *const Ast,
+    stmt: Ast.Node.Index,
+    range_start_off: usize,
+    range_end_off: usize,
+    out: *std.ArrayList(InlayHint),
+) Allocator.Error!void {
+    switch (tree.nodeTag(stmt)) {
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+            try maybeAppendVarDeclHint(gpa, tree, stmt, range_start_off, range_end_off, out);
+        },
+        .block, .block_semicolon, .block_two, .block_two_semicolon => {
+            try collectInlayHintsInBlock(gpa, tree, stmt, range_start_off, range_end_off, out);
+        },
+        .if_simple, .@"if" => {
+            if (tree.fullIf(stmt)) |full_if| {
+                try collectInlayHintsInStmt(gpa, tree, full_if.ast.then_expr, range_start_off, range_end_off, out);
+                if (full_if.ast.else_expr.unwrap()) |else_node| {
+                    try collectInlayHintsInStmt(gpa, tree, else_node, range_start_off, range_end_off, out);
+                }
+            }
+        },
+        .while_simple, .while_cont, .@"while" => {
+            if (tree.fullWhile(stmt)) |full_w| {
+                try collectInlayHintsInStmt(gpa, tree, full_w.ast.then_expr, range_start_off, range_end_off, out);
+            }
+        },
+        .for_simple, .@"for" => {
+            if (tree.fullFor(stmt)) |full_f| {
+                try collectInlayHintsInStmt(gpa, tree, full_f.ast.then_expr, range_start_off, range_end_off, out);
+            }
+        },
+        else => {},
+    }
+}
+
+// ============================================================================
 // Compiler Subprocess Diagnostics (`zig check --error-format=json`)
 // ============================================================================
 
@@ -2123,6 +3010,172 @@ pub fn parseCompilerJsonDiagnostics(
 }
 
 // ============================================================================
+// Workspace & Multi-File Path Helpers
+// ============================================================================
+
+/// Decodes a `file://` URI into an owned local filesystem path for `os_tag`,
+/// or returns `null` for non-file URIs, malformed `%XX` escapes, or decoded NUL bytes.
+/// Why/how: matches `localhost/` case-insensitively, requires two valid hex digits
+/// after `%`, and strips the leading `/` on Windows drive paths (`/<alpha>:` at end or `/`).
+pub fn uriToPathForOs(gpa: Allocator, uri: []const u8, os_tag: std.Target.Os.Tag) Allocator.Error!?[]u8 {
+    if (!mem.startsWith(u8, uri, "file://")) return null;
+    var raw = uri["file://".len..];
+    if (raw.len >= "localhost/".len and std.ascii.eqlIgnoreCase(raw[0.."localhost/".len], "localhost/")) {
+        raw = raw["localhost".len..];
+    }
+    if (raw.len == 0 or raw[0] != '/') return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, raw.len);
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%') {
+            if (i + 2 >= raw.len or !std.ascii.isHex(raw[i + 1]) or !std.ascii.isHex(raw[i + 2])) {
+                out.deinit(gpa);
+                return null;
+            }
+            const byte = std.fmt.parseInt(u8, raw[i + 1 .. i + 3], 16) catch {
+                out.deinit(gpa);
+                return null;
+            };
+            if (byte == 0) {
+                out.deinit(gpa);
+                return null;
+            }
+            out.appendAssumeCapacity(byte);
+            i += 3;
+            continue;
+        }
+        out.appendAssumeCapacity(raw[i]);
+        i += 1;
+    }
+
+    if (os_tag == .windows and out.items.len >= 3 and out.items[0] == '/' and
+        std.ascii.isAlphabetic(out.items[1]) and out.items[2] == ':' and
+        (out.items.len == 3 or out.items[3] == '/'))
+    {
+        _ = out.orderedRemove(0);
+    }
+
+    return try out.toOwnedSlice(gpa);
+}
+
+/// Decodes a `file://` URI into an owned local filesystem path for the host OS.
+pub fn uriToPath(gpa: Allocator, uri: []const u8) Allocator.Error!?[]u8 {
+    return uriToPathForOs(gpa, uri, @import("builtin").os.tag);
+}
+
+/// Walks up ancestor directories from `start_dir` (up to 64 levels) to find the
+/// nearest directory containing a `build.zig` file.
+pub fn findNearestBuildZigDir(gpa: Allocator, io: Io, start_dir: []const u8) Allocator.Error!?[]u8 {
+    var cur = try gpa.dupe(u8, start_dir);
+    errdefer gpa.free(cur);
+
+    var depth: usize = 0;
+    while (depth < 64) : (depth += 1) {
+        const probe = try fs.path.join(gpa, &.{ cur, "build.zig" });
+        defer gpa.free(probe);
+
+        if (Io.Dir.cwd().openFile(io, probe, .{})) |f| {
+            f.close(io);
+            return cur;
+        } else |_| {}
+
+        const parent = fs.path.dirname(cur) orelse break;
+        if (mem.eql(u8, parent, cur)) break;
+        const next = try gpa.dupe(u8, parent);
+        gpa.free(cur);
+        cur = next;
+    }
+
+    gpa.free(cur);
+    return null;
+}
+
+/// Performs a bounded 64 KiB read of `<build_dir>/build.zig` and scans it with
+/// `std.zig.Tokenizer` to detect `.zest = true`.
+/// Why/how: using the Zig tokenizer avoids false positives inside comments or
+/// string literals while handling arbitrary whitespace/newlines around `=`.
+pub fn buildZigEnablesZest(gpa: Allocator, io: Io, build_dir: []const u8) bool {
+    const build_zig_path = fs.path.join(gpa, &.{ build_dir, "build.zig" }) catch return false;
+    defer gpa.free(build_zig_path);
+
+    const bytes = Io.Dir.cwd().readFileAlloc(io, build_zig_path, gpa, .limited(64 * 1024)) catch return false;
+    defer gpa.free(bytes);
+
+    const src_z = gpa.dupeSentinel(u8, bytes, 0) catch return false;
+    defer gpa.free(src_z);
+
+    var tok = std.zig.Tokenizer.init(src_z);
+    var stage: u8 = 0; // 0: start, 1: '.', 2: 'zest', 3: '='
+    while (true) {
+        const t = tok.next();
+        if (t.tag == .eof) break;
+        switch (stage) {
+            0 => if (t.tag == .period) {
+                stage = 1;
+            },
+            1 => {
+                if (t.tag == .identifier and mem.eql(u8, src_z[t.loc.start..t.loc.end], "zest")) {
+                    stage = 2;
+                } else {
+                    stage = if (t.tag == .period) 1 else 0;
+                }
+            },
+            2 => {
+                if (t.tag == .equal) {
+                    stage = 3;
+                } else {
+                    stage = if (t.tag == .period) 1 else 0;
+                }
+            },
+            3 => {
+                if (t.tag == .identifier and mem.eql(u8, src_z[t.loc.start..t.loc.end], "true")) {
+                    return true;
+                }
+                stage = if (t.tag == .period) 1 else 0;
+            },
+            else => stage = 0,
+        }
+    }
+    return false;
+}
+
+/// Replaces occurrences of a hidden sibling temp basename (and its extensionless
+/// stem) with the real document basename/stem inside diagnostic messages.
+pub fn remapDiagnosticFilenames(
+    gpa: Allocator,
+    diags: []Diagnostic,
+    temp_basename: []const u8,
+    real_basename: []const u8,
+) Allocator.Error!void {
+    if (mem.eql(u8, temp_basename, real_basename)) return;
+    const temp_stem = fs.path.stem(temp_basename);
+    const real_stem = fs.path.stem(real_basename);
+    const remap_stem = temp_stem.len > 0 and real_stem.len > 0 and !mem.eql(u8, temp_stem, real_stem);
+
+    for (diags) |*d| {
+        if (mem.indexOf(u8, d.message, temp_basename) != null) {
+            const replaced = try mem.replaceOwned(u8, gpa, d.message, temp_basename, real_basename);
+            gpa.free(d.message);
+            d.message = replaced;
+        }
+        if (remap_stem and mem.indexOf(u8, d.message, temp_stem) != null) {
+            const replaced = try mem.replaceOwned(u8, gpa, d.message, temp_stem, real_stem);
+            gpa.free(d.message);
+            d.message = replaced;
+        }
+    }
+}
+
+/// Maximum number of pending `$/cancelRequest` IDs retained per ID type (FIFO-evicted).
+pub const max_cancelled_ids: usize = 256;
+/// Maximum byte length accepted for a string `$/cancelRequest` ID.
+pub const max_cancelled_str_id_len: usize = 256;
+
+// ============================================================================
 // LSP Server State & Dispatch
 // ============================================================================
 
@@ -2135,6 +3188,8 @@ pub const Server = struct {
 
     documents: std.StringHashMapUnmanaged(Document) = .empty,
     diag_cache: std.StringHashMapUnmanaged(CachedDiagnostics) = .empty,
+    cancelled_int_ids: std.AutoArrayHashMapUnmanaged(i64, void) = .empty,
+    cancelled_str_ids: std.StringArrayHashMapUnmanaged(void) = .empty,
 
     initialized: bool = false,
     shutdown_requested: bool = false,
@@ -2176,6 +3231,10 @@ pub const Server = struct {
             entry.value_ptr.deinit(self.gpa);
         }
         self.diag_cache.deinit(self.gpa);
+
+        self.cancelled_int_ids.deinit(self.gpa);
+        for (self.cancelled_str_ids.keys()) |k| self.gpa.free(k);
+        self.cancelled_str_ids.deinit(self.gpa);
     }
 
     /// Runs the JSON-RPC 2.0 stdio message loop until `exit` or EOF on `reader`.
@@ -2233,6 +3292,16 @@ pub const Server = struct {
             return;
         }
 
+        if (mem.eql(u8, method, "$/cancelRequest")) {
+            try self.handleCancelRequest(params);
+            return;
+        }
+
+        if (id != null and self.consumeCancelled(id)) {
+            try self.sendError(writer, id, -32800, "Request cancelled");
+            return;
+        }
+
         if (mem.eql(u8, method, "initialize")) {
             try self.handleInitialize(id, writer);
         } else if (mem.eql(u8, method, "initialized")) {
@@ -2260,6 +3329,10 @@ pub const Server = struct {
             try self.handleDefinition(id, params, writer);
         } else if (mem.eql(u8, method, "textDocument/codeAction")) {
             try self.handleCodeAction(id, params, writer);
+        } else if (mem.eql(u8, method, "textDocument/completion")) {
+            try self.handleCompletion(id, params, writer);
+        } else if (mem.eql(u8, method, "textDocument/inlayHint")) {
+            try self.handleInlayHint(id, params, writer);
         } else {
             // LSP spec: unknown notifications (no `id`) MUST be ignored;
             // unknown requests (with `id`) MUST return MethodNotFound (-32601).
@@ -2267,6 +3340,50 @@ pub const Server = struct {
                 try self.sendError(writer, id, -32601, "Method not found");
             }
         }
+    }
+
+    fn handleCancelRequest(self: *Server, params: ?std.json.Value) !void {
+        const obj = getObject(params) orelse return;
+        const id_val = obj.get("id") orelse return;
+        switch (id_val) {
+            .integer => |n| {
+                if (!self.cancelled_int_ids.contains(n)) {
+                    if (self.cancelled_int_ids.count() >= max_cancelled_ids) {
+                        self.cancelled_int_ids.orderedRemoveAt(0);
+                    }
+                    try self.cancelled_int_ids.put(self.gpa, n, {});
+                }
+            },
+            .string => |s| {
+                if (s.len > max_cancelled_str_id_len) return;
+                if (!self.cancelled_str_ids.contains(s)) {
+                    if (self.cancelled_str_ids.count() >= max_cancelled_ids) {
+                        const old_key = self.cancelled_str_ids.keys()[0];
+                        self.cancelled_str_ids.orderedRemoveAt(0);
+                        self.gpa.free(old_key);
+                    }
+                    const key = try self.gpa.dupe(u8, s);
+                    errdefer self.gpa.free(key);
+                    try self.cancelled_str_ids.put(self.gpa, key, {});
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn consumeCancelled(self: *Server, id: ?std.json.Value) bool {
+        const v = id orelse return false;
+        return switch (v) {
+            .integer => |n| self.cancelled_int_ids.orderedRemove(n),
+            .string => |s| blk: {
+                if (self.cancelled_str_ids.fetchOrderedRemove(s)) |removed| {
+                    self.gpa.free(removed.key);
+                    break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
     }
 
     fn handleInitialize(self: *Server, id: ?std.json.Value, writer: *Io.Writer) !void {
@@ -2310,6 +3427,16 @@ pub const Server = struct {
         try jw.objectField("definitionProvider");
         try jw.write(true);
         try jw.objectField("codeActionProvider");
+        try jw.write(true);
+        try jw.objectField("completionProvider");
+        try jw.beginObject();
+        try jw.objectField("triggerCharacters");
+        try jw.beginArray();
+        try jw.write(".");
+        try jw.write("@");
+        try jw.endArray();
+        try jw.endObject();
+        try jw.objectField("inlayHintProvider");
         try jw.write(true);
         try jw.endObject();
         try jw.endObject();
@@ -2667,6 +3794,113 @@ pub const Server = struct {
         try writeMessage(writer, buf.written());
     }
 
+    fn handleCompletion(self: *Server, id: ?std.json.Value, params: ?std.json.Value, writer: *Io.Writer) !void {
+        const obj = getObject(params) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const td = getObject(obj.get("textDocument")) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const uri = getString(td.get("uri")) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const pos = parsePosition(obj.get("position")) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const doc = self.documents.get(uri) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+
+        const doc_path = try uriToPath(self.gpa, uri);
+        defer if (doc_path) |p| self.gpa.free(p);
+
+        const items = try completeAtPosition(self.gpa, self.io, doc.source, pos, doc_path);
+        defer freeCompletionItems(self.gpa, items);
+
+        var buf: Io.Writer.Allocating = .init(self.gpa);
+        defer buf.deinit();
+        var jw: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
+
+        try jw.beginObject();
+        try jw.objectField("jsonrpc");
+        try jw.write("2.0");
+        try writeJsonId(&jw, id);
+        try jw.objectField("result");
+        try jw.beginArray();
+        for (items) |it| {
+            try jw.beginObject();
+            try jw.objectField("label");
+            try jw.write(it.label);
+            try jw.objectField("kind");
+            try jw.write(@backingInt(it.kind));
+            if (it.detail) |d| {
+                try jw.objectField("detail");
+                try jw.write(d);
+            }
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+
+        try writeMessage(writer, buf.written());
+    }
+
+    fn handleInlayHint(self: *Server, id: ?std.json.Value, params: ?std.json.Value, writer: *Io.Writer) !void {
+        const obj = getObject(params) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const td = getObject(obj.get("textDocument")) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const uri = getString(td.get("uri")) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const range = parseRange(obj.get("range")) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+        const doc = self.documents.get(uri) orelse {
+            try self.sendNullResult(writer, id);
+            return;
+        };
+
+        const hints = try collectInlayHints(self.gpa, doc.source, range);
+        defer freeInlayHints(self.gpa, hints);
+
+        var buf: Io.Writer.Allocating = .init(self.gpa);
+        defer buf.deinit();
+        var jw: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
+
+        try jw.beginObject();
+        try jw.objectField("jsonrpc");
+        try jw.write("2.0");
+        try writeJsonId(&jw, id);
+        try jw.objectField("result");
+        try jw.beginArray();
+        for (hints) |h| {
+            try jw.beginObject();
+            try jw.objectField("position");
+            try writePosition(&jw, h.position);
+            try jw.objectField("label");
+            try jw.write(h.label);
+            try jw.objectField("kind");
+            try jw.write(@backingInt(h.kind));
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+
+        try writeMessage(writer, buf.written());
+    }
+
     fn putDocument(self: *Server, uri: []const u8, text: []const u8, version: i64) !void {
         const source_z = try self.gpa.dupeSentinel(u8, text, 0);
         errdefer self.gpa.free(source_z);
@@ -2689,6 +3923,7 @@ pub const Server = struct {
     /// token hash, and publishes them via `textDocument/publishDiagnostics`.
     fn analyzeAndPublish(self: *Server, uri: []const u8, writer: *Io.Writer) !void {
         const doc = self.documents.get(uri) orelse return;
+        const analyzed_version = doc.version;
         const norm_hash = computeNormalizedHash(doc.source);
 
         if (self.diag_cache.getPtr(uri)) |cached| {
@@ -2720,7 +3955,17 @@ pub const Server = struct {
                 try self.runCompilerCheck(uri, doc.source);
         }
 
-        const anchors = try buildDiagnosticAnchors(self.gpa, doc.source, diags);
+        // Drop stale analysis if a newer `didChange` or `didClose` arrived in flight.
+        const current_doc = self.documents.get(uri) orelse {
+            freeDiagnostics(self.gpa, diags);
+            return;
+        };
+        if (current_doc.version != analyzed_version) {
+            freeDiagnostics(self.gpa, diags);
+            return;
+        }
+
+        const anchors = try buildDiagnosticAnchors(self.gpa, current_doc.source, diags);
         errdefer if (!owned_by_cache and anchors.len > 0) self.gpa.free(anchors);
 
         // Store in the BLAKE3 cache (replacing any stale entry for `uri`).
@@ -2763,45 +4008,165 @@ pub const Server = struct {
         return try self.gpa.dupe(u8, ".zig-cache/zest-lsp");
     }
 
-    /// Invokes `self_exe check --error-format=json` on a temporary copy of `source`
-    /// inside the resolved cache directory and parses the resulting JSON diagnostics.
+    /// Invokes `self_exe check --error-format=json` using workspace-aware paths:
+    /// - Clean on-disk files are checked directly so relative `@import`s resolve.
+    /// - Dirty buffers use a hidden sibling temp file in the document's directory
+    ///   (cleaned up immediately via `defer` and remapped back to the real filename),
+    ///   falling back to the cache directory only if the directory is non-local or read-only.
+    /// - `.zig` files under a `build.zig` with `.zest = true` automatically pass `-fzest`.
     fn runCompilerCheck(self: *Server, uri: []const u8, source: [:0]const u8) ![]Diagnostic {
         const exe = self.options.self_exe_path orelse return &.{};
         if (!mem.endsWith(u8, uri, ".zest") and !mem.endsWith(u8, uri, ".zig")) {
             return &.{};
         }
+        const ext = if (mem.endsWith(u8, uri, ".zest")) ".zest" else ".zig";
 
         const scratch_dir = try self.resolveScratchDir();
         defer self.gpa.free(scratch_dir);
-
         try Io.Dir.cwd().createDirPath(self.io, scratch_dir);
-
-        const ext = if (mem.endsWith(u8, uri, ".zest")) ".zest" else ".zig";
-        self.scratch_seq += 1;
-        const basename = try std.fmt.allocPrint(self.gpa, "lsp_buf_{x:0>16}_{d}{s}", .{ self.instance_nonce, self.scratch_seq, ext });
-        defer self.gpa.free(basename);
-
-        const temp_path = try fs.path.join(self.gpa, &.{ scratch_dir, basename });
-        defer self.gpa.free(temp_path);
 
         const zig_cache_dir = try fs.path.join(self.gpa, &.{ scratch_dir, "zig-cache" });
         defer self.gpa.free(zig_cache_dir);
 
-        {
-            const f = try Io.Dir.cwd().createFile(self.io, temp_path, .{});
+        const file_path = try uriToPath(self.gpa, uri);
+        defer if (file_path) |p| self.gpa.free(p);
+
+        var build_dir: ?[]u8 = null;
+        defer if (build_dir) |b| self.gpa.free(b);
+
+        var temp_path: ?[]u8 = null;
+        defer if (temp_path) |tp| {
+            Io.Dir.cwd().deleteFile(self.io, tp) catch {};
+            self.gpa.free(tp);
+        };
+
+        var temp_basename: ?[]u8 = null;
+        defer if (temp_basename) |tb| self.gpa.free(tb);
+
+        var target_path: []const u8 = undefined;
+        var expected_basename: []const u8 = undefined;
+        var real_basename: ?[]const u8 = null;
+        var check_cwd: ?[]const u8 = null;
+        var pass_fzest = false;
+        var used_temp = false;
+        var has_target = false;
+
+        if (file_path) |fp| {
+            real_basename = fs.path.basename(fp);
+            if (fs.path.dirname(fp)) |dir_path| {
+                if (Io.Dir.cwd().openDir(self.io, dir_path, .{})) |dir_handle| {
+                    var dh = dir_handle;
+                    dh.close(self.io);
+
+                    build_dir = try findNearestBuildZigDir(self.gpa, self.io, dir_path);
+                    check_cwd = build_dir orelse dir_path;
+                    if (mem.eql(u8, ext, ".zig")) {
+                        if (build_dir) |bd| {
+                            pass_fzest = buildZigEnablesZest(self.gpa, self.io, bd);
+                        }
+                    }
+
+                    // Check if on-disk file matches `source` so clean files avoid temp writes.
+                    const disk_matches = blk: {
+                        const disk_bytes = Io.Dir.cwd().readFileAlloc(self.io, fp, self.gpa, .limited(max_message_bytes)) catch break :blk false;
+                        defer self.gpa.free(disk_bytes);
+                        break :blk mem.eql(u8, disk_bytes, source);
+                    };
+
+                    if (disk_matches) {
+                        target_path = fp;
+                        expected_basename = real_basename.?;
+                        has_target = true;
+                    } else {
+                        self.scratch_seq += 1;
+                        const sib_name = try std.fmt.allocPrint(self.gpa, ".zest_lsp_tmp_{x:0>16}_{d}{s}", .{
+                            self.instance_nonce,
+                            self.scratch_seq,
+                            ext,
+                        });
+                        const sib_path = fs.path.join(self.gpa, &.{ dir_path, sib_name }) catch |err| {
+                            self.gpa.free(sib_name);
+                            return err;
+                        };
+                        if (Io.Dir.cwd().createFile(self.io, sib_path, .{ .exclusive = true })) |f| {
+                            temp_path = sib_path;
+                            temp_basename = sib_name;
+                            target_path = sib_path;
+                            expected_basename = sib_name;
+                            used_temp = true;
+                            has_target = true;
+                            defer f.close(self.io);
+                            try f.writeStreamingAll(self.io, source);
+                        } else |_| {
+                            self.gpa.free(sib_path);
+                            self.gpa.free(sib_name);
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+
+        // Fallback to cache dir when URI is non-local or directory is not writable.
+        if (!has_target) {
+            self.scratch_seq += 1;
+            const cache_name = try std.fmt.allocPrint(self.gpa, "lsp_buf_{x:0>16}_{d}{s}", .{
+                self.instance_nonce,
+                self.scratch_seq,
+                ext,
+            });
+            const cache_path = fs.path.join(self.gpa, &.{ scratch_dir, cache_name }) catch |err| {
+                self.gpa.free(cache_name);
+                return err;
+            };
+            const f = Io.Dir.cwd().createFile(self.io, cache_path, .{ .exclusive = true }) catch |err| {
+                self.gpa.free(cache_path);
+                self.gpa.free(cache_name);
+                return err;
+            };
+            temp_path = cache_path;
+            temp_basename = cache_name;
+            target_path = cache_path;
+            expected_basename = cache_name;
+            used_temp = true;
             defer f.close(self.io);
             try f.writeStreamingAll(self.io, source);
         }
-        defer Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
+
+        var argv_buf: [7][]const u8 = undefined;
+        var argc: usize = 0;
+        argv_buf[argc] = exe;
+        argc += 1;
+        argv_buf[argc] = "check";
+        argc += 1;
+        argv_buf[argc] = "--error-format=json";
+        argc += 1;
+        if (pass_fzest) {
+            argv_buf[argc] = "-fzest";
+            argc += 1;
+        }
+        argv_buf[argc] = "--cache-dir";
+        argc += 1;
+        argv_buf[argc] = zig_cache_dir;
+        argc += 1;
+        argv_buf[argc] = target_path;
+        argc += 1;
 
         const result = process.run(self.gpa, self.io, .{
-            .argv = &.{ exe, "check", "--error-format=json", "--cache-dir", zig_cache_dir, temp_path },
+            .argv = argv_buf[0..argc],
+            .cwd = if (check_cwd) |c| .{ .path = c } else .inherit,
             .environ_map = self.options.environ_map,
         }) catch return &.{};
         defer self.gpa.free(result.stdout);
         defer self.gpa.free(result.stderr);
 
-        return try parseCompilerJsonDiagnostics(self.gpa, result.stderr, source, basename);
+        const diags = try parseCompilerJsonDiagnostics(self.gpa, result.stderr, source, expected_basename);
+        errdefer freeDiagnostics(self.gpa, diags);
+        if (used_temp) {
+            if (real_basename) |rb| {
+                try remapDiagnosticFilenames(self.gpa, diags, expected_basename, rb);
+            }
+        }
+        return diags;
     }
 
     fn publishDiagnostics(self: *Server, writer: *Io.Writer, uri: []const u8, diags: []const Diagnostic) !void {
@@ -3949,4 +5314,687 @@ test "codeAction offers catalog-backed fixes for zest.uninit.read, zest.core.dou
     // 2: zest.raw.ptr_cast catalog-backed quickfix
     try std.testing.expect(mem.indexOf(u8, actions[2].title, "zest.raw.ptr_cast") != null);
     try std.testing.expect(mem.indexOf(u8, actions[2].edit.new_text, "zest explain zest.raw.ptr_cast") != null);
+}
+
+test "uriToPath decodes file:// URIs and rejects non-file URIs" {
+    const gpa = std.testing.allocator;
+
+    const p1 = (try uriToPath(gpa, "file:///home/user/my%20project/main.zest")).?;
+    defer gpa.free(p1);
+    try std.testing.expectEqualStrings("/home/user/my project/main.zest", p1);
+
+    const p2 = (try uriToPath(gpa, "file://localhost/tmp/a.zig")).?;
+    defer gpa.free(p2);
+    try std.testing.expectEqualStrings("/tmp/a.zig", p2);
+
+    try std.testing.expect((try uriToPath(gpa, "untitled:Untitled-1")) == null);
+    try std.testing.expect((try uriToPath(gpa, "https://example.com/a.zest")) == null);
+}
+
+test "findNearestBuildZigDir and buildZigEnablesZest detect .zest = true in ancestor build.zig" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-buildzig";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    const sub_dir = base ++ "/src/nested";
+    try Io.Dir.cwd().createDirPath(io, sub_dir);
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/build.zig", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    const exe = b.addExecutable(.{
+            \\        .name = "app",
+            \\        .root_module = b.createModule(.{
+            \\            .root_source_file = b.path("src/main.zig"),
+            \\            .zest = true,
+            \\        }),
+            \\    });
+            \\    _ = exe;
+            \\}
+        );
+    }
+
+    const cwd_real = try Io.Dir.cwd().realPathFileAlloc(io, sub_dir, gpa);
+    defer gpa.free(cwd_real);
+
+    const found_dir = (try findNearestBuildZigDir(gpa, io, cwd_real)).?;
+    defer gpa.free(found_dir);
+    try std.testing.expect(mem.endsWith(u8, found_dir, "test-lsp-buildzig"));
+    try std.testing.expect(buildZigEnablesZest(gpa, io, found_dir));
+}
+
+test "multi-file workspace-aware checking resolves sibling @import and cleans up hidden temp file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-multifile";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+    try Io.Dir.cwd().createDirPath(io, base);
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/sibling.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\pub fn addOne(x: u32) u32 {
+            \\    return x + 1;
+            \\}
+        );
+    }
+    const main_src: [:0]const u8 =
+        \\const sib = @import("./sibling.zest");
+        \\pub fn useSib() u32 {
+        \\    return sib.addOne(41);
+        \\}
+    ;
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/main.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, main_src);
+    }
+
+    const abs_main = try Io.Dir.cwd().realPathFileAlloc(io, base ++ "/main.zest", gpa);
+    defer gpa.free(abs_main);
+    const uri = try std.fmt.allocPrint(gpa, "file://{s}", .{abs_main});
+    defer gpa.free(uri);
+
+    // Resolve compiler binary dynamically via ZEST_BIN env (if set),
+    // avoiding hardcoded machine-specific paths.
+    var env_map = try std.testing.environ.createMap(gpa);
+    defer env_map.deinit();
+    const env_zest_bin = env_map.get("ZEST_BIN");
+
+    var server = Server.init(gpa, io, .{
+        .self_exe_path = env_zest_bin,
+        .cache_dir_override = ".zig-cache/test-lsp-multifile-cache",
+    });
+    defer server.deinit();
+    defer Io.Dir.cwd().deleteTree(io, ".zig-cache/test-lsp-multifile-cache") catch {};
+
+    // 1. Clean on-disk file: sibling @import resolves with zero errors.
+    const clean_diags = try server.runCompilerCheck(uri, main_src);
+    defer freeDiagnostics(gpa, clean_diags);
+    try std.testing.expectEqual(@as(usize, 0), clean_diags.len);
+
+    // 2. Dirty unsaved buffer with a zest.uninit.read error + sibling @import:
+    // uses hidden sibling temp file, cleans it up, and remaps any filename mentions.
+    const dirty_src: [:0]const u8 =
+        \\const sib = @import("./sibling.zest");
+        \\pub fn bad() u32 {
+        \\    var x: u32 = undefined;
+        \\    return sib.addOne(x);
+        \\}
+    ;
+    const dirty_diags = try server.runCompilerCheck(uri, dirty_src);
+    defer freeDiagnostics(gpa, dirty_diags);
+    if (env_zest_bin != null) {
+        try std.testing.expect(dirty_diags.len > 0);
+    }
+
+    // Verify no .zest_lsp_tmp_* files remain in `base`.
+    var dir = try Io.Dir.cwd().openDir(io, base, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        try std.testing.expect(!mem.startsWith(u8, entry.name, ".zest_lsp_tmp_"));
+    }
+
+    // Verify filename remapping helper replaces temp basename with real basename.
+    var remap_test = [_]Diagnostic{.{
+        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 1 } },
+        .severity = .err,
+        .source = try gpa.dupe(u8, "zest"),
+        .message = try gpa.dupe(u8, "error in .zest_lsp_tmp_1234.zest at line 2"),
+    }};
+    defer remap_test[0].deinit(gpa);
+    try remapDiagnosticFilenames(gpa, &remap_test, ".zest_lsp_tmp_1234.zest", "main.zest");
+    try std.testing.expectEqualStrings("error in main.zest at line 2", remap_test[0].message);
+}
+
+test "$/cancelRequest returns -32800 and stale-version analysis drops diagnostic publication" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const StaleCtx = struct {
+        server: *Server,
+        fn analyze(ctx: ?*anyopaque, alloc: Allocator, uri: []const u8, _: [:0]const u8) anyerror![]Diagnostic {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            // Simulate a newer didChange arriving while analysis was in flight.
+            try self.server.putDocument(uri, "pub fn newer() void {}\n", 2);
+            const out = try alloc.alloc(Diagnostic, 1);
+            out[0] = .{
+                .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 3 } },
+                .severity = .err,
+                .source = try alloc.dupe(u8, "zest"),
+                .message = try alloc.dupe(u8, "stale error"),
+            };
+            return out;
+        }
+    };
+
+    var ctx: StaleCtx = .{ .server = undefined };
+    var server = Server.init(gpa, io, .{
+        .diagnostic_provider = .{
+            .ctx = &ctx,
+            .analyzeFn = StaleCtx.analyze,
+        },
+    });
+    defer server.deinit();
+    ctx.server = &server;
+
+    var in_buf: std.ArrayList(u8) = .empty;
+    defer in_buf.deinit(gpa);
+
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":99}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.zest\"},\"position\":{\"line\":0,\"character\":0}}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///stale.zest\",\"version\":1,\"text\":\"pub fn old() void {}\\n\"}}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var reader: Io.Reader = .fixed(in_buf.items);
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    const code = try server.serve(&reader, &out_buf.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    const msgs = try collectFramedMessages(gpa, out_buf.written());
+    defer {
+        for (msgs) |m| gpa.free(m);
+        gpa.free(msgs);
+    }
+
+    // Expect: 0=initialize, 1=error(-32800 for id 99), 2=shutdown (no publishDiagnostics for stale v1!)
+    try std.testing.expectEqual(@as(usize, 3), msgs.len);
+    try std.testing.expect(mem.indexOf(u8, msgs[1], "\"id\":99") != null);
+    try std.testing.expect(mem.indexOf(u8, msgs[1], "-32800") != null);
+}
+
+test "textDocument/completion completes @ builtins, std.zest members, locals, and sibling @import exports" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-completion";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+    try Io.Dir.cwd().createDirPath(io, base);
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/helpers.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\pub const magic_number: u32 = 42;
+            \\pub fn helperFn(v: u32) u32 {
+            \\    return v;
+            \\}
+        );
+    }
+    const abs_main = try std.fmt.allocPrint(gpa, "{s}/main.zest", .{base});
+    defer gpa.free(abs_main);
+
+    // 1. @ builtin completion
+    {
+        const src: [:0]const u8 = "const s = @im\n";
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 13 }, abs_main);
+        defer freeCompletionItems(gpa, items);
+        var found_import = false;
+        for (items) |it| {
+            if (mem.eql(u8, it.label, "@import")) found_import = true;
+        }
+        try std.testing.expect(found_import);
+    }
+
+    // 2. std.zest. member completion
+    {
+        const src: [:0]const u8 = "const B = std.zest.Own\n";
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 22 }, abs_main);
+        defer freeCompletionItems(gpa, items);
+        var found_owned = false;
+        for (items) |it| {
+            if (mem.eql(u8, it.label, "OwnedSlice")) found_owned = true;
+        }
+        try std.testing.expect(found_owned);
+    }
+
+    // 3. Sibling @import("./helpers.zest") member completion
+    {
+        const src: [:0]const u8 =
+            \\const h = @import("./helpers.zest");
+            \\pub fn f() u32 {
+            \\    return h.hel
+            \\}
+        ;
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 2, .character = 16 }, abs_main);
+        defer freeCompletionItems(gpa, items);
+        var found_helper = false;
+        for (items) |it| {
+            if (mem.eql(u8, it.label, "helperFn")) found_helper = true;
+        }
+        try std.testing.expect(found_helper);
+    }
+
+    // 4. Local/top-level completion
+    {
+        const src: [:0]const u8 =
+            \\const top_val: u32 = 1;
+            \\pub fn f(param_val: u32) u32 {
+            \\    const local_val = param_val;
+            \\    return lo
+            \\}
+        ;
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 3, .character = 13 }, abs_main);
+        defer freeCompletionItems(gpa, items);
+        var found_local = false;
+        for (items) |it| {
+            if (mem.eql(u8, it.label, "local_val")) found_local = true;
+        }
+        try std.testing.expect(found_local);
+    }
+
+    // 5. Keyword `interface` and v0.2 std.zest members (Rc, Weak, Cell, RefCell, Identity, AllocBudget)
+    {
+        const kw_src: [:0]const u8 = "const Greeter = inter";
+        const kw_items = try completeAtPosition(gpa, io, kw_src, .{ .line = 0, .character = 21 }, null);
+        defer freeCompletionItems(gpa, kw_items);
+        var found_iface = false;
+        for (kw_items) |it| {
+            if (mem.eql(u8, it.label, "interface")) found_iface = true;
+        }
+        try std.testing.expect(found_iface);
+
+        const v2_src: [:0]const u8 = "const x = std.zest.";
+        const v2_items = try completeAtPosition(gpa, io, v2_src, .{ .line = 0, .character = 19 }, null);
+        defer freeCompletionItems(gpa, v2_items);
+        const expected = [_][]const u8{ "Rc", "Weak", "Cell", "RefCell", "Identity", "identityOf", "AllocBudget" };
+        for (expected) |name| {
+            var found = false;
+            for (v2_items) |it| {
+                if (mem.eql(u8, it.label, name)) {
+                    found = true;
+                    if (mem.eql(u8, name, "AllocBudget")) {
+                        try std.testing.expectEqualStrings(
+                            "Allocator wrapper with alloc-count/byte caps and leak assertions",
+                            it.detail.?,
+                        );
+                    }
+                }
+            }
+            try std.testing.expect(found);
+        }
+
+        // `zest_keywords` must NOT leak into `std.zest.`, strings, `@import("...")`, multiline strings, or comments.
+        for (v2_items) |it| {
+            try std.testing.expect(it.kind != .keyword);
+        }
+        const suppressed_cases = [_]struct { src: [:0]const u8, col: u32 }{
+            .{ .src = "const m = @import(\"inter", .col = 24 },
+            .{ .src = "const s = \"str", .col = 14 },
+            .{ .src = "const ml = \\\\inter", .col = 18 },
+            .{ .src = "// inter", .col = 8 },
+            .{ .src = "// std.zest.", .col = 12 },
+            .{ .src = "const s = \"std.zest.", .col = 20 },
+            .{ .src = "// @imp", .col = 7 },
+        };
+        for (suppressed_cases) |sc| {
+            const sup_items = try completeAtPosition(gpa, io, sc.src, .{ .line = 0, .character = sc.col }, null);
+            defer freeCompletionItems(gpa, sup_items);
+            try std.testing.expectEqual(@as(usize, 0), sup_items.len);
+        }
+
+        // Char literal containing `"` must NOT trigger string suppression for following code.
+        const char_src: [:0]const u8 = "if (c == '\"') const x = inter";
+        const char_items = try completeAtPosition(gpa, io, char_src, .{ .line = 0, .character = 29 }, null);
+        defer freeCompletionItems(gpa, char_items);
+        var found_char_iface = false;
+        for (char_items) |it| {
+            if (mem.eql(u8, it.label, "interface")) found_char_iface = true;
+        }
+        try std.testing.expect(found_char_iface);
+    }
+}
+
+test "textDocument/inlayHint emits Owner/View/Linear badges, skips explicit annotations, and filters range" {
+    const gpa = std.testing.allocator;
+    const src: [:0]const u8 =
+        \\pub fn demo(alloc: std.mem.Allocator, buf: []const u8, count: u32) !void {
+        \\    const box = try std.zest.Box(u32).init(alloc, 7);
+        \\    const explicit: std.zest.Box(u32) = try std.zest.Box(u32).init(alloc, 8);
+        \\    const scalar = 42;
+        \\    var tg = std.zest.TaskGroup.init();
+        \\    const rc = try std.zest.Rc(u32).init(alloc, 9);
+        \\    var cell = std.zest.RefCell(u32).init(0);
+        \\    _ = .{ box, explicit, scalar, &tg, buf, count, rc, &cell };
+        \\}
+    ;
+
+    // Request range covering lines 0..6
+    const hints = try collectInlayHints(gpa, src, .{
+        .start = .{ .line = 0, .character = 0 },
+        .end = .{ .line = 6, .character = 80 },
+    });
+    defer freeInlayHints(gpa, hints);
+
+    var saw_box_owner = false;
+    var saw_tg_linear = false;
+    var saw_buf_view = false;
+    var saw_rc_owner = false;
+    var saw_refcell_owner = false;
+    var saw_explicit_line = false;
+    var saw_scalar_line = false;
+
+    for (hints) |h| {
+        if (h.position.line == 1 and mem.indexOf(u8, h.label, "Owner") != null) saw_box_owner = true;
+        if (h.position.line == 4 and mem.indexOf(u8, h.label, "Linear") != null) saw_tg_linear = true;
+        if (h.position.line == 0 and mem.indexOf(u8, h.label, "View") != null) saw_buf_view = true;
+        if (h.position.line == 5 and mem.indexOf(u8, h.label, "Owner") != null) saw_rc_owner = true;
+        if (h.position.line == 6 and mem.indexOf(u8, h.label, "Owner") != null) saw_refcell_owner = true;
+        if (h.position.line == 2) saw_explicit_line = true;
+        if (h.position.line == 3) saw_scalar_line = true;
+    }
+
+    try std.testing.expect(saw_box_owner);
+    try std.testing.expect(saw_tg_linear);
+    try std.testing.expect(saw_buf_view);
+    try std.testing.expect(saw_rc_owner);
+    try std.testing.expect(saw_refcell_owner);
+    try std.testing.expect(!saw_explicit_line);
+    try std.testing.expect(!saw_scalar_line);
+
+    // Narrow range (only line 1) excludes line 0 and line 4
+    const narrow = try collectInlayHints(gpa, src, .{
+        .start = .{ .line = 1, .character = 0 },
+        .end = .{ .line = 1, .character = 80 },
+    });
+    defer freeInlayHints(gpa, narrow);
+    try std.testing.expectEqual(@as(usize, 1), narrow.len);
+    try std.testing.expectEqual(@as(u32, 1), narrow[0].position.line);
+}
+
+test "classifyOwnership and hover classify Rc, Weak, RefCell as Owner and Cell, Identity as Value" {
+    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.Rc(u32)"));
+    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.Weak(u32)"));
+    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.RefCell(u32)"));
+    try std.testing.expectEqual(OwnershipKind.value, classifyOwnership("std.zest.Cell(u32)"));
+    try std.testing.expectEqual(OwnershipKind.value, classifyOwnership("std.zest.Identity"));
+
+    const gpa = std.testing.allocator;
+    const src: [:0]const u8 =
+        \\pub fn demo(rc: std.zest.Rc(u32), cell: std.zest.Cell(u32), id: std.zest.Identity) void {
+        \\    _ = .{ rc, cell, id };
+        \\}
+    ;
+    const h_rc = (try hoverAtPosition(gpa, src, .{ .line = 0, .character = 12 })).?;
+    defer h_rc.deinit(gpa);
+    try std.testing.expect(mem.indexOf(u8, h_rc.markdown, "Owner") != null);
+
+    const h_cell = (try hoverAtPosition(gpa, src, .{ .line = 0, .character = 34 })).?;
+    defer h_cell.deinit(gpa);
+    try std.testing.expect(mem.indexOf(u8, h_cell.markdown, "Value") != null);
+
+    const h_id = (try hoverAtPosition(gpa, src, .{ .line = 0, .character = 60 })).?;
+    defer h_id.deinit(gpa);
+    try std.testing.expect(mem.indexOf(u8, h_id.markdown, "Value") != null);
+}
+
+test "LSP session advertises completionProvider and inlayHintProvider and handles both requests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const NoopProvider = struct {
+        fn analyze(_: ?*anyopaque, _: Allocator, _: []const u8, _: [:0]const u8) anyerror![]Diagnostic {
+            return &.{};
+        }
+    };
+
+    var server = Server.init(gpa, io, .{
+        .diagnostic_provider = .{ .ctx = null, .analyzeFn = NoopProvider.analyze },
+    });
+    defer server.deinit();
+
+    var in_buf: std.ArrayList(u8) = .empty;
+    defer in_buf.deinit(gpa);
+
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///ui.zest\",\"version\":1,\"text\":\"pub fn f(alloc: std.mem.Allocator) !void {\\n    const b = try std.zest.Box(u32).init(alloc, 1);\\n    const s = std.zest.\\n    _ = b;\\n}\\n\"}}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///ui.zest\"},\"position\":{\"line\":2,\"character\":23}}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"file:///ui.zest\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":0}}}}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}");
+    try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var reader: Io.Reader = .fixed(in_buf.items);
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    const code = try server.serve(&reader, &out_buf.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    const msgs = try collectFramedMessages(gpa, out_buf.written());
+    defer {
+        for (msgs) |m| gpa.free(m);
+        gpa.free(msgs);
+    }
+
+    // 0: initialize, 1: publishDiagnostics, 2: completion, 3: inlayHint, 4: shutdown
+    try std.testing.expectEqual(@as(usize, 5), msgs.len);
+    try std.testing.expect(mem.indexOf(u8, msgs[0], "\"completionProvider\"") != null);
+    try std.testing.expect(mem.indexOf(u8, msgs[0], "\"inlayHintProvider\":true") != null);
+    try std.testing.expect(mem.indexOf(u8, msgs[2], "\"OwnedSlice\"") != null);
+    try std.testing.expect(mem.indexOf(u8, msgs[3], "\": Owner\"") != null);
+    try std.testing.expect(mem.indexOf(u8, msgs[3], "\": View\"") != null);
+}
+
+test "uriToPathForOs rejects malformed percent escapes, NUL bytes, and handles Windows drive paths" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect((try uriToPath(gpa, "file:///bad%2")) == null);
+    try std.testing.expect((try uriToPath(gpa, "file:///bad%ZZ/a.zest")) == null);
+    try std.testing.expect((try uriToPath(gpa, "file:///nul%00.zest")) == null);
+
+    const p_host = (try uriToPath(gpa, "file://LOCALHOST/work/a.zest")).?;
+    defer gpa.free(p_host);
+    try std.testing.expectEqualStrings("/work/a.zest", p_host);
+
+    const p_win = (try uriToPathForOs(gpa, "file:///c%3A/proj/main.zest", .windows)).?;
+    defer gpa.free(p_win);
+    try std.testing.expectEqualStrings("c:/proj/main.zest", p_win);
+}
+
+test "buildZigEnablesZest ignores comments and strings and matches multiline .zest = true" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-buildzig-tok";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+    try Io.Dir.cwd().createDirPath(io, base);
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/build.zig", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\// .zest = true
+            \\const note = ".zest = true";
+            \\pub fn build() void {}
+        );
+    }
+    try std.testing.expect(!buildZigEnablesZest(gpa, io, base));
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/build.zig", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\const opts = .{
+            \\    .zest =
+            \\        true,
+            \\};
+        );
+    }
+    try std.testing.expect(buildZigEnablesZest(gpa, io, base));
+}
+
+test "remapDiagnosticFilenames replaces extensionless stems" {
+    const gpa = std.testing.allocator;
+    var diags = [_]Diagnostic{.{
+        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 1 } },
+        .severity = .err,
+        .source = try gpa.dupe(u8, "zest"),
+        .message = try gpa.dupe(u8, "in module .zest_lsp_tmp_deadbeef_1: leak"),
+    }};
+    defer diags[0].deinit(gpa);
+    try remapDiagnosticFilenames(gpa, &diags, ".zest_lsp_tmp_deadbeef_1.zest", "main.zest");
+    try std.testing.expectEqualStrings("in module main: leak", diags[0].message);
+}
+
+test "$/cancelRequest caps tables at max_cancelled_ids with FIFO eviction and rejects oversized string ids" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server = Server.init(gpa, io, .{});
+    defer server.deinit();
+
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    var i: i64 = 0;
+    while (i < max_cancelled_ids + 5) : (i += 1) {
+        const msg = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{{\"id\":{d}}}}}", .{i});
+        defer gpa.free(msg);
+        try server.handlePayload(msg, &out_buf.writer);
+    }
+    try std.testing.expectEqual(max_cancelled_ids, server.cancelled_int_ids.count());
+    try std.testing.expect(!server.cancelled_int_ids.contains(0));
+    try std.testing.expect(server.cancelled_int_ids.contains(max_cancelled_ids + 4));
+
+    var huge_buf: [max_cancelled_str_id_len + 10]u8 = undefined;
+    @memset(&huge_buf, 'x');
+    const huge: []const u8 = &huge_buf;
+    const huge_msg = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{{\"id\":\"{s}\"}}}}", .{huge});
+    defer gpa.free(huge_msg);
+    try server.handlePayload(huge_msg, &out_buf.writer);
+    try std.testing.expectEqual(@as(usize, 0), server.cancelled_str_ids.count());
+}
+
+test "completeAtPosition blocks path traversal, handles bare relative imports, my_std.zest., and nested blocks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-comp-sec";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+    try Io.Dir.cwd().createDirPath(io, base ++ "/proj");
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/outside.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "pub const secret_leak: u32 = 1;\n");
+    }
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/proj/build.zig", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "pub fn build() void {}\n");
+    }
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/proj/helpers.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "pub fn bareImportFn() void {}\n");
+    }
+    const doc_path = base ++ "/proj/main.zest";
+
+    // 1. Traversal outside build.zig root is blocked
+    {
+        const src: [:0]const u8 =
+            \\const esc = @import("../outside.zest");
+            \\pub fn f() void { esc.sec }
+        ;
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 1, .character = 25 }, doc_path);
+        defer freeCompletionItems(gpa, items);
+        try std.testing.expectEqual(@as(usize, 0), items.len);
+    }
+
+    // 2. Bare relative import without "./" works
+    {
+        const src: [:0]const u8 =
+            \\const h = @import("helpers.zest");
+            \\pub fn f() void { h.bare }
+        ;
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 1, .character = 24 }, doc_path);
+        defer freeCompletionItems(gpa, items);
+        try std.testing.expectEqual(@as(usize, 1), items.len);
+        try std.testing.expectEqualStrings("bareImportFn", items[0].label);
+    }
+
+    // 3. my_std.zest. does NOT trigger std.zest members
+    {
+        const src: [:0]const u8 = "const x = my_std.zest.Own\n";
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 25 }, doc_path);
+        defer freeCompletionItems(gpa, items);
+        try std.testing.expectEqual(@as(usize, 0), items.len);
+    }
+
+    // 4. Local inside `if` block completes
+    {
+        const src: [:0]const u8 =
+            \\pub fn f(cond: bool) void {
+            \\    if (cond) {
+            \\        const inner_var: u32 = 1;
+            \\        _ = inn
+            \\    }
+            \\}
+        ;
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 3, .character = 15 }, doc_path);
+        defer freeCompletionItems(gpa, items);
+        var found = false;
+        for (items) |it| {
+            if (mem.eql(u8, it.label, "inner_var")) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "collectInlayHints skips struct decls, multiplication, deref, strings/comments, @sizeOf, and visits else if" {
+    const gpa = std.testing.allocator;
+    const src: [:0]const u8 =
+        \\pub const MyStruct = struct { x: *u32 };
+        \\pub fn f(cond: bool, ptr: *u32, width: u32, height: u32, alloc: std.mem.Allocator) !void {
+        \\    const area = width * height;
+        \\    const val = ptr.*;
+        \\    const text = "Box";
+        \\    const sz = @sizeOf(u32);
+        \\    // Box
+        \\    if (cond) {
+        \\        _ = area;
+        \\    } else if (!cond) {
+        \\        const b2 = try std.zest.Box(u32).init(alloc, 1);
+        \\        _ = b2;
+        \\    }
+        \\    _ = .{ val, sz, text };
+        \\}
+    ;
+    const hints = try collectInlayHints(gpa, src, .{
+        .start = .{ .line = 0, .character = 0 },
+        .end = .{ .line = 14, .character = 80 },
+    });
+    defer freeInlayHints(gpa, hints);
+
+    var saw_else_if_owner = false;
+    for (hints) |h| {
+        try std.testing.expect(h.position.line != 0); // MyStruct skipped
+        try std.testing.expect(h.position.line != 2); // width * height skipped
+        try std.testing.expect(h.position.line != 3); // ptr.* skipped
+        try std.testing.expect(h.position.line != 4); // "Box" skipped
+        try std.testing.expect(h.position.line != 5); // @sizeOf skipped
+        if (h.position.line == 10 and mem.indexOf(u8, h.label, "Owner") != null) {
+            saw_else_if_owner = true;
+        }
+    }
+    try std.testing.expect(saw_else_if_owner);
 }

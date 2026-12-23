@@ -90,6 +90,7 @@ const normal_usage =
     \\  run              Create executable and run immediately
     \\
     \\  ast-check        Look for simple compile errors in any set of files
+    \\  doctor           Check toolchain, async I/O, cache, workspace, and GPU health
     \\  explain          Explain a Zest diagnostic code with before/after fixes
     \\  fmt              Reformat Zig source into canonical form
     \\  lsp              Start Zest Language Server (JSON-RPC 2.0 over stdio)
@@ -113,6 +114,7 @@ const normal_usage =
     \\  std              View standard library documentation in a browser
     \\  libc             Display native libc paths file or validate one
     \\  targets          List available compilation targets
+    \\  update           Update Zest toolchain from GitHub Releases
     \\  version          Print version number and exit
     \\  zen              Print Zen of Zig and exit
     \\
@@ -264,6 +266,7 @@ const Cmd = enum {
     @"translate-c",
     @"translate-cpp",
     rc,
+    doctor,
     explain,
     fmt,
     lsp,
@@ -271,6 +274,7 @@ const Cmd = enum {
     objdump,
     std,
     targets,
+    update,
     version,
     env,
     reduce,
@@ -412,6 +416,10 @@ fn mainArgs(
                 .server = use_server,
             });
         },
+        .doctor => {
+            dev.check(.doctor_command);
+            return @import("zest_doctor.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
+        },
         .explain => {
             dev.check(.explain_command);
             return @import("zest_diag_catalog.zig").run(gpa, io, cmd_args);
@@ -423,6 +431,10 @@ fn mainArgs(
         .lsp => {
             dev.check(.lsp_command);
             return @import("zest_lsp.zig").run(gpa, arena, io, cmd_args, environ_map);
+        },
+        .update => {
+            dev.check(.update_command);
+            return @import("zest_update.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
         },
         .objcopy => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{

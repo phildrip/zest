@@ -39,6 +39,9 @@ pub const pprof = @import("zest/pprof.zig");
 /// Layer 0 ("No Graphics API") GPU runtime with live Vulkan 1.2+ and deterministic `SimGpu` backends.
 pub const gpu = @import("zest/gpu.zig");
 
+/// Zero-overhead allocation budget and leak assertions for unit tests.
+pub const AllocBudget = @import("zest/alloc_budget.zig").AllocBudget;
+
 /// Thin unsafe substrate for Core `.zest` Go-style structural interfaces (sealed to `std_mod`).
 const interface = @import("zest/interface.zig");
 
@@ -4820,6 +4823,7 @@ test {
     _ = @import("zest/slot_map.zest");
     _ = @import("zest/slot_map_test.zig");
     _ = @import("zest/pprof_test.zig");
+    _ = @import("zest/alloc_budget.zig");
     if (builtin.os.tag == .linux) {
         _ = @import("zest/uring_test.zig");
     }

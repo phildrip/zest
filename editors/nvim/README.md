@@ -2,7 +2,7 @@
 
 Zero-dependency Neovim plugin for `.zest` files:
 - Automatic `filetype=zest` detection and instant Tree-sitter highlighting via the `zig` parser
-- Native Neovim 0.11+ `vim.lsp.config("zest", ...)` + `vim.lsp.enable("zest")` (with `nvim-lspconfig` and `vim.lsp.start` fallbacks)
+- Native Neovim 0.11+ `vim.lsp.config("zest", ...)` + `vim.lsp.enable("zest")` (with `nvim-lspconfig` and `vim.lsp.start` fallbacks) for diagnostics, `interface` & `std.zest` completions, ownership inlay hints, hover, and formatting
 - Commands: `:ZestCheck`, `:ZestExplain [code]`, `:ZestFmt`
 - Optional format-on-save
 

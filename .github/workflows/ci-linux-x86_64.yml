@@ -207,6 +207,12 @@ jobs:
             timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_lsp_unit" src/zest_lsp.zig
           run_task zest_diag_catalog_unit \
             timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_diag_catalog_unit" src/zest_diag_catalog.zig
+          run_task zest_doctor_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_doctor_unit" src/zest_doctor.zig
+          run_task zest_update_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/zest_update_unit" src/zest_update.zig
+          run_task alloc_budget_unit \
+            timeout -k 2s 300s ./zest-out/bin/zest test -j1 --cache-dir "${CI_CACHE}/alloc_budget_unit" --zig-lib-dir lib lib/std/std.zig --test-filter "AllocBudget"
 
           while (( ACTIVE > 0 )); do
             wait_one

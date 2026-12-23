@@ -99,7 +99,7 @@
         },
         {
           "name": "keyword.declaration.zest",
-          "match": "\\b(fn|struct|enum|union|opaque|error|test|var|const|comptime)\\b"
+          "match": "\\b(fn|struct|enum|union|interface|opaque|error|test|var|const|comptime)\\b"
         },
         {
           "name": "storage.modifier.zest",
@@ -111,7 +111,7 @@
       "patterns": [
         {
           "name": "support.class.zest",
-          "match": "\\b(Box|OwnedSlice|SlotMap|Handle|OutSlice|BoundedArray|Pool|PoolHandle|Arena|Mutex|AsyncMutex|Scope|TaskGroup|Channel|Future|SimIo|Uring|Iocp|Kqueue|GlobalSlice|ConstGlobalSlice|Allocator)\\b"
+          "match": "\\b(Box|Rc|Weak|Cell|RefCell|Identity|AllocBudget|OwnedSlice|SlotMap|Handle|OutSlice|BoundedArray|Pool|PoolHandle|Arena|Mutex|AsyncMutex|Scope|TaskGroup|Channel|Future|SimIo|Uring|Iocp|Kqueue|GlobalSlice|ConstGlobalSlice|Allocator)\\b"
         }
       ]
     },
