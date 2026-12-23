@@ -90,6 +90,7 @@ const normal_usage =
     \\  run              Create executable and run immediately
     \\
     \\  ast-check        Look for simple compile errors in any set of files
+    \\  doctor           Check toolchain, async I/O, cache, workspace, and GPU health
     \\  explain          Explain a Zest diagnostic code with before/after fixes
     \\  fmt              Reformat Zig source into canonical form
     \\  lsp              Start Zest Language Server (JSON-RPC 2.0 over stdio)
@@ -264,6 +265,7 @@ const Cmd = enum {
     @"translate-c",
     @"translate-cpp",
     rc,
+    doctor,
     explain,
     fmt,
     lsp,
@@ -411,6 +413,10 @@ fn mainArgs(
                 .prepend_zig_lib_dir_path = true,
                 .server = use_server,
             });
+        },
+        .doctor => {
+            dev.check(.doctor_command);
+            return @import("zest_doctor.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
         },
         .explain => {
             dev.check(.explain_command);

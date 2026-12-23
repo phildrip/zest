@@ -16,6 +16,9 @@ zest check src/main.zest
 # Explain any diagnostic code with examples and fixes
 zest explain zest.core.leak
 
+# Check toolchain, native async I/O, cache, workspace, and GPU health
+zest doctor
+
 # Build and run project tests (filtered for fast iteration)
 zest build test
 zest test src/foo.zest --test-filter "handles empty"
