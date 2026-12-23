@@ -58,6 +58,9 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
         try elf_file.writeMergeSections();
         try writeSyntheticSections(elf_file);
         try elf_file.writeShdrTable();
+        if (comp.cache_use != .incremental) {
+            try elf_file.compactNonIncrementalFile();
+        }
         try elf_file.writeElfHeader();
 
         // TODO we can avoid reading in the file contents we just wrote if we give the linker
@@ -201,6 +204,9 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
     try elf_file.writeMergeSections();
     try writeSyntheticSections(elf_file);
     try elf_file.writeShdrTable();
+    if (comp.cache_use != .incremental) {
+        try elf_file.compactNonIncrementalFile();
+    }
     try elf_file.writeElfHeader();
 
     if (diags.hasErrors()) return error.AlreadyReported;

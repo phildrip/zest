@@ -929,6 +929,9 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     } else {
         log.debug("flushing. no_entry_point_found = false", .{});
         diags.flags.no_entry_point_found = false;
+        if (comp.cache_use != .incremental) {
+            try self.compactNonIncrementalFile();
+        }
         try self.writeElfHeader();
     }
 
@@ -1412,6 +1415,167 @@ pub fn initOutputSection(self: *Elf, args: struct {
         .name = try self.insertShString(name),
     });
     return out_shndx;
+}
+
+/// Compacts all live `PT_LOAD` segments and non-alloc sections contiguously on
+/// non-incremental outputs so dead holes left by `findFreeSpace`/`growSection`
+/// are never persisted on disk. Preserves every virtual address, intra-segment
+/// offset, and `p_offset % p_align == p_vaddr % p_align` congruence.
+pub fn compactNonIncrementalFile(self: *Elf) !void {
+    const comp = self.base.comp;
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const out_file = self.base.file orelse return;
+    const compact = @import("Elf/compact.zig");
+
+    const small_ptr = self.ptr_width == .p32;
+    const ehdr_size: u64 = if (small_ptr) @sizeOf(elf.Elf32_Ehdr) else @sizeOf(elf.Elf64_Ehdr);
+    const shsize: u64 = if (small_ptr) @sizeOf(elf.Elf32_Shdr) else @sizeOf(elf.Elf64_Shdr);
+    const shalign: u64 = if (small_ptr) @alignOf(elf.Elf32_Shdr) else @alignOf(elf.Elf64_Shdr);
+
+    const table_load_idx = self.phdr_indexes.table_load.int();
+    var header_end: u64 = ehdr_size;
+    if (table_load_idx) |idx| {
+        const phdr = self.phdrs.items[idx];
+        header_end = @max(header_end, phdr.offset + phdr.filesz);
+    }
+
+    var regions: std.ArrayList(compact.Region) = .empty;
+    defer regions.deinit(gpa);
+
+    const is_relocatable = self.base.isRelocatable();
+    if (!is_relocatable) {
+        for (self.phdrs.items, 0..) |phdr, phndx| {
+            if (phdr.type != .LOAD) continue;
+            if (table_load_idx != null and phndx == table_load_idx.?) continue;
+            if (phdr.filesz == 0 or phdr.offset == 0) continue;
+            try regions.append(gpa, .{
+                .old_offset = phdr.offset,
+                .size = phdr.filesz,
+                .alignment = phdr.@"align",
+                .vaddr = phdr.vaddr,
+                .id = @intCast(phndx),
+                .is_load = true,
+            });
+        }
+    }
+
+    const shdrs = self.sections.items(.shdr);
+    for (shdrs, 0..) |shdr, shndx| {
+        if (shdr.sh_type == elf.SHT_NULL or shdr.sh_type == elf.SHT_NOBITS) continue;
+        if (shdr.sh_size == 0 or shdr.sh_offset == 0) continue;
+        if (!is_relocatable and shdr.sh_flags & elf.SHF_ALLOC != 0) continue;
+        try regions.append(gpa, .{
+            .old_offset = shdr.sh_offset,
+            .size = shdr.sh_size,
+            .alignment = @max(1, shdr.sh_addralign),
+            .vaddr = 0,
+            .id = @intCast(shndx),
+            .is_load = false,
+        });
+    }
+
+    // Keep the section header table pinned right after the ELF header/phdrs when
+    // it already sits before all movable regions; otherwise compact it too.
+    const shdr_table_sentinel: u32 = std.math.maxInt(u32);
+    if (self.shdr_table_offset) |shoff| {
+        const sh_table_size = shdrs.len * shsize;
+        var min_region_off: u64 = std.math.maxInt(u64);
+        for (regions.items) |r| {
+            if (r.old_offset < min_region_off) min_region_off = r.old_offset;
+        }
+        if (shoff >= header_end and shoff + sh_table_size <= min_region_off) {
+            header_end = shoff + sh_table_size;
+        } else {
+            try regions.append(gpa, .{
+                .old_offset = shoff,
+                .size = sh_table_size,
+                .alignment = shalign,
+                .vaddr = 0,
+                .id = shdr_table_sentinel,
+                .is_load = false,
+            });
+        }
+    }
+
+    const end_offset = compact.planRegions(regions.items, header_end) catch return;
+    const orig_len = try out_file.length(io);
+    var any_moved = false;
+    for (regions.items) |r| {
+        if (r.new_offset != r.old_offset) {
+            any_moved = true;
+            break;
+        }
+    }
+    if (!any_moved and end_offset >= orig_len) return;
+
+    try compact.applyCompaction(io, out_file, regions.items, header_end, end_offset);
+
+    for (regions.items) |r| {
+        if (r.new_offset == r.old_offset) continue;
+        if (r.is_load) {
+            const phdr = &self.phdrs.items[r.id];
+            const seg_end = r.old_offset + r.size;
+            for (shdrs) |*shdr| {
+                if (shdr.sh_type == elf.SHT_NULL or shdr.sh_type == elf.SHT_NOBITS) continue;
+                if (shdr.sh_flags & elf.SHF_ALLOC == 0) continue;
+                if (shdr.sh_offset >= r.old_offset and shdr.sh_offset < seg_end) {
+                    shdr.sh_offset = shdr.sh_offset - r.old_offset + r.new_offset;
+                }
+            }
+            phdr.offset = r.new_offset;
+        } else if (r.id == shdr_table_sentinel) {
+            self.shdr_table_offset = r.new_offset;
+        } else {
+            shdrs[r.id].sh_offset = r.new_offset;
+        }
+    }
+
+    if (!is_relocatable) {
+        self.allocateSpecialPhdrs();
+        try self.writePhdrTable();
+    }
+    try self.writeShdrTableInPlace();
+}
+
+/// Writes the section header table strictly in-place at `self.shdr_table_offset`
+/// without calling `findFreeSpace`. Used after `compactNonIncrementalFile`.
+fn writeShdrTableInPlace(self: *Elf) !void {
+    const gpa = self.base.comp.gpa;
+    const target_endian = self.getTarget().cpu.arch.endian();
+    const foreign_endian = target_endian != builtin.cpu.arch.endian();
+    const shoff = self.shdr_table_offset orelse return;
+    switch (self.ptr_width) {
+        .p32 => {
+            const buf = try gpa.alloc(elf.Elf32_Shdr, self.sections.items(.shdr).len);
+            defer gpa.free(buf);
+            for (buf, self.sections.items(.shdr)) |*out, shdr| {
+                out.* = .{
+                    .sh_name = shdr.sh_name,
+                    .sh_type = shdr.sh_type,
+                    .sh_flags = @intCast(shdr.sh_flags),
+                    .sh_addr = @intCast(shdr.sh_addr),
+                    .sh_offset = @intCast(shdr.sh_offset),
+                    .sh_size = @intCast(shdr.sh_size),
+                    .sh_link = shdr.sh_link,
+                    .sh_info = shdr.sh_info,
+                    .sh_addralign = @intCast(shdr.sh_addralign),
+                    .sh_entsize = @intCast(shdr.sh_entsize),
+                };
+                if (foreign_endian) mem.byteSwapAllFields(elf.Elf32_Shdr, out);
+            }
+            try self.pwriteAll(mem.sliceAsBytes(buf), shoff);
+        },
+        .p64 => {
+            const buf = try gpa.alloc(elf.Elf64_Shdr, self.sections.items(.shdr).len);
+            defer gpa.free(buf);
+            for (buf, self.sections.items(.shdr)) |*out, shdr| {
+                out.* = shdr;
+                if (foreign_endian) mem.byteSwapAllFields(elf.Elf64_Shdr, out);
+            }
+            try self.pwriteAll(mem.sliceAsBytes(buf), shoff);
+        },
+    }
 }
 
 pub fn writeShdrTable(self: *Elf) !void {
@@ -2043,8 +2207,14 @@ fn initSyntheticSections(self: *Elf) !void {
         }
     }
 
-    try self.initSymtab();
+    if (!self.shouldStripSymtab()) try self.initSymtab();
     try self.initShStrtab();
+}
+
+/// Returns `true` when `.symtab` and `.strtab` can be omitted from the output
+/// (`-fstrip` on non-relocatable executables and shared libraries).
+pub fn shouldStripSymtab(self: *const Elf) bool {
+    return self.base.comp.config.debug_format == .strip and !self.base.isRelocatable();
 }
 
 pub fn initSymtab(self: *Elf) !void {
@@ -2444,7 +2614,7 @@ pub fn sortShdrs(
             fileLookup(files, ref.file, zig_object_ptr).?.atom(ref.index).?.output_section_index = atom_list.output_section_index;
         }
         if (shdr.sh_type == elf.SHT_RELA) {
-            shdr.sh_link = section_indexes.symtab.?;
+            if (section_indexes.symtab) |symtab_index| shdr.sh_link = symtab_index;
             shdr.sh_info = backlinks[shdr.sh_info];
         }
     }
@@ -2503,7 +2673,7 @@ pub fn sortShdrs(
 
     if (section_indexes.eh_frame_rela) |index| {
         const shdr = &slice.items(.shdr)[index];
-        shdr.sh_link = section_indexes.symtab.?;
+        if (section_indexes.symtab) |symtab_index| shdr.sh_link = symtab_index;
         shdr.sh_info = section_indexes.eh_frame.?;
     }
 }
@@ -2988,6 +3158,7 @@ fn writeAtoms(self: *Elf) !void {
 }
 
 pub fn updateSymtabSize(self: *Elf) !void {
+    if (self.section_indexes.symtab == null or self.section_indexes.strtab == null) return;
     var nlocals: u32 = 0;
     var nglobals: u32 = 0;
     var strsize: u32 = 0;
@@ -3223,6 +3394,7 @@ pub fn writeShStrtab(self: *Elf) !void {
 }
 
 pub fn writeSymtab(self: *Elf) !void {
+    if (self.section_indexes.symtab == null or self.section_indexes.strtab == null) return;
     const gpa = self.base.comp.gpa;
     const shared_objects = self.shared_objects.values();
 
