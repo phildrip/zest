@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.2.0</span>
+          <span class="brand-ver">v0.3.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -227,14 +227,14 @@
 
     <h2>Formal Proofs in Lean 4</h2>
     <p>
-      <code>proofs/lean4/</code> holds 50 machine-checked Lean 4 theorems proving that Zest's core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key <code>ZestSSA</code> optimizer rewrites preserve exact program behavior.
+      <code>proofs/lean4/</code> holds 115 machine-checked Lean 4 theorems (0 <code>sorry</code>) proving that Zest's core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, that key <code>ZestSSA</code> optimizer rewrites preserve exact program behavior, and (via <code>zest2lean</code>) that Zest's Core <code>.zest</code> HTTP/1.1 parser (65 theorems, 1.34 GB/s = 92.5% of <code>gcc -O3</code>) upholds its parsing invariants.
     </p>
     <p>
       Alongside the Lean 4 proofs, 233 differential tests check <code>ZestSSA</code> against a reference evaluator, and <code>zest_verify</code> hashes verified builds with BLAKE3 so you can check that a binary matches its proofs.
     </p>
 
     <details class="disclosure" style="margin-top: 1rem;">
-      <summary>Proof Files (8 modules in <code>proofs/lean4/ZestProofs/</code>)</summary>
+      <summary>Proof Files (10 modules in <code>proofs/lean4/ZestProofs/</code>)</summary>
       <div class="disclosure-body">
         <div class="table-wrap">
           <table>
@@ -269,6 +269,10 @@
                 <td class="mono">Generated.lean &amp; GeneratedProofs.lean</td>
                 <td>Compiler-exported proof checks sealed with BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
+              <tr>
+                <td class="mono">Http1Generated.lean &amp; Http1Proofs.lean</td>
+                <td>Auto-exported <code>zest2lean</code> model and 65 machine-checked theorems (0 <code>sorry</code>) for Zest's Core <code>.zest</code> HTTP/1.1 parser (1.34 GB/s, 92.5% of <code>gcc -O3</code>).</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -278,7 +282,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

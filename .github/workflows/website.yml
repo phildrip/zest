@@ -29,7 +29,7 @@ jobs:
     name: Build & Verify Website
     runs-on: ubuntu-latest
     env:
-      ZEST_SITE_VERSION: "0.2.0"
+      ZEST_SITE_VERSION: "0.3.0"
       # Bootstrap compiler used to build website/zest_demo.wasm and website/tools/render_docs.zig
       ZEST_BOOTSTRAP_VERSION: "0.2.0"
       ZEST_BOOTSTRAP_RELEASE_TAG: "zest-0.2.0"

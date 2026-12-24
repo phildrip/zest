@@ -11,7 +11,7 @@
 
 .NOTES
     Environment variables:
-      ZEST_VERSION            Overrides default version (0.2.0)
+      ZEST_VERSION            Overrides default version (0.3.0)
       ZEST_INSTALL_DIR        Overrides default install directory (%LOCALAPPDATA%\Zest)
       ZEST_NO_MODIFY_PATH=1   Skips adding bin directory to User PATH
       ZEST_RELEASE_BASE_URL   Overrides release download base URL
@@ -35,7 +35,7 @@
         throw "Unsupported Windows architecture '$arch'. Prebuilt Windows binaries currently support x86_64 (AMD64) only."
     }
 
-    $rawVersion = if ($env:ZEST_VERSION) { $env:ZEST_VERSION } else { '0.2.0' }
+    $rawVersion = if ($env:ZEST_VERSION) { $env:ZEST_VERSION } else { '0.3.0' }
     if ($rawVersion.StartsWith('zest-')) {
         $version = $rawVersion.Substring(5)
     } elseif ($rawVersion.StartsWith('v')) {

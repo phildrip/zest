@@ -10,7 +10,7 @@ const std = @import("std");
 ///   zest build        # assemble the complete static site in `zest-out/site/`
 pub fn build(b: *std.Build) void {
     const host_target = b.standardTargetOptions(.{});
-    const site_version = "0.2.0";
+    const site_version = "0.3.0";
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,

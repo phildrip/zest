@@ -2,7 +2,7 @@
 
 A compiler backend turns intermediate code into CPU or GPU machine instructions. Most native languages, including Zig and Rust, rely on LLVM for this step: it generates fast code, but it is a massive dependency that slows down builds.
 
-`ZestSSA` (`src/zest_ssa/` and `src/zest_opt/`) replaces LLVM with a smaller optimizing SSA backend written in Zig. It compiles directly from Zig's AIR across four CPU targets plus two GPU compute targets — achieving **11.9×–12.8× faster clean builds** than LLVM-backed Zig (`~35 s` self-host compiler build vs `13m 21s`) while delivering **1.18× faster** 10-kernel `x86_64` runtime and **1.05× faster** `aarch64` NEON kernel runtime.
+`ZestSSA` (`src/zest_ssa/` and `src/zest_opt/`) replaces LLVM with a smaller optimizing SSA backend written in Zig. It compiles directly from Zig's AIR across four CPU targets plus four GPU compute targets — achieving **13.6×–14.0× faster clean builds** than LLVM-backed Zig (`~35 s` self-host compiler build vs `13m 21s`) while delivering **1.26× faster** 10-kernel `x86_64` runtime, **1.05× faster** `aarch64` NEON kernel runtime, and **9×–164× smaller binaries** in `v0.3.0`.
 
 ---
 
@@ -14,7 +14,7 @@ A compiler backend turns intermediate code into CPU or GPU machine instructions.
 | **Windows `x86_64`** | COFF / Win64 ABI | 10/10 compute kernels bit-exact (`1,485` functions compiled in `kernels.exe`). |
 | **Linux `aarch64`** | ELF / AAPCS64 | NEON `v128` auto-vectorization (`338.6 ms` vs LLVM `354.3 ms` on Cortex-A76). |
 | **macOS `aarch64`** | Mach-O / AAPCS64 | NEON `v128` auto-vectorization; platform register `x18` reserved for macOS ABI. |
-| **GPU Compute (preview)** | SPIR-V 1.6 (`PhysicalStorageBuffer64`) & AMD `gfx90c` ELF64 `.hsaco` | 4-point static uniformity lattice, shared structured CFG legalization, zero-sync Wave64 tracing. See [Zero-LLVM GPU Pipeline](zero-llvm-gpu-pipeline.md). |
+| **GPU Compute (`v0.3.0`)** | NVIDIA PTX 7.8, AMD `gfx90c` ELF64 `.hsaco`, Apple Metal MSL 2.4, & SPIR-V 1.6 | 4-point static uniformity lattice, shared structured CFG legalization, Tensor Core MMA / `cp.async` / `ldmatrix`, zero-sync Wave64 tracing. See [Zero-LLVM GPU Pipeline](zero-llvm-gpu-pipeline.md). |
 
 WebAssembly (`wasm32`) and other architectures compile via Zig's built-in non-LLVM backends, while `-fzest` safety checks run on every Zig target.
 
@@ -73,9 +73,9 @@ Enabling `-fzest` adds zero runtime penalty and actively speeds up `matmul_f64` 
 
 ## Formal Verification in Lean 4 (`proofs/lean4/`)
 
-`ZestSSA`'s IR semantics, translation-validation checks, and algebraic/bit-level/control-flow rewrites are backed by formal proofs in `proofs/lean4/ZestProofs/` (`SsaIr.lean`, `SsaValidation.lean`, `ZestSSA.lean`, `Generated.lean`, `GeneratedProofs.lean`, alongside `CoreSafety.lean`, `SlotMap.lean`, and `UringSched.lean`):
+`ZestSSA`'s IR semantics, translation-validation checks, and algebraic/bit-level/control-flow rewrites are backed by formal proofs in `proofs/lean4/ZestProofs/` (`SsaIr.lean`, `SsaValidation.lean`, `ZestSSA.lean`, `Generated.lean`, `GeneratedProofs.lean`, alongside `CoreSafety.lean`, `SlotMap.lean`, `UringSched.lean`, `Http1Generated.lean`, and `Http1Proofs.lean`):
 
-- **50 Lean 4 theorems** with **0 `sorry`** (unfinished proof) placeholders
+- **115 Lean 4 theorems** (including 65 theorems for Zest's Core `.zest` HTTP/1.1 parser auto-exported via `zest2lean`) with **0 `sorry`** (unfinished proof) placeholders
 - **233 / 233 differential tests** comparing `ZestSSA` against a reference evaluator (`src/zest_ssa/diff_lean.zig`, `eval.zig`)
 - **BLAKE3 proof receipts** emitted by `zest_verify`
 
@@ -84,11 +84,11 @@ Enabling `-fzest` adds zero runtime penalty and actively speeds up `matmul_f64` 
 ## Honest Strengths & Current Gaps vs LLVM
 
 - **Where `ZestSSA` beats upstream Zig `0.17.1` LLVM:**
-  - **11.9×–12.8× faster clean builds** (`0.95 s` vs `12.22 s` on the HTTP server; `~35 s` vs `13m 21s` self-host compiler build).
-  - **1.18× faster** total runtime on the 10-kernel `x86_64` `ReleaseFast` compute suite (`135.1 ms` vs `159.0 ms`, 10/10 bit-exact).
+  - **13.6×–14.0× faster clean builds** (`901.4 ms` vs `12.61 s` on the HTTP server; `~35 s` vs `13m 21s` self-host compiler build).
+  - **1.26× faster** total runtime on the 10-kernel `x86_64` `ReleaseFast` compute suite (`129.3 ms` vs `163.3 ms`, 10/10 bit-exact).
   - **1.05× faster** on Cortex-A76 `aarch64` NEON kernels (`338.6 ms` vs `354.3 ms`, bit-exact).
+  - **9×–164× smaller binaries (`v0.3.0`):** minimal executables drop from `4 MiB` to **`25 KiB`**, and benchmark kernels drop from `6.7 MiB` to **`728 KiB`**.
 - **Where LLVM still beats `ZestSSA`:**
-  - **Code size (`.text`):** `ZestSSA` binaries are larger than LLVM's due to aggressive inlining, no code outlining yet, and self-hosted linker section padding. Code outlining is planned for `v0.2.0`.
   - **Zig lexer (`std.zig.Tokenizer.next`):** `795 ms` vs `741 ms` under LLVM (`+7.4%` slower).
   - **`aarch64` large struct returns (`sret`):** NEON auto-vectorization has shipped; returning large structs by value (`sret`) on `aarch64` remains in progress.
 
@@ -96,5 +96,5 @@ Enabling `-fzest` adds zero runtime penalty and actively speeds up `matmul_f64` 
 
 ## Further Reading
 
-- [Zero-LLVM GPU Pipeline](zero-llvm-gpu-pipeline.md) — How `ZestSSA` lowers `.zest` GPU kernels to SPIR-V 1.6 and AMDGCN `.hsaco`.
+- [Zero-LLVM GPU Pipeline](zero-llvm-gpu-pipeline.md) — How `ZestSSA` lowers `.zest` GPU kernels to NVIDIA PTX 7.8, AMDGCN `.hsaco`, Apple Metal MSL 2.4, and SPIR-V 1.6.
 - [Benchmarks & Methodology](benchmarks.md) — Full reproducible tables and commands.

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks — Zest</title>
-  <meta name="description" content="Build times, CPU benchmarks, and async server numbers for Zest compared against C, Rust, Go, and Zig.">
+  <meta name="description" content="Build times, binary sizes, CPU benchmarks, async server numbers, and zero-LLVM NVIDIA RTX 4090 &amp; AMD /dev/kfd GPU benchmarks for Zest v0.3.0.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.2.0</span>
+          <span class="brand-ver">v0.3.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -33,15 +33,91 @@
     <div class="container hero-inner">
       <h1>Benchmarks</h1>
       <p class="lead">
-        Measured with the in-repo harnesses on a Ryzen 7 5700G on Linux <code>x86_64</code> with <code>-mcpu=native</code> against upstream Zig <code>0.17.1</code> (LLVM), Rust, Pure C, and Go. Every run verifies bit-exact output checksums.
+        Measured with the in-repo harnesses on a Ryzen 7 5700G (Linux <code>x86_64</code>, <code>-mcpu=native</code>) and live NVIDIA RTX 4090 / RTX 2000 Ada / A40 GPUs against upstream Zig <code>0.17.1</code> (LLVM), Rust, Pure C, Go, <code>cublasGemmEx</code>, PyTorch, and <code>llama.cpp</code>. Every run verifies exact output parity.
       </p>
     </div>
   </section>
 
   <main class="container">
-    <h2>Compiler Backend vs LLVM</h2>
+    <h2>Zero-LLVM GPU Compute (<code>v0.3.0</code>)</h2>
     <p>
-      Most native compilers, including Zig and Rust, rely on LLVM, which generates fast code at the cost of a large dependency and slow builds. Zest replaces LLVM with <code>ZestSSA</code>, a smaller backend written in Zest.
+      Core <code>.zest</code> kernels compiled with zero LLVM, zero CUDA SDK, and zero ROCm across NVIDIA PTX 7.8 (<code>std.zest.gpu.cuda</code>), AMD <code>/dev/kfd</code>, and heterogeneous CPU+GPU execution. See <a href="gpu.html">GPU Compute</a> for full model tables and caveats.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>GPU Workload</th>
+            <th class="num">Zest <code>v0.3.0</code> (Zero-LLVM)</th>
+            <th class="num">Baseline</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>RTX 4090 FP16&rarr;FP32 GEMM <code>512&sup3;</code></td>
+            <td class="num"><strong>35.06 TFLOP/s</strong> (7.66 &micro;s)</td>
+            <td class="num">20.36 TFLOP/s (<code>cublasGemmEx</code>)</td>
+            <td><strong>1.72&times; faster</strong></td>
+          </tr>
+          <tr>
+            <td>RTX 4090 FP16&rarr;FP32 GEMM <code>1024&sup3;</code></td>
+            <td class="num"><strong>108.10 TFLOP/s</strong> (19.87 &micro;s)</td>
+            <td class="num">103.69 TFLOP/s (<code>cublasGemmEx</code>)</td>
+            <td><strong>+4.3% faster</strong></td>
+          </tr>
+          <tr>
+            <td>RTX 4090 FP16&rarr;FP32 GEMM <code>2048&sup3;</code></td>
+            <td class="num">143.63 TFLOP/s (119.62 &micro;s)</td>
+            <td class="num"><strong>150.34 TFLOP/s</strong> (<code>cublasGemmEx</code>)</td>
+            <td>95.5% of cuBLAS</td>
+          </tr>
+          <tr>
+            <td>RTX 4090 FP16&rarr;FP32 GEMM <code>4096&sup3;</code></td>
+            <td class="num"><strong>168.65 TFLOP/s</strong> (814.93 &micro;s)</td>
+            <td class="num">153.23 TFLOP/s (<code>cublasGemmEx</code>)</td>
+            <td><strong>+10.1% faster</strong> (102.1% boost peak)</td>
+          </tr>
+          <tr>
+            <td>RTX 4090 Qwen3-0.6B decode / prefill <code>T=1024</code></td>
+            <td class="num"><strong>427.4</strong> / <strong>64,476 tok/s</strong></td>
+            <td class="num">405.4 (CUDA graphs) / 32,816 (SDPA)</td>
+            <td><strong>Beats CUDA graphs; 1.96&times; prefill</strong></td>
+          </tr>
+          <tr>
+            <td>RTX 4090 Qwen3-4B decode / prefill <code>T=1024</code></td>
+            <td class="num"><strong>101.9</strong> (820 GB/s) / 13,051 tok/s</td>
+            <td class="num">97.5 (CUDA graphs) / PyTorch SDPA</td>
+            <td><strong>Beats CUDA graphs</strong>; 84.7% SDPA at T=1024</td>
+          </tr>
+          <tr>
+            <td>Ryzen 7 5700G <code>/dev/kfd</code> Gemma-4 26B Q4_0</td>
+            <td class="num"><strong>16.98 tok/s</strong> (44.27 GB/s LM head)</td>
+            <td class="num">16.96 tok/s (<code>llama.cpp</code> Vulkan)</td>
+            <td><strong>Beats <code>llama.cpp</code> Vulkan</strong> (32/32 exact)</td>
+          </tr>
+          <tr>
+            <td>Ryzen 7 5700G hetero <code>2048&sup3;</code> / <code>4096&sup3;</code> GEMM</td>
+            <td class="num"><strong>523.0 / 530.7 GFLOP/s</strong> (60% GPU + CPU)</td>
+            <td class="num">320.0 / 320.2 GPU-only</td>
+            <td><strong>1.63&times; / 1.66&times; over GPU-only</strong> (0-<code>munmap</code> pool)</td>
+          </tr>
+          <tr>
+            <td>Ryzen 7 5700G hetero Qwen3-0.6B prefill</td>
+            <td class="num"><strong>819.5 ms</strong> (T=256) / <strong>871 ms</strong> (T=266)</td>
+            <td class="num">1044 ms / 1264 ms GPU-only</td>
+            <td><strong>1.27&times; / 1.45&times; faster</strong> (1.37&ndash;1.40&times; at T=512, 12/12 exact)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">
+      RTX 4090 measured at 450 W TDP, driver <code>595.112.13</code>, CUDA Events, <code>66/66</code> <code>ptxas 12.9.86</code> 0 spills. Qwen3 FlashAttention-2 compiles to 178 regs, 48 KiB SMEM, 0 spills, 16/16 exact parity (and the same <code>.zest</code> kernels run Qwen3-0.6B at 28.1 tok/s on AMD <code>/dev/kfd</code>).
+    </p>
+
+    <h2>Compiler Backend vs LLVM &amp; Binary Size</h2>
+    <p>
+      Most native compilers, including Zig and Rust, rely on LLVM, which generates fast code at the cost of a large dependency and slow builds. Zest replaces LLVM with <code>ZestSSA</code>, a smaller backend written in Zest. In <code>v0.3.0</code>, binary sizes also drop by <strong>9&times;&ndash;164&times;</strong> (minimal executable <strong>4 MiB &rarr; 25 KiB</strong>, benchmark kernels <strong>6.7 MiB &rarr; 728 KiB</strong>).
     </p>
     <div class="table-wrap">
       <table>
@@ -73,15 +149,25 @@
             <td class="num">987.0 ms / 13.41 s</td>
             <td><strong>13.6&times; faster</strong></td>
           </tr>
+          <tr>
+            <td>Formally verified HTTP/1.1 parser (<code>.zest</code>)</td>
+            <td class="num"><strong>1.34 GB/s</strong> (92.5% of <code>gcc -O3</code>)</td>
+            <td>65 Lean 4 theorems (115 total, 0 <code>sorry</code>)</td>
+          </tr>
+          <tr>
+            <td>Minimal binary / benchmark kernel size</td>
+            <td class="num"><strong>25 KiB</strong> / <strong>728 KiB</strong></td>
+            <td><strong>164&times;</strong> / <strong>9.4&times;</strong> smaller vs <code>v0.2.0</code></td>
+          </tr>
         </tbody>
       </table>
     </div>
     <p class="muted">
-      Enabling <code>-fzest</code> adds zero runtime overhead. It speeds up <code>matmul_f64</code> and <code>dot_f64</code> because the safety checker proves pointer parameters do not overlap, letting the backend optimize memory loads. In <code>v0.2.0</code>, Zest's native backend is also <strong>1.17&times; faster</strong> than LLVM overall across an expanded 26-benchmark CPU suite, with improved SIMD vectorization.
+      Enabling <code>-fzest</code> adds zero runtime overhead. It speeds up <code>matmul_f64</code> and <code>dot_f64</code> because the safety checker proves pointer parameters do not overlap, letting the backend optimize memory loads. Across an expanded 26-benchmark CPU suite, <code>ZestSSA</code> is <strong>1.17&times; faster</strong> than LLVM overall.
     </p>
 
     <h2>Head-to-Head vs Rust, C, Go &amp; Zig</h2>
-    <h3>10 CPU Benchmarks (Zest <code>v0.2.0</code> vs C, Rust &amp; Zig LLVM)</h3>
+    <h3>10 CPU Benchmarks (Zest vs C, Rust &amp; Zig LLVM)</h3>
     <p class="muted">
       1 warmup + 5 timed runs (pure compute only, median ms, <code>-mcpu=native</code> / <code>-march=native</code> / <code>-C target-cpu=native</code>).
     </p>
@@ -90,7 +176,7 @@
         <thead>
           <tr>
             <th>Benchmark</th>
-            <th class="num">Zest <code>0.2.0</code> (ms)</th>
+            <th class="num">Zest (ms)</th>
             <th class="num">Pure C <code>gcc -O3</code> (ms)</th>
             <th class="num">Rust <code>-O3</code> (ms)</th>
             <th class="num">Zig LLVM (ms)</th>
@@ -178,8 +264,9 @@
       </table>
     </div>
     <p class="muted">
-      <strong>All 10 benchmarks produce bit-exact checksums across all four languages.</strong> Zest <code>0.2.0</code> (no LLVM, <code>-fzest</code> enabled) is <strong>1.26&times; faster</strong> than Zig LLVM (<code>1.41&times;</code> geomean), <strong>1.15&times; faster</strong> than Rust <code>-O3</code> (<code>1.17&times;</code> geomean, faster on 8 of 10), and within <strong>2.5%</strong> of <code>gcc -O3</code> (faster on 5 of 10: <code>saxpy_f32</code>, <code>crc32_stream</code>, <code>fnv1a_json_scan</code>, <code>quicksort_u64</code>, <code>sha256_bench</code>).
+      <strong>All 10 benchmarks produce bit-exact checksums across all four languages.</strong> Zest (no LLVM, <code>-fzest</code> enabled) is <strong>1.26&times; faster</strong> than Zig LLVM (<code>1.41&times;</code> geomean), <strong>1.15&times; faster</strong> than Rust <code>-O3</code> (<code>1.17&times;</code> geomean, faster on 8 of 10), and within <strong>2.5%</strong> of <code>gcc -O3</code> (faster on 5 of 10: <code>saxpy_f32</code>, <code>crc32_stream</code>, <code>fnv1a_json_scan</code>, <code>quicksort_u64</code>, <code>sha256_bench</code>).
     </p>
+
     <h3>Keep-Alive HTTP/1.1 Server (<code>C = 2048</code>)</h3>
     <p>
       Comparing <code>std.zest.Uring</code> (<code>io_uring</code>, 4 workers) against Pure C (<code>gcc 15.2</code> <code>-O3</code>, 4W <code>epoll</code>), Rust (<code>rustc 1.99.1</code>, <code>tokio</code> 4W <code>epoll</code>, ThinLTO), Go (<code>go 1.25.4</code>, <code>GOMAXPROCS=4</code>), and upstream Zig <code>0.17.1</code> (LLVM, <code>Threaded</code> backend because upstream Zig&rsquo;s <code>std.Io.Uring</code> does not compile). Server processes are restricted to cores 0&ndash;3 and the load generator to cores 4&ndash;7 via <code>taskset</code> (individual worker threads are not pinned), with bit-exact response checksums and 0 errors.
@@ -295,7 +382,7 @@
 
     <h2>Details &amp; Reproduction</h2>
     <p>
-      Expand the sections below for mixed-load tail latency, cross-platform checks, current gaps, and commands to run these benchmarks yourself.
+      Expand the sections below for mixed-load tail latency, cross-platform checks, honest gaps, and commands to run these benchmarks yourself.
     </p>
 
     <details class="disclosure">
@@ -375,7 +462,7 @@
             <tbody>
               <tr>
                 <td class="mono">x86_64-linux</td>
-                <td>All 10 CPU benchmarks pass bit-exact. Incremental function caching cuts rebuild codegen by 35% (22 ms with <code>-fincremental</code>).</td>
+                <td>All 10 CPU benchmarks pass bit-exact; freestanding GP-only + retpoline Linux kernel codegen passes <code>objtool</code> with 0 warnings. Incremental function caching cuts rebuild codegen by 35% (22 ms with <code>-fincremental</code>).</td>
               </tr>
               <tr>
                 <td class="mono">x86_64-windows</td>
@@ -386,8 +473,8 @@
                 <td>Native Linux ARM64 and Apple Silicon binaries. ARM64 SIMD vectorization beats LLVM on Cortex-A76 hardware (<strong>338.6 ms</strong> vs 354.3 ms).</td>
               </tr>
               <tr>
-                <td class="mono">GPU (Vulkan / AMD)</td>
-                <td>Experimental zero-LLVM GPU compute. On Ryzen 7 5700G (<code>gfx90c</code>), runs Gemma-4 26B-A4B MoE at <strong>14.19 tok/s</strong> (33.93 GB/s, <strong>92.9%</strong> of <code>llama.cpp</code> Vulkan RADV's 36.51 GB/s) with bit-exact parity between Zest's <code>/dev/kfd</code> and Vulkan backends; see <a href="gpu.html">GPU Compute</a>.</td>
+                <td class="mono">GPU (PTX / AMDGCN / MSL / SPIR-V)</td>
+                <td>Zero-LLVM compute across 4 backends: RTX 4090 Tensor Core GEMM up to <strong>168.65 TFLOP/s</strong> (+10.1% vs cuBLAS), Qwen3-0.6B/4B beating PyTorch CUDA graphs on decode, Ryzen 7 5700G <code>/dev/kfd</code> Gemma-4 26B at <strong>16.98 tok/s</strong> (beating <code>llama.cpp</code> Vulkan 16.96), and Apple Metal MSL verified via <code>clang++-17 -Werror</code> + 128-thread <code>std::barrier&lt;&gt;</code> parity; see <a href="gpu.html">GPU Compute</a>.</td>
               </tr>
             </tbody>
           </table>
@@ -396,11 +483,13 @@
     </details>
 
     <details class="disclosure">
-      <summary>Where LLVM Still Wins</summary>
+      <summary>Where Baselines Still Win</summary>
       <div class="disclosure-body">
         <ul>
-          <li><strong>Binary size:</strong> Compiled binaries are currently larger than LLVM's because Zest inlines aggressively and doesn't deduplicate shared code paths yet (planned for <code>v0.3.0</code>).</li>
-          <li><strong>Switch-heavy state machines:</strong> Large switch-driven loops, like Zig's own source tokenizer, still run slower than LLVM.</li>
+          <li><strong>RTX 4090 <code>2048&sup3;</code> GEMM:</strong> Zest PTX reaches 143.63 TFLOP/s (95.5% of <code>cublasGemmEx</code>'s 150.34 TFLOP/s), while leading cuBLAS at <code>512&sup3;</code>, <code>1024&sup3;</code>, and <code>4096&sup3;</code>.</li>
+          <li><strong>Qwen3-4B long-context prefill (<code>T=1024</code>):</strong> 13,051 tok/s (94.8 TF/s) is 84.7% of PyTorch FlashAttn SDPA (97.8% at <code>T=512</code>; 2.88&times; faster at <code>T=128</code>).</li>
+          <li><strong>Apple Metal live hardware timing:</strong> MSL 2.4 codegen and <code>simdgroup</code> MMA are verified via <code>clang++-17 -Werror</code> and 128-thread C++20 <code>std::barrier&lt;&gt;</code> parity, pending local Apple Silicon hardware access.</li>
+          <li><strong>Switch-heavy state machines:</strong> Large switch-driven loops, like Zig's own source tokenizer, still run slower than LLVM (~7.4%).</li>
           <li><strong>Some ARM64 float-struct returns:</strong> Returning a 3- or 4-element float or vector struct by value on ARM64 still skips Zest's optimizer and uses Zig's unoptimized code generator.</li>
         </ul>
       </div>
@@ -438,7 +527,7 @@ python3 benchmarks/async_bench/run_async_bench.py --http-only --langs zest_nativ
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
