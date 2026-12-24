@@ -472,6 +472,9 @@ pub const default_q4_gemv_schedules = [_]GemvSchedule{
     .{ .rows_per_wg = 4, .wg_x = 256 }, // 7: 4 waves/WG
     .{ .rows_per_wg = 4, .wg_x = 32 }, // 8: NVIDIA/Apple Wave32 single-warp
     .{ .rows_per_wg = 8, .wg_x = 32 }, // 9: NVIDIA/Apple Wave32 high x-reuse
+    .{ .rows_per_wg = 16, .wg_x = 64 }, // 10: Wave64 16x x-reuse, zero barrier
+    .{ .rows_per_wg = 16, .wg_x = 128 }, // 11: 2 waves/WG, 16x x-reuse
+    .{ .rows_per_wg = 8, .wg_x = 256 }, // 12: 4 waves/WG, 8x x-reuse
 };
 
 /// Curated schedule bank for fused Top-K expert Gate+Up+GeGLU (`gemma4_moe_gate_up_geglu`).
@@ -493,6 +496,8 @@ pub const default_moe_down_schedules = [_]GemvSchedule{
     .{ .rows_per_wg = 4, .wg_x = 128 }, // 4: single pass over 88 words (no loop tail)
     .{ .rows_per_wg = 2, .wg_x = 128 }, // 5: single pass + low VGPR
     .{ .rows_per_wg = 8, .wg_x = 128 }, // 6: single pass + high x-reuse
+    .{ .rows_per_wg = 16, .wg_x = 64 }, // 7: 16x x-reuse, zero barrier
+    .{ .rows_per_wg = 16, .wg_x = 128 }, // 8: single pass + 16x x-reuse
 };
 
 /// Checks whether a GEMV schedule is legal and fits within `caps`.

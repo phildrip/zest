@@ -2,27 +2,7 @@
 //! weighted sum kernel for Gemma-4 26B-A4B MoE, compiled zero-LLVM via
 //! `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
 //!
-//! Why: Eliminates the `[top_k][embed_dim]` intermediate buffer, atomic adds, and a
-//! separate combine dispatch by accumulating all active winning experts for
-//! `rows_per_wg` output channels directly in registers in deterministic `slot` order.
-//! Parameterizing `(rows_per_wg, wg_x)` lets the auto-scheduler eliminate the `88`-word
-//! loop tail (`wg_x = 128`) and trade VGPR pressure for wave occupancy.
-//!
-//! How: Reads `top_idx[slot]` and `top_weights[slot]` from device memory. Pruned slots
-//! (`w_e == 0.0`) or out-of-range expert IDs are skipped with zero weight DRAM traffic.
-//! Each lane streams consecutive `u32` weight words (stride-1 coalesced).
-//!
-//! Push root layout (112 bytes exact, zero implicit padding):
-//! - `packed_w`:       `ConstGlobalSlice(u32)` (16 B, offset 0)
-//! - `scales`:         `ConstGlobalSlice(u16)` (16 B, offset 16)
-//! - `act`:            `ConstGlobalSlice(f32)` (16 B, offset 32)
-//! - `top_idx`:        `ConstGlobalSlice(u32)` (16 B, offset 48)
-//! - `top_weights`:    `ConstGlobalSlice(f32)` (16 B, offset 64)
-//! - `out`:            `GlobalSlice(f32)`      (16 B, offset 80)
-//! - `embed_dim`:      `u32`                   (4 B, offset 96)
-//! - `expert_mlp_dim`: `u32`                   (4 B, offset 100)
-//! - `top_k`:          `u32`                   (4 B, offset 104)
-//! - `num_experts`:    `u32`                   (4 B, offset 108)
+//! Push root layout (112 bytes exact, zero implicit padding).
 
 const gk = @import("std").zest.gpu.kernel;
 
@@ -47,8 +27,8 @@ comptime {
 /// Instantiates a fused MoE Down+Sum kernel for `rows_per_wg` rows and `wg_x` lanes.
 pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
     comptime {
-        if (rows_per_wg != 1 and rows_per_wg != 2 and rows_per_wg != 4 and rows_per_wg != 8) {
-            @compileError("Kernel rows_per_wg must be 1, 2, 4, or 8");
+        if (rows_per_wg != 1 and rows_per_wg != 2 and rows_per_wg != 4 and rows_per_wg != 8 and rows_per_wg != 16) {
+            @compileError("Kernel rows_per_wg must be 1, 2, 4, 8, or 16");
         }
         if (wg_x == 0 or wg_x > 512) {
             @compileError("Kernel wg_x must be in 1..512 (<= 16 Wave32 subgroups)");
@@ -97,8 +77,11 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
                 @intFromBool(n_sg > 16) |
                 @intFromBool(!exp_fits) |
                 @intFromBool(total_words_64 > @as(u64, packed_w.length())) |
+                @intFromBool(total_words_64 > 0x4000_0000) |
                 @intFromBool(total_blks_64 > @as(u64, scales.length())) |
+                @intFromBool(total_blks_64 > 0x8000_0000) |
                 @intFromBool(act_needed_64 > @as(u64, act.length())) |
+                @intFromBool(act_needed_64 > 0x4000_0000) |
                 @intFromBool(top_k > top_idx.length()) |
                 @intFromBool(top_k > top_weights.length()) |
                 @intFromBool(embed_dim > out.length())) != 0;
@@ -108,13 +91,27 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
             const max_row = embed_dim -% 1;
             const tail_rem = max_row -% row_base;
             const exp_word_stride = embed_dim *% row_words;
-            const exp_blk_stride = embed_dim *% n_blocks;
+            // Hoist per-row word offsets once outside the `slot` loop; scale block index
+            // is derived directly as `word_idx >> 2` (since `row_words == 4 * n_blocks`).
+            var rr_word_offs: [rows_per_wg]u32 = switch (comptime rows_per_wg) {
+                1 => .{0},
+                2 => .{ 0, 0 },
+                4 => .{ 0, 0, 0, 0 },
+                8 => .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                16 => .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+                else => comptime unreachable,
+            };
+            inline for (0..rows_per_wg) |r| {
+                const rr = if (tail_rem < @as(u32, r)) max_row else row_base +% @as(u32, r);
+                rr_word_offs[r] = rr *% row_words;
+            }
 
             var acc: [rows_per_wg]f32 = switch (comptime rows_per_wg) {
                 1 => .{0.0},
                 2 => .{ 0.0, 0.0 },
                 4 => .{ 0.0, 0.0, 0.0, 0.0 },
                 8 => .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+                16 => .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
                 else => comptime unreachable,
             };
             var slot: u32 = 0;
@@ -124,71 +121,56 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
                 const active = (@intFromBool(w_e != 0.0) & @intFromBool(expert_id < num_experts)) != 0;
                 if (active) {
                     const exp_word_base = expert_id *% exp_word_stride;
-                    const exp_blk_base = expert_id *% exp_blk_stride;
                     const act_slot_base = slot *% expert_mlp_dim;
 
-                    var row_word_bases: [rows_per_wg]u32 = switch (comptime rows_per_wg) {
-                        1 => .{0},
-                        2 => .{ 0, 0 },
-                        4 => .{ 0, 0, 0, 0 },
-                        8 => .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-                        else => comptime unreachable,
-                    };
-                    var row_blk_bases: [rows_per_wg]u32 = switch (comptime rows_per_wg) {
-                        1 => .{0},
-                        2 => .{ 0, 0 },
-                        4 => .{ 0, 0, 0, 0 },
-                        8 => .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-                        else => comptime unreachable,
-                    };
-                    inline for (0..rows_per_wg) |r| {
-                        const rr = if (tail_rem < @as(u32, r)) max_row else row_base +% @as(u32, r);
-                        row_word_bases[r] = exp_word_base +% rr *% row_words;
-                        row_blk_bases[r] = exp_blk_base +% rr *% n_blocks;
-                    }
-
-                    var slot_acc: [rows_per_wg]f32 = switch (comptime rows_per_wg) {
-                        1 => .{0.0},
-                        2 => .{ 0.0, 0.0 },
-                        4 => .{ 0.0, 0.0, 0.0, 0.0 },
-                        8 => .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
-                        else => comptime unreachable,
-                    };
+                    // Fold `w_e` into `scale` to eliminate the live `slot_acc[rows_per_wg]`
+                    // array (cuts VGPR pressure on `gfx90c`, boosting occupancy).
                     var w_idx: u32 = tid;
                     while (w_idx < row_words) {
-                        const blk = w_idx >> 2;
+                        // Since `expert_mlp_dim` is a multiple of 32 (guarded above),
+                        // `x_base` is 8-aligned (`(x_base +% j) == (x_base | j)`), and masking
+                        // each load index to 30 bits keeps all 8 `act.load`s on AMDGCN's
+                        // `saddr+vaddr offset:4..28` fast path instead of 64-bit carry chains.
                         const x_base = act_slot_base +% (w_idx << 3);
                         var xv: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
                         var x_sum: f32 = 0.0;
                         inline for (0..8) |j| {
-                            const v = act.load(x_base +% @as(u32, j));
+                            const v = act.load((x_base +% @as(u32, j)) & 0x3fff_ffff);
                             xv[j] = v;
                             x_sum += v;
                         }
                         const neg_8_x = 8.0 * x_sum;
 
+                        const exp_w = exp_word_base +% w_idx;
                         inline for (0..rows_per_wg) |r| {
-                            const packed_q = packed_w.load(row_word_bases[r] +% w_idx);
-                            const scale = gk.Dispatch.f16ToF32U16(scales.load(row_blk_bases[r] +% blk));
+                            const word_idx = (exp_w +% rr_word_offs[r]) & 0x3fff_ffff;
+                            const packed_q = packed_w.load(word_idx);
+                            const scale = gk.Dispatch.f16ToF32U16(scales.load(word_idx >> 2)) * w_e;
                             var q_dot: f32 = 0.0;
                             inline for (0..8) |j| {
                                 const q: f32 = @floatFromInt((packed_q >> @as(u5, j * 4)) & 0xf);
                                 q_dot += q * xv[j];
                             }
-                            slot_acc[r] += (q_dot - neg_8_x) * scale;
+                            acc[r] += (q_dot - neg_8_x) * scale;
                         }
                         if (row_words -% w_idx <= wg_size) break;
                         w_idx +%= wg_size;
-                    }
-
-                    inline for (0..rows_per_wg) |r| {
-                        acc[r] += w_e * slot_acc[r];
                     }
                 }
             }
 
             const sg_id = gk.Dispatch.subgroupId();
             const lane = gk.Dispatch.laneId();
+            if (n_sg == 1) {
+                inline for (0..rows_per_wg) |r| {
+                    const sg_sum = gk.Dispatch.subgroupAdd(acc[r]);
+                    if (lane == 0 and @as(u32, r) <= tail_rem) {
+                        out.store(row_base +% @as(u32, r), sg_sum);
+                    }
+                }
+                return;
+            }
+
             inline for (0..rows_per_wg) |r| {
                 const sg_sum = gk.Dispatch.subgroupAdd(acc[r]);
                 if (lane == 0) {

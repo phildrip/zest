@@ -118,7 +118,7 @@ EOF
   fi
 }
 
-echo "--- Default 10 Gemma-4 Kernels (AMDGCN) ---"
+echo "--- Default 12 Gemma-4 Kernels (AMDGCN) ---"
 for k in \
   gemma4_q4_gemv \
   gemma4_moe_gate_up_geglu \
@@ -129,18 +129,21 @@ for k in \
   gemma4_geglu \
   gemma4_router_top8 \
   gemma4_residual_scale \
-  gemma4_argmax; do
+  gemma4_argmax \
+  gemma4_res_triple_rmsnorm \
+  gemma4_ffn_post_fuse; do
   compile_amdgcn_standalone "$k"
 done
 
-echo "--- gemma4_q4_gemv Schedule Bank (10 variants; Wave32 indices 8..9 = PTX only) ---"
+echo "--- gemma4_q4_gemv Schedule Bank (13 variants; Wave32 indices 8..9 = PTX only) ---"
 for i in $(seq 0 7); do compile_variant gemma4_q4_gemv default_q4_gemv_schedules "$i" 1 1; done
 for i in 8 9; do compile_variant gemma4_q4_gemv default_q4_gemv_schedules "$i" 0 1; done
+for i in 10 11 12; do compile_variant gemma4_q4_gemv default_q4_gemv_schedules "$i" 1 1; done
 
 echo "--- gemma4_moe_gate_up_geglu Schedule Bank (6 variants) ---"
 for i in $(seq 0 5); do compile_variant gemma4_moe_gate_up_geglu default_moe_gate_up_schedules "$i" 1 0; done
 
-echo "--- gemma4_moe_down_sum Schedule Bank (7 variants) ---"
-for i in $(seq 0 6); do compile_variant gemma4_moe_down_sum default_moe_down_schedules "$i" 1 0; done
+echo "--- gemma4_moe_down_sum Schedule Bank (9 variants) ---"
+for i in $(seq 0 8); do compile_variant gemma4_moe_down_sum default_moe_down_schedules "$i" 1 0; done
 
 echo "=== Done: ${OUT_DIR} ==="

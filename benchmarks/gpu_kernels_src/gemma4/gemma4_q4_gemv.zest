@@ -2,24 +2,11 @@
 //! MoE weights (FP16 scales, 18 B / 32 weights matching GGML Q4_0), compiled zero-LLVM
 //! via `-fzest -> AIR -> ZestSSA` to AMDGCN (gfx90c) `.hsaco` and NVIDIA PTX 7.8.
 //!
-//! Why: Reads `convert_gemma4_moe.py` weights (converted to IEEE-754 binary16 scales)
-//! straight out of zero-copy cached host UMA with zero repacking and 10% lower DRAM
-//! bandwidth than FP32 scales. Parameterizing `(rows_per_wg, wg_x)` lets the portable
-//! auto-scheduler pick the optimal VGPR / wave-occupancy / x-reuse trade-off per shape
-//! bucket (router vs KV vs attn/MLP vs 262k LM head) and per GPU architecture (Wave64
-//! AMD vs Wave32 NVIDIA/Apple) from one single source file.
+//! Keeps `u32` loads and compact live range (`xv: [8]f32`, `vgpr=40` at `rows_per_wg=8`)
+//! for high Wave64 occupancy on `gfx90c`, while skipping the LDS reduction barrier when
+//! `n_sg == 1` (single-wave WGs).
 //!
-//! How: One workgroup lane reads consecutive `u32` words (stride-1 coalesced 4-byte reads)
-//! and accumulates `rows_per_wg` output rows simultaneously so each 8-element chunk of `x`
-//! and its zero-point sum `8 * sum(x)` are loaded once.
-//!
-//! Push root layout (72 bytes exact, zero implicit padding):
-//! - `packed_w`: `ConstGlobalSlice(u32)` (16 B, offset 0)
-//! - `scales`:   `ConstGlobalSlice(u16)` (16 B, offset 16)
-//! - `x`:        `ConstGlobalSlice(f32)` (16 B, offset 32)
-//! - `out`:      `GlobalSlice(f32)`      (16 B, offset 48)
-//! - `rows`:     `u32`                   (4 B, offset 64)
-//! - `cols`:     `u32`                   (4 B, offset 68)
+//! Push root layout (72 bytes exact, zero implicit padding).
 
 const gk = @import("std").zest.gpu.kernel;
 
@@ -40,8 +27,8 @@ comptime {
 /// Instantiates a Q4_0 GEMV kernel specialized for `rows_per_wg` rows and `wg_x` lanes.
 pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
     comptime {
-        if (rows_per_wg != 1 and rows_per_wg != 2 and rows_per_wg != 4 and rows_per_wg != 8) {
-            @compileError("Kernel rows_per_wg must be 1, 2, 4, or 8");
+        if (rows_per_wg != 1 and rows_per_wg != 2 and rows_per_wg != 4 and rows_per_wg != 8 and rows_per_wg != 16) {
+            @compileError("Kernel rows_per_wg must be 1, 2, 4, 8, or 16");
         }
         if (wg_x == 0 or wg_x > 512) {
             @compileError("Kernel wg_x must be in 1..512 (<= 16 Wave32 subgroups)");
@@ -53,7 +40,6 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
         pub const workgroup_x: u32 = wg_x;
 
         const pc = gk.PushRoot(Gemma4Q4GemvPush, "pc");
-        // Supports up to 16 subgroups per workgroup (Wave32 up to 512, Wave64 up to 1024).
         const smem = gk.SharedBuf(f32, rows_per_wg * 16, "smem");
 
         /// Executes one `rows_per_wg`-row strip of Q4_0 GEMV for the calling workgroup.
@@ -80,13 +66,15 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
                 @intFromBool(n_sg == 0) |
                 @intFromBool(n_sg > 16) |
                 @intFromBool(words_needed > @as(u64, packed_w.length())) |
+                @intFromBool(words_needed > 0x4000_0000) |
                 @intFromBool(scales_needed > @as(u64, scales.length())) |
+                @intFromBool(scales_needed > 0x8000_0000) |
                 @intFromBool(cols > x.length()) |
+                @intFromBool(cols > 0x4000_0000) |
                 @intFromBool(rows > out.length())) != 0;
             if (bad) return;
 
             const row_base: u32 = wg_id *% rows_per_wg;
-            // Clamp tail rows when `rows` is not a multiple of `rows_per_wg` so all lanes stay uniform.
             const max_row = rows -% 1;
             const tail_rem = max_row -% row_base;
             var row_word_bases: [rows_per_wg]u32 = switch (comptime rows_per_wg) {
@@ -94,18 +82,11 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
                 2 => .{ 0, 0 },
                 4 => .{ 0, 0, 0, 0 },
                 8 => .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-                else => comptime unreachable,
-            };
-            var row_blk_bases: [rows_per_wg]u32 = switch (comptime rows_per_wg) {
-                1 => .{0},
-                2 => .{ 0, 0 },
-                4 => .{ 0, 0, 0, 0 },
-                8 => .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                16 => .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
                 else => comptime unreachable,
             };
             inline for (0..rows_per_wg) |r| {
                 const rr = if (tail_rem < @as(u32, r)) max_row else row_base +% @as(u32, r);
-                row_blk_bases[r] = rr *% n_blocks;
                 row_word_bases[r] = rr *% row_words;
             }
 
@@ -114,12 +95,16 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
                 2 => .{ 0.0, 0.0 },
                 4 => .{ 0.0, 0.0, 0.0, 0.0 },
                 8 => .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+                16 => .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
                 else => comptime unreachable,
             };
             var w_idx: u32 = tid;
             while (w_idx < row_words) {
-                const blk = w_idx >> 2;
-                const x_base = w_idx << 3;
+                // Masks prove indices fit in u32 byte offsets so AMDGCN lowers loads to
+                // `saddr+vaddr` instead of 64-bit VGPR carry chains (guarded above).
+                // Since `row_words == 4 * n_blocks`, `word_idx >> 2` gives the exact Q4_0
+                // scale block without a separate `row_blk_bases[rows_per_wg]` array.
+                const x_base = (w_idx << 3) & 0x3fff_ffff;
                 var xv: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
                 var x_sum: f32 = 0.0;
                 inline for (0..8) |j| {
@@ -130,8 +115,9 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
                 const neg_8_x = 8.0 * x_sum;
 
                 inline for (0..rows_per_wg) |r| {
-                    const packed_q = packed_w.load(row_word_bases[r] +% w_idx);
-                    const scale = gk.Dispatch.f16ToF32U16(scales.load(row_blk_bases[r] +% blk));
+                    const word_idx = (row_word_bases[r] +% w_idx) & 0x3fff_ffff;
+                    const packed_q = packed_w.load(word_idx);
+                    const scale = gk.Dispatch.f16ToF32U16(scales.load(word_idx >> 2));
                     var q_dot: f32 = 0.0;
                     inline for (0..8) |j| {
                         const q: f32 = @floatFromInt((packed_q >> @as(u5, j * 4)) & 0xf);
@@ -145,6 +131,16 @@ pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
 
             const sg_id = gk.Dispatch.subgroupId();
             const lane = gk.Dispatch.laneId();
+            if (n_sg == 1) {
+                inline for (0..rows_per_wg) |r| {
+                    const sg_sum = gk.Dispatch.subgroupAdd(acc[r]);
+                    if (lane == 0 and @as(u32, r) <= tail_rem) {
+                        out.store(row_base +% @as(u32, r), sg_sum);
+                    }
+                }
+                return;
+            }
+
             inline for (0..rows_per_wg) |r| {
                 const sg_sum = gk.Dispatch.subgroupAdd(acc[r]);
                 if (lane == 0) {

@@ -704,7 +704,7 @@ fn runKfdLayer(
         .scale = MoEConfig.attn_scale,
         .softmax_eps = MoEConfig.softmax_eps,
     };
-    try dev.enqueueScoped(k.attn_decode, .{ layout.heads * 64, 1, 1 }, wg, std.mem.asBytes(&pc_attn), true, .agent, .agent, null);
+    try dev.enqueueScoped(k.attn_decode, .{ layout.heads * 256, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&pc_attn), true, .agent, .agent, null);
 
     // 5. O projection -> post-attn RMSNorm -> residual add -> `local_x`.
     const pc_wo: Gemma4Q4GemvPush = .{

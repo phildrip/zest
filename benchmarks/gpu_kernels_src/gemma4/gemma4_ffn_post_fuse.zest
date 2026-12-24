@@ -1,0 +1,188 @@
+//! 100% Core Zest (`-fzest`-verified) fused FFN combine + post-FFN RMSNorm +
+//! residual add + `layer_scalar` multiply (`pc_comb` + `pc_pffn` + `pc_out`) in ONE
+//! 256-thread dispatch.
+//!
+//! Why: Fusing these three elementwise/reduction kernels eliminates 2 dispatches and
+//! 2 full-GPU barriers per layer (60 dispatches + 60 barriers per token) and keeps
+//! `sn1 + mn2` inside `smem_x` LDS across the single `inv_rms` reduction.
+//!
+//! Push root layout (104 bytes exact, zero implicit padding):
+//! - `sn1`:    `ConstGlobalSlice(f32)` (16 B, offset 0)
+//! - `mn2`:    `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `w_pffn`: `ConstGlobalSlice(f32)` (16 B, offset 32)
+//! - `h_in`:   `ConstGlobalSlice(f32)` (16 B, offset 48)
+//! - `scalar`: `ConstGlobalSlice(f32)` (16 B, offset 64)
+//! - `x_out`:  `GlobalSlice(f32)`      (16 B, offset 80)
+//! - `n`:      `u32`                   (4 B, offset 96)
+//! - `eps`:    `f32`                   (4 B, offset 100)
+
+const gk = @import("std").zest.gpu.kernel;
+
+const FfnPostFusePush = extern struct {
+    sn1: gk.ConstGlobalSlice(f32),
+    mn2: gk.ConstGlobalSlice(f32),
+    w_pffn: gk.ConstGlobalSlice(f32),
+    h_in: gk.ConstGlobalSlice(f32),
+    scalar: gk.ConstGlobalSlice(f32),
+    x_out: gk.GlobalSlice(f32),
+    n: u32,
+    eps: f32,
+};
+
+comptime {
+    if (@sizeOf(FfnPostFusePush) != 104) @compileError("FfnPostFusePush must be 104 bytes");
+}
+
+const pc = gk.PushRoot(FfnPostFusePush, "pc");
+const smem = gk.SharedBuf(f32, 16, "smem");
+const lds_cache_cap: u32 = 4096;
+const smem_x = gk.SharedBuf(f32, lds_cache_cap, "smem_x");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+    const sn1 = pc.field("sn1");
+    const mn2 = pc.field("mn2");
+    const w_pffn = pc.field("w_pffn");
+    const h_in = pc.field("h_in");
+    const scalar = pc.field("scalar");
+    const x_out = pc.field("x_out");
+    const n = pc.field("n");
+    const eps = pc.field("eps");
+
+    const bad = (@intFromBool(n == 0) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(!(eps >= 0.0)) |
+        @intFromBool(n > sn1.length()) |
+        @intFromBool(n > mn2.length()) |
+        @intFromBool(n > w_pffn.length()) |
+        @intFromBool(n > h_in.length()) |
+        @intFromBool(scalar.length() == 0) |
+        @intFromBool(n > x_out.length()) |
+        @intFromBool(n > 0x4000_0000)) != 0;
+    if (bad) return;
+
+    const use_lds = n <= lds_cache_cap;
+    const s1 = wg_size;
+    const s2 = wg_size << 1;
+    const s3 = s2 +% wg_size;
+    const s4 = wg_size << 2;
+
+    var ss: f32 = 0.0;
+    if (use_lds) {
+        var i: u32 = tid;
+        if (n > s3) {
+            const limit4 = n -% s3;
+            while (i < limit4) {
+                const idx0 = i & 0x3fff_ffff;
+                const idx1 = (i +% s1) & 0x3fff_ffff;
+                const idx2 = (i +% s2) & 0x3fff_ffff;
+                const idx3 = (i +% s3) & 0x3fff_ffff;
+                const c0 = sn1.load(idx0) + mn2.load(idx0);
+                const c1 = sn1.load(idx1) + mn2.load(idx1);
+                const c2 = sn1.load(idx2) + mn2.load(idx2);
+                const c3 = sn1.load(idx3) + mn2.load(idx3);
+                smem_x.store(i, c0);
+                smem_x.store(i +% s1, c1);
+                smem_x.store(i +% s2, c2);
+                smem_x.store(i +% s3, c3);
+                ss += c0 * c0;
+                ss += c1 * c1;
+                ss += c2 * c2;
+                ss += c3 * c3;
+                i +%= s4;
+            }
+        }
+        if (n > s1 and i < n -% s1) {
+            const idx0 = i & 0x3fff_ffff;
+            const idx1 = (i +% s1) & 0x3fff_ffff;
+            const c0 = sn1.load(idx0) + mn2.load(idx0);
+            const c1 = sn1.load(idx1) + mn2.load(idx1);
+            smem_x.store(i, c0);
+            smem_x.store(i +% s1, c1);
+            ss += c0 * c0;
+            ss += c1 * c1;
+            i +%= s2;
+        }
+        while (i < n) {
+            const ii = i & 0x3fff_ffff;
+            const c = sn1.load(ii) + mn2.load(ii);
+            smem_x.store(i, c);
+            ss += c * c;
+            i +%= wg_size;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const ii = i & 0x3fff_ffff;
+            const c = sn1.load(ii) + mn2.load(ii);
+            ss += c * c;
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(ss);
+    var total: f32 = 0.0;
+    if (n_sg == 1) {
+        total = sg_sum;
+    } else {
+        if (gk.Dispatch.laneId() == 0) smem.store(gk.Dispatch.subgroupId(), sg_sum);
+        gk.Dispatch.barrierWorkgroup();
+        var s: u32 = 0;
+        while (s < n_sg) : (s +%= 1) total += smem.load(s);
+    }
+
+    const denom: f32 = total / @as(f32, @floatFromInt(n)) + eps;
+    const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
+    const ls: f32 = scalar.load(0);
+
+    if (use_lds) {
+        var i: u32 = tid;
+        if (n > s3) {
+            const limit4 = n -% s3;
+            while (i < limit4) {
+                const idx0 = i & 0x3fff_ffff;
+                const idx1 = (i +% s1) & 0x3fff_ffff;
+                const idx2 = (i +% s2) & 0x3fff_ffff;
+                const idx3 = (i +% s3) & 0x3fff_ffff;
+                const p0 = (smem_x.load(i) * inv_rms) * w_pffn.load(idx0);
+                const p1 = (smem_x.load(i +% s1) * inv_rms) * w_pffn.load(idx1);
+                const p2 = (smem_x.load(i +% s2) * inv_rms) * w_pffn.load(idx2);
+                const p3 = (smem_x.load(i +% s3) * inv_rms) * w_pffn.load(idx3);
+                x_out.store(idx0, (h_in.load(idx0) + p0) * ls);
+                x_out.store(idx1, (h_in.load(idx1) + p1) * ls);
+                x_out.store(idx2, (h_in.load(idx2) + p2) * ls);
+                x_out.store(idx3, (h_in.load(idx3) + p3) * ls);
+                i +%= s4;
+            }
+        }
+        if (n > s1 and i < n -% s1) {
+            const idx0 = i & 0x3fff_ffff;
+            const idx1 = (i +% s1) & 0x3fff_ffff;
+            const p0 = (smem_x.load(i) * inv_rms) * w_pffn.load(idx0);
+            const p1 = (smem_x.load(i +% s1) * inv_rms) * w_pffn.load(idx1);
+            x_out.store(idx0, (h_in.load(idx0) + p0) * ls);
+            x_out.store(idx1, (h_in.load(idx1) + p1) * ls);
+            i +%= s2;
+        }
+        while (i < n) {
+            const ii = i & 0x3fff_ffff;
+            const p = (smem_x.load(i) * inv_rms) * w_pffn.load(ii);
+            x_out.store(ii, (h_in.load(ii) + p) * ls);
+            i +%= wg_size;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const ii = i & 0x3fff_ffff;
+            const c = sn1.load(ii) + mn2.load(ii);
+            const p = (c * inv_rms) * w_pffn.load(ii);
+            x_out.store(ii, (h_in.load(ii) + p) * ls);
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
+    }
+}

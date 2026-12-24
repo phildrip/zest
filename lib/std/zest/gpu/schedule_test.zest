@@ -214,9 +214,9 @@ test "GemvSchedule geometry helpers and bank sizes are exact" {
     try testing.expectEqual(@as(u32, 256), q4_base.smemElems(16, true));
     try testing.expectEqual(@as(u32, 64), sched.default_moe_gate_up_schedules[0].gridX(256));
     try testing.expectEqual(@as(u32, 128), sched.default_moe_gate_up_schedules[0].smemElems(16, true));
-    try testing.expectEqual(@as(usize, 10), sched.default_q4_gemv_schedules.len);
+    try testing.expectEqual(@as(usize, 13), sched.default_q4_gemv_schedules.len);
     try testing.expectEqual(@as(usize, 6), sched.default_moe_gate_up_schedules.len);
-    try testing.expectEqual(@as(usize, 7), sched.default_moe_down_schedules.len);
+    try testing.expectEqual(@as(usize, 9), sched.default_moe_down_schedules.len);
 }
 
 test "isGemvFeasible rejects Wave32 on AMD gfx90c and accepts it on NVIDIA sm_89" {
@@ -247,8 +247,8 @@ test "rankGemvSchedules prefers higher grid parallelism on small router vs LM he
 
     const nr = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 128, 2816, false, &router_order);
     const nl = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 262144, 2816, false, &lm_order);
-    try testing.expectEqual(@as(usize, 8), nr); // 10 minus 2 Wave32 schedules
-    try testing.expectEqual(@as(usize, 8), nl);
+    try testing.expectEqual(@as(usize, 11), nr); // 13 minus 2 Wave32 schedules
+    try testing.expectEqual(@as(usize, 11), nl);
 
     const r_top = sched.default_q4_gemv_schedules[router_order[0]];
     const l_top = sched.default_q4_gemv_schedules[lm_order[0]];
