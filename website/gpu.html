@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GPU Compute — Zest</title>
-  <meta name="description" content="Write compute kernels in checked .zest code compiled zero-LLVM via ZestSSA to Vulkan 1.2+ (SPIR-V 1.6) or direct Linux AMD GPUs, plus deterministic SimGpu CPU dispatch simulation.">
+  <meta name="description" content="One checked .zest GPU kernel language compiled zero-LLVM via ZestSSA to NVIDIA PTX 7.8, AMD AMDGCN /dev/kfd, Apple Metal MSL 2.4, and Vulkan SPIR-V 1.6, plus auto-scheduling, op-graph fusion, and heterogeneous CPU+GPU execution.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.2.0</span>
+          <span class="brand-ver">v0.3.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -33,7 +33,7 @@
     <div class="container hero-inner">
       <h1>GPU Compute</h1>
       <p class="lead">
-        Write compute kernels in checked <code>.zest</code> code with no separate shader language, no raw pointers, and no LLVM. <code>ZestSSA</code> compiles kernels directly to Vulkan 1.2+ (SPIR-V 1.6) and Linux AMD GPUs, while <code>SimGpu</code> runs deterministic CPU dispatch simulation. GPU support is experimental in <code>v0.2.0</code> and the API is likely to change as NVIDIA and Apple Metal land in <code>v0.3.0</code>.
+        Write compute kernels once in checked <code>.zest</code> code with no separate shader language, no raw pointers, no LLVM, and no CUDA SDK or ROCm. <code>ZestSSA</code> compiles kernels directly to <strong>NVIDIA PTX 7.8</strong>, <strong>AMD AMDGCN <code>.hsaco</code></strong>, <strong>Apple Metal MSL 2.4</strong>, and <strong>Vulkan SPIR-V 1.6</strong>, paired with portable auto-scheduling, compute-graph fusion, heterogeneous CPU+GPU execution, and deterministic <code>SimGpu</code> simulation.
       </p>
     </div>
   </section>
@@ -41,17 +41,18 @@
   <main class="container">
     <h2>Safe <code>.zest</code> Kernels</h2>
     <p>
-      Kernels written with <code>std.zest.gpu.kernel</code> go through the same <code>-fzest</code> checks as host code. Raw pointer casts (<code>@ptrFromInt</code>), multi-item pointers, and explicit <code>addrspace(...)</code> qualifiers are disallowed; you read and write global buffers through bounded <code>GlobalSlice</code> and <code>ConstGlobalSlice</code> wrappers.
+      Kernels written with <code>std.zest.gpu.kernel</code> go through the same <code>-fzest</code> checks as host code. Raw pointer casts (<code>@ptrFromInt</code>), multi-item pointers, and explicit <code>addrspace(...)</code> qualifiers are disallowed; you read and write global buffers through bounded <code>GlobalSlice</code> and <code>ConstGlobalSlice</code> wrappers and workgroup SRAM through <code>SharedBuf</code>.
     </p>
     <p>
-      Before emitting GPU code, the compiler also runs uniformity analysis over control flow so divergent workgroup barriers fail at compile time instead of hanging the GPU at runtime.
+      Before emitting GPU code, <code>ZestSSA</code> runs static 4-point uniformity analysis over control flow so divergent workgroup barriers, warp collectives, async DMA commits, or Tensor Core MMA calls fail at compile time instead of hanging the GPU at runtime.
     </p>
     <div class="code-block">
       <div class="code-block-header">
         <span>saxpy.zest</span>
         <span>checked .zest kernel &middot; highlighted by Zest's lexer in WASM</span>
       </div>
-      <pre><code class="lang-zest">//! Checked `.zest` SAXPY compute kernel compiled zero-LLVM via `ZestSSA` (SPIR-V 1.6 or AMD AMDGCN).
+      <pre><code class="lang-zest">//! Checked `.zest` SAXPY compute kernel compiled zero-LLVM via `ZestSSA`
+//! to NVIDIA PTX 7.8, AMD AMDGCN `.hsaco`, Apple Metal MSL 2.4, or Vulkan SPIR-V 1.6.
 //! Uses only `std.zest.gpu.kernel` safe wrappers: no `@ptrFromInt`, `[*]T`, `@extern`, or `addrspace(...)`.
 
 const gk = @import("std").zest.gpu.kernel;
@@ -71,16 +72,16 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
     const x = pc.field("x");
     const y = pc.field("y");
     // Combine bounds and slice-length guards into one structured exit branch.
-    const bad = (@intFromBool(idx &gt;= n) | @intFromBool(n &gt; x.length()) | @intFromBool(n &gt; y.length())) != 0;
+    const bad = (@intFromBool(idx &gt;= n) | @intFromBool(n &gt; x.len()) | @intFromBool(n &gt; y.len())) != 0;
     if (bad) return;
     const a = pc.field("a");
     y.store(idx, a * x.load(idx) + y.load(idx));
 }</code></pre>
     </div>
 
-    <h2>One Kernel, Zero-LLVM Backends</h2>
+    <h2>One Kernel, Four Zero-LLVM GPU Backends</h2>
     <p>
-      Checked <code>.zest</code> kernels compile through <code>ZestSSA</code> to GPU hardware targets with no LLVM or external shader compiler, and <code>SimGpu</code> simulates host dispatch pipelines deterministically on CPU:
+      The exact same Core <code>.zest</code> kernel compiles through <code>ZestSSA</code> to four GPU backends with zero LLVM, zero CUDA Toolkit, and zero ROCm, plus deterministic CPU simulation and SIMD CPU execution:
     </p>
     <div class="table-wrap">
       <table>
@@ -93,32 +94,129 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
         </thead>
         <tbody>
           <tr>
-            <td class="mono">SimGpu (CPU simulator)</td>
+            <td class="mono">NVIDIA PTX 7.8 (<code>ZEST_SSA_PTX=1</code>)</td>
             <td><span class="badge badge-pass">Available</span></td>
-            <td>Deterministic CPU simulation of <code>std.zest.gpu</code> host dispatch callbacks (<code>*SimDispatch</code>), with memory-hazard checking and exact schedule replay; test dispatch pipelines without GPU hardware.</td>
+            <td>Emits PTX 7.8 directly into pure-Zest <code>std.zest.gpu.cuda</code> via <code>dlopen("libcuda.so.1")</code> (zero CUDA SDK / <code>nvcc</code>). Supports Tensor Core <code>mma.sync.aligned.m16n8k16</code>, <code>cp.async</code>, <code>ldmatrix</code>, 4-lane <code>quadAdd</code>/<code>quadMax</code>, <code>packF16x2</code>, and opt-in dynamic SMEM up to 99 KiB.</td>
           </tr>
           <tr>
-            <td class="mono">Vulkan 1.2+ (SPIR-V 1.6)</td>
-            <td><span class="badge badge-wip">Experimental</span></td>
-            <td>Compiled directly from <code>.zest</code> to SPIR-V by <code>ZestSSA</code> with no LLVM or external shader compiler.</td>
+            <td class="mono">Linux AMD (<code>ZEST_SSA_AMDGCN=1</code>)</td>
+            <td><span class="badge badge-pass">Available</span></td>
+            <td>Compiles straight to native AMD GCN5/Vega (<code>gfx90c</code>) ELF64 <code>.hsaco</code> (including hardware <code>v_cvt_f32_f16</code> and Wave64 DPP) and dispatches directly over Linux <code>/dev/kfd</code> with zero ROCm or Mesa.</td>
           </tr>
           <tr>
-            <td class="mono">Linux AMD (AMDGCN / KFD)</td>
-            <td><span class="badge badge-wip">Experimental</span></td>
-            <td>Compiles straight to native AMD GCN5/Vega (<code>gfx90c</code>) machine code and dispatches directly to the Linux <code>kfd</code> driver with no ROCm or Mesa stack in between.</td>
+            <td class="mono">Apple Metal MSL 2.4 (<code>ZEST_SSA_MSL=1</code>)</td>
+            <td><span class="badge badge-wip">Codegen Verified</span></td>
+            <td>Structured MSL 2.4 emitter (0 <code>goto</code>s) with <code>metal::simdgroup_multiply_accumulate</code> and <code>.f16_to_f32</code>. Verified via 12/12 <code>msl_test</code>, <code>clang++-17 -std=c++20 -Wall -Wextra -Werror</code>, and 128-thread <code>std::barrier&lt;&gt;</code> <code>stages=2</code> parity; live Apple Silicon hardware testing is pending hardware access.</td>
           </tr>
           <tr>
-            <td class="mono">NVIDIA (PTX) &amp; Apple Metal</td>
-            <td><span class="badge badge-wip">Planned (v0.3.0)</span></td>
-            <td>Next backends on the roadmap, sharing the same <code>.zest</code> kernel frontend.</td>
+            <td class="mono">Vulkan 1.2+ (<code>ZEST_SSA_SPIRV=1</code>)</td>
+            <td><span class="badge badge-pass">Available</span></td>
+            <td>Portable descriptor-free SPIR-V 1.6 (<code>PhysicalStorageBuffer64</code>) across Intel, AMD, NVIDIA, and mobile GPUs via <code>std.zest.gpu.Device.initVulkan</code>.</td>
+          </tr>
+          <tr>
+            <td class="mono">SimGpu &amp; SIMD CPU (<code>cpu_exec</code>)</td>
+            <td><span class="badge badge-pass">Available</span></td>
+            <td>Deterministic CPU dispatch simulator with memory-hazard checking and <code>traceHash()</code> replay, plus zero-fallback <code>ZestSSA</code> AVX2/NEON CPU execution and concurrent <code>runHeteroSplit()</code>.</td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <h2>End-to-End Inference on AMD Hardware</h2>
+    <h2>NVIDIA RTX 4090: Zero-LLVM Tensor Core GEMM &amp; FlashAttention-2</h2>
     <p>
-      On an AMD Ryzen 7 5700G integrated GPU (<code>gfx90c</code>, Renoir/Cezanne) on Linux, we benchmarked the same 30-layer Gemma-4 26B-A4B MoE model quantized to <code>Q4_0</code> across Zest and <code>llama.cpp</code>:
+      Core <code>.zest</code> FP16 &times; FP16 &rarr; FP32 GEMM kernels compiled with <code>ZEST_SSA_PTX=1</code> (<code>66/66</code> kernels assemble under <code>ptxas 12.9.86</code> with 0 register spills) measured with hardware CUDA Events on an NVIDIA RTX 4090 (<code>sm_89</code>, 450 W TDP, driver <code>595.112.13</code>) against <code>cublasGemmEx(f16&rarr;f32)</code>:
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Shape</th>
+            <th class="num">Zest PTX (<code>ZestSSA</code>)</th>
+            <th class="num"><code>cublasGemmEx</code></th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">512&sup3;</td>
+            <td class="num"><strong>35.06 TFLOP/s</strong> (7.66 &micro;s)</td>
+            <td class="num">20.36 TFLOP/s (13.18 &micro;s)</td>
+            <td><strong>1.72&times; faster</strong> (<code>S20</code>)</td>
+          </tr>
+          <tr>
+            <td class="mono">1024&sup3;</td>
+            <td class="num"><strong>108.10 TFLOP/s</strong> (19.87 &micro;s)</td>
+            <td class="num">103.69 TFLOP/s (20.71 &micro;s)</td>
+            <td><strong>+4.3% faster</strong> (<code>S20</code>)</td>
+          </tr>
+          <tr>
+            <td class="mono">2048&sup3;</td>
+            <td class="num">143.63 TFLOP/s (119.62 &micro;s)</td>
+            <td class="num"><strong>150.34 TFLOP/s</strong> (114.27 &micro;s)</td>
+            <td>95.5% of cuBLAS (<code>S11</code>)</td>
+          </tr>
+          <tr>
+            <td class="mono">4096&sup3;</td>
+            <td class="num"><strong>168.65 TFLOP/s</strong> (814.93 &micro;s)</td>
+            <td class="num">153.23 TFLOP/s (896.92 &micro;s)</td>
+            <td><strong>+10.1% faster</strong> (102.1% of nominal 165.2 TF/s boost peak, <code>S11</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">
+      Head-to-head on identical <code>.zest</code> kernels, Zest PTX also outperforms Zest SPIR-V Vulkan on NVIDIA hardware: on RTX 2000 Ada (<code>sm_89</code>), dispatch+sync drops from 33.06 &micro;s to <strong>5.90 &micro;s</strong> (5.61&times;), <code>swiglu_16M</code> rises from 52.5 to <strong>207.9 GB/s</strong> (3.96&times;), and FP32 <code>gemm_1024</code> rises from 651.9 to <strong>959.5 GFLOP/s</strong> (1.47&times;). On an NVIDIA A40, auto-tuned FP32 GEMM hits <strong>8.38 TFLOP/s</strong> on PTX vs 1.47 TFLOP/s on Vulkan (5.69&times;).
+    </p>
+
+    <h3>Cross-GPU Qwen3 (0.6B &amp; 4B, FP16) + Tensor Core FlashAttention-2</h3>
+    <p>
+      The same Core <code>.zest</code> Qwen3 inference stack runs on both NVIDIA RTX 4090 (PTX) and AMD Ryzen 7 5700G (<code>/dev/kfd</code>). On RTX 4090, <code>qwen3_flash_attn_mma.zest</code> compiles zero-LLVM to <strong>178 registers, 48 KiB SMEM, and 0 spills</strong> with <strong>16/16 exact multi-block greedy token parity</strong>:
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model &amp; Workload (RTX 4090, FP16)</th>
+            <th class="num">Zest PTX</th>
+            <th class="num">PyTorch Baseline</th>
+            <th>Relative</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Qwen3-0.6B</strong> (28L, 1.14 GiB) decode</td>
+            <td class="num"><strong>427.4 tok/s</strong> (479 untraced)</td>
+            <td class="num">405.4 (<code>torch.compile</code> CUDA graphs) / 33.3 (eager)</td>
+            <td><strong>Beats CUDA graphs; 12.8&times; &gt; eager</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Qwen3-0.6B</strong> prefill <code>T=128 / 512 / 1024</code></td>
+            <td class="num"><strong>31,878 / 42,571 / 64,476 tok/s</strong></td>
+            <td class="num">4,636 / 18,240 / 32,816 (FlashAttn SDPA)</td>
+            <td><strong>6.88&times; / 2.33&times; / 1.96&times; faster</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Qwen3-4B</strong> (36L, 7.67 GiB) decode</td>
+            <td class="num"><strong>101.9 tok/s</strong> (820 GB/s, 81.3% GDDR6X peak)</td>
+            <td class="num">97.5 (<code>torch.compile</code> CUDA graphs) / 25.3 (eager)</td>
+            <td><strong>Beats CUDA graphs; 4.0&times; &gt; eager</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Qwen3-4B</strong> prefill <code>T=128 / 512 / 1024</code></td>
+            <td class="num"><strong>8,088</strong> / 12,790 / 13,051 tok/s</td>
+            <td class="num">2,804 / SDPA / SDPA</td>
+            <td><strong>2.88&times;</strong> at T=128; 97.8% (T=512), 84.7% (T=1024) of PyTorch SDPA</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">
+      Compiled from the exact same Core <code>.zest</code> kernels for AMD Ryzen 7 5700G <code>/dev/kfd</code>, <strong>Qwen3-0.6B (FP16)</strong> runs at <strong>28.1 tok/s</strong> (33.5 GB/s, 12/12 exact greedy parity).
+    </p>
+
+    <h2>Bare-Metal AMD <code>/dev/kfd</code>: Gemma-4 26B-A4B MoE</h2>
+    <p>
+      In <code>v0.3.0</code>, Zest's AMDGCN backend adds hardware <code>v_cvt_f32_f16</code> (verified 65,536/65,536 bit-exact on <code>/dev/kfd</code>), matching <code>llama.cpp</code>'s compact 18 B / 32-weight <code>Q4_0</code> FP16 scale format (saving 1.47 GiB), fused kernels, and portable auto-scheduling. On an AMD Ryzen 7 5700G integrated GPU (<code>gfx90c</code>):
     </p>
     <div class="table-wrap">
       <table>
@@ -126,64 +224,53 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
           <tr>
             <th>Backend</th>
             <th class="num">Decode (tok/s)</th>
-            <th>Weight Format</th>
-            <th class="num">Effective BW (GB/s)</th>
+            <th>Details</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td><code>llama.cpp</code> Vulkan RADV (<code>-ngl 99</code>, Flash Attention, <code>tg64</code>)</td>
-            <td class="num">16.96</td>
-            <td><code>Q4_0</code> (FP16 scale, 18 B/32w)</td>
-            <td class="num">36.51</td>
-          </tr>
-          <tr>
             <td><strong>Zest <code>/dev/kfd</code> AMDGCN</strong> (zero LLVM, zero Mesa/ROCm)</td>
-            <td class="num"><strong>14.19</strong></td>
-            <td><code>Q4_0</code> (FP32 scale, 20 B/32w)</td>
-            <td class="num"><strong>33.93</strong></td>
+            <td class="num"><strong>16.98</strong></td>
+            <td>58.89 ms/tok, <strong>44.27 GB/s</strong> LM head, 20.88 tok/s prefill, <strong>32/32 exact greedy tokens</strong>, <code>Q4_0</code> FP16 scales (18 B/32w)</td>
           </tr>
           <tr>
-            <td>Zest Vulkan RADV (zero LLVM)</td>
-            <td class="num">13.68</td>
-            <td><code>Q4_0</code> (FP32 scale, 20 B/32w)</td>
-            <td class="num">32.71</td>
+            <td><code>llama.cpp</code> Vulkan RADV (<code>-ngl 99</code>, Flash Attention)</td>
+            <td class="num">16.96</td>
+            <td><code>Q4_0</code> FP16 scales (18 B/32w), Mesa RADV + LLVM/ACO</td>
           </tr>
           <tr>
             <td><code>llama.cpp</code> CPU (<code>-ngl 0 -t 8</code>, <code>-march=native</code>)</td>
             <td class="num">15.13</td>
-            <td><code>Q4_0</code> (FP16 scale, 18 B/32w)</td>
-            <td class="num">32.57</td>
+            <td><code>Q4_0</code> FP16 scales (18 B/32w)</td>
           </tr>
         </tbody>
       </table>
     </div>
+
+    <h2>Auto-Scheduling, Compute-Graph Fusion &amp; Hetero CPU+GPU</h2>
     <p>
-      Compiled straight from checked <code>.zest</code> code with no LLVM, no Mesa, and no ROCm, Zest's <code>/dev/kfd</code> backend reaches <strong>92.9% of hand-tuned <code>llama.cpp</code> Vulkan RADV's effective memory bandwidth</strong> (33.93 vs 36.51 GB/s) and beats <code>llama.cpp</code> CPU (32.57 GB/s).
+      <code>v0.3.0</code> ships four composable modules built around zero-<code>bool</code> enums and zero hot-path allocations (<a href="docs/guides/portable-gpu-autosched.html">Portable GPU Auto-Scheduling Guide &rarr;</a>):
     </p>
-    <p>
-      The two runners do not read the same number of bytes per token. Zest stores FP32 scales (20 B per 32 weights, 2.391 GB active per token), while <code>llama.cpp</code>'s GGML <code>Q4_0</code> stores FP16 scales (18 B per 32 weights, 2.153 GB active per token, 10% fewer bytes per token). That format difference accounts for roughly half of the raw <code>tok/s</code> gap.
-    </p>
-    <p class="muted">
-      Zest's <code>/dev/kfd</code> and Vulkan outputs match bit-for-bit (<code>cos = 1.0</code>). Zest's runner includes token detokenization and uses router pruning (0.05 threshold), while <code>llama-bench</code> runs synthetic token IDs across all 8 top-k experts unconditionally.
-    </p>
+    <ul>
+      <li><strong><code>std.zest.gpu.schedule</code> (<code>schedule.zest</code>):</strong> Pure Core <code>.zest</code> capability model (<code>DeviceCaps</code>, <code>CpuDeviceCaps</code>) and zero-allocation rankers (<code>rankGemmSchedules</code>, <code>rankGemvSchedules</code>, <code>rankMmaGemmSchedules</code>, <code>rankHeteroPlans</code>).</li>
+      <li><strong><code>std.zest.gpu.autotune</code>:</strong> 3-OS atomic disk-cached auto-tuner keyed on the full <code>DeviceCaps</code> tuple + shape (<code>TunePolicy.cached</code> / <code>.force_retune</code>).</li>
+      <li><strong><code>std.zest.gpu.graph</code> (<code>graph.zest</code>):</strong> Pure Core <code>.zest</code> lazy compute-graph op-fusion (<code>fuse()</code>) and 256-byte-aligned interval-coloring <code>GpuArena</code> planner (<code>planMemory()</code> + <code>verifyArenaPlan()</code>). Collapses a Gemma-4 block from <strong>24 &rarr; 13 dispatches (-45.8%)</strong> and cuts peak scratch memory by <strong>-70.6%</strong> (Qwen3: <strong>-51.2%</strong> on 0.6B, <strong>-41.2%</strong> on 4B).</li>
+      <li><strong><code>std.zest.gpu.cpu_exec</code>:</strong> Persistent zero-<code>munmap</code> worker pool (OS-native futex blocking across Linux, macOS, Windows, and BSD, avoiding KFD CWSR wave preemptions) and zero-fallback <code>ZestSSA</code> AVX2/NEON kernels (<code>gemmF32Rows</code> at <strong>241.8 GFLOP/s</strong>, <code>gemmF16WeightNtRows</code> at <strong>222.8 GFLOP/s</strong>, <code>q4GemvRows</code>, <code>moeExpertsQ4</code>) with concurrent <code>runHeteroSplit()</code>. On Ryzen 7 5700G, launch-bound <code>64&sup3;</code> runs inline on CPU in <strong>20.5 &micro;s</strong> (1.90&times; faster than KFD); compute-bound <code>2048&sup3;</code> / <code>4096&sup3;</code> splits <strong>60% GPU + 40% CPU</strong> to hit <strong>523.0 / 530.7 GFLOP/s</strong> (<strong>1.63&times; / 1.66&times;</strong> over GPU-only 320 GFLOP/s); live zero-copy UMA <strong>Qwen3-0.6B</strong> prefill speeds up <strong>1.27&times;</strong> (T=256, 312 tok/s), <strong>1.45&times;</strong> (T=266), and <strong>1.37&ndash;1.40&times;</strong> (T=512, 12/12 exact parity); and bandwidth-bound MoE stays GPU-only (<strong>33.75 GB/s</strong> vs 5.76 GB/s if forced to contend on shared DDR4).</li>
+    </ul>
 
     <h2>Built-In Perfetto Hardware Tracing</h2>
     <p>
-      <code>std.zest.gpu.trace</code> records per-wave GPU start and end timestamps, compute-unit and SIMD placement, host dispatch spans, active-wave counters, and achieved GB/s bandwidth, with no extra GPU barriers or hot-path atomics.
-    </p>
-    <p>
-      Traces export as gzipped native Perfetto protobuf files (<code>.pftrace.gz</code> via <code>writePerfettoProtoGz</code>) or Chrome Trace JSON that open directly in Perfetto without a vendor profiler SDK.
+      <code>std.zest.gpu.trace</code> records per-wave GPU start and end timestamps, compute-unit and SIMD placement, host dispatch spans, active-wave counters, and achieved GB/s bandwidth, with no extra GPU barriers or hot-path atomics. Traces export as gzipped native Perfetto protobuf files (<code>.pftrace.gz</code> via <code>writePerfettoProtoGz</code>) or Chrome Trace JSON without a vendor profiler SDK.
     </p>
 
     <div class="note">
-      <strong>Experimental status:</strong> GPU compute is experimental in <code>v0.2.0</code> and the API is likely to change. <code>SimGpu</code>, Vulkan 1.2+, and Linux AMD (<code>KFD</code>) work today; NVIDIA, Apple Metal, and multi-GPU scheduling are planned for <code>v0.3.0</code>.
+      <strong>API &amp; Hardware Notes:</strong> Full contracts live in the <a href="docs/reference/gpu-kernel-api.html">GPU Kernel &amp; Runtime API Reference</a> and <a href="docs/under-the-bonnet/zero-llvm-gpu-pipeline.html">Zero-LLVM GPU Pipeline</a>. Apple Metal MSL codegen is verified via <code>clang++-17 -Werror</code> and 128-thread C++20 <code>std::barrier&lt;&gt;</code> parity, with live Apple Silicon device timing planned next.
     </div>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

@@ -57,15 +57,16 @@ Zest is **MIT-licensed** (forked from Zig `0.17.1`; see `LICENSE` in the reposit
 
 ## What platforms and GPUs are supported?
 
-- **CPU & OS (`v0.1.0`):**
-  - **Linux `x86_64` & `aarch64`:** Full `ZestSSA` (AVX2 on `x86_64`, NEON auto-vec on `aarch64`), native `io_uring` (`std.zest.Uring`), zero-privilege `pprof` CPU profiler, prebuilt `x86_64` archive.
+- **CPU & OS (`v0.3.0`):**
+  - **Linux `x86_64` & `aarch64`:** Full `ZestSSA` (AVX2 on `x86_64`, NEON auto-vec on `aarch64`, plus freestanding Linux kernel GP-only + retpoline codegen passing `objtool` with 0 warnings), native `io_uring` (`std.zest.Uring`), zero-privilege `pprof` CPU profiler, prebuilt `x86_64` archive.
   - **macOS `aarch64` (Apple Silicon):** Full `ZestSSA` (Mach-O, NEON auto-vec, `x18` reserved), native `kqueue` (`std.zest.Kqueue`), prebuilt archive.
   - **Windows `x86_64`:** Full `ZestSSA` (COFF / Win64), native `IOCP` (`std.zest.Iocp`), prebuilt archive.
-  - **Other targets (e.g. `wasm32`):** Compile via Zig's built-in non-LLVM backends; `-fzest` static safety runs on every Zig target.
-- **GPU Compute (`std.zest.gpu`, experimental preview):**
-  - **Today:** `SimGpu` (deterministic CPU simulator on any machine), **Vulkan 1.2+** (`PhysicalStorageBuffer64`), and bare-metal Linux **AMD `/dev/kfd`** (`gfx90c`) with zero-sync Wave64 tracing (`std.zest.gpu.trace`).
-  - **Planned:** **NVIDIA PTX** and **Apple Metal**.
-- **Planned compiler work:** `aarch64` large struct returns (`sret`), code outlining to shrink `.text`, Go-style `interface` dynamic dispatch for `View`/`Box`, a parallel linker, and a pure-Zest static `libc`.
+  - **Other targets (e.g. `wasm32`, Android/iOS `aarch64` cross-compile):** Compile via `ZestSSA` or Zig's built-in non-LLVM backends; `-fzest` static safety runs on every Zig target.
+- **GPU Compute (`std.zest.gpu`, `v0.3.0`):**
+  - **Four zero-LLVM GPU backends from one `.zest` kernel language:** **NVIDIA PTX 7.8** (`ZEST_SSA_PTX=1` → pure-Zest `std.zest.gpu.cuda` via `dlopen("libcuda.so.1")`, with Tensor Core MMA / `cp.async` / `ldmatrix` and FlashAttention-2), bare-metal Linux **AMD `/dev/kfd`** (`ZEST_SSA_AMDGCN=1`, `gfx90c`, with zero-sync Wave64 tracing), **Apple Metal MSL 2.4** (`ZEST_SSA_MSL=1`, verified via `clang++-17 -Werror` + 128-thread `std::barrier<>` parity; live Apple Silicon timing planned), and **Vulkan 1.2+** (`ZEST_SSA_SPIRV=1`), plus `SimGpu` and heterogeneous CPU+GPU execution (`std.zest.gpu.{schedule, autotune, graph, cpu_exec}`).
+- **Recently shipped & planned compiler work:**
+  - **Shipped (`v0.2.0`–`v0.3.0`):** Go-style structural `interface` types (`v0.2.0`), `9×–164×` smaller binaries (`v0.3.0`, minimal binary `4 MiB -> 25 KiB`), `zest cache` LRU management, Linux kernel freestanding codegen, and 115 Lean 4 theorems (0 `sorry`).
+  - **Planned:** Live Apple Silicon Metal hardware validation, `aarch64` large struct returns (`sret`), faster switch-heavy state machines, a parallel linker, incremental relinking, and a pure-Zest static `libc`.
 
 ---
 

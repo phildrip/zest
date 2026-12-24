@@ -2,7 +2,7 @@
 
 This tutorial shows how to write a memory-safe GPU compute kernel in Core Zest (`.zest`), compile it without LLVM, and run it on CPU (`SimGpu`) and on a live GPU (Vulkan 1.2+ or bare-metal AMD `/dev/kfd`).
 
-> **Current GPU backend support (`v0.1.0` preview):** `std.zest.gpu` runs on **`SimGpu`** (deterministic CPU simulator on any machine), **Vulkan 1.2+** (`PhysicalStorageBuffer64`), and bare-metal **AMD `/dev/kfd`** (`gfx90c`). NVIDIA PTX and Apple Metal backends are planned.
+> **Current GPU backend support (`v0.3.0`):** One Core `.zest` kernel compiles zero-LLVM through `ZestSSA` to **NVIDIA PTX 7.8** (`ZEST_SSA_PTX=1` → `std.zest.gpu.cuda` via `dlopen("libcuda.so.1")`), bare-metal **AMD `/dev/kfd`** (`ZEST_SSA_AMDGCN=1`, `gfx90c`), **Apple Metal MSL 2.4** (`ZEST_SSA_MSL=1`, codegen verified via `clang++-17 -Werror` + 128-thread `std::barrier<>` parity), and **Vulkan 1.2+** (`ZEST_SSA_SPIRV=1`, `PhysicalStorageBuffer64`), alongside **`SimGpu`** deterministic CPU simulation.
 
 ---
 

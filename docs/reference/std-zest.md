@@ -167,9 +167,16 @@ Thread-safe, cross-platform `std.mem.Allocator` wrapper tracking `alloc_objects`
 
 ---
 
-## GPU Compute & Zero-Sync Tracing (`std.zest.gpu`, `std.zest.gpu.trace`)
+## GPU Compute, Auto-Scheduling & Zero-Sync Tracing (`std.zest.gpu`, `std.zest.gpu.trace`)
 
-Experimental `v0.1.0` preview for descriptor-free compute kernels written in Core `.zest`:
+Zero-LLVM, descriptor-free GPU compute stack written around one Core `.zest` kernel language (`-fzest`) targeting NVIDIA PTX 7.8, AMD AMDGCN `.hsaco`, Apple Metal MSL 2.4, Vulkan SPIR-V 1.6, deterministic `SimGpu`, and SIMD CPU execution:
 
-- **`std.zest.gpu` & `std.zest.gpu.kernel`:** `GlobalSlice`, `ConstGlobalSlice`, `SharedBuf`, `PushRoot`, `Dispatch`, `Device` (`SimGpu` / Vulkan 1.2+), `DevicePtr`, `GpuBuffer`, `GpuArena`, bare-metal AMD `kfd.KfdDevice`, and `layout.Layout`/`Swizzle`. Full contracts in [GPU Kernel & Runtime API Reference](gpu-kernel-api.md).
-- **`std.zest.gpu.trace`:** Zero-sync Wave64 hardware execution tracer (`TraceSession`, `DispatchMeta`, `HostSpan`, `WaveRecord`, `KernargTrailer`, `ClockCalib`, `TraceSummary`, `PerfettoOptions`, `writeSummaryTable`, `writeSummaryJson`, `writePerfettoJson`). Full contracts in [GPU Trace Reference](gpu-trace.md).
+- **`std.zest.gpu` & `std.zest.gpu.kernel`:** `GlobalSlice`, `ConstGlobalSlice` (`len`, `isAligned`, global `u32`/`u64` atomics), `SharedBuf` (`cpAsync16FromGlobal`, `ldMatrixX4*`, `ldMatrixX2*`), `PushRoot`, `Dispatch` (`groupIdZ`, `cpAsyncCommit`/`cpAsyncWaitGroup`, `mmaM16N8K16F16*`, `quadAdd`/`quadMax`, `packF16x2`, `f16ToF32`), Layer 0 `Device` (`SimGpu` / Vulkan 1.2+), `DevicePtr`, `gpu.Buffer` (alias `GpuBuffer`), `gpu.Arena` (alias `GpuArena`), bare-metal AMD `kfd.KfdDevice`, and `layout.Layout`/`Swizzle`.
+- **`std.zest.gpu.cuda`:** Pure-Zest dynamic NVIDIA CUDA Driver API (`dlopen("libcuda.so.1")`, zero CUDA SDK/nvcc/LLVM) with `Device` (alias `CudaDevice`), `Error` (alias `CudaError`), `Buffer(T)` (`uploadAt`), `Module.loadPtx`, `Function` (`setMaxDynamicSharedBytes`, `launchWithShared`), and `Event`.
+- **`std.zest.gpu.schedule` (`schedule.zest`):** Pure Core `.zest` capability descriptors (`DeviceCaps`, `CpuDeviceCaps`), composable schedule enums/structs (`GemmSchedule`, `GemvSchedule`, `MmaGemmSchedule`, `HeteroPlan`, `OpProfile`), and zero-allocation rankers (`rankGemmSchedules`, `rankGemvSchedules`, `rankMmaGemmSchedules`, `rankHeteroPlans`).
+- **`std.zest.gpu.autotune` (`autotune.zig`):** 3-OS atomic disk-cached auto-tuner (`CacheKey`, `TunePolicy`, `TuneSource`, `tune()`, `resolveDefaultCacheDir()`).
+- **`std.zest.gpu.graph` (`graph.zest`):** Pure Core `.zest` fixed-capacity lazy compute-graph op-fusion (`fuse()`) and 256-byte-aligned largest-first interval-coloring `GpuArena` planner (`planMemory()`, `verifyArenaPlan()`).
+- **`std.zest.gpu.cpu_exec` (`cpu_exec.zig`):** `detectHostCpuCaps()`, zero-fallback `ZestSSA` SIMD `gemmF32Rows`, `q4GemvRows`, `moeExpertsQ4`, and concurrent `runHeteroSplit()`.
+- **`std.zest.gpu.trace` (`trace.zest`):** Zero-sync Wave64 hardware execution tracer (`TraceSession`, `DispatchMeta`, `HostSpan`, `WaveRecord`, `KernargTrailer`, `ClockCalib`, `TraceSummary`, `PerfettoOptions`, `writeSummaryTable`, `writeSummaryJson`, `writePerfettoJson`, `writePerfettoProtoGz`).
+
+See [GPU Kernel & Runtime API Reference](gpu-kernel-api.md), [Portable GPU Auto-Scheduling, Graph Fusion & Hetero CPU+GPU](../guides/portable-gpu-autosched.md), and [GPU Trace Reference](gpu-trace.md).

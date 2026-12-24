@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zest — Fast, safe code, fast.</title>
-  <meta name="description" content="A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, no LLVM, structured async I/O, Go-style interfaces, and experimental GPU compute.">
+  <meta name="description" content="A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, no LLVM, structured async I/O, Go-style interfaces, and 4 zero-LLVM GPU backends.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.2.0</span>
+          <span class="brand-ver">v0.3.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -33,16 +33,16 @@
     <div class="container hero-inner">
       <h1>Fast, safe code, fast.</h1>
       <p class="lead">
-        A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, and no LLVM. One binary ships the compiler, structured async I/O, Go-style interfaces, profiler, language server, and experimental GPU compute.
+        A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, and no LLVM. One binary ships the compiler, structured async I/O, Go-style interfaces, profiler, language server, and four zero-LLVM GPU backends.
       </p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="install.html">Install v0.2.0</a>
+        <a class="btn btn-primary" href="install.html">Install v0.3.0</a>
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
-      <ul class="stat-chips" aria-label="v0.2.0 highlights">
+      <ul class="stat-chips" aria-label="v0.3.0 highlights">
         <li class="stat-chip"><strong>0.90 s</strong><span>clean HTTP build (22 ms incremental)</span></li>
-        <li class="stat-chip"><strong>No LLVM</strong><span>self-hosted ZestSSA backend</span></li>
-        <li class="stat-chip"><strong>No GC or lifetimes</strong><span>compile-time memory safety</span></li>
+        <li class="stat-chip"><strong>4 GPU Backends</strong><span>PTX, AMDGCN, Metal MSL &amp; SPIR-V, zero LLVM</span></li>
+        <li class="stat-chip"><strong>25 KiB</strong><span>minimal binary (9&times;&ndash;164&times; smaller in v0.3.0)</span></li>
       </ul>
     </div>
   </section>
@@ -70,9 +70,9 @@
           </p>
         </article>
         <article class="feature-card">
-          <h3>GPU Compute</h3>
+          <h3>GPU Compute (4 Zero-LLVM Backends)</h3>
           <p>
-            Write safe <code>.zest</code> GPU kernels compiled zero-LLVM via <code>ZestSSA</code> to Vulkan 1.2+ (SPIR-V 1.6) or direct Linux AMD GPUs, plus deterministic <code>SimGpu</code> CPU dispatch simulation. Experimental in <code>v0.2.0</code> and likely to change. <a href="gpu.html">GPU Compute &rarr;</a>
+            Write safe <code>.zest</code> kernels once and compile zero-LLVM via <code>ZestSSA</code> to NVIDIA PTX 7.8 (pure-Zest <code>libcuda.so.1</code>, hitting <strong>168.65 TFLOP/s</strong> on RTX 4090), AMD AMDGCN <code>/dev/kfd</code> (beating <code>llama.cpp</code> Vulkan on Gemma-4 26B), Apple Metal MSL 2.4, and Vulkan SPIR-V 1.6, plus auto-scheduling, op-graph fusion, and hetero CPU+GPU execution. <a href="gpu.html">GPU Compute &rarr;</a>
           </p>
         </article>
       </div>
@@ -300,10 +300,10 @@ pub fn run() ?u8 {
           <strong>Go-style interfaces:</strong> Structural polymorphism with <code>.as(T)</code> downcasting and read-only <code>.Const</code> views, with no <code>impl</code> boilerplate.
         </li>
         <li>
-          <strong>Developer &amp; AI-agent experience:</strong> Built-in multi-file language server (<code>zest lsp</code> with starter configs in <code>editors/</code> for VS Code, Neovim, and Helix), <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an official agent skill (<code>npx skills add phildrip/zest</code>).
+          <strong>Developer &amp; AI-agent experience:</strong> Built-in multi-file language server (<code>zest lsp</code> with starter configs in <code>editors/</code> for VS Code, Neovim, and Helix), <code>zest cache</code> LRU management, <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an official agent skill (<code>npx skills add phildrip/zest</code>).
         </li>
         <li>
-          <strong>Built-in profiling, tracing &amp; budgets:</strong> Native Linux <code>pprof</code> CPU profiling, zero-dependency Perfetto <code>.pftrace.gz</code> GPU timelines (<code>std.zest.gpu.trace</code>), and test-time allocation budgets (<code>AllocBudget</code>) in the same single binary.
+          <strong>Built-in profiling, tracing, kernel codegen &amp; proofs:</strong> Native Linux <code>pprof</code> CPU profiling, zero-dependency Perfetto <code>.pftrace.gz</code> GPU timelines (<code>std.zest.gpu.trace</code>), freestanding Linux kernel GP-only + retpoline codegen (<code>objtool</code> 0 warnings), test-time <code>AllocBudget</code>, and 115 Lean 4 theorems (0 <code>sorry</code>).
         </li>
       </ul>
     </section>
@@ -333,7 +333,7 @@ pub fn run() ?u8 {
         </li>
       </ul>
       <p class="muted">
-        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. Experimental <a href="gpu.html">GPU Compute</a> (<code>std.zest.gpu</code>) ships in <code>v0.2.0</code> for CPU simulation (<code>SimGpu</code>), Vulkan 1.2+, and direct Linux AMD GPUs, with NVIDIA and Apple Metal planned.
+        Compile-time safety (<code>-fzest</code>) works on every supported target. WebAssembly (<code>wasm32</code>) and other architectures compile via the built-in non-LLVM backends. <a href="gpu.html">GPU Compute</a> (<code>std.zest.gpu</code>) compiles zero-LLVM to NVIDIA PTX 7.8, Linux AMD <code>/dev/kfd</code>, Apple Metal MSL 2.4 (codegen verified via <code>clang++-17 -Werror</code> + C++20 <code>std::barrier&lt;&gt;</code> parity), Vulkan 1.2+, deterministic <code>SimGpu</code>, and heterogeneous CPU+GPU execution.
       </p>
     </section>
 
@@ -380,11 +380,11 @@ pub fn run() ?u8 {
         </a>
         <a class="nav-card" href="gpu.html">
           <span class="nav-card-title">GPU Compute <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Experimental (and likely to change) checked <code>.zest</code> compute kernels for Vulkan 1.2+ and direct Linux AMD hardware, plus deterministic <code>SimGpu</code> simulation and Perfetto tracing.</span>
+          <span class="nav-card-desc">One checked <code>.zest</code> kernel language compiled zero-LLVM to NVIDIA PTX, AMD <code>/dev/kfd</code>, Apple Metal MSL, and Vulkan SPIR-V, plus auto-scheduling, op-graph fusion, hetero CPU+GPU, and Perfetto tracing.</span>
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Build times, CPU kernels, and async HTTP throughput measured against C, Rust, Go, and Zig, including where LLVM still wins.</span>
+          <span class="nav-card-desc">Build times, binary sizes, CPU kernels, async HTTP throughput, and live RTX 4090 &amp; AMD <code>/dev/kfd</code> GPU benchmarks against C, Rust, Go, Zig, cuBLAS, PyTorch, and <code>llama.cpp</code>.</span>
         </a>
         <a class="nav-card" href="docs/index.html">
           <span class="nav-card-title">Documentation <span class="nav-card-arrow">&rarr;</span></span>
@@ -392,7 +392,7 @@ pub fn run() ?u8 {
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Where Zest splits from Zig <code>0.17.1</code>, known gaps in <code>v0.2.0</code>, and what is planned for <code>v0.3.0</code> and <code>v1.0</code>.</span>
+          <span class="nav-card-desc">Where Zest splits from Zig <code>0.17.1</code>, what shipped in <code>v0.3.0</code>, known gaps, and what is planned next toward <code>v1.0</code>.</span>
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
@@ -404,7 +404,7 @@ pub fn run() ?u8 {
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

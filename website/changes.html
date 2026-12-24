@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changes &amp; Roadmap — Zest</title>
-  <meta name="description" content="What Zest changes from Zig, what is still rough, and the roadmap from v0.2.0 to v1.0.">
+  <meta name="description" content="What Zest changes from Zig, v0.3.0 release highlights, what is still rough, and the roadmap to v1.0.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.2.0</span>
+          <span class="brand-ver">v0.3.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -33,7 +33,7 @@
     <div class="container hero-inner">
       <h1>Changes &amp; Roadmap</h1>
       <p class="lead">
-        What Zest adds on top of Zig <code>0.17.1</code>, what is still rough in <code>v0.2.0</code>, and where the language is headed next.
+        What Zest adds on top of Zig <code>0.17.1</code>, what shipped in <code>v0.3.0</code>, what is still rough, and where the language is headed next.
       </p>
     </div>
   </section>
@@ -44,7 +44,7 @@
       Existing <code>.zig</code> files, build scripts, packages, and ZLS work unchanged because <code>builtin.zig_version</code> stays compatible, so you can adopt <code>.zest</code> safety one file at a time.
     </p>
     <p>
-      Zest adds opt-in compile-time memory safety (<code>-fzest</code>), the <code>ZestSSA</code> backend, the <code>std.zest</code> standard library, and 50 Lean 4 proofs. It also tightens shared-library symbol visibility so internal helpers are not leaked (14 exported symbols instead of 111).
+      Zest adds opt-in compile-time memory safety (<code>-fzest</code>), the <code>ZestSSA</code> CPU and 4-backend GPU compiler, the <code>std.zest</code> standard library, and 115 Lean 4 proofs (0 <code>sorry</code>). It also tightens shared-library symbol visibility so internal helpers are not leaked (14 exported symbols instead of 111).
     </p>
 
     <details class="disclosure">
@@ -55,13 +55,13 @@
             <thead>
               <tr>
                 <th>Area</th>
-                <th>Zest <code>v0.2.0</code></th>
+                <th>Zest <code>v0.3.0</code></th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Self-hosted optimizing backend (<code>ZestSSA</code>) written in Zest, with incremental function caching and no LLVM. Targets Linux <code>x86_64</code> (1.26&times; faster on 10 CPU benchmarks and 14.0&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code> (ARM64 SIMD vectorization, 338.6 ms vs LLVM 354.3 ms on Cortex-A76), Windows <code>x86_64</code>, macOS Apple Silicon, Android &amp; iOS <code>aarch64</code> cross-compilation (native ARM64 objects and static libraries for JNI, Swift, and C interop), and experimental GPU compute (Vulkan/SPIR-V and direct Linux AMD GPUs). WebAssembly (<code>wasm32</code>) and other architectures use built-in non-LLVM backends, while <code>-fzest</code> safety runs on every supported target.</td>
+                <td>Self-hosted optimizing backend (<code>ZestSSA</code>) written in Zest, with incremental function caching, 9&times;&ndash;164&times; smaller binaries, and no LLVM. Targets Linux <code>x86_64</code> (including freestanding GP-only + retpoline kernel codegen passing <code>objtool</code> with 0 warnings), Linux <code>aarch64</code>, Windows <code>x86_64</code>, macOS Apple Silicon, Android &amp; iOS <code>aarch64</code> cross-compilation, and four zero-LLVM GPU backends (NVIDIA PTX 7.8, AMD <code>gfx90c</code> <code>.hsaco</code>, Apple Metal MSL 2.4, and Vulkan SPIR-V 1.6).</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
@@ -69,11 +69,11 @@
               </tr>
               <tr>
                 <td><strong>Standard Library</strong></td>
-                <td>Adds <code>std.zest</code>: <code>Arena</code>, <code>Box</code>, <code>OwnedSlice</code>, <code>OutSlice</code>, <code>SlotMap</code>, <code>Mutex</code>, <code>Scope</code>, <code>TaskGroup</code>, <code>Channel</code>, <code>Future</code>, native async I/O on <code>io_uring</code>, <code>IOCP</code>, and <code>kqueue</code>, deterministic <code>SimIo</code>, Linux <code>pprof</code>, and experimental <code>std.zest.gpu</code> + <code>std.zest.gpu.trace</code>.</td>
+                <td>Adds <code>std.zest</code>: <code>Arena</code>, <code>Box</code>, <code>OwnedSlice</code>, <code>OutSlice</code>, <code>SlotMap</code>, <code>Mutex</code>, <code>Scope</code>, <code>TaskGroup</code>, <code>Channel</code>, <code>Future</code>, native async I/O on <code>io_uring</code>, <code>IOCP</code>, and <code>kqueue</code>, deterministic <code>SimIo</code>, Linux <code>pprof</code>, and the full <code>std.zest.gpu</code> stack (<code>kernel</code>, <code>cuda</code>, <code>kfd</code>, <code>schedule</code>, <code>autotune</code>, <code>graph</code>, <code>cpu_exec</code>, <code>sim_gpu</code>, <code>trace</code>).</td>
               </tr>
               <tr>
                 <td><strong>Formal Proofs</strong></td>
-                <td><code>proofs/lean4/</code> contains 50 machine-checked Lean 4 theorems, 233 differential <code>ZestSSA</code> backend tests, and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
+                <td><code>proofs/lean4/</code> contains 115 machine-checked Lean 4 theorems (0 <code>sorry</code>), including 65 theorems for a formally verified Core <code>.zest</code> HTTP/1.1 parser auto-exported via <code>zest2lean</code> (1.34 GB/s, 92.5% of <code>gcc -O3</code>), plus 233 differential <code>ZestSSA</code> backend tests and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
               <tr>
                 <td><strong>Shared-Library Exports</strong></td>
@@ -90,16 +90,27 @@
     </details>
 
     <h2>What Is Still Rough</h2>
-    <p>Known gaps in <code>v0.2.0</code>:</p>
+    <p>Known gaps in <code>v0.3.0</code>:</p>
     <ul>
+      <li><strong>Apple Metal live hardware timing:</strong> <code>ZEST_SSA_MSL=1</code> passes 12/12 <code>msl_test</code>, compiles cleanly under <code>clang++-17 -std=c++20 -Wall -Wextra -Werror</code>, and passes 128-thread <code>std::barrier&lt;&gt;</code> <code>stages=2</code> parity, but has not yet been benchmarked on local Apple Silicon hardware.</li>
+      <li><strong>Selected GPU shape gaps:</strong> RTX 4090 <code>2048&sup3;</code> FP16&rarr;FP32 GEMM sits at 95.5% of <code>cublasGemmEx</code> (143.63 vs 150.34 TFLOP/s), and Qwen3-4B <code>T=1024</code> prefill sits at 84.7% of PyTorch FlashAttn SDPA (13,051 tok/s).</li>
       <li><strong>Some ARM64 float-struct returns:</strong> Returning a 3- or 4-element float or vector struct by value on ARM64 still skips Zest's optimizer and uses Zig's unoptimized code generator.</li>
       <li><strong>Compiling standalone <code>.c</code> source files without LLVM:</strong> Builds without LLVM handle <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) still requires an external C compiler.</li>
-      <li><strong>Binary size:</strong> Compiled binaries are currently larger than LLVM's; size optimizations and deduplication are planned for <code>v0.3.0</code>.</li>
-      <li><strong>Switch-heavy state machines:</strong> Large switch-driven loops, like Zig's own source tokenizer, still run slower than LLVM.</li>
-      <li><strong>GPU backends:</strong> Experimental GPU compute (<code>std.zest.gpu</code>) supports CPU simulation (<code>SimGpu</code>), Vulkan 1.2+, and direct Linux AMD GPUs; NVIDIA and Apple Metal backends are planned.</li>
+      <li><strong>Switch-heavy state machines:</strong> Large switch-driven loops, like Zig's own source tokenizer, still run slower than LLVM (~7.4%).</li>
     </ul>
 
     <h2>Roadmap</h2>
+
+    <h3><code>v0.3.0</code> &mdash; Four Zero-LLVM GPU Backends, Tensor Cores, Small Binaries &amp; Kernel Codegen <span class="badge badge-pass">Released</span></h3>
+    <ul>
+      <li><strong>Four zero-LLVM GPU backends from one Core <code>.zest</code> kernel language:</strong> Added NVIDIA PTX 7.8 (<code>ZEST_SSA_PTX=1</code> + pure-Zest <code>std.zest.gpu.cuda</code> via <code>dlopen("libcuda.so.1")</code>) and structured Apple Metal MSL 2.4 (<code>ZEST_SSA_MSL=1</code>, 0 <code>goto</code>s, <code>metal::simdgroup_multiply_accumulate</code>) alongside AMD AMDGCN <code>.hsaco</code> (<code>/dev/kfd</code>) and Vulkan SPIR-V 1.6.</li>
+      <li><strong>Tensor Core GEMM &amp; FlashAttention-2 without LLVM or CUDA SDK:</strong> Added <code>mma.sync.aligned.m16n8k16</code>, <code>cp.async</code>, <code>ldmatrix</code>, 4-lane <code>quadAdd</code>/<code>quadMax</code>, <code>packF16x2</code>, and opt-in dynamic SMEM up to 99 KiB. Hits <strong>168.65 TFLOP/s</strong> on RTX 4090 <code>4096&sup3;</code> (+10.1% vs <code>cublasGemmEx</code>, 66/66 <code>ptxas</code> 0 spills); Qwen3-0.6B/4B beats PyTorch <code>torch.compile</code> CUDA graphs on decode (427.4 / 101.9 tok/s) with zero-spill Tensor Core FlashAttention-2 (16/16 exact parity) and runs the same <code>.zest</code> kernels at 28.1 tok/s on AMD <code>/dev/kfd</code>.</li>
+      <li><strong>Bare-metal AMD <code>/dev/kfd</code> beats <code>llama.cpp</code> Vulkan:</strong> Hardware <code>v_cvt_f32_f16</code> (65,536/65,536 bit-exact), Gemma-4 26B-A4B <code>Q4_0</code> FP16 scales (18 B/32w, -1.47 GiB), fused kernels, and auto-scheduling reach <strong>16.98 tok/s</strong> (44.27 GB/s LM head, 32/32 exact tokens) vs <code>llama.cpp</code> Vulkan RADV's 16.96 tok/s.</li>
+      <li><strong>Portable GPU scheduling, graph fusion &amp; hetero CPU+GPU:</strong> Shipped <code>std.zest.gpu.schedule</code>, atomic 3-OS disk-cached <code>autotune</code>, compute-graph op-fusion + 256-byte interval-coloring <code>GpuArena</code> planner (<code>graph</code>: Gemma-4 24&rarr;13 dispatches, -70.6% scratch), and persistent zero-<code>munmap</code> SIMD <code>cpu_exec</code> (Ryzen 7 5700G <code>4096&sup3;</code> 60% GPU + 40% CPU hits <strong>530.7 GFLOP/s</strong>, 1.66&times; over GPU-only; live zero-copy UMA Qwen3-0.6B prefill speeds up <strong>1.27&ndash;1.45&times;</strong> with 12/12 exact parity).</li>
+      <li><strong>9&times;&ndash;164&times; smaller binaries &amp; cache tooling:</strong> Minimal binary drops from 4 MiB to <strong>25 KiB</strong>, benchmark kernels from 6.7 MiB to <strong>728 KiB</strong>; added <code>zest cache</code> (<code>status</code>/<code>clean</code>/<code>prune</code> with LRU eviction) and host <code>uname</code> reporting in <code>zest doctor</code>.</li>
+      <li><strong>Linux kernel freestanding codegen:</strong> GP-only <code>ZestSSA</code> (<code>-sse2+soft_float</code>), external retpoline thunks (<code>__x86_indirect_thunk_*</code>), and <code>-fno-function-sections</code> / <code>-fno-data-sections</code> passing <code>objtool</code> with 0 warnings.</li>
+      <li><strong>Formally verified HTTP/1.1 parser:</strong> Core <code>.zest</code> HTTP/1.1 parser auto-exported to Lean 4 via <code>zest2lean</code> (65 new theorems, <strong>115 total</strong>, 0 <code>sorry</code>) running at <strong>1.34 GB/s</strong> (92.5% of <code>gcc -O3</code>).</li>
+    </ul>
 
     <h3><code>v0.2.0</code> &mdash; Interfaces, Tooling &amp; Backend Speed <span class="badge badge-pass">Released</span></h3>
     <ul>
@@ -118,11 +129,11 @@
       <li>50 machine-checked Lean 4 theorems and 233 differential backend tests.</li>
     </ul>
 
-    <h3><code>v0.3.0</code> &mdash; GPU Backends &amp; Scale <span class="badge badge-wip">Next</span></h3>
+    <h3><code>v0.4.0</code> &mdash; Linker Speed, Apple Silicon Hardware &amp; Scale <span class="badge badge-wip">Next</span></h3>
     <ul>
-      <li>Expand GPU compute support to NVIDIA and Apple Metal.</li>
-      <li>Shrink compiled binary sizes toward LLVM parity and optimize remaining ARM64 edge cases.</li>
-      <li>Add a faster parallel linker, incremental relinking, and broader standalone C library support.</li>
+      <li>Live Apple Silicon Metal hardware benchmarks and runtime host wrapper alongside NVIDIA CUDA and AMD <code>/dev/kfd</code>.</li>
+      <li>Optimize remaining ARM64 <code>sret</code> edge cases and switch-heavy state machines.</li>
+      <li>Faster parallel linker, incremental relinking, and broader standalone C library support.</li>
     </ul>
 
     <h3><code>v1.0</code> &mdash; Self-Hosted Verified Toolchain <span class="badge badge-wip">Target</span></h3>
@@ -134,7 +145,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.2.0 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
