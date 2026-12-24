@@ -20,6 +20,7 @@
 
 const std = @import("../../std.zig");
 const builtin = @import("builtin");
+const schedule = @import("schedule.zest");
 
 /// CUDA Driver API result code (`CUresult` in `<cuda.h>`).
 pub const CUresult = c_int;
@@ -39,8 +40,14 @@ pub const CUdeviceptr = u64;
 const cuda_success: CUresult = 0;
 const cuda_error_out_of_memory: CUresult = 2;
 
+const cu_device_attr_max_threads_per_block: c_int = 1;
+const cu_device_attr_max_shared_memory_per_block: c_int = 8;
+const cu_device_attr_warp_size: c_int = 10;
+const cu_device_attr_multiprocessor_count: c_int = 16;
+const cu_device_attr_l2_cache_size: c_int = 38;
 const cu_device_attr_cc_major: c_int = 75;
 const cu_device_attr_cc_minor: c_int = 76;
+const cu_device_attr_max_registers_per_multiprocessor: c_int = 82;
 
 const cu_jit_info_log_buffer: c_int = 3;
 const cu_jit_info_log_buffer_size_bytes: c_int = 4;
@@ -181,6 +188,16 @@ pub const CudaDevice = struct {
     name_buf: [max_device_name_bytes]u8 = @splat(0),
     name_len: u16 = 0,
     cc: ComputeCapability = .{ .major = 0, .minor = 0 },
+    caps: schedule.DeviceCaps = .{
+        .backend = .cuda,
+        .arch_id = 0,
+        .subgroup_size = 32,
+        .cu_count = 0,
+        .max_shared_mem_per_wg = 0,
+        .max_threads_per_wg = 0,
+        .regs_per_cu = 0,
+        .l2_cache_bytes = 0,
+    },
     last_error: CUresult = cuda_success,
     jit_log_buf: [max_jit_log_bytes]u8 = @splat(0),
     jit_log_len: u32 = 0,
@@ -225,6 +242,33 @@ pub const CudaDevice = struct {
         try self.check(self.api.cuDeviceGetAttribute(&minor, cu_device_attr_cc_minor, dev));
         self.cc = .{ .major = major, .minor = minor };
 
+        var sm_count: c_int = 0;
+        var warp_size: c_int = 0;
+        var max_smem: c_int = 0;
+        var max_threads: c_int = 0;
+        var regs_per_sm: c_int = 0;
+        var l2_bytes: c_int = 0;
+        try self.check(self.api.cuDeviceGetAttribute(&sm_count, cu_device_attr_multiprocessor_count, dev));
+        try self.check(self.api.cuDeviceGetAttribute(&warp_size, cu_device_attr_warp_size, dev));
+        try self.check(self.api.cuDeviceGetAttribute(&max_smem, cu_device_attr_max_shared_memory_per_block, dev));
+        try self.check(self.api.cuDeviceGetAttribute(&max_threads, cu_device_attr_max_threads_per_block, dev));
+        try self.check(self.api.cuDeviceGetAttribute(&regs_per_sm, cu_device_attr_max_registers_per_multiprocessor, dev));
+        // L2 cache size may be unsupported on older virtualized GPUs; tolerate failure cleanly.
+        if (self.api.cuDeviceGetAttribute(&l2_bytes, cu_device_attr_l2_cache_size, dev) != cuda_success) {
+            l2_bytes = 0;
+        }
+        const arch_id: u32 = (@as(u32, @intCast(@max(major, 0))) *| 10) +| @as(u32, @intCast(@max(minor, 0)));
+        self.caps = .{
+            .backend = .cuda,
+            .arch_id = arch_id,
+            .subgroup_size = @intCast(@max(warp_size, 32)),
+            .cu_count = @intCast(@max(sm_count, 1)),
+            .max_shared_mem_per_wg = @intCast(@max(max_smem, 0)),
+            .max_threads_per_wg = @intCast(@max(max_threads, 0)),
+            .regs_per_cu = @intCast(@max(regs_per_sm, 0)),
+            .l2_cache_bytes = @intCast(@max(l2_bytes, 0)),
+        };
+
         var ctx: CUcontext = undefined;
         try self.check(self.api.cuCtxCreate_v2(&ctx, 0, dev));
         self.ctx = ctx;
@@ -253,6 +297,11 @@ pub const CudaDevice = struct {
     /// Returns the GPU's compute capability (`major`, `minor`, e.g. `7, 5` for `sm_75`).
     pub fn computeCapability(self: *const CudaDevice) ComputeCapability {
         return self.cc;
+    }
+
+    /// Returns hardware capabilities queried from `cuDeviceGetAttribute` for scheduling.
+    pub fn deviceCaps(self: *const CudaDevice) schedule.DeviceCaps {
+        return self.caps;
     }
 
     /// Blocks until all work submitted on the current CUDA context completes.

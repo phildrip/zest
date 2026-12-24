@@ -41,6 +41,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const assert = std.debug.assert;
+const schedule = @import("schedule.zest");
 
 // --- Linux ioctl encoding helpers matching <asm-generic/ioctl.h> ---
 
@@ -387,6 +388,30 @@ pub const TopologyInfo = struct {
         const minor = (self.gfx_target_version / 100) % 100;
         const step = self.gfx_target_version % 100;
         return std.fmt.bufPrint(out, "gfx{d}{d}{x}", .{ major, minor, step }) catch "gfx???";
+    }
+
+    /// Converts parsed KFD sysfs topology properties into portable `schedule.DeviceCaps`.
+    pub fn deviceCaps(self: TopologyInfo) schedule.DeviceCaps {
+        const lds_bytes: u32 = if (self.lds_size_in_kb > 0) self.lds_size_in_kb *| 1024 else 64 * 1024;
+        const wave: u32 = if (self.wave_front_size > 0) self.wave_front_size else 64;
+        const cus: u32 = self.cuCount();
+        // Vega/GCN/CDNA expose 256 VGPRs/SIMD (wave64); RDNA exposes 1024 VGPRs/SIMD (wave32).
+        const vgprs_per_simd: u32 = if (wave == 32) 1024 else 256;
+        const computed_regs: u32 = if (self.simd_per_cu > 0 and wave > 0)
+            self.simd_per_cu *| vgprs_per_simd *| wave
+        else
+            65536;
+        const regs_per_cu: u32 = @max(computed_regs, 65536);
+        return .{
+            .backend = .kfd,
+            .arch_id = self.gfx_target_version,
+            .subgroup_size = wave,
+            .cu_count = if (cus > 0) cus else 1,
+            .max_shared_mem_per_wg = lds_bytes,
+            .max_threads_per_wg = 1024,
+            .regs_per_cu = regs_per_cu,
+            .l2_cache_bytes = 1024 * 1024,
+        };
     }
 };
 
@@ -1126,6 +1151,11 @@ pub const KfdDevice = struct {
         try self.submitAndWait(sig);
     }
 
+    /// Returns the discovered hardware topology metadata for scheduling and diagnostics.
+    pub fn deviceCaps(self: *const KfdDevice) schedule.DeviceCaps {
+        return self.topology.deviceCaps();
+    }
+
     /// Blocks until the AQL ring has at least one free slot below `ring_capacity`.
     ///
     /// Uses modular subtraction `packet_idx -% rptr` to stay wraparound-safe and
@@ -1775,8 +1805,7 @@ inline fn clflush(addr: usize) void {
         asm volatile ("clflush (%%rax)"
             :
             : [p] "{rax}" (ptr),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
 }
 

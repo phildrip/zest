@@ -778,3 +778,46 @@ test "kfd: aqlKernelHeader encodes exact HSA 2.11 barrier and fence scope bits" 
     try testing.expect((kfd.MemFlags.noncoherent_userptr & kfd.MemFlags.uncached) == 0);
     try testing.expect((kfd.MemFlags.default_userptr & kfd.MemFlags.coherent) != 0);
 }
+
+test "kfd: TopologyInfo.deviceCaps models Vega Wave64 and RDNA Wave32 register files" {
+    const vega: kfd.TopologyInfo = .{
+        .gfx_target_version = 90012,
+        .simd_count = 32,
+        .simd_per_cu = 4,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 64,
+    };
+    const vega_caps = vega.deviceCaps();
+    try testing.expectEqual(@as(u32, 8), vega_caps.cu_count);
+    try testing.expectEqual(@as(u32, 64), vega_caps.subgroup_size);
+    try testing.expectEqual(@as(u32, 65536), vega_caps.max_shared_mem_per_wg);
+    try testing.expectEqual(@as(u32, 65536), vega_caps.regs_per_cu); // 4 * 256 * 64
+
+    const rdna_w32: kfd.TopologyInfo = .{
+        .gfx_target_version = 110000,
+        .simd_count = 96,
+        .simd_per_cu = 2,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 32,
+    };
+    const rdna_caps = rdna_w32.deviceCaps();
+    try testing.expectEqual(@as(u32, 48), rdna_caps.cu_count);
+    try testing.expectEqual(@as(u32, 32), rdna_caps.subgroup_size);
+    try testing.expectEqual(@as(u32, 65536), rdna_caps.regs_per_cu); // 2 * 1024 * 32
+
+    const rdna_4simd: kfd.TopologyInfo = .{
+        .gfx_target_version = 110000,
+        .simd_count = 192,
+        .simd_per_cu = 4,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 32,
+    };
+    try testing.expectEqual(@as(u32, 131072), rdna_4simd.deviceCaps().regs_per_cu); // 4 * 1024 * 32
+
+    // Zero fields fall back safely without division by zero or tiny register budget.
+    const empty_caps = (kfd.TopologyInfo{}).deviceCaps();
+    try testing.expectEqual(@as(u32, 1), empty_caps.cu_count);
+    try testing.expectEqual(@as(u32, 64), empty_caps.subgroup_size);
+    try testing.expectEqual(@as(u32, 65536), empty_caps.max_shared_mem_per_wg);
+    try testing.expectEqual(@as(u32, 65536), empty_caps.regs_per_cu);
+}

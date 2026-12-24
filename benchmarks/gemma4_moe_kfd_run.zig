@@ -25,6 +25,8 @@ const linux = std.os.linux;
 const testing = std.testing;
 const kfd = std.zest.gpu.kfd;
 const gk = std.zest.gpu.kernel;
+const schedule = std.zest.gpu.schedule;
+const autotune = std.zest.gpu.autotune;
 const trace = std.zest.gpu.trace;
 
 pub const default_trace_out_path = "/home/phil/scratch/zest-work/gemma4_kfd_zest_trace/gemma4_30l_trace.perfetto.json";
@@ -729,8 +731,15 @@ pub fn packRopeDims(n_q_heads: u32, n_kv_heads: u32, head_dim: u32, rotary_pairs
 const HsacoBytes = struct {
     arena: std.heap.ArenaAllocator,
     blobs: [KfdKernels.names.len][]u8,
+    q4_variants: [schedule.default_q4_gemv_schedules.len]?[]u8,
+    mgu_variants: [schedule.default_moe_gate_up_schedules.len]?[]u8,
+    mdown_variants: [schedule.default_moe_down_schedules.len]?[]u8,
 
-    fn readAll(gpa: std.mem.Allocator, dir: []const u8) !HsacoBytes {
+    fn readOptional(aa: std.mem.Allocator, path: [:0]const u8) ?[]u8 {
+        return readEntireFileAlloc(aa, path) catch null;
+    }
+
+    fn readAll(gpa: std.mem.Allocator, dir: []const u8, load_variants: bool) !HsacoBytes {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const aa = arena.allocator();
@@ -741,7 +750,32 @@ const HsacoBytes = struct {
             const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}.hsaco", .{ dir, name }, 0);
             blobs[i] = try readEntireFileAlloc(aa, path);
         }
-        return .{ .arena = arena, .blobs = blobs };
+
+        var q4_v: [schedule.default_q4_gemv_schedules.len]?[]u8 = @splat(null);
+        var mgu_v: [schedule.default_moe_gate_up_schedules.len]?[]u8 = @splat(null);
+        var mdown_v: [schedule.default_moe_down_schedules.len]?[]u8 = @splat(null);
+
+        if (load_variants) {
+            for (0..q4_v.len) |i| {
+                const p = std.fmt.bufPrintSentinel(&path_buf, "{s}/gemma4_q4_gemv_s{d}.hsaco", .{ dir, i }, 0) catch continue;
+                q4_v[i] = readOptional(aa, p);
+            }
+            for (0..mgu_v.len) |i| {
+                const p = std.fmt.bufPrintSentinel(&path_buf, "{s}/gemma4_moe_gate_up_geglu_s{d}.hsaco", .{ dir, i }, 0) catch continue;
+                mgu_v[i] = readOptional(aa, p);
+            }
+            for (0..mdown_v.len) |i| {
+                const p = std.fmt.bufPrintSentinel(&path_buf, "{s}/gemma4_moe_down_sum_s{d}.hsaco", .{ dir, i }, 0) catch continue;
+                mdown_v[i] = readOptional(aa, p);
+            }
+        }
+        return .{
+            .arena = arena,
+            .blobs = blobs,
+            .q4_variants = q4_v,
+            .mgu_variants = mgu_v,
+            .mdown_variants = mdown_v,
+        };
     }
 
     fn deinit(self: *HsacoBytes) void {
@@ -749,11 +783,42 @@ const HsacoBytes = struct {
     }
 };
 
+/// Selected kernel descriptor paired with its exact `(rows_per_wg, wg_x)` geometry
+/// so launch grids always match the compiled `.hsaco` variant.
+const KernelChoice = struct {
+    kernel: kfd.HsacoKernel,
+    rows_per_wg: u32,
+    wg_x: u32,
+
+    inline fn gridX(self: KernelChoice, rows: u32) u32 {
+        return ceilDiv(rows, self.rows_per_wg) * self.wg_x;
+    }
+
+    inline fn wg(self: KernelChoice) [3]u32 {
+        return .{ self.wg_x, 1, 1 };
+    }
+};
+
 const KfdKernels = struct {
     mods: [10]kfd.HsacoModule,
+    q4_mods: [schedule.default_q4_gemv_schedules.len]?kfd.HsacoModule,
+    mgu_mods: [schedule.default_moe_gate_up_schedules.len]?kfd.HsacoModule,
+    mdown_mods: [schedule.default_moe_down_schedules.len]?kfd.HsacoModule,
+    q4_kerns: [schedule.default_q4_gemv_schedules.len]?kfd.HsacoKernel,
+    mgu_kerns: [schedule.default_moe_gate_up_schedules.len]?kfd.HsacoKernel,
+    mdown_kerns: [schedule.default_moe_down_schedules.len]?kfd.HsacoKernel,
+
     q4_gemv: kfd.HsacoKernel,
     moe_gate_up: kfd.HsacoKernel,
     moe_down_sum: kfd.HsacoKernel,
+    // Per-shape auto-selected choices (default to hand-tuned baseline when --autotune is off).
+    q4_router: KernelChoice,
+    q4_kv: KernelChoice,
+    q4_attn_mlp: KernelChoice,
+    q4_lm_head: KernelChoice,
+    moe_gate_up_choice: KernelChoice,
+    moe_down_choice: KernelChoice,
+
     rmsnorm: kfd.HsacoKernel,
     rope_qknorm: kfd.HsacoKernel,
     attn_decode: kfd.HsacoKernel,
@@ -775,7 +840,7 @@ const KfdKernels = struct {
         "gemma4_argmax",
     };
 
-    fn loadFromBytes(dev: *kfd.KfdDevice, hsaco: *const HsacoBytes) !KfdKernels {
+    fn loadFromBytes(dev: *kfd.KfdDevice, hsaco: *const HsacoBytes, require_traced: bool) !KfdKernels {
         var mods: [10]kfd.HsacoModule = undefined;
         var loaded: usize = 0;
         errdefer for (0..loaded) |i| mods[i].deinit(dev);
@@ -784,24 +849,149 @@ const KfdKernels = struct {
             mods[i] = try dev.loadHsaco(bytes);
             loaded += 1;
         }
+        // Resolve ALL 10 base kernels strictly before loading optional variant modules
+        // so an error in any base descriptor never leaks variant BOs.
+        const q4_base = try mods[0].getKernel("main");
+        const mgu_base = try mods[1].getKernel("main");
+        const mdown_base = try mods[2].getKernel("main");
+        const rmsnorm_k = try mods[3].getKernel("main");
+        const rope_k = try mods[4].getKernel("main");
+        const attn_k = try mods[5].getKernel("main");
+        const geglu_k = try mods[6].getKernel("main");
+        const router_k = try mods[7].getKernel("main");
+        const res_k = try mods[8].getKernel("main");
+        const argmax_k = try mods[9].getKernel("main");
+
+        var q4_mods: [schedule.default_q4_gemv_schedules.len]?kfd.HsacoModule = @splat(null);
+        var q4_kerns: [schedule.default_q4_gemv_schedules.len]?kfd.HsacoKernel = @splat(null);
+        errdefer for (&q4_mods) |*om| {
+            if (om.*) |*m| m.deinit(dev);
+        };
+        for (hsaco.q4_variants, 0..) |mb, i| {
+            if (mb) |bytes| {
+                var m = dev.loadHsaco(bytes) catch continue;
+                const kk = m.getKernel("main") catch {
+                    m.deinit(dev);
+                    continue;
+                };
+                if (require_traced and !needsTraceTrailer(kk.kernarg_size, @sizeOf(Gemma4Q4GemvPush))) {
+                    m.deinit(dev);
+                    continue;
+                }
+                q4_mods[i] = m;
+                q4_kerns[i] = kk;
+            }
+        }
+        if (q4_kerns[0] == null) q4_kerns[0] = q4_base;
+
+        var mgu_mods: [schedule.default_moe_gate_up_schedules.len]?kfd.HsacoModule = @splat(null);
+        var mgu_kerns: [schedule.default_moe_gate_up_schedules.len]?kfd.HsacoKernel = @splat(null);
+        errdefer for (&mgu_mods) |*om| {
+            if (om.*) |*m| m.deinit(dev);
+        };
+        for (hsaco.mgu_variants, 0..) |mb, i| {
+            if (mb) |bytes| {
+                var m = dev.loadHsaco(bytes) catch continue;
+                const kk = m.getKernel("main") catch {
+                    m.deinit(dev);
+                    continue;
+                };
+                if (require_traced and !needsTraceTrailer(kk.kernarg_size, @sizeOf(MoeGateUpPush))) {
+                    m.deinit(dev);
+                    continue;
+                }
+                mgu_mods[i] = m;
+                mgu_kerns[i] = kk;
+            }
+        }
+        if (mgu_kerns[0] == null) mgu_kerns[0] = mgu_base;
+
+        var mdown_mods: [schedule.default_moe_down_schedules.len]?kfd.HsacoModule = @splat(null);
+        var mdown_kerns: [schedule.default_moe_down_schedules.len]?kfd.HsacoKernel = @splat(null);
+        errdefer for (&mdown_mods) |*om| {
+            if (om.*) |*m| m.deinit(dev);
+        };
+        for (hsaco.mdown_variants, 0..) |mb, i| {
+            if (mb) |bytes| {
+                var m = dev.loadHsaco(bytes) catch continue;
+                const kk = m.getKernel("main") catch {
+                    m.deinit(dev);
+                    continue;
+                };
+                if (require_traced and !needsTraceTrailer(kk.kernarg_size, @sizeOf(MoeDownSumPush))) {
+                    m.deinit(dev);
+                    continue;
+                }
+                mdown_mods[i] = m;
+                mdown_kerns[i] = kk;
+            }
+        }
+        if (mdown_kerns[0] == null) mdown_kerns[0] = mdown_base;
+
+        const q4_def: KernelChoice = .{ .kernel = q4_base, .rows_per_wg = 8, .wg_x = 64 };
+        const mgu_def: KernelChoice = .{ .kernel = mgu_base, .rows_per_wg = 4, .wg_x = 64 };
+        const mdown_def: KernelChoice = .{ .kernel = mdown_base, .rows_per_wg = 8, .wg_x = 64 };
+
         return .{
             .mods = mods,
-            .q4_gemv = try mods[0].getKernel("main"),
-            .moe_gate_up = try mods[1].getKernel("main"),
-            .moe_down_sum = try mods[2].getKernel("main"),
-            .rmsnorm = try mods[3].getKernel("main"),
-            .rope_qknorm = try mods[4].getKernel("main"),
-            .attn_decode = try mods[5].getKernel("main"),
-            .geglu = try mods[6].getKernel("main"),
-            .router_top8 = try mods[7].getKernel("main"),
-            .residual_scale = try mods[8].getKernel("main"),
-            .argmax = try mods[9].getKernel("main"),
+            .q4_mods = q4_mods,
+            .mgu_mods = mgu_mods,
+            .mdown_mods = mdown_mods,
+            .q4_kerns = q4_kerns,
+            .mgu_kerns = mgu_kerns,
+            .mdown_kerns = mdown_kerns,
+            .q4_gemv = q4_base,
+            .moe_gate_up = mgu_base,
+            .moe_down_sum = mdown_base,
+            .q4_router = q4_def,
+            .q4_kv = q4_def,
+            .q4_attn_mlp = q4_def,
+            .q4_lm_head = q4_def,
+            .moe_gate_up_choice = mgu_def,
+            .moe_down_choice = mdown_def,
+            .rmsnorm = rmsnorm_k,
+            .rope_qknorm = rope_k,
+            .attn_decode = attn_k,
+            .geglu = geglu_k,
+            .router_top8 = router_k,
+            .residual_scale = res_k,
+            .argmax = argmax_k,
         };
     }
 
     /// Releases host kernel-descriptor metadata. Must be called AFTER `dev.deinit()`
     /// if the device allocator may invoke `munmap()`.
     fn deinitMetadataOnly(self: *KfdKernels) void {
+        for (&self.q4_mods) |*opt_m| {
+            if (opt_m.*) |*m| {
+                m.gpu_buf = .{};
+                if (m.has_metadata) {
+                    m.allocator.free(m.kernels);
+                    m.allocator.free(m.name_slab);
+                    m.has_metadata = false;
+                }
+            }
+        }
+        for (&self.mgu_mods) |*opt_m| {
+            if (opt_m.*) |*m| {
+                m.gpu_buf = .{};
+                if (m.has_metadata) {
+                    m.allocator.free(m.kernels);
+                    m.allocator.free(m.name_slab);
+                    m.has_metadata = false;
+                }
+            }
+        }
+        for (&self.mdown_mods) |*opt_m| {
+            if (opt_m.*) |*m| {
+                m.gpu_buf = .{};
+                if (m.has_metadata) {
+                    m.allocator.free(m.kernels);
+                    m.allocator.free(m.name_slab);
+                    m.has_metadata = false;
+                }
+            }
+        }
         for (&self.mods) |*m| {
             m.gpu_buf = .{};
             if (m.has_metadata) {
@@ -1287,7 +1477,7 @@ fn enqueueKfdLayer(
         .rows = layout.q_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.q_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_q), q4GemvBytes(layout.q_dim, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_attn_mlp.kernel, li, .{ k.q4_attn_mlp.gridX(layout.q_dim), 1, 1 }, k.q4_attn_mlp.wg(), std.mem.asBytes(&pc_q), q4GemvBytes(layout.q_dim, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_k: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wk_packed, (@as(usize, layout.kv_dim) * emb) / 8),
@@ -1297,7 +1487,7 @@ fn enqueueKfdLayer(
         .rows = layout.kv_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_k), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_kv.kernel, li, .{ k.q4_kv.gridX(layout.kv_dim), 1, 1 }, k.q4_kv.wg(), std.mem.asBytes(&pc_k), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
 
     if (!layout.is_global) {
         const pc_v: Gemma4Q4GemvPush = .{
@@ -1308,7 +1498,7 @@ fn enqueueKfdLayer(
             .rows = layout.kv_dim,
             .cols = MoEConfig.embed_dim,
         };
-        try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_v), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
+        try enqueueKernel(dev, tracer, .q4_gemv, k.q4_kv.kernel, li, .{ k.q4_kv.gridX(layout.kv_dim), 1, 1 }, k.q4_kv.wg(), std.mem.asBytes(&pc_v), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
     }
 
     // 3. Per-head Q/K/V RMSNorm + RoPE + KV cache store.
@@ -1353,7 +1543,7 @@ fn enqueueKfdLayer(
         .rows = MoEConfig.embed_dim,
         .cols = layout.q_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_wo), q4GemvBytes(MoEConfig.embed_dim, layout.q_dim, f16_scales), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_attn_mlp.kernel, li, .{ k.q4_attn_mlp.gridX(MoEConfig.embed_dim), 1, 1 }, k.q4_attn_mlp.wg(), std.mem.asBytes(&pc_wo), q4GemvBytes(MoEConfig.embed_dim, layout.q_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_pa_norm: Gemma4RmsNormPush = .{
         .x = KfdActivations.cgSlice(f32, a.proj_attn_out),
@@ -1419,7 +1609,7 @@ fn enqueueKfdLayer(
         .rows = MoEConfig.standard_mlp_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sgate), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_attn_mlp.kernel, li, .{ k.q4_attn_mlp.gridX(MoEConfig.standard_mlp_dim), 1, 1 }, k.q4_attn_mlp.wg(), std.mem.asBytes(&pc_sgate), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_sup: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_up_packed, (s_mlp * emb) / 8),
@@ -1429,7 +1619,7 @@ fn enqueueKfdLayer(
         .rows = MoEConfig.standard_mlp_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sup), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_attn_mlp.kernel, li, .{ k.q4_attn_mlp.gridX(MoEConfig.standard_mlp_dim), 1, 1 }, k.q4_attn_mlp.wg(), std.mem.asBytes(&pc_sup), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
 
     const pc_rlog: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_router_packed, (n_exp * emb) / 8),
@@ -1439,7 +1629,7 @@ fn enqueueKfdLayer(
         .rows = MoEConfig.num_experts,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.num_experts, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_rlog), q4GemvBytes(MoEConfig.num_experts, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_router.kernel, li, .{ k.q4_router.gridX(MoEConfig.num_experts), 1, 1 }, k.q4_router.wg(), std.mem.asBytes(&pc_rlog), q4GemvBytes(MoEConfig.num_experts, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
 
     // 8. Shared GeGLU + Router Top-8.
     const pc_geglu: Gemma4GeGluPush = .{
@@ -1472,7 +1662,7 @@ fn enqueueKfdLayer(
         .rows = MoEConfig.embed_dim,
         .cols = MoEConfig.standard_mlp_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sdown), q4GemvBytes(MoEConfig.embed_dim, MoEConfig.standard_mlp_dim, f16_scales), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_attn_mlp.kernel, li, .{ k.q4_attn_mlp.gridX(MoEConfig.embed_dim), 1, 1 }, k.q4_attn_mlp.wg(), std.mem.asBytes(&pc_sdown), q4GemvBytes(MoEConfig.embed_dim, MoEConfig.standard_mlp_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_mgu: MoeGateUpPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.experts_gate_up_packed, (n_exp * (e_mlp * 2) * emb) / 8),
@@ -1490,7 +1680,7 @@ fn enqueueKfdLayer(
     const mgu_elems: u64 = @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.expert_mlp_dim * 2) * @as(u64, MoEConfig.embed_dim);
     const mgu_bytes: u64 = (if (f16_scales) (mgu_elems * 9) / 16 else (mgu_elems * 5) / 8) +
         (@as(u64, MoEConfig.embed_dim) + @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.expert_mlp_dim)) * 4;
-    try enqueueKernel(dev, tracer, .moe_gate_up, k.moe_gate_up, li, .{ ceilDiv(MoEConfig.expert_mlp_dim, 4) * 64, MoEConfig.top_k_experts, 1 }, wg, std.mem.asBytes(&pc_mgu), mgu_bytes, false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .moe_gate_up, k.moe_gate_up_choice.kernel, li, .{ k.moe_gate_up_choice.gridX(MoEConfig.expert_mlp_dim), MoEConfig.top_k_experts, 1 }, k.moe_gate_up_choice.wg(), std.mem.asBytes(&pc_mgu), mgu_bytes, false, .agent, .agent, null);
 
     // 10. Shared post-FFN norm 1 + Top-8 Expert Down + weighted sum.
     const pc_sn1: Gemma4RmsNormPush = .{
@@ -1519,7 +1709,7 @@ fn enqueueKfdLayer(
     const mdown_elems: u64 = @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.embed_dim) * @as(u64, MoEConfig.expert_mlp_dim);
     const mdown_bytes: u64 = (if (f16_scales) (mdown_elems * 9) / 16 else (mdown_elems * 5) / 8) +
         (@as(u64, MoEConfig.embed_dim) + @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.expert_mlp_dim)) * 4;
-    try enqueueKernel(dev, tracer, .moe_down_sum, k.moe_down_sum, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_mdown), mdown_bytes, false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .moe_down_sum, k.moe_down_choice.kernel, li, .{ k.moe_down_choice.gridX(MoEConfig.embed_dim), 1, 1 }, k.moe_down_choice.wg(), std.mem.asBytes(&pc_mdown), mdown_bytes, false, .agent, .agent, null);
 
     // 11. MoE post-FFN norm 2 -> combine -> post-FFN norm -> residual + layer_scalar.
     const pc_mn2: Gemma4RmsNormPush = .{
@@ -1652,7 +1842,6 @@ fn enqueueLmHead(
     f16_scales: bool,
     sig: ?kfd.KfdSignal,
 ) !void {
-    const wg: [3]u32 = .{ 64, 1, 1 };
     const wg_256: [3]u32 = .{ 256, 1, 1 };
     const pc_fn: Gemma4RmsNormPush = .{
         .x = KfdActivations.cgSlice(f32, hidden_in),
@@ -1673,7 +1862,7 @@ fn enqueueLmHead(
         .rows = MoEConfig.vocab_size,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, -1, .{ ceilDiv(MoEConfig.vocab_size, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_lm), q4GemvBytes(MoEConfig.vocab_size, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_lm_head.kernel, -1, .{ k.q4_lm_head.gridX(MoEConfig.vocab_size), 1, 1 }, k.q4_lm_head.wg(), std.mem.asBytes(&pc_lm), q4GemvBytes(MoEConfig.vocab_size, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
 
     // 2-stage GPU greedy argmax over 262,144 logits inside the same AQL batch:
     // Stage 0 (256 WGs × 256 threads) -> Stage 1 (1 WG × 256 threads, `release = .system`).
@@ -1817,6 +2006,9 @@ pub const CliOptions = struct {
     explicit_weights: bool = false,
     explicit_embed: bool = false,
     explicit_hsaco: bool = false,
+    autotune_enabled: bool = false,
+    autotune_cache_dir: ?[]const u8 = null,
+    force_retune: bool = false,
 
     pub fn deinit(self: *CliOptions, gpa: std.mem.Allocator) void {
         if (self.custom_prompt_ids) |ids| {
@@ -1922,6 +2114,14 @@ pub fn parseCliArgs(gpa: std.mem.Allocator, args: []const []const u8) !CliOption
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             opts.trace_json_out = args[i];
+        } else if (std.mem.eql(u8, arg, "--autotune")) {
+            opts.autotune_enabled = true;
+        } else if (std.mem.eql(u8, arg, "--autotune-cache-dir")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            opts.autotune_cache_dir = if (args[i].len == 0) null else args[i];
+        } else if (std.mem.eql(u8, arg, "--force-retune")) {
+            opts.force_retune = true;
         } else {
             return error.InvalidArgument;
         }
@@ -1929,6 +2129,532 @@ pub fn parseCliArgs(gpa: std.mem.Allocator, args: []const []const u8) !CliOption
 
     if (opts.promptIds().len >= opts.max_seq) return error.PromptExceedsMaxSeq;
     return opts;
+}
+
+/// Returns the median of `samples[0..samples.len]` sorted in-place.
+fn medianF64(samples: []f64) f64 {
+    var i: usize = 1;
+    while (i < samples.len) : (i += 1) {
+        const key = samples[i];
+        var j: usize = i;
+        while (j > 0 and samples[j - 1] > key) : (j -= 1) {
+            samples[j] = samples[j - 1];
+        }
+        samples[j] = key;
+    }
+    return samples[samples.len / 2];
+}
+
+/// Computes `max(|a[i] - b[i]|)` across two equal-length output slices.
+fn maxAbsDiff(a: []const f32, b: []const f32) f64 {
+    var max_err: f64 = 0.0;
+    const n = @min(a.len, b.len);
+    for (0..n) |i| {
+        const d = @abs(@as(f64, a[i]) - @as(f64, b[i]));
+        if (std.math.isNan(d)) return std.math.inf(f64);
+        if (d > max_err) max_err = d;
+    }
+    return max_err;
+}
+
+/// Returns `true` when `kernarg_size` includes space for the 8-byte-aligned
+/// 24-byte `trace.KernargTrailer` after `pc_len` push-constant bytes.
+pub fn needsTraceTrailer(kernarg_size: u32, pc_len: usize) bool {
+    const trace_off = std.mem.alignForward(usize, pc_len, 8);
+    return kernarg_size >= trace_off + trace.kernarg_trailer_bytes;
+}
+
+/// Filters `ranked` down to only candidate indices whose `.hsaco` kernel is loaded,
+/// preventing stale disk-cache entries from binding a missing kernel or mismatched geometry.
+pub fn filterLoadedCandidates(
+    ranked: []const usize,
+    kerns: []const ?kfd.HsacoKernel,
+    out: []usize,
+) usize {
+    var written: usize = 0;
+    for (ranked) |idx| {
+        if (idx >= kerns.len or kerns[idx] == null) continue;
+        if (written >= out.len) break;
+        out[written] = idx;
+        written += 1;
+    }
+    return written;
+}
+
+/// Dispatches one synchronous kernel launch during auto-tuning, appending a zeroed
+/// 24-byte `trace.KernargTrailer` (`trace_ptr = 0`) when the compiled kernel expects it.
+fn dispatchTuneSync(
+    dev: *kfd.KfdDevice,
+    kern: kfd.HsacoKernel,
+    grid: [3]u32,
+    wg: [3]u32,
+    pc_bytes: []const u8,
+) !void {
+    if (!needsTraceTrailer(kern.kernarg_size, pc_bytes.len)) {
+        try dev.dispatchSync(kern, grid, wg, pc_bytes, true);
+        return;
+    }
+    var buf: [256]u8 = @splat(0);
+    const trace_off = std.mem.alignForward(usize, pc_bytes.len, 8);
+    const total_len = trace_off + trace.kernarg_trailer_bytes;
+    if (total_len > buf.len) return error.KernargTooLarge;
+    @memcpy(buf[0..pc_bytes.len], pc_bytes);
+    try dev.dispatchSync(kern, grid, wg, buf[0..total_len], true);
+}
+
+/// Generic KFD benchmark context for tuning one `gemma4_q4_gemv` shape bucket.
+///
+/// Computes the baseline `#0` reference output lazily on the first `bench()` call
+/// so warm disk-cache hits perform zero GPU dispatches.
+const Q4TuneCtx = struct {
+    dev: *kfd.KfdDevice,
+    kerns: *const [schedule.default_q4_gemv_schedules.len]?kfd.HsacoKernel,
+    push: Gemma4Q4GemvPush,
+    out_slice: []f32,
+    ref_out: []f32,
+    iters: usize,
+    ref_ready: bool = false,
+    base_us: f64 = 0.0,
+    cache_us: [schedule.default_q4_gemv_schedules.len]?f64 = @splat(null),
+
+    fn ensureRef(self: *Q4TuneCtx) !void {
+        if (self.ref_ready) return;
+        const base_kern = self.kerns[0] orelse return error.Unsupported;
+        const bs = schedule.default_q4_gemv_schedules[0];
+        @memset(self.out_slice, 0.0);
+        hostStoreFence();
+        try dispatchTuneSync(self.dev, base_kern, .{ bs.gridX(self.push.rows) * bs.wg_x, 1, 1 }, .{ bs.wg_x, 1, 1 }, std.mem.asBytes(&self.push));
+        kfd.flushCacheRange(@intFromPtr(self.out_slice.ptr), self.out_slice.len * @sizeOf(f32));
+        @memcpy(self.ref_out, self.out_slice);
+        self.ref_ready = true;
+    }
+
+    fn bench(self: *Q4TuneCtx, idx: usize) anyerror!f64 {
+        if (self.cache_us[idx]) |c| return c;
+        try self.ensureRef();
+        const kern = self.kerns[idx] orelse return error.Unsupported;
+        const s = schedule.default_q4_gemv_schedules[idx];
+        const wg = [3]u32{ s.wg_x, 1, 1 };
+        const grid = [3]u32{ s.gridX(self.push.rows) * s.wg_x, 1, 1 };
+
+        @memset(self.out_slice, 0.0);
+        hostStoreFence();
+        try dispatchTuneSync(self.dev, kern, grid, wg, std.mem.asBytes(&self.push));
+        kfd.flushCacheRange(@intFromPtr(self.out_slice.ptr), self.out_slice.len * @sizeOf(f32));
+        if (maxAbsDiff(self.out_slice, self.ref_out) >= 1e-4) return error.ParityMismatch;
+
+        var samples: [7]f64 = undefined;
+        const count = @min(self.iters, samples.len);
+        for (0..count) |it| {
+            const t0 = nowNs();
+            try dispatchTuneSync(self.dev, kern, grid, wg, std.mem.asBytes(&self.push));
+            const t1 = nowNs();
+            samples[it] = @as(f64, @floatFromInt(elapsedNs(t0, t1))) / 1000.0;
+        }
+        const med = medianF64(samples[0..count]);
+        if (idx == 0) self.base_us = med;
+        self.cache_us[idx] = med;
+        return med;
+    }
+};
+
+/// KFD benchmark context for tuning `gemma4_moe_gate_up_geglu`.
+const MguTuneCtx = struct {
+    dev: *kfd.KfdDevice,
+    kerns: *const [schedule.default_moe_gate_up_schedules.len]?kfd.HsacoKernel,
+    push: MoeGateUpPush,
+    out_slice: []f32,
+    ref_out: []f32,
+    iters: usize,
+    ref_ready: bool = false,
+    base_us: f64 = 0.0,
+    cache_us: [schedule.default_moe_gate_up_schedules.len]?f64 = @splat(null),
+
+    fn ensureRef(self: *MguTuneCtx) !void {
+        if (self.ref_ready) return;
+        const base_kern = self.kerns[0] orelse return error.Unsupported;
+        const bs = schedule.default_moe_gate_up_schedules[0];
+        @memset(self.out_slice, 0.0);
+        hostStoreFence();
+        try dispatchTuneSync(self.dev, base_kern, .{ bs.gridX(self.push.expert_mlp_dim) * bs.wg_x, self.push.top_k, 1 }, .{ bs.wg_x, 1, 1 }, std.mem.asBytes(&self.push));
+        kfd.flushCacheRange(@intFromPtr(self.out_slice.ptr), self.out_slice.len * @sizeOf(f32));
+        @memcpy(self.ref_out, self.out_slice);
+        self.ref_ready = true;
+    }
+
+    fn bench(self: *MguTuneCtx, idx: usize) anyerror!f64 {
+        if (self.cache_us[idx]) |c| return c;
+        try self.ensureRef();
+        const kern = self.kerns[idx] orelse return error.Unsupported;
+        const s = schedule.default_moe_gate_up_schedules[idx];
+        const wg = [3]u32{ s.wg_x, 1, 1 };
+        const grid = [3]u32{ s.gridX(self.push.expert_mlp_dim) * s.wg_x, self.push.top_k, 1 };
+
+        @memset(self.out_slice, 0.0);
+        hostStoreFence();
+        try dispatchTuneSync(self.dev, kern, grid, wg, std.mem.asBytes(&self.push));
+        kfd.flushCacheRange(@intFromPtr(self.out_slice.ptr), self.out_slice.len * @sizeOf(f32));
+        if (maxAbsDiff(self.out_slice, self.ref_out) >= 1e-4) return error.ParityMismatch;
+
+        var samples: [7]f64 = undefined;
+        const count = @min(self.iters, samples.len);
+        for (0..count) |it| {
+            const t0 = nowNs();
+            try dispatchTuneSync(self.dev, kern, grid, wg, std.mem.asBytes(&self.push));
+            const t1 = nowNs();
+            samples[it] = @as(f64, @floatFromInt(elapsedNs(t0, t1))) / 1000.0;
+        }
+        const med = medianF64(samples[0..count]);
+        if (idx == 0) self.base_us = med;
+        self.cache_us[idx] = med;
+        return med;
+    }
+};
+
+/// KFD benchmark context for tuning `gemma4_moe_down_sum`.
+const MdownTuneCtx = struct {
+    dev: *kfd.KfdDevice,
+    kerns: *const [schedule.default_moe_down_schedules.len]?kfd.HsacoKernel,
+    push: MoeDownSumPush,
+    out_slice: []f32,
+    ref_out: []f32,
+    iters: usize,
+    ref_ready: bool = false,
+    base_us: f64 = 0.0,
+    cache_us: [schedule.default_moe_down_schedules.len]?f64 = @splat(null),
+
+    fn ensureRef(self: *MdownTuneCtx) !void {
+        if (self.ref_ready) return;
+        const base_kern = self.kerns[0] orelse return error.Unsupported;
+        const bs = schedule.default_moe_down_schedules[0];
+        @memset(self.out_slice, 0.0);
+        hostStoreFence();
+        try dispatchTuneSync(self.dev, base_kern, .{ bs.gridX(self.push.embed_dim) * bs.wg_x, 1, 1 }, .{ bs.wg_x, 1, 1 }, std.mem.asBytes(&self.push));
+        kfd.flushCacheRange(@intFromPtr(self.out_slice.ptr), self.out_slice.len * @sizeOf(f32));
+        @memcpy(self.ref_out, self.out_slice);
+        self.ref_ready = true;
+    }
+
+    fn bench(self: *MdownTuneCtx, idx: usize) anyerror!f64 {
+        if (self.cache_us[idx]) |c| return c;
+        try self.ensureRef();
+        const kern = self.kerns[idx] orelse return error.Unsupported;
+        const s = schedule.default_moe_down_schedules[idx];
+        const wg = [3]u32{ s.wg_x, 1, 1 };
+        const grid = [3]u32{ s.gridX(self.push.embed_dim) * s.wg_x, 1, 1 };
+
+        @memset(self.out_slice, 0.0);
+        hostStoreFence();
+        try dispatchTuneSync(self.dev, kern, grid, wg, std.mem.asBytes(&self.push));
+        kfd.flushCacheRange(@intFromPtr(self.out_slice.ptr), self.out_slice.len * @sizeOf(f32));
+        if (maxAbsDiff(self.out_slice, self.ref_out) >= 1e-4) return error.ParityMismatch;
+
+        var samples: [7]f64 = undefined;
+        const count = @min(self.iters, samples.len);
+        for (0..count) |it| {
+            const t0 = nowNs();
+            try dispatchTuneSync(self.dev, kern, grid, wg, std.mem.asBytes(&self.push));
+            const t1 = nowNs();
+            samples[it] = @as(f64, @floatFromInt(elapsedNs(t0, t1))) / 1000.0;
+        }
+        const med = medianF64(samples[0..count]);
+        if (idx == 0) self.base_us = med;
+        self.cache_us[idx] = med;
+        return med;
+    }
+};
+
+/// Tunes all 6 hot Gemma-4 Q4_0 GEMV/MoE shape buckets on the live mapped model
+/// weights and verifies `max_abs_err < 1e-4` against baseline `#0` on every candidate.
+///
+/// Uses caller-owned pre-allocated `ref_buf` (allocated strictly BEFORE `KfdDevice.init`
+/// so no `munmap()` fires while the `/dev/kfd` PASID is active). Warm disk-cache hits
+/// perform zero GPU dispatches.
+fn autotuneGemma4Kernels(
+    io: std.Io,
+    dev: *kfd.KfdDevice,
+    k: *KfdKernels,
+    model: *const KfdModel,
+    act: *KfdActivations,
+    ref_buf: []f32,
+    f16_scales: bool,
+    cache_dir: ?[]const u8,
+    force_retune: bool,
+) !void {
+    const caps = dev.deviceCaps();
+    const l0 = LayerLayout.forLayerFmt(0, f16_scales);
+    const wva = model.layers[0].va_addr;
+    const emb: usize = MoEConfig.embed_dim;
+    const e_mlp: usize = MoEConfig.expert_mlp_dim;
+    const n_exp: usize = MoEConfig.num_experts;
+    const fmt_tag: []const u8 = if (f16_scales) "f16" else "f32";
+
+    // Seed deterministic non-zero activations and routing tables so all 8 experts execute
+    // if any bucket misses cache (restored to zeros before returning).
+    for (act.norm_x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 29)) - 14.0) * 0.01;
+    for (act.exp_act, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 31)) - 15.0) * 0.01;
+    for (0..MoEConfig.top_k_experts) |s| {
+        act.top_idx[s] = @intCast(s);
+        act.top_weights[s] = 0.125;
+    }
+    hostStoreFence();
+
+    std.debug.print("\n[Auto-Tuning 6 Gemma-4 Q4_0 Shape Buckets (fmt={s}, cache_dir={s}, force_retune={any})...]\n", .{
+        fmt_tag,
+        cache_dir orelse "<disabled>",
+        force_retune,
+    });
+
+    var router_lbl_buf: [64]u8 = undefined;
+    var kv_lbl_buf: [64]u8 = undefined;
+    var attn_lbl_buf: [64]u8 = undefined;
+    var lm_lbl_buf: [64]u8 = undefined;
+    var mgu_lbl_buf: [64]u8 = undefined;
+    var md_lbl_buf: [64]u8 = undefined;
+    const router_lbl = try std.fmt.bufPrint(&router_lbl_buf, "q4_{s}_router_{d}x{d}", .{ fmt_tag, MoEConfig.num_experts, MoEConfig.embed_dim });
+    const kv_lbl = try std.fmt.bufPrint(&kv_lbl_buf, "q4_{s}_kv_{d}x{d}", .{ fmt_tag, l0.kv_dim, MoEConfig.embed_dim });
+    const attn_lbl = try std.fmt.bufPrint(&attn_lbl_buf, "q4_{s}_attn_mlp_{d}x{d}", .{ fmt_tag, l0.q_dim, MoEConfig.embed_dim });
+    const lm_lbl = try std.fmt.bufPrint(&lm_lbl_buf, "q4_{s}_lm_head_{d}x{d}", .{ fmt_tag, MoEConfig.vocab_size, MoEConfig.embed_dim });
+    const mgu_lbl = try std.fmt.bufPrint(&mgu_lbl_buf, "moe_{s}_gate_up_{d}x{d}", .{ fmt_tag, MoEConfig.expert_mlp_dim, MoEConfig.embed_dim });
+    const md_lbl = try std.fmt.bufPrint(&md_lbl_buf, "moe_{s}_down_sum_{d}x{d}", .{ fmt_tag, MoEConfig.embed_dim, MoEConfig.expert_mlp_dim });
+
+    const Q4Bucket = struct {
+        label: []const u8,
+        push: Gemma4Q4GemvPush,
+        out_slice: []f32,
+        target: *KernelChoice,
+        iters: usize,
+    };
+    const q4_buckets = [_]Q4Bucket{
+        .{
+            .label = router_lbl,
+            .push = .{
+                .packed_w = KfdActivations.cgWeight(u32, wva, l0.w_router_packed, (n_exp * emb) / 8),
+                .scales = KfdActivations.cgWeight(u16, wva, l0.w_router_scales, (n_exp * emb) / 32),
+                .x = KfdActivations.cgSlice(f32, act.norm_x),
+                .out = KfdActivations.gSlice(f32, act.router_logits),
+                .rows = MoEConfig.num_experts,
+                .cols = MoEConfig.embed_dim,
+            },
+            .out_slice = act.router_logits,
+            .target = &k.q4_router,
+            .iters = 7,
+        },
+        .{
+            .label = kv_lbl,
+            .push = .{
+                .packed_w = KfdActivations.cgWeight(u32, wva, l0.wk_packed, (@as(usize, l0.kv_dim) * emb) / 8),
+                .scales = KfdActivations.cgWeight(u16, wva, l0.wk_scales, (@as(usize, l0.kv_dim) * emb) / 32),
+                .x = KfdActivations.cgSlice(f32, act.norm_x),
+                .out = KfdActivations.gSlice(f32, act.k),
+                .rows = l0.kv_dim,
+                .cols = MoEConfig.embed_dim,
+            },
+            .out_slice = act.k,
+            .target = &k.q4_kv,
+            .iters = 7,
+        },
+        .{
+            .label = attn_lbl,
+            .push = .{
+                .packed_w = KfdActivations.cgWeight(u32, wva, l0.wq_packed, (@as(usize, l0.q_dim) * emb) / 8),
+                .scales = KfdActivations.cgWeight(u16, wva, l0.wq_scales, (@as(usize, l0.q_dim) * emb) / 32),
+                .x = KfdActivations.cgSlice(f32, act.norm_x),
+                .out = KfdActivations.gSlice(f32, act.q),
+                .rows = l0.q_dim,
+                .cols = MoEConfig.embed_dim,
+            },
+            .out_slice = act.q,
+            .target = &k.q4_attn_mlp,
+            .iters = 7,
+        },
+        .{
+            .label = lm_lbl,
+            .push = .{
+                .packed_w = KfdActivations.cgWeight(u32, model.embed_buf.va_addr, 0, EmbedLayout.packed_bytes / @sizeOf(u32)),
+                .scales = KfdActivations.cgWeight(u16, model.embed_buf.va_addr, EmbedLayout.packed_bytes, @as(usize, MoEConfig.vocab_size) * (emb / 32)),
+                .x = KfdActivations.cgSlice(f32, act.norm_x),
+                .out = KfdActivations.gSlice(f32, act.logits),
+                .rows = MoEConfig.vocab_size,
+                .cols = MoEConfig.embed_dim,
+            },
+            .out_slice = act.logits,
+            .target = &k.q4_lm_head,
+            .iters = 5,
+        },
+    };
+
+    for (q4_buckets) |b| {
+        var ranked: [schedule.default_q4_gemv_schedules.len]usize = @splat(0);
+        const n_r = schedule.rankGemvSchedules(&schedule.default_q4_gemv_schedules, caps, b.push.rows, b.push.cols, false, &ranked);
+        var loaded_cands: [schedule.default_q4_gemv_schedules.len]usize = @splat(0);
+        const n_loaded = filterLoadedCandidates(ranked[0..n_r], &k.q4_kerns, &loaded_cands);
+        if (n_loaded == 0) continue;
+
+        var ctx: Q4TuneCtx = .{
+            .dev = dev,
+            .kerns = &k.q4_kerns,
+            .push = b.push,
+            .out_slice = b.out_slice,
+            .ref_out = ref_buf[0..b.out_slice.len],
+            .iters = b.iters,
+        };
+        const res = try autotune.tune(*Q4TuneCtx, .{
+            .cache_dir = cache_dir,
+            .io = io,
+            .key = .{
+                .caps = caps,
+                .kernel_name = b.label,
+                .m = b.push.rows,
+                .n = 1,
+                .k = b.push.cols,
+            },
+            .max_trials = n_loaded,
+            .force_retune = force_retune,
+        }, loaded_cands[0..n_loaded], &ctx, Q4TuneCtx.bench);
+
+        const ws = schedule.default_q4_gemv_schedules[res.best_idx];
+        const wk = k.q4_kerns[res.best_idx].?;
+        b.target.* = .{ .kernel = wk, .rows_per_wg = ws.rows_per_wg, .wg_x = ws.wg_x };
+        if (res.from_cache) {
+            std.debug.print("  {s:<28} -> s{d} ({d}r,{d}t) {d:8.1} us | cache_hit=true (trials=0, 0 GPU dispatches)\n", .{
+                b.label, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us,
+            });
+        } else {
+            const sp = if (ctx.base_us > 0.0 and res.best_us > 0.0) ctx.base_us / res.best_us else 1.0;
+            std.debug.print("  {s:<28} base={d:8.1} us -> s{d} ({d}r,{d}t) {d:8.1} us | {d:.2}x (trials={d}, cache_hit=false)\n", .{
+                b.label, ctx.base_us, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us, sp, res.trials_run,
+            });
+        }
+    }
+
+    // 5. Fused MoE Gate+Up+GeGLU
+    {
+        const pc_mgu: MoeGateUpPush = .{
+            .packed_w = KfdActivations.cgWeight(u32, wva, l0.experts_gate_up_packed, (n_exp * (e_mlp * 2) * emb) / 8),
+            .scales = KfdActivations.cgWeight(u16, wva, l0.experts_gate_up_scales, (n_exp * (e_mlp * 2) * emb) / 32),
+            .x = KfdActivations.cgSlice(f32, act.norm_x),
+            .top_idx = KfdActivations.cgSlice(u32, act.top_idx),
+            .top_weights = KfdActivations.cgSlice(f32, act.top_weights),
+            .act_out = KfdActivations.gSlice(f32, act.exp_act),
+            .expert_mlp_dim = MoEConfig.expert_mlp_dim,
+            .embed_dim = MoEConfig.embed_dim,
+            .top_k = MoEConfig.top_k_experts,
+            .num_experts = MoEConfig.num_experts,
+        };
+        var ranked: [schedule.default_moe_gate_up_schedules.len]usize = @splat(0);
+        const n_r = schedule.rankGemvSchedules(&schedule.default_moe_gate_up_schedules, caps, MoEConfig.expert_mlp_dim, MoEConfig.embed_dim, true, &ranked);
+        var loaded_cands: [schedule.default_moe_gate_up_schedules.len]usize = @splat(0);
+        const n_loaded = filterLoadedCandidates(ranked[0..n_r], &k.mgu_kerns, &loaded_cands);
+        if (n_loaded > 0) {
+            var ctx: MguTuneCtx = .{
+                .dev = dev,
+                .kerns = &k.mgu_kerns,
+                .push = pc_mgu,
+                .out_slice = act.exp_act,
+                .ref_out = ref_buf[0..act.exp_act.len],
+                .iters = 7,
+            };
+            const res = try autotune.tune(*MguTuneCtx, .{
+                .cache_dir = cache_dir,
+                .io = io,
+                .key = .{
+                    .caps = caps,
+                    .kernel_name = mgu_lbl,
+                    .m = MoEConfig.expert_mlp_dim,
+                    .n = MoEConfig.top_k_experts,
+                    .k = MoEConfig.embed_dim,
+                },
+                .max_trials = n_loaded,
+                .force_retune = force_retune,
+            }, loaded_cands[0..n_loaded], &ctx, MguTuneCtx.bench);
+
+            const ws = schedule.default_moe_gate_up_schedules[res.best_idx];
+            const wk = k.mgu_kerns[res.best_idx].?;
+            k.moe_gate_up_choice = .{ .kernel = wk, .rows_per_wg = ws.rows_per_wg, .wg_x = ws.wg_x };
+            if (res.from_cache) {
+                std.debug.print("  {s:<28} -> s{d} ({d}r,{d}t) {d:8.1} us | cache_hit=true (trials=0, 0 GPU dispatches)\n", .{
+                    mgu_lbl, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us,
+                });
+            } else {
+                const sp = if (ctx.base_us > 0.0 and res.best_us > 0.0) ctx.base_us / res.best_us else 1.0;
+                std.debug.print("  {s:<28} base={d:8.1} us -> s{d} ({d}r,{d}t) {d:8.1} us | {d:.2}x (trials={d}, cache_hit=false)\n", .{
+                    mgu_lbl, ctx.base_us, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us, sp, res.trials_run,
+                });
+            }
+        }
+    }
+
+    // 6. Fused MoE Down + weighted sum
+    {
+        for (act.exp_act, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 31)) - 15.0) * 0.01;
+        hostStoreFence();
+        const pc_md: MoeDownSumPush = .{
+            .packed_w = KfdActivations.cgWeight(u32, wva, l0.experts_down_packed, (n_exp * emb * e_mlp) / 8),
+            .scales = KfdActivations.cgWeight(u16, wva, l0.experts_down_scales, (n_exp * emb * e_mlp) / 32),
+            .act = KfdActivations.cgSlice(f32, act.exp_act),
+            .top_idx = KfdActivations.cgSlice(u32, act.top_idx),
+            .top_weights = KfdActivations.cgSlice(f32, act.top_weights),
+            .out = KfdActivations.gSlice(f32, act.moe_out),
+            .embed_dim = MoEConfig.embed_dim,
+            .expert_mlp_dim = MoEConfig.expert_mlp_dim,
+            .top_k = MoEConfig.top_k_experts,
+            .num_experts = MoEConfig.num_experts,
+        };
+        var ranked: [schedule.default_moe_down_schedules.len]usize = @splat(0);
+        const n_r = schedule.rankGemvSchedules(&schedule.default_moe_down_schedules, caps, MoEConfig.embed_dim, MoEConfig.expert_mlp_dim, false, &ranked);
+        var loaded_cands: [schedule.default_moe_down_schedules.len]usize = @splat(0);
+        const n_loaded = filterLoadedCandidates(ranked[0..n_r], &k.mdown_kerns, &loaded_cands);
+        if (n_loaded > 0) {
+            var ctx: MdownTuneCtx = .{
+                .dev = dev,
+                .kerns = &k.mdown_kerns,
+                .push = pc_md,
+                .out_slice = act.moe_out,
+                .ref_out = ref_buf[0..act.moe_out.len],
+                .iters = 7,
+            };
+            const res = try autotune.tune(*MdownTuneCtx, .{
+                .cache_dir = cache_dir,
+                .io = io,
+                .key = .{
+                    .caps = caps,
+                    .kernel_name = md_lbl,
+                    .m = MoEConfig.embed_dim,
+                    .n = MoEConfig.top_k_experts,
+                    .k = MoEConfig.expert_mlp_dim,
+                },
+                .max_trials = n_loaded,
+                .force_retune = force_retune,
+            }, loaded_cands[0..n_loaded], &ctx, MdownTuneCtx.bench);
+
+            const ws = schedule.default_moe_down_schedules[res.best_idx];
+            const wk = k.mdown_kerns[res.best_idx].?;
+            k.moe_down_choice = .{ .kernel = wk, .rows_per_wg = ws.rows_per_wg, .wg_x = ws.wg_x };
+            if (res.from_cache) {
+                std.debug.print("  {s:<28} -> s{d} ({d}r,{d}t) {d:8.1} us | cache_hit=true (trials=0, 0 GPU dispatches)\n", .{
+                    md_lbl, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us,
+                });
+            } else {
+                const sp = if (ctx.base_us > 0.0 and res.best_us > 0.0) ctx.base_us / res.best_us else 1.0;
+                std.debug.print("  {s:<28} base={d:8.1} us -> s{d} ({d}r,{d}t) {d:8.1} us | {d:.2}x (trials={d}, cache_hit=false)\n", .{
+                    md_lbl, ctx.base_us, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us, sp, res.trials_run,
+                });
+            }
+        }
+    }
+
+    // Clear all mutated scratch slices cleanly before real inference starts.
+    @memset(act.norm_x, 0.0);
+    @memset(act.router_logits, 0.0);
+    @memset(act.k, 0.0);
+    @memset(act.q, 0.0);
+    @memset(act.logits, 0.0);
+    @memset(act.exp_act, 0.0);
+    @memset(act.moe_out, 0.0);
+    @memset(act.top_idx, 0);
+    @memset(act.top_weights, 0.0);
+    hostStoreFence();
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1945,7 +2671,7 @@ pub fn main(init: std.process.Init) !void {
     var opts = parseCliArgs(gpa, raw_args.items) catch |err| {
         std.debug.print("CLI error: {s}\n", .{@errorName(err)});
         std.debug.print(
-            "Usage: gemma4_moe_kfd_run [--prompt \"{s}\"] [--prompt-ids 2,105,...] [--max-tokens N] [--max-seq N] [--hsaco-dir PATH] [--f32-scales]\n",
+            "Usage: gemma4_moe_kfd_run [--prompt \"{s}\"] [--prompt-ids 2,105,...] [--max-tokens N] [--max-seq N] [--hsaco-dir PATH] [--f32-scales] [--autotune] [--autotune-cache-dir PATH] [--force-retune]\n",
             .{default_prompt_text},
         );
         return err;
@@ -1958,7 +2684,7 @@ pub fn main(init: std.process.Init) !void {
     var vocab = try VocabDecoder.load(gpa, io, opts.tokenizer_path);
     defer vocab.deinit();
 
-    var hsaco_bytes = try HsacoBytes.readAll(gpa, opts.hsaco_dir);
+    var hsaco_bytes = try HsacoBytes.readAll(gpa, opts.hsaco_dir, opts.autotune_enabled);
     defer hsaco_bytes.deinit();
 
     // Separate ALL host allocations from KfdDevice so LIFO defers run `dev.deinit()`
@@ -1979,6 +2705,13 @@ pub fn main(init: std.process.Init) !void {
     defer generated_text.deinit(gpa);
     var step_piece: std.ArrayList(u8) = .empty;
     defer step_piece.deinit(gpa);
+    // Pre-allocate auto-tune parity reference buffer strictly BEFORE opening /dev/kfd
+    // so freeing it runs strictly AFTER `dev.deinit()` (AMD KFD PASID rule).
+    const autotune_ref_buf: ?[]f32 = if (opts.autotune_enabled)
+        try gpa.alloc(f32, MoEConfig.vocab_size)
+    else
+        null;
+    defer if (autotune_ref_buf) |rb| gpa.free(rb);
 
     // Initialize `tracer_storage` host session (16 MiB wave reservation + name interning)
     // strictly BEFORE opening `/dev/kfd` so neither `reserve`/`internName` growth nor
@@ -2013,7 +2746,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("  Stack : ZestSSA -> AMDGCN (.hsaco) | USERPTR Cached UMA | No Vulkan/ROCm/LLVM\n", .{});
     std.debug.print("=========================================================================\n", .{});
 
-    kernels = try KfdKernels.loadFromBytes(&dev, &hsaco_bytes);
+    kernels = try KfdKernels.loadFromBytes(&dev, &hsaco_bytes, opts.trace_waves);
     const loaded_kernels = &kernels.?;
 
     var weights_buf: [1024]u8 = undefined;
@@ -2047,6 +2780,14 @@ pub fn main(init: std.process.Init) !void {
 
     var act = try KfdActivations.init(&dev, &act_host, opts.max_seq);
     act.zeroKvCaches();
+
+    // Auto-tune the 6 hot Q4_0 GEMV/MoE shape buckets on real mapped weights before inference.
+    if (opts.autotune_enabled) {
+        var default_cache_buf: [512]u8 = undefined;
+        const cache_dir = opts.autotune_cache_dir orelse autotune.resolveDefaultCacheDir(&default_cache_buf);
+        try autotuneGemma4Kernels(io, &dev, &kernels.?, &model, &act, autotune_ref_buf.?, opts.f16_scales, cache_dir, opts.force_retune);
+        act.zeroKvCaches();
+    }
 
     const prompt_ids = opts.promptIds();
     std.debug.print("\n[Prompt] \"{s}\" ({d} tokens, max_seq={d})\n", .{ opts.prompt_text, prompt_ids.len, opts.max_seq });
@@ -2532,4 +3273,53 @@ test "gemma4 kfd: TraceCtx reserves full trace_ring_slots capacity and KfdDevice
     var dummy_dev: kfd.KfdDevice = .{ .allocator = gpa };
     dummy_dev.deinit();
     dummy_dev.deinit();
+}
+
+test "gemma4 kfd: autotune CLI flags, KernelChoice.gridX, filterLoadedCandidates, and needsTraceTrailer" {
+    const gpa = testing.allocator;
+
+    var opts = try parseCliArgs(gpa, &.{
+        "--autotune",
+        "--autotune-cache-dir",
+        "/tmp/zest-test-cache",
+        "--force-retune",
+    });
+    defer opts.deinit(gpa);
+    try testing.expect(opts.autotune_enabled);
+    try testing.expect(opts.force_retune);
+    try testing.expectEqualStrings("/tmp/zest-test-cache", opts.autotune_cache_dir.?);
+
+    var empty_dir = try parseCliArgs(gpa, &.{ "--autotune", "--autotune-cache-dir", "" });
+    defer empty_dir.deinit(gpa);
+    try testing.expect(empty_dir.autotune_enabled);
+    try testing.expect(empty_dir.autotune_cache_dir == null);
+
+    const dummy_kern: kfd.HsacoKernel = .{
+        .kd_va_addr = 0x1000,
+        .kd_offset = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .kernarg_size = 72,
+        .entry_byte_offset = 0,
+    };
+    const choice: KernelChoice = .{ .kernel = dummy_kern, .rows_per_wg = 4, .wg_x = 128 };
+    try testing.expectEqual(@as(u32, 32 * 128), choice.gridX(128));
+    try testing.expectEqual(@as(u32, 33 * 128), choice.gridX(129));
+    try testing.expectEqual(@as(u32, 0), choice.gridX(0));
+
+    // filterLoadedCandidates drops null slots so stale caches for missing variants miss cleanly.
+    const kerns = [_]?kfd.HsacoKernel{ dummy_kern, null, dummy_kern, null };
+    const ranked = [_]usize{ 3, 2, 1, 0 };
+    var filtered: [4]usize = @splat(99);
+    const n_filt = filterLoadedCandidates(&ranked, &kerns, &filtered);
+    try testing.expectEqual(@as(usize, 2), n_filt);
+    try testing.expectEqual(@as(usize, 2), filtered[0]);
+    try testing.expectEqual(@as(usize, 0), filtered[1]);
+
+    // needsTraceTrailer matches alignForward(pc_len, 8) + 24.
+    try testing.expect(!needsTraceTrailer(72, 72));
+    try testing.expect(!needsTraceTrailer(95, 72));
+    try testing.expect(needsTraceTrailer(96, 72));
+    try testing.expect(!needsTraceTrailer(95, 68)); // alignForward(68, 8) + 24 = 96
+    try testing.expect(needsTraceTrailer(96, 68));
 }

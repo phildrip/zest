@@ -103,6 +103,7 @@ const RegClass = enum(u3) {
     b64 = 2, //  .b64  %rd<N> (i64, ptr)
     f32 = 3, //  .f32  %f<N>  (f32)
     f64 = 4, //  .f64  %fd<N> (f64)
+    b16 = 5, //  .b16  %h<N>  (scratch for cvt.f32.f16)
 
     fn prefix(self: RegClass) []const u8 {
         return switch (self) {
@@ -111,6 +112,7 @@ const RegClass = enum(u3) {
             .b64 => "%rd",
             .f32 => "%f",
             .f64 => "%fd",
+            .b16 => "%h",
         };
     }
 
@@ -121,6 +123,7 @@ const RegClass = enum(u3) {
             .b64 => ".b64",
             .f32 => ".f32",
             .f64 => ".f64",
+            .b16 => ".b16",
         };
     }
 
@@ -131,6 +134,7 @@ const RegClass = enum(u3) {
             .b64 => "mov.b64",
             .f32 => "mov.f32",
             .f64 => "mov.f64",
+            .b16 => "mov.b16",
         };
     }
 
@@ -452,7 +456,7 @@ const Emitter = struct {
     is_shared: []const bool,
 
     val_regs: []VReg,
-    reg_counts: [5]u32 = @splat(0),
+    reg_counts: [6]u32 = @splat(0),
     next_edge_id: u32 = 0,
     has_barrier: bool = false,
     has_warp_ops: bool = false,
@@ -865,6 +869,7 @@ const Emitter = struct {
                 .b64 => try w.print("    mov.u64 {s}{d}, 0;\n", .{ dst.class.prefix(), dst.idx }),
                 .f32 => try w.print("    mov.f32 {s}{d}, 0f00000000;\n", .{ dst.class.prefix(), dst.idx }),
                 .f64 => try w.print("    mov.f64 {s}{d}, 0d0000000000000000;\n", .{ dst.class.prefix(), dst.idx }),
+                .b16 => unreachable,
             },
             .gpu_builtin => try self.emitGpuBuiltin(w, dst, inst.data.gpu_builtin),
             .gpu_push_const => try self.emitPushConst(w, dst, inst.ty, inst.data.gpu_push_const),
@@ -1071,7 +1076,7 @@ const Emitter = struct {
                         .b64 => "b64",
                         .f32 => "f32",
                         .f64 => "f64",
-                        .pred => unreachable,
+                        .pred, .b16 => unreachable,
                     };
                     try w.print("    selp.{s} {s}{d}, {s}{d}, {s}{d}, {s}{d};\n", .{
                         sty,
@@ -1086,7 +1091,7 @@ const Emitter = struct {
                     });
                 }
             },
-            .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+            .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
                 try self.emitCast(w, dst, inst.op, inst.ty, inst.data.un.a);
             },
             .jmp => {
@@ -1847,6 +1852,14 @@ const Emitter = struct {
                         fty, ity, dst.class.prefix(), dst.idx, s32.class.prefix(), s32.idx,
                     });
                 }
+            },
+            .f16_to_f32 => {
+                if (dst_ty != .f32 or (src_ty != .i16 and src_ty != .i32)) {
+                    return failWhy(self.opts, error.Unsupported, "f16_to_f32 requires i16/i32 -> f32");
+                }
+                const h = self.allocReg(.b16);
+                try w.print("    cvt.u16.u32 {s}{d}, {s}{d};\n", .{ h.class.prefix(), h.idx, src.class.prefix(), src.idx });
+                try w.print("    cvt.f32.f16 {s}{d}, {s}{d};\n", .{ dst.class.prefix(), dst.idx, h.class.prefix(), h.idx });
             },
             .float_to_int_s, .float_to_int_u => {
                 if (dst_ty == .i1) return failWhy(self.opts, error.Unsupported, "float_to_int to i1 unsupported");

@@ -1,16 +1,17 @@
 //! 100% Core Zest (`-fzest`-verified) row-major split-plane Q4_0 GEMV for Gemma-4 26B-A4B
 //! MoE weights (FP16 scales, 18 B / 32 weights matching GGML Q4_0), compiled zero-LLVM
-//! via `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
+//! via `-fzest -> AIR -> ZestSSA` to AMDGCN (gfx90c) `.hsaco` and NVIDIA PTX 7.8.
 //!
 //! Why: Reads `convert_gemma4_moe.py` weights (converted to IEEE-754 binary16 scales)
 //! straight out of zero-copy cached host UMA with zero repacking and 10% lower DRAM
-//! bandwidth than FP32 scales. Each 32-weight block occupies 4 contiguous `u32` words
-//! (low nibble = even element, high nibble = odd element, bias `+8`) paired with one
-//! `u16` IEEE-754 binary16 scale unpacked via hardware `v_cvt_f32_f16`.
+//! bandwidth than FP32 scales. Parameterizing `(rows_per_wg, wg_x)` lets the portable
+//! auto-scheduler pick the optimal VGPR / wave-occupancy / x-reuse trade-off per shape
+//! bucket (router vs KV vs attn/MLP vs 262k LM head) and per GPU architecture (Wave64
+//! AMD vs Wave32 NVIDIA/Apple) from one single source file.
 //!
-//! How: One workgroup lane reads consecutive `u32` words (stride-1 coalesced 4-byte reads
-//! across wave64) and accumulates `rows_per_wg = 8` output rows simultaneously so each
-//! 8-element chunk of `x` and its zero-point sum `8 * sum(x)` are loaded once.
+//! How: One workgroup lane reads consecutive `u32` words (stride-1 coalesced 4-byte reads)
+//! and accumulates `rows_per_wg` output rows simultaneously so each 8-element chunk of `x`
+//! and its zero-point sum `8 * sum(x)` are loaded once.
 //!
 //! Push root layout (72 bytes exact, zero implicit padding):
 //! - `packed_w`: `ConstGlobalSlice(u32)` (16 B, offset 0)
@@ -19,15 +20,11 @@
 //! - `out`:      `GlobalSlice(f32)`      (16 B, offset 48)
 //! - `rows`:     `u32`                   (4 B, offset 64)
 //! - `cols`:     `u32`                   (4 B, offset 68)
-//!
-//! Invariants enforced by the single structured exit guard:
-//! `groupIdX * 8 < rows`, `cols > 0`, `cols % 32 == 0`, `1 <= numSubgroups <= 16`,
-//! `rows * (cols / 8) <= packed_w.length()` (and fits `u32`),
-//! `rows * (cols / 32) <= scales.length()`, `cols <= x.length()`, `rows <= out.length()`.
 
 const gk = @import("std").zest.gpu.kernel;
 
-const Gemma4Q4GemvPush = extern struct {
+/// Descriptor-free push-constant / kernarg root struct for Q4_0 GEMV.
+pub const Gemma4Q4GemvPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
     scales: gk.ConstGlobalSlice(u16),
     x: gk.ConstGlobalSlice(f32),
@@ -40,99 +37,149 @@ comptime {
     if (@sizeOf(Gemma4Q4GemvPush) != 72) @compileError("Gemma4Q4GemvPush must be 72 bytes");
 }
 
-const pc = gk.PushRoot(Gemma4Q4GemvPush, "pc");
-const rows_per_wg: u32 = 8;
-const smem = gk.SharedBuf(f32, 128, "smem");
-
-export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
-    const wg_id = gk.Dispatch.groupIdX();
-    const tid = gk.Dispatch.localIdX();
-    const wg_size = gk.Dispatch.workgroupSizeX();
-    const n_sg = gk.Dispatch.numSubgroups();
-    const rows = pc.field("rows");
-    const cols = pc.field("cols");
-    const packed_w = pc.field("packed_w");
-    const scales = pc.field("scales");
-    const x = pc.field("x");
-    const out = pc.field("out");
-
-    const row_base_64: u64 = @as(u64, wg_id) *% rows_per_wg;
-    const row_words = cols >> 3;
-    const n_blocks = cols >> 5;
-    const words_needed: u64 = @as(u64, rows) *% @as(u64, row_words);
-    const scales_needed: u64 = @as(u64, rows) *% @as(u64, n_blocks);
-    const bad = (@intFromBool(row_base_64 >= @as(u64, rows)) |
-        @intFromBool(cols == 0) |
-        @intFromBool((cols & 31) != 0) |
-        @intFromBool(n_sg == 0) |
-        @intFromBool(n_sg > 16) |
-        @intFromBool(words_needed > @as(u64, packed_w.length())) |
-        @intFromBool(scales_needed > @as(u64, scales.length())) |
-        @intFromBool(cols > x.length()) |
-        @intFromBool(rows > out.length())) != 0;
-    if (bad) return;
-
-    const row_base: u32 = wg_id *% rows_per_wg;
-    // Clamp tail rows when `rows` is not a multiple of 8 so all lanes stay uniform.
-    const max_row = rows -% 1;
-    const tail_rem = max_row -% row_base;
-    var row_word_bases: [rows_per_wg]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
-    var row_blk_bases: [rows_per_wg]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
-    inline for (0..rows_per_wg) |r| {
-        const rr = if (tail_rem < @as(u32, r)) max_row else row_base +% @as(u32, r);
-        row_blk_bases[r] = rr *% n_blocks;
-        row_word_bases[r] = rr *% row_words;
+/// Instantiates a Q4_0 GEMV kernel specialized for `rows_per_wg` rows and `wg_x` lanes.
+pub fn Kernel(comptime rows_per_wg: u32, comptime wg_x: u32) type {
+    comptime {
+        if (rows_per_wg != 1 and rows_per_wg != 2 and rows_per_wg != 4 and rows_per_wg != 8) {
+            @compileError("Kernel rows_per_wg must be 1, 2, 4, or 8");
+        }
+        if (wg_x == 0 or wg_x > 512) {
+            @compileError("Kernel wg_x must be in 1..512 (<= 16 Wave32 subgroups)");
+        }
     }
 
-    var acc: [rows_per_wg]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-    var w_idx: u32 = tid;
-    while (w_idx < row_words) {
-        const blk = w_idx >> 2;
-        const x_base = w_idx << 3;
-        var xv: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-        var x_sum: f32 = 0.0;
-        inline for (0..8) |j| {
-            const v = x.load(x_base +% @as(u32, j));
-            xv[j] = v;
-            x_sum += v;
-        }
-        const neg_8_x = 8.0 * x_sum;
+    return struct {
+        /// Workgroup X dimension matching the `spirv_kernel` launch attribute.
+        pub const workgroup_x: u32 = wg_x;
 
-        inline for (0..rows_per_wg) |r| {
-            const packed_q = packed_w.load(row_word_bases[r] +% w_idx);
-            const scale = gk.Dispatch.f16ToF32U16(scales.load(row_blk_bases[r] +% blk));
-            var q_dot: f32 = 0.0;
-            inline for (0..8) |j| {
-                const q: f32 = @floatFromInt((packed_q >> @as(u5, j * 4)) & 0xf);
-                q_dot += q * xv[j];
+        const pc = gk.PushRoot(Gemma4Q4GemvPush, "pc");
+        // Supports up to 16 subgroups per workgroup (Wave32 up to 512, Wave64 up to 1024).
+        const smem = gk.SharedBuf(f32, rows_per_wg * 16, "smem");
+
+        /// Executes one `rows_per_wg`-row strip of Q4_0 GEMV for the calling workgroup.
+        pub inline fn run() void {
+            const wg_id = gk.Dispatch.groupIdX();
+            const tid = gk.Dispatch.localIdX();
+            const wg_size = gk.Dispatch.workgroupSizeX();
+            const n_sg = gk.Dispatch.numSubgroups();
+            const rows = pc.field("rows");
+            const cols = pc.field("cols");
+            const packed_w = pc.field("packed_w");
+            const scales = pc.field("scales");
+            const x = pc.field("x");
+            const out = pc.field("out");
+
+            const row_base_64: u64 = @as(u64, wg_id) *% rows_per_wg;
+            const row_words = cols >> 3;
+            const n_blocks = cols >> 5;
+            const words_needed: u64 = @as(u64, rows) *% @as(u64, row_words);
+            const scales_needed: u64 = @as(u64, rows) *% @as(u64, n_blocks);
+            const bad = (@intFromBool(row_base_64 >= @as(u64, rows)) |
+                @intFromBool(cols == 0) |
+                @intFromBool((cols & 31) != 0) |
+                @intFromBool(n_sg == 0) |
+                @intFromBool(n_sg > 16) |
+                @intFromBool(words_needed > @as(u64, packed_w.length())) |
+                @intFromBool(scales_needed > @as(u64, scales.length())) |
+                @intFromBool(cols > x.length()) |
+                @intFromBool(rows > out.length())) != 0;
+            if (bad) return;
+
+            const row_base: u32 = wg_id *% rows_per_wg;
+            // Clamp tail rows when `rows` is not a multiple of `rows_per_wg` so all lanes stay uniform.
+            const max_row = rows -% 1;
+            const tail_rem = max_row -% row_base;
+            var row_word_bases: [rows_per_wg]u32 = switch (comptime rows_per_wg) {
+                1 => .{0},
+                2 => .{ 0, 0 },
+                4 => .{ 0, 0, 0, 0 },
+                8 => .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                else => comptime unreachable,
+            };
+            var row_blk_bases: [rows_per_wg]u32 = switch (comptime rows_per_wg) {
+                1 => .{0},
+                2 => .{ 0, 0 },
+                4 => .{ 0, 0, 0, 0 },
+                8 => .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                else => comptime unreachable,
+            };
+            inline for (0..rows_per_wg) |r| {
+                const rr = if (tail_rem < @as(u32, r)) max_row else row_base +% @as(u32, r);
+                row_blk_bases[r] = rr *% n_blocks;
+                row_word_bases[r] = rr *% row_words;
             }
-            acc[r] += (q_dot - neg_8_x) * scale;
-        }
-        if (row_words -% w_idx <= wg_size) break;
-        w_idx +%= wg_size;
-    }
 
-    const sg_id = gk.Dispatch.subgroupId();
-    const lane = gk.Dispatch.laneId();
-    inline for (0..rows_per_wg) |r| {
-        const sg_sum = gk.Dispatch.subgroupAdd(acc[r]);
-        if (lane == 0) {
-            smem.store(@as(u32, r) *% 16 +% sg_id, sg_sum);
-        }
-    }
-    gk.Dispatch.barrierWorkgroup();
-
-    if (tid == 0) {
-        inline for (0..rows_per_wg) |r| {
-            if (@as(u32, r) <= tail_rem) {
-                const row = row_base +% @as(u32, r);
-                var total: f32 = 0.0;
-                var s: u32 = 0;
-                while (s < n_sg) : (s +%= 1) {
-                    total += smem.load(@as(u32, r) *% 16 +% s);
+            var acc: [rows_per_wg]f32 = switch (comptime rows_per_wg) {
+                1 => .{0.0},
+                2 => .{ 0.0, 0.0 },
+                4 => .{ 0.0, 0.0, 0.0, 0.0 },
+                8 => .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+                else => comptime unreachable,
+            };
+            var w_idx: u32 = tid;
+            while (w_idx < row_words) {
+                const blk = w_idx >> 2;
+                const x_base = w_idx << 3;
+                var xv: [8]f32 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+                var x_sum: f32 = 0.0;
+                inline for (0..8) |j| {
+                    const v = x.load(x_base +% @as(u32, j));
+                    xv[j] = v;
+                    x_sum += v;
                 }
-                out.store(row, total);
+                const neg_8_x = 8.0 * x_sum;
+
+                inline for (0..rows_per_wg) |r| {
+                    const packed_q = packed_w.load(row_word_bases[r] +% w_idx);
+                    const scale = gk.Dispatch.f16ToF32U16(scales.load(row_blk_bases[r] +% blk));
+                    var q_dot: f32 = 0.0;
+                    inline for (0..8) |j| {
+                        const q: f32 = @floatFromInt((packed_q >> @as(u5, j * 4)) & 0xf);
+                        q_dot += q * xv[j];
+                    }
+                    acc[r] += (q_dot - neg_8_x) * scale;
+                }
+                if (row_words -% w_idx <= wg_size) break;
+                w_idx +%= wg_size;
+            }
+
+            const sg_id = gk.Dispatch.subgroupId();
+            const lane = gk.Dispatch.laneId();
+            inline for (0..rows_per_wg) |r| {
+                const sg_sum = gk.Dispatch.subgroupAdd(acc[r]);
+                if (lane == 0) {
+                    smem.store(@as(u32, r) *% 16 +% sg_id, sg_sum);
+                }
+            }
+            gk.Dispatch.barrierWorkgroup();
+
+            if (tid == 0) {
+                inline for (0..rows_per_wg) |r| {
+                    if (@as(u32, r) <= tail_rem) {
+                        const row = row_base +% @as(u32, r);
+                        var total: f32 = 0.0;
+                        var s: u32 = 0;
+                        while (s < n_sg) : (s +%= 1) {
+                            total += smem.load(@as(u32, r) *% 16 +% s);
+                        }
+                        out.store(row, total);
+                    }
+                }
             }
         }
+    };
+}
+
+const Default = Kernel(8, 64);
+
+const DefaultEntry = struct {
+    export fn main() callconv(.{ .spirv_kernel = .{ .x = Default.workgroup_x, .y = 1, .z = 1 } }) void {
+        Default.run();
+    }
+};
+
+comptime {
+    if (@import("root") == @This()) {
+        _ = DefaultEntry;
     }
 }

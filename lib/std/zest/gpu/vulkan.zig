@@ -14,6 +14,7 @@ const std = @import("../../std.zig");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const gpu = @import("../gpu.zig");
+const schedule = @import("schedule.zest");
 
 const DevicePtr = gpu.DevicePtr;
 const BufferUsage = gpu.BufferUsage;
@@ -938,6 +939,7 @@ pub const VulkanDevice = struct {
     next_timeline: u64 = 0,
 
     info: DeviceInfo,
+    caps: schedule.DeviceCaps,
     mem_props: VkPhysicalDeviceMemoryProperties,
 
     // Device-level entry points resolved via vkGetDeviceProcAddr to skip loader trampolines.
@@ -1130,6 +1132,7 @@ pub const VulkanDevice = struct {
             .command_pool = command_pool,
             .timeline_sem = timeline_sem,
             .info = picked.info,
+            .caps = picked.caps,
             .mem_props = mem_props,
             .fn_destroyInstance = fn_destroyInstance,
             .fn_destroyDevice = fn_destroyDevice,
@@ -1209,6 +1212,16 @@ pub const VulkanDevice = struct {
     /// Returns static device metadata and Vulkan limits.
     pub fn deviceInfo(self: *const VulkanDevice) DeviceInfo {
         return self.info;
+    }
+
+    /// Returns hardware capabilities derived from `VkPhysicalDeviceProperties`/`Limits`.
+    ///
+    /// Note: Vulkan 1.2 core does not expose SM/CU count or register-file size without
+    /// vendor extensions, so `cu_count` uses a conservative device-class estimate and
+    /// AMD (`0x1002`) selects subgroup width `64` so workgroup multiples stay valid on
+    /// both Wave64 (Vega/GCN/CDNA) and Wave32 (RDNA).
+    pub fn deviceCaps(self: *const VulkanDevice) schedule.DeviceCaps {
+        return self.caps;
     }
 
     /// Allocates a device-addressable `VkBuffer` and returns its 64-bit GPU address.
@@ -1874,6 +1887,7 @@ const SelectedDevice = struct {
     phys: VkPhysicalDevice,
     queue_family: u32,
     info: DeviceInfo,
+    caps: schedule.DeviceCaps,
     score: u32,
 };
 
@@ -1974,12 +1988,42 @@ fn selectPhysicalDevice(
                 .phys = phys,
                 .queue_family = q_idx,
                 .info = info,
+                .caps = deriveVulkanCaps(props, dev_type),
                 .score = score,
             };
         }
     }
 
     return best orelse error.VulkanNoSuitableDevice;
+}
+
+/// Converts Vulkan 1.2 physical device properties and limits into `schedule.DeviceCaps`.
+fn deriveVulkanCaps(props: VkPhysicalDeviceProperties, dev_type: DeviceType) schedule.DeviceCaps {
+    // 0x1002 = AMD (Wave64 on Vega/GCN/CDNA, safe superset of Wave32 on RDNA);
+    // 0x10de = NVIDIA (warp32), 0x106b = Apple (simd32).
+    const subgroup_size: u32 = if (props.vendorID == 0x1002) 64 else 32;
+    const cu_est: u32 = switch (dev_type) {
+        .discrete_gpu => 32,
+        .integrated_gpu => 8,
+        .virtual_gpu => 4,
+        .cpu => 4,
+        .other => 4,
+    };
+    const l2_est: u32 = switch (dev_type) {
+        .discrete_gpu => 16 * 1024 * 1024,
+        .integrated_gpu => 1024 * 1024,
+        else => 256 * 1024,
+    };
+    return .{
+        .backend = .vulkan,
+        .arch_id = props.deviceID,
+        .subgroup_size = subgroup_size,
+        .cu_count = cu_est,
+        .max_shared_mem_per_wg = props.limits.maxComputeSharedMemorySize,
+        .max_threads_per_wg = @min(props.limits.maxComputeWorkGroupInvocations, props.limits.maxComputeWorkGroupSize[0]),
+        .regs_per_cu = 65536,
+        .l2_cache_bytes = l2_est,
+    };
 }
 
 /// Checks whether a physical device advertises `target_name`, retrying up to 4 times
