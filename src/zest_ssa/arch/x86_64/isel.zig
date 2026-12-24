@@ -1205,6 +1205,10 @@ pub fn select(
                 .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_cp_async_ctl, .trap, .unreach => {},
                 .asm_barrier, .a64_xpaclri, .a64_capture_context => try dh.mark(inst.data.un.a),
                 .gpu_subgroup => try dh.mark(inst.data.gpu_subgroup.a),
+                .gpu_pack_f16x2 => {
+                    try dh.mark(inst.data.bin.a);
+                    try dh.mark(inst.data.bin.b);
+                },
                 .gpu_mma => {
                     for (func.extraInsts(inst.data.gpu_mma.args)) |aid| try dh.mark(aid);
                 },
@@ -4787,7 +4791,7 @@ const Ctx = struct {
                     .{ .vreg = c_v, .kind = .use },
                 }, .{});
             },
-            .fexp, .f16_to_f32, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
+            .fexp, .f16_to_f32, .gpu_pack_f16x2, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
             .fneg, .fabs, .fsqrt => {
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.un.a);
@@ -4954,9 +4958,9 @@ const Ctx = struct {
                                     .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 2 } },
                                     .{ .vreg = t_v, .kind = .use },
                                     .{ .vreg = f_v, .kind = .use },
-                                .{ .vreg = a_v, .kind = .use },
-                                .{ .vreg = b_v, .kind = .use },
-                            }, .{ .payload = payload });
+                                    .{ .vreg = a_v, .kind = .use },
+                                    .{ .vreg = b_v, .kind = .use },
+                                }, .{ .payload = payload });
                             }
                         }
                     } else {
@@ -5284,95 +5288,95 @@ const Ctx = struct {
                                     .flags = .{ .is_terminator = true },
                                     .payload = payload,
                                 });
-                        } else if (self.fused_cmp_load[ci.data.icmp.b.index()] or self.fused_cmp_load[ci.data.icmp.a.index()]) {
-                            const load_on_rhs = self.fused_cmp_load[ci.data.icmp.b.index()];
-                            const ld_id = if (load_on_rhs) ci.data.icmp.b else ci.data.icmp.a;
-                            const reg_id = if (load_on_rhs) ci.data.icmp.a else ci.data.icmp.b;
-                            const cmp_cond = if (load_on_rhs) ci.data.icmp.cond else swapICmpCond(ci.data.icmp.cond);
-                            const ld = self.func.instConst(ld_id);
-                            const reg_v = self.vregOf(reg_id);
-                            switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
-                                .stack_sib => |s| {
-                                    const payload = try self.addCmpOp(.{
-                                        .slot = s.slot,
-                                        .is_fp = false,
-                                        .icond = cmp_cond,
-                                        .byte_size = bs,
-                                        .scale = s.scale,
-                                        .imm32 = s.disp,
-                                    });
-                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_sib), &.{
-                                        .{ .vreg = reg_v, .kind = .use },
-                                        .{ .vreg = self.vregOf(s.index), .kind = .use },
-                                    }, .{
-                                        .flags = .{ .is_terminator = true },
-                                        .payload = payload,
-                                    });
-                                },
-                                .sib => |s| {
-                                    const payload = try self.addCmpOp(.{
-                                        .is_fp = false,
-                                        .icond = cmp_cond,
-                                        .byte_size = bs,
-                                        .scale = s.scale,
-                                        .imm32 = s.disp,
-                                    });
-                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_sib), &.{
-                                        .{ .vreg = reg_v, .kind = .use },
-                                        .{ .vreg = self.vregOf(s.base), .kind = .use },
-                                        .{ .vreg = self.vregOf(s.index), .kind = .use },
-                                    }, .{
-                                        .flags = .{ .is_terminator = true },
-                                        .payload = payload,
-                                    });
-                                },
-                                .reg_disp => |rd| {
-                                    const payload = try self.addCmpOp(.{
-                                        .is_fp = false,
-                                        .icond = cmp_cond,
-                                        .byte_size = bs,
-                                        .imm32 = rd.disp,
-                                    });
-                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_mem), &.{
-                                        .{ .vreg = reg_v, .kind = .use },
-                                        .{ .vreg = self.vregOf(rd.base), .kind = .use },
-                                    }, .{
-                                        .flags = .{ .is_terminator = true },
-                                        .payload = payload,
-                                    });
-                                },
-                                .reg => |r| {
-                                    const payload = try self.addCmpOp(.{
-                                        .is_fp = false,
-                                        .icond = cmp_cond,
-                                        .byte_size = bs,
-                                        .imm32 = ld.data.load.off,
-                                    });
-                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_mem), &.{
-                                        .{ .vreg = reg_v, .kind = .use },
-                                        .{ .vreg = self.vregOf(r), .kind = .use },
-                                    }, .{
-                                        .flags = .{ .is_terminator = true },
-                                        .payload = payload,
-                                    });
-                                },
-                                .stack => unreachable,
-                            }
-                        } else {
-                            const a_v = self.vregOf(ci.data.icmp.a);
-                            const b_v = self.vregOf(ci.data.icmp.b);
-                            const payload = try self.addCmpOp(.{
-                                .is_fp = false,
-                                .icond = ci.data.icmp.cond,
-                                .byte_size = bs,
-                            });
-                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp), &.{
-                                .{ .vreg = a_v, .kind = .use },
-                                .{ .vreg = b_v, .kind = .use },
-                            }, .{
-                                .flags = .{ .is_terminator = true },
-                                .payload = payload,
-                            });
+                            } else if (self.fused_cmp_load[ci.data.icmp.b.index()] or self.fused_cmp_load[ci.data.icmp.a.index()]) {
+                                const load_on_rhs = self.fused_cmp_load[ci.data.icmp.b.index()];
+                                const ld_id = if (load_on_rhs) ci.data.icmp.b else ci.data.icmp.a;
+                                const reg_id = if (load_on_rhs) ci.data.icmp.a else ci.data.icmp.b;
+                                const cmp_cond = if (load_on_rhs) ci.data.icmp.cond else swapICmpCond(ci.data.icmp.cond);
+                                const ld = self.func.instConst(ld_id);
+                                const reg_v = self.vregOf(reg_id);
+                                switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
+                                    .stack_sib => |s| {
+                                        const payload = try self.addCmpOp(.{
+                                            .slot = s.slot,
+                                            .is_fp = false,
+                                            .icond = cmp_cond,
+                                            .byte_size = bs,
+                                            .scale = s.scale,
+                                            .imm32 = s.disp,
+                                        });
+                                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_sib), &.{
+                                            .{ .vreg = reg_v, .kind = .use },
+                                            .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                        }, .{
+                                            .flags = .{ .is_terminator = true },
+                                            .payload = payload,
+                                        });
+                                    },
+                                    .sib => |s| {
+                                        const payload = try self.addCmpOp(.{
+                                            .is_fp = false,
+                                            .icond = cmp_cond,
+                                            .byte_size = bs,
+                                            .scale = s.scale,
+                                            .imm32 = s.disp,
+                                        });
+                                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_sib), &.{
+                                            .{ .vreg = reg_v, .kind = .use },
+                                            .{ .vreg = self.vregOf(s.base), .kind = .use },
+                                            .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                        }, .{
+                                            .flags = .{ .is_terminator = true },
+                                            .payload = payload,
+                                        });
+                                    },
+                                    .reg_disp => |rd| {
+                                        const payload = try self.addCmpOp(.{
+                                            .is_fp = false,
+                                            .icond = cmp_cond,
+                                            .byte_size = bs,
+                                            .imm32 = rd.disp,
+                                        });
+                                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_mem), &.{
+                                            .{ .vreg = reg_v, .kind = .use },
+                                            .{ .vreg = self.vregOf(rd.base), .kind = .use },
+                                        }, .{
+                                            .flags = .{ .is_terminator = true },
+                                            .payload = payload,
+                                        });
+                                    },
+                                    .reg => |r| {
+                                        const payload = try self.addCmpOp(.{
+                                            .is_fp = false,
+                                            .icond = cmp_cond,
+                                            .byte_size = bs,
+                                            .imm32 = ld.data.load.off,
+                                        });
+                                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_mem), &.{
+                                            .{ .vreg = reg_v, .kind = .use },
+                                            .{ .vreg = self.vregOf(r), .kind = .use },
+                                        }, .{
+                                            .flags = .{ .is_terminator = true },
+                                            .payload = payload,
+                                        });
+                                    },
+                                    .stack => unreachable,
+                                }
+                            } else {
+                                const a_v = self.vregOf(ci.data.icmp.a);
+                                const b_v = self.vregOf(ci.data.icmp.b);
+                                const payload = try self.addCmpOp(.{
+                                    .is_fp = false,
+                                    .icond = ci.data.icmp.cond,
+                                    .byte_size = bs,
+                                });
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp), &.{
+                                    .{ .vreg = a_v, .kind = .use },
+                                    .{ .vreg = b_v, .kind = .use },
+                                }, .{
+                                    .flags = .{ .is_terminator = true },
+                                    .payload = payload,
+                                });
                             }
                         }
                     } else {

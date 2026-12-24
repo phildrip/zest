@@ -1,0 +1,701 @@
+//! Pure Core Zest (`-fzest`-verified) NVIDIA Tensor Core FP16->FP32 NT-GEMM prefill
+//! kernel (`C[M x N] = A[M x K] * W[N x K]^T`, with optional fused residual add `+= C`).
+//!
+//! Why: Qwen3 weights `W[N, K]` are already row-major along `K` (matching decode GEMV).
+//! Rather than transposing weights for prefill, BOTH `tile_a[BM x BK]` and `tile_b[BN x BK]`
+//! stream 16-byte contiguous K-chunks via hardware `cp.async.cg.shared.global.L2::128B` into
+//! XOR-swizzled bank-conflict-free shared memory, and BOTH load fragments via NON-TRANSPOSED
+//! `ldmatrix.sync.aligned.m8n8.x4.shared.b16` directly into `mma.sync.aligned.m16n8k16.row.col`!
+//!
+//! How:
+//! - Parameterized by `comptime S: schedule.MmaGemmSchedule` (`cp_async_ldmatrix`, `stages=3`)
+//!   and `comptime accum_mode: AccumMode` (`.overwrite` or `.add_residual`).
+//! - For `W[16 x 16]` loaded with non-transposed `ldMatrixX4` using `(lane_r = lane & 15, lane_c = lane >> 4)`:
+//!   - `r0` = rows `0..7`, cols `k=0..7`;   `r2` = rows `0..7`, cols `k=8..15` -> even `wn`: `(r0, r2)`
+//!   - `r1` = rows `8..15`, cols `k=0..7`;  `r3` = rows `8..15`, cols `k=8..15` -> odd `wn`: `(r1, r3)`
+//! - Interior CTAs (`base_row + BM <= M`, `base_col + BN <= N`, 16B-aligned `A`/`W`, `K % BK == 0`)
+//!   run the full 3-stage `cp.async` ring buffer + SMEM-staged 128B-coalesced epilogue;
+//!   edge CTAs (e.g., short prompts `T = 5` or `T = 19`) execute the boundary-safe XOR-swizzled
+//!   path through the exact same `ldMatrixX4` + `mma.sync` compute engine.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+const schedule = std.zest.gpu.schedule;
+
+/// Selects whether epilogue writeback overwrites `C` or fuses residual addition (`C += acc`).
+pub const AccumMode = enum(u8) {
+    overwrite,
+    add_residual,
+};
+
+/// Descriptor-free push-constant root for `qwen3_f16_gemm_nt_mma` (64 bytes exact).
+pub const Qwen3GemmNtMmaPush = extern struct {
+    a: gk.ConstGlobalSlice(u16),
+    w: gk.ConstGlobalSlice(u16),
+    c: gk.GlobalSlice(f32),
+    m: u32,
+    n: u32,
+    k: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3GemmNtMmaPush) != 64) @compileError("Qwen3GemmNtMmaPush must be 64 bytes");
+}
+
+/// Curated prefill schedule for short/medium prompts (`T <= 128`): `64x64x32`, 2x2 warps
+/// (128 threads), 3-stage `cp.async` (24 KiB static SMEM -> 4 CTAs/SM, 8 MMA/warp).
+pub const sched_small: schedule.MmaGemmSchedule = .{
+    .bm = 64,
+    .bn = 64,
+    .bk = 32,
+    .warps_m = 2,
+    .warps_n = 2,
+    .smem_pad_u32 = 0,
+    .stages = 3,
+    .pipeline = .cp_async_ldmatrix,
+};
+
+/// Curated prefill schedule for long prompts (`T >= 256`): `128x128x32`, 2x4 warps
+/// (256 threads), 3-stage `cp.async` (48 KiB static SMEM -> 2 CTAs/SM, 16 MMA/warp).
+pub const sched_large: schedule.MmaGemmSchedule = .{
+    .bm = 128,
+    .bn = 128,
+    .bk = 32,
+    .warps_m = 2,
+    .warps_n = 4,
+    .smem_pad_u32 = 0,
+    .stages = 3,
+    .pipeline = .cp_async_ldmatrix,
+};
+
+/// Instantiates a Tensor Core `m16n8k16` NT-GEMM kernel specialized for `(S, accum_mode)`.
+pub fn Kernel(comptime S: schedule.MmaGemmSchedule, comptime accum_mode: AccumMode) type {
+    comptime {
+        if (S.pipeline != .cp_async_ldmatrix) {
+            @compileError("qwen3_f16_gemm_nt_mma requires pipeline == .cp_async_ldmatrix");
+        }
+        if (S.stages < 3 or S.stages > 8) {
+            @compileError("qwen3_f16_gemm_nt_mma requires stages in 3..8");
+        }
+        if (S.bk % 16 != 0) {
+            @compileError("qwen3_f16_gemm_nt_mma requires bk divisible by 16");
+        }
+        if (S.bm % (S.warps_m * 16) != 0 or S.bn % (S.warps_n * 16) != 0) {
+            @compileError("qwen3_f16_gemm_nt_mma requires bm/bn divisible by warps * 16");
+        }
+        const mma_tiles = S.mmaM() * S.mmaN();
+        if (mma_tiles != 8 and mma_tiles != 16) {
+            @compileError("qwen3_f16_gemm_nt_mma supports mmaM * mmaN in {8, 16}");
+        }
+    }
+
+    const threads: u32 = S.threadsPerWg();
+    const warp_tile_m: u32 = S.warpTileM();
+    const warp_tile_n: u32 = S.warpTileN();
+    const mma_m: u32 = S.mmaM();
+    const mma_n: u32 = S.mmaN();
+    const mma_k: u32 = S.mmaK();
+    const mma_tiles: u32 = mma_m * mma_n;
+    const stage_count: u32 = S.stages;
+    const bk_u32: u32 = S.bk / 2;
+    const bk_chunks: u32 = S.bk / 8;
+    const elems_a: u32 = S.bm * bk_u32;
+    const elems_b: u32 = S.bn * bk_u32;
+
+    return struct {
+        /// 1D workgroup dimensions (`warpCount * 32 x 1 x 1`).
+        pub const workgroup_x: u32 = threads;
+        pub const workgroup_y: u32 = 1;
+        pub const workgroup_z: u32 = 1;
+
+        const pc = gk.PushRoot(Qwen3GemmNtMmaPush, "pc");
+        const tile_a = gk.SharedBuf(u32, elems_a * stage_count, "tile_a");
+        const tile_b = gk.SharedBuf(u32, elems_b * stage_count, "tile_b");
+
+        /// Issues 16-byte `cp.async.cg.shared.global.L2::128B` transfers for both row-major
+        /// `A[BM x BK]` and row-major `W[BN x BK]` into XOR-swizzled shared stages.
+        inline fn issueCpAsyncStage(
+            a: gk.ConstGlobalSlice(u16),
+            w: gk.ConstGlobalSlice(u16),
+            k: u32,
+            tid: u32,
+            base_row: u32,
+            base_col: u32,
+            tk: u32,
+            a_stage_off: u32,
+            b_stage_off: u32,
+        ) void {
+            const a_total_c16: u32 = S.bm * bk_chunks;
+            const b_total_c16: u32 = S.bn * bk_chunks;
+            comptime {
+                if (a_total_c16 % threads != 0 or b_total_c16 % threads != 0) {
+                    @compileError("cp.async 16-byte tile chunks must divide evenly by threads");
+                }
+            }
+            const a_loads: u32 = a_total_c16 / threads;
+            const b_loads: u32 = b_total_c16 / threads;
+
+            inline for (0..a_loads) |la| {
+                const c_idx = tid +% @as(u32, la) *% threads;
+                const ar = c_idx / bk_chunks;
+                const ac16 = c_idx % bk_chunks;
+                const sw = schedule.swizzleChunk16(bk_chunks, ar, ac16);
+                const dst_u32 = a_stage_off +% ((ar *% bk_chunks +% sw) << 2);
+                const src_u16 = (base_row +% ar) *% k +% tk +% (ac16 << 3);
+                tile_a.cpAsync16FromGlobal(dst_u32, a, src_u16);
+            }
+            inline for (0..b_loads) |lb| {
+                const c_idx = tid +% @as(u32, lb) *% threads;
+                const br = c_idx / bk_chunks;
+                const bc16 = c_idx % bk_chunks;
+                const sw = schedule.swizzleChunk16(bk_chunks, br, bc16);
+                const dst_u32 = b_stage_off +% ((br *% bk_chunks +% sw) << 2);
+                const src_u16 = (base_col +% br) *% k +% tk +% (bc16 << 3);
+                tile_b.cpAsync16FromGlobal(dst_u32, w, src_u16);
+            }
+        }
+
+        /// Boundary-safe synchronous loader writing into stage 0 using the identical
+        /// XOR-swizzled layout as `issueCpAsyncStage` for edge CTAs and arbitrary prompt `T`.
+        inline fn loadTileSwizzledSafe(
+            a: gk.ConstGlobalSlice(u16),
+            w: gk.ConstGlobalSlice(u16),
+            m: u32,
+            n: u32,
+            k: u32,
+            tid: u32,
+            base_row: u32,
+            base_col: u32,
+            tk: u32,
+        ) void {
+            const a_loads: u32 = (S.bm * bk_chunks) / threads;
+            const b_loads: u32 = (S.bn * bk_chunks) / threads;
+
+            inline for (0..a_loads) |la| {
+                const c_idx = tid +% @as(u32, la) *% threads;
+                const ar = c_idx / bk_chunks;
+                const ac16 = c_idx % bk_chunks;
+                const sw = schedule.swizzleChunk16(bk_chunks, ar, ac16);
+                const dst_u32 = (ar *% bk_chunks +% sw) << 2;
+                const gr = base_row +% ar;
+                const gk_base = tk +% (ac16 << 3);
+                inline for (0..4) |wi| {
+                    const gk0 = gk_base +% @as(u32, wi * 2);
+                    const gk1 = gk0 +% 1;
+                    const lo: u32 = if (gr < m and gk0 < k) @as(u32, a.load(gr *% k +% gk0)) else 0;
+                    const hi: u32 = if (gr < m and gk1 < k) @as(u32, a.load(gr *% k +% gk1)) else 0;
+                    tile_a.store(dst_u32 +% @as(u32, wi), lo | (hi << 16));
+                }
+            }
+            inline for (0..b_loads) |lb| {
+                const c_idx = tid +% @as(u32, lb) *% threads;
+                const br = c_idx / bk_chunks;
+                const bc16 = c_idx % bk_chunks;
+                const sw = schedule.swizzleChunk16(bk_chunks, br, bc16);
+                const dst_u32 = (br *% bk_chunks +% sw) << 2;
+                const gn = base_col +% br;
+                const gk_base = tk +% (bc16 << 3);
+                inline for (0..4) |wi| {
+                    const gk0 = gk_base +% @as(u32, wi * 2);
+                    const gk1 = gk0 +% 1;
+                    const lo: u32 = if (gn < n and gk0 < k) @as(u32, w.load(gn *% k +% gk0)) else 0;
+                    const hi: u32 = if (gn < n and gk1 < k) @as(u32, w.load(gn *% k +% gk1)) else 0;
+                    tile_b.store(dst_u32 +% @as(u32, wi), lo | (hi << 16));
+                }
+            }
+        }
+
+        const Frags4 = struct {
+            f0: gk.LdMatrix4,
+            f1: gk.LdMatrix4,
+            f2: gk.LdMatrix4,
+            f3: gk.LdMatrix4,
+        };
+
+        /// Hoists `mma_m` A-matrix fragments via non-transposed `ldMatrixX4` from `tile_a`.
+        inline fn loadAFrags(
+            comptime kk: usize,
+            a_stage_off: u32,
+            warp_row_local: u32,
+            lane_r: u32,
+            lane_c: u32,
+        ) Frags4 {
+            const zero_lm4: gk.LdMatrix4 = .{ .r0 = 0, .r1 = 0, .r2 = 0, .r3 = 0 };
+            const k_c16: u32 = @as(u32, kk) *% 2;
+            const af0 = blk: {
+                const r = warp_row_local +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_a.ldMatrixX4(a_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            };
+            const af1 = if (comptime mma_m > 1) blk: {
+                const r = warp_row_local +% 16 +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_a.ldMatrixX4(a_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            } else zero_lm4;
+            const af2 = if (comptime mma_m > 2) blk: {
+                const r = warp_row_local +% 32 +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_a.ldMatrixX4(a_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            } else zero_lm4;
+            const af3 = if (comptime mma_m > 3) blk: {
+                const r = warp_row_local +% 48 +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_a.ldMatrixX4(a_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            } else zero_lm4;
+            return .{ .f0 = af0, .f1 = af1, .f2 = af2, .f3 = af3 };
+        }
+
+        /// Hoists `mma_n / 2` paired W-matrix fragments via NON-TRANSPOSED `ldMatrixX4`
+        /// from row-major `tile_b[BN x BK]`: `(r0, r2)` feeds even `wn`, `(r1, r3)` feeds odd `wn`.
+        inline fn loadWFrags(
+            comptime kk: usize,
+            b_stage_off: u32,
+            warp_col_local: u32,
+            lane_r: u32,
+            lane_c: u32,
+        ) Frags4 {
+            const zero_lm4: gk.LdMatrix4 = .{ .r0 = 0, .r1 = 0, .r2 = 0, .r3 = 0 };
+            const k_c16: u32 = @as(u32, kk) *% 2;
+            const bf0 = blk: {
+                const r = warp_col_local +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_b.ldMatrixX4(b_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            };
+            const bf1 = if (comptime mma_n >= 4) blk: {
+                const r = warp_col_local +% 16 +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_b.ldMatrixX4(b_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            } else zero_lm4;
+            const bf2 = if (comptime mma_n >= 6) blk: {
+                const r = warp_col_local +% 32 +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_b.ldMatrixX4(b_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            } else zero_lm4;
+            const bf3 = if (comptime mma_n >= 8) blk: {
+                const r = warp_col_local +% 48 +% lane_r;
+                const sw = schedule.swizzleChunk16(bk_chunks, r, k_c16 +% lane_c);
+                break :blk tile_b.ldMatrixX4(b_stage_off +% ((r *% bk_chunks +% sw) << 2));
+            } else zero_lm4;
+            return .{ .f0 = bf0, .f1 = bf1, .f2 = bf2, .f3 = bf3 };
+        }
+
+        /// Issues all `mma_m * mma_n` Tensor Core `mma.sync` ops back-to-back.
+        inline fn emitMmaGrid(acc: anytype, afs: Frags4, bfs: Frags4) void {
+            inline for (0..mma_m) |wm| {
+                const af = switch (wm) {
+                    0 => afs.f0,
+                    1 => afs.f1,
+                    2 => afs.f2,
+                    3 => afs.f3,
+                    else => comptime unreachable,
+                };
+                inline for (0..mma_n) |wn| {
+                    const pair = wn / 2;
+                    const bf = switch (pair) {
+                        0 => bfs.f0,
+                        1 => bfs.f1,
+                        2 => bfs.f2,
+                        3 => bfs.f3,
+                        else => comptime unreachable,
+                    };
+                    // Non-transposed ldMatrixX4 on row-major W[16x16]:
+                    // even wn (rows 0..7) uses (r0, r2); odd wn (rows 8..15) uses (r1, r3).
+                    const b0 = if (wn % 2 == 0) bf.r0 else bf.r1;
+                    const b1 = if (wn % 2 == 0) bf.r2 else bf.r3;
+                    const base_acc = (wm * mma_n + wn) * 4;
+                    gk.Dispatch.mmaM16N8K16F16InPlace(
+                        af.r0,
+                        af.r1,
+                        af.r2,
+                        af.r3,
+                        b0,
+                        b1,
+                        acc[base_acc + 0],
+                        acc[base_acc + 1],
+                        acc[base_acc + 2],
+                        acc[base_acc + 3],
+                    );
+                }
+            }
+        }
+
+        /// Runs `mma_k` outer-product Tensor Core steps for one shared stage.
+        inline fn mmaStageLdMatrix(
+            acc: anytype,
+            a_stage_off: u32,
+            b_stage_off: u32,
+            warp_row_local: u32,
+            warp_col_local: u32,
+            lane: u32,
+        ) void {
+            const lane_r: u32 = lane & 15;
+            const lane_c: u32 = lane >> 4;
+            if (comptime (mma_tiles == 8 and mma_k == 2)) {
+                const a0 = loadAFrags(0, a_stage_off, warp_row_local, lane_r, lane_c);
+                const b0 = loadWFrags(0, b_stage_off, warp_col_local, lane_r, lane_c);
+                const a1 = loadAFrags(1, a_stage_off, warp_row_local, lane_r, lane_c);
+                const b1 = loadWFrags(1, b_stage_off, warp_col_local, lane_r, lane_c);
+                emitMmaGrid(acc, a0, b0);
+                emitMmaGrid(acc, a1, b1);
+            } else {
+                inline for (0..mma_k) |kk| {
+                    const af = loadAFrags(kk, a_stage_off, warp_row_local, lane_r, lane_c);
+                    const bf = loadWFrags(kk, b_stage_off, warp_col_local, lane_r, lane_c);
+                    emitMmaGrid(acc, af, bf);
+                }
+            }
+        }
+
+        inline fn writeOutput(c: gk.GlobalSlice(f32), idx: u32, val: f32) void {
+            switch (comptime accum_mode) {
+                .overwrite => c.store(idx, val),
+                .add_residual => c.store(idx, c.load(idx) + val),
+            }
+        }
+
+        inline fn executeWithAcc(acc: anytype) void {
+            const tid = gk.Dispatch.localIdX();
+            const warp_id = tid >> 5;
+            const lane = tid & 31;
+            const group = lane >> 2;
+            const tid_in_grp = lane & 3;
+            const warp_m = warp_id / S.warps_n;
+            const warp_n = warp_id % S.warps_n;
+            const warp_row_local = warp_m *% warp_tile_m;
+            const warp_col_local = warp_n *% warp_tile_n;
+
+            const a = pc.field("a");
+            const w = pc.field("w");
+            const c = pc.field("c");
+            const m = pc.field("m");
+            const n = pc.field("n");
+            const k = pc.field("k");
+
+            const mk: u64 = @as(u64, m) *% @as(u64, k);
+            const nk: u64 = @as(u64, n) *% @as(u64, k);
+            const mn: u64 = @as(u64, m) *% @as(u64, n);
+            const bad = (@intFromBool(m == 0) |
+                @intFromBool(n == 0) |
+                @intFromBool(k == 0) |
+                @intFromBool(m > std.math.maxInt(u32) - S.bm) |
+                @intFromBool(n > std.math.maxInt(u32) - S.bn) |
+                @intFromBool(k > std.math.maxInt(u32) - S.bk) |
+                @intFromBool(mk > @as(u64, a.len())) |
+                @intFromBool(nk > @as(u64, w.len())) |
+                @intFromBool(mn > @as(u64, c.len()))) != 0;
+            if (bad) return;
+
+            // 2D L2 CTA swizzling in 8-row strips for Ada's 72 MiB L2 cache.
+            const group_m: u32 = 8;
+            const grid_x: u32 = (n +% (S.bn - 1)) / S.bn;
+            const grid_y: u32 = (m +% (S.bm - 1)) / S.bm;
+            if (gk.Dispatch.groupIdX() >= grid_x or gk.Dispatch.groupIdY() >= grid_y) return;
+            const cta_id: u32 = gk.Dispatch.groupIdY() *% grid_x +% gk.Dispatch.groupIdX();
+            const ctas_per_group: u32 = group_m *% grid_x;
+            const group_id: u32 = cta_id / ctas_per_group;
+            const first_tile_m: u32 = group_id *% group_m;
+            const rem_m: u32 = grid_y -% first_tile_m;
+            const group_size_m: u32 = if (rem_m < group_m) rem_m else group_m;
+            const in_group: u32 = cta_id % ctas_per_group;
+            const tile_m: u32 = first_tile_m +% (in_group % group_size_m);
+            const tile_n: u32 = in_group / group_size_m;
+            const base_row: u32 = tile_m *% S.bm;
+            const base_col: u32 = tile_n *% S.bn;
+
+            const fast_aligned: bool = (@intFromBool((k % S.bk) == 0) &
+                @intFromBool(a.isAligned(16)) &
+                @intFromBool(w.isAligned(16)) &
+                @intFromBool(base_row +% S.bm <= m) &
+                @intFromBool(base_col +% S.bn <= n) &
+                @intFromBool(k >= S.bk)) != 0;
+
+            if (fast_aligned) {
+                const num_k_tiles: u32 = k / S.bk;
+                const prefetch_stages: u32 = stage_count - 1;
+                const total_a_u32: u32 = elems_a * stage_count;
+                const total_b_u32: u32 = elems_b * stage_count;
+
+                inline for (0..prefetch_stages) |s| {
+                    if (@as(u32, s) < num_k_tiles) {
+                        issueCpAsyncStage(
+                            a,
+                            w,
+                            k,
+                            tid,
+                            base_row,
+                            base_col,
+                            @as(u32, s) *% S.bk,
+                            @as(u32, s) *% elems_a,
+                            @as(u32, s) *% elems_b,
+                        );
+                    }
+                    gk.Dispatch.cpAsyncCommit();
+                }
+                gk.Dispatch.cpAsyncWaitGroup(@intCast(prefetch_stages - 1));
+                gk.Dispatch.barrierWorkgroup();
+
+                var a_read_off: u32 = 0;
+                var b_read_off: u32 = 0;
+                var a_write_off: u32 = prefetch_stages *% elems_a;
+                var b_write_off: u32 = prefetch_stages *% elems_b;
+                var t: u32 = 0;
+                while (t < num_k_tiles) : (t +%= 1) {
+                    const next_t = t +% prefetch_stages;
+                    if (next_t < num_k_tiles) {
+                        issueCpAsyncStage(
+                            a,
+                            w,
+                            k,
+                            tid,
+                            base_row,
+                            base_col,
+                            next_t *% S.bk,
+                            a_write_off,
+                            b_write_off,
+                        );
+                    }
+                    gk.Dispatch.cpAsyncCommit();
+
+                    mmaStageLdMatrix(acc, a_read_off, b_read_off, warp_row_local, warp_col_local, lane);
+
+                    if (t +% 1 < num_k_tiles) {
+                        gk.Dispatch.cpAsyncWaitGroup(@intCast(prefetch_stages - 1));
+                        gk.Dispatch.barrierWorkgroup();
+                        a_read_off +%= elems_a;
+                        if (a_read_off == total_a_u32) a_read_off = 0;
+                        b_read_off +%= elems_b;
+                        if (b_read_off == total_b_u32) b_read_off = 0;
+                        a_write_off +%= elems_a;
+                        if (a_write_off == total_a_u32) a_write_off = 0;
+                        b_write_off +%= elems_b;
+                        if (b_write_off == total_b_u32) b_write_off = 0;
+                    }
+                }
+                gk.Dispatch.cpAsyncWaitGroup(0);
+
+                // SMEM-staged 128B-coalesced epilogue reusing `tile_a`.
+                const epi_stride: u32 = S.bn + 4;
+                const strip_rows: u32 = if (S.bm >= 32 and ((32 % warp_tile_m) == 0 or (warp_tile_m % 32) == 0) and 32 * epi_stride <= elems_a * stage_count)
+                    32
+                else
+                    16;
+                comptime {
+                    if (strip_rows * epi_stride > elems_a * stage_count or (S.bm % strip_rows) != 0) {
+                        @compileError("SMEM-staged epilogue strip exceeds tile_a or does not divide S.bm");
+                    }
+                }
+                const num_strips: u32 = S.bm / strip_rows;
+                const strip_elems: u32 = strip_rows * S.bn;
+
+                inline for (0..num_strips) |sr| {
+                    gk.Dispatch.barrierWorkgroup();
+                    if (comptime strip_rows >= warp_tile_m) {
+                        const warps_per_strip: u32 = strip_rows / warp_tile_m;
+                        const warp_m_lo: u32 = @as(u32, sr) *% warps_per_strip;
+                        const warp_m_hi: u32 = warp_m_lo +% warps_per_strip;
+                        if (warp_m >= warp_m_lo and warp_m < warp_m_hi) {
+                            const sub_row_base: u32 = if (comptime warps_per_strip > 1)
+                                (warp_m -% warp_m_lo) *% warp_tile_m
+                            else
+                                0;
+                            const c_off = warp_col_local +% (tid_in_grp << 1);
+                            inline for (0..mma_m) |wm| {
+                                const r0_off = (sub_row_base +% @as(u32, wm * 16) +% group) *% epi_stride;
+                                const r1_off = (sub_row_base +% @as(u32, wm * 16 + 8) +% group) *% epi_stride;
+                                inline for (0..mma_n) |wn| {
+                                    const c0 = c_off +% @as(u32, wn) *% 8;
+                                    const base_acc = (wm * mma_n + wn) * 4;
+                                    tile_a.store(r0_off +% c0, @bitCast(acc[base_acc + 0].*));
+                                    tile_a.store(r0_off +% c0 +% 1, @bitCast(acc[base_acc + 1].*));
+                                    tile_a.store(r1_off +% c0, @bitCast(acc[base_acc + 2].*));
+                                    tile_a.store(r1_off +% c0 +% 1, @bitCast(acc[base_acc + 3].*));
+                                }
+                            }
+                        }
+                    } else {
+                        const mmas_per_strip: u32 = strip_rows / 16;
+                        const target_warp_m: u32 = @as(u32, (sr * mmas_per_strip) / mma_m);
+                        const wm_base: usize = (sr * mmas_per_strip) % mma_m;
+                        if (warp_m == target_warp_m) {
+                            const c_off = warp_col_local +% (tid_in_grp << 1);
+                            inline for (0..mmas_per_strip) |dm| {
+                                const wm = wm_base + dm;
+                                const r0_off = (@as(u32, dm * 16) +% group) *% epi_stride;
+                                const r1_off = (@as(u32, dm * 16 + 8) +% group) *% epi_stride;
+                                inline for (0..mma_n) |wn| {
+                                    const c0 = c_off +% @as(u32, wn) *% 8;
+                                    const base_acc = (wm * mma_n + wn) * 4;
+                                    tile_a.store(r0_off +% c0, @bitCast(acc[base_acc + 0].*));
+                                    tile_a.store(r0_off +% c0 +% 1, @bitCast(acc[base_acc + 1].*));
+                                    tile_a.store(r1_off +% c0, @bitCast(acc[base_acc + 2].*));
+                                    tile_a.store(r1_off +% c0 +% 1, @bitCast(acc[base_acc + 3].*));
+                                }
+                            }
+                        }
+                    }
+                    gk.Dispatch.barrierWorkgroup();
+                    const strip_row_base = base_row +% @as(u32, sr * strip_rows);
+                    var idx: u32 = tid;
+                    while (idx < strip_elems) : (idx +%= threads) {
+                        const lr = idx / S.bn;
+                        const lc = idx % S.bn;
+                        const bits = tile_a.load(lr *% epi_stride +% lc);
+                        const val: f32 = @bitCast(bits);
+                        writeOutput(c, (strip_row_base +% lr) *% n +% base_col +% lc, val);
+                    }
+                }
+            } else {
+                var tk: u32 = 0;
+                while (tk < k) : (tk +%= S.bk) {
+                    loadTileSwizzledSafe(a, w, m, n, k, tid, base_row, base_col, tk);
+                    gk.Dispatch.barrierWorkgroup();
+                    mmaStageLdMatrix(acc, 0, 0, warp_row_local, warp_col_local, lane);
+                    gk.Dispatch.barrierWorkgroup();
+                    if (k -% tk <= S.bk) break;
+                }
+                inline for (0..mma_m) |wm| {
+                    const r0 = base_row +% warp_row_local +% @as(u32, wm) *% 16 +% group;
+                    const r1 = r0 +% 8;
+                    inline for (0..mma_n) |wn| {
+                        const c0 = base_col +% warp_col_local +% @as(u32, wn) *% 8 +% (tid_in_grp << 1);
+                        const c1 = c0 +% 1;
+                        const base_acc = (wm * mma_n + wn) * 4;
+                        if (r0 < m) {
+                            if (c0 < n) writeOutput(c, r0 *% n +% c0, acc[base_acc + 0].*);
+                            if (c1 < n) writeOutput(c, r0 *% n +% c1, acc[base_acc + 1].*);
+                        }
+                        if (r1 < m) {
+                            if (c0 < n) writeOutput(c, r1 *% n +% c0, acc[base_acc + 2].*);
+                            if (c1 < n) writeOutput(c, r1 *% n +% c1, acc[base_acc + 3].*);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Entry point allocating exact scalar FP32 accumulator registers for `mma_m * mma_n`.
+        pub inline fn run() void {
+            @setEvalBranchQuota(100_000);
+            switch (comptime mma_tiles) {
+                8 => {
+                    var c0: f32 = 0.0;
+                    var c1: f32 = 0.0;
+                    var c2: f32 = 0.0;
+                    var c3: f32 = 0.0;
+                    var c4: f32 = 0.0;
+                    var c5: f32 = 0.0;
+                    var c6: f32 = 0.0;
+                    var c7: f32 = 0.0;
+                    var c8: f32 = 0.0;
+                    var c9: f32 = 0.0;
+                    var c10: f32 = 0.0;
+                    var c11: f32 = 0.0;
+                    var c12: f32 = 0.0;
+                    var c13: f32 = 0.0;
+                    var c14: f32 = 0.0;
+                    var c15: f32 = 0.0;
+                    var c16: f32 = 0.0;
+                    var c17: f32 = 0.0;
+                    var c18: f32 = 0.0;
+                    var c19: f32 = 0.0;
+                    var c20: f32 = 0.0;
+                    var c21: f32 = 0.0;
+                    var c22: f32 = 0.0;
+                    var c23: f32 = 0.0;
+                    var c24: f32 = 0.0;
+                    var c25: f32 = 0.0;
+                    var c26: f32 = 0.0;
+                    var c27: f32 = 0.0;
+                    var c28: f32 = 0.0;
+                    var c29: f32 = 0.0;
+                    var c30: f32 = 0.0;
+                    var c31: f32 = 0.0;
+                    executeWithAcc(.{
+                        &c0,  &c1,  &c2,  &c3,  &c4,  &c5,  &c6,  &c7,
+                        &c8,  &c9,  &c10, &c11, &c12, &c13, &c14, &c15,
+                        &c16, &c17, &c18, &c19, &c20, &c21, &c22, &c23,
+                        &c24, &c25, &c26, &c27, &c28, &c29, &c30, &c31,
+                    });
+                },
+                16 => {
+                    var c0: f32 = 0.0;
+                    var c1: f32 = 0.0;
+                    var c2: f32 = 0.0;
+                    var c3: f32 = 0.0;
+                    var c4: f32 = 0.0;
+                    var c5: f32 = 0.0;
+                    var c6: f32 = 0.0;
+                    var c7: f32 = 0.0;
+                    var c8: f32 = 0.0;
+                    var c9: f32 = 0.0;
+                    var c10: f32 = 0.0;
+                    var c11: f32 = 0.0;
+                    var c12: f32 = 0.0;
+                    var c13: f32 = 0.0;
+                    var c14: f32 = 0.0;
+                    var c15: f32 = 0.0;
+                    var c16: f32 = 0.0;
+                    var c17: f32 = 0.0;
+                    var c18: f32 = 0.0;
+                    var c19: f32 = 0.0;
+                    var c20: f32 = 0.0;
+                    var c21: f32 = 0.0;
+                    var c22: f32 = 0.0;
+                    var c23: f32 = 0.0;
+                    var c24: f32 = 0.0;
+                    var c25: f32 = 0.0;
+                    var c26: f32 = 0.0;
+                    var c27: f32 = 0.0;
+                    var c28: f32 = 0.0;
+                    var c29: f32 = 0.0;
+                    var c30: f32 = 0.0;
+                    var c31: f32 = 0.0;
+                    var c32: f32 = 0.0;
+                    var c33: f32 = 0.0;
+                    var c34: f32 = 0.0;
+                    var c35: f32 = 0.0;
+                    var c36: f32 = 0.0;
+                    var c37: f32 = 0.0;
+                    var c38: f32 = 0.0;
+                    var c39: f32 = 0.0;
+                    var c40: f32 = 0.0;
+                    var c41: f32 = 0.0;
+                    var c42: f32 = 0.0;
+                    var c43: f32 = 0.0;
+                    var c44: f32 = 0.0;
+                    var c45: f32 = 0.0;
+                    var c46: f32 = 0.0;
+                    var c47: f32 = 0.0;
+                    var c48: f32 = 0.0;
+                    var c49: f32 = 0.0;
+                    var c50: f32 = 0.0;
+                    var c51: f32 = 0.0;
+                    var c52: f32 = 0.0;
+                    var c53: f32 = 0.0;
+                    var c54: f32 = 0.0;
+                    var c55: f32 = 0.0;
+                    var c56: f32 = 0.0;
+                    var c57: f32 = 0.0;
+                    var c58: f32 = 0.0;
+                    var c59: f32 = 0.0;
+                    var c60: f32 = 0.0;
+                    var c61: f32 = 0.0;
+                    var c62: f32 = 0.0;
+                    var c63: f32 = 0.0;
+                    executeWithAcc(.{
+                        &c0,  &c1,  &c2,  &c3,  &c4,  &c5,  &c6,  &c7,
+                        &c8,  &c9,  &c10, &c11, &c12, &c13, &c14, &c15,
+                        &c16, &c17, &c18, &c19, &c20, &c21, &c22, &c23,
+                        &c24, &c25, &c26, &c27, &c28, &c29, &c30, &c31,
+                        &c32, &c33, &c34, &c35, &c36, &c37, &c38, &c39,
+                        &c40, &c41, &c42, &c43, &c44, &c45, &c46, &c47,
+                        &c48, &c49, &c50, &c51, &c52, &c53, &c54, &c55,
+                        &c56, &c57, &c58, &c59, &c60, &c61, &c62, &c63,
+                    });
+                },
+                else => comptime unreachable,
+            }
+        }
+    };
+}

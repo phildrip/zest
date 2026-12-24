@@ -1829,6 +1829,7 @@ const Ctx = struct {
             .gpu_atomic,
             .fexp,
             .f16_to_f32,
+            .gpu_pack_f16x2,
             => return error.Unsupported,
         }
     }
@@ -1859,7 +1860,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.mem_op.src_or_byte.index()] += 1;
             counts[inst.data.mem_op.len.index()] += 1;
         },
-        .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12, .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .ptr_add, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
+        .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12, .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .ptr_add, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .gpu_pack_f16x2 => {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },

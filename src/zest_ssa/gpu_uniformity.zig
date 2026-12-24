@@ -130,7 +130,10 @@ fn intrinsicUniformity(inst: *const Inst) Uniformity {
             .subgroup_lane_id,
             => .divergent,
         },
-        .gpu_subgroup => .subgroup_uniform,
+        .gpu_subgroup => switch (inst.data.gpu_subgroup.op) {
+            .quad_add, .quad_max => .divergent,
+            else => .subgroup_uniform,
+        },
         // Warp MMA/ldmatrix outputs are per-lane matrix fragments, so tokens and extracted lanes are divergent.
         .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
         .load => switch (inst.data.load.flags.addr_space) {

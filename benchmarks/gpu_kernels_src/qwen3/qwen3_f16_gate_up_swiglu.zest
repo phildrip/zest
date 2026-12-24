@@ -1,0 +1,138 @@
+//! Pure Core Zest (`-fzest`-verified) fused FP16 Gate+Up+SwiGLU decode kernel for Qwen3.
+//!
+//! Why: Collapses `gate_proj` GEMV, `up_proj` GEMV, and `silu(gate) * up` into ONE
+//! zero-barrier, zero-LDS dispatch on decode (`T = 1`), reading input activation `x`
+//! only once per row pair and avoiding intermediate global memory traffic for `gate`/`up`.
+//!
+//! How:
+//! - Comptime parameterized by `(wg_x, subgroup_size)` (`(256, 32)` on PTX -> 8 rows/CTA,
+//!   `(256, 64)` on AMDGCN -> 4 rows/WG).
+//! - Weight buffer `w_gate_up` packs `W_gate[inter, cols/2]` immediately followed by
+//!   `W_up[inter, cols/2]` as row-major `u32` (`f16x2`) words.
+//! - Each subgroup streams `W_gate[row, :]` and `W_up[row, :]` in 2-wide hoisted bursts
+//!   against the same `x` values in registers, reduces both with `subgroupAdd`, and writes
+//!   `(g / (1 + exp(-g))) * u` (clamped for `g <= -80.0` to prevent `Inf` overflow).
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Descriptor-free push-constant root for `qwen3_f16_gate_up_swiglu` (64 bytes exact).
+pub const Qwen3GateUpSwiGluPush = extern struct {
+    w_gate_up: gk.ConstGlobalSlice(u32),
+    x: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    inter: u32,
+    cols: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3GateUpSwiGluPush) != 64) @compileError("Qwen3GateUpSwiGluPush must be 64 bytes");
+}
+
+/// Instantiates a fused Gate+Up+SwiGLU decode kernel for `(wg_x, subgroup_size)`.
+pub fn Kernel(comptime wg_x: u32, comptime subgroup_size: u32) type {
+    comptime {
+        if (subgroup_size != 32 and subgroup_size != 64) {
+            @compileError("qwen3_f16_gate_up_swiglu subgroup_size must be 32 or 64");
+        }
+        if (wg_x == 0 or wg_x > 1024 or (wg_x % subgroup_size) != 0) {
+            @compileError("qwen3_f16_gate_up_swiglu wg_x must be a positive multiple of subgroup_size");
+        }
+    }
+
+    const rows_per_wg: u32 = wg_x / subgroup_size;
+    const s1: u32 = subgroup_size;
+    const s2: u32 = subgroup_size * 2;
+
+    return struct {
+        /// Workgroup X dimension matching the `spirv_kernel` launch attribute.
+        pub const workgroup_x: u32 = wg_x;
+        /// Output FFN rows computed per workgroup (`wg_x / subgroup_size`).
+        pub const rows_per_group: u32 = rows_per_wg;
+
+        const pc = gk.PushRoot(Qwen3GateUpSwiGluPush, "pc");
+
+        /// Executes one `rows_per_wg`-row strip of fused `silu(W_gate * x) * (W_up * x)`.
+        pub inline fn run() void {
+            const wg_id = gk.Dispatch.groupIdX();
+            const sg_id = gk.Dispatch.subgroupId();
+            const lane = gk.Dispatch.laneId();
+            const hw_sg = gk.Dispatch.subgroupSize();
+
+            const w = pc.field("w_gate_up");
+            const x = pc.field("x");
+            const out = pc.field("out");
+            const inter = pc.field("inter");
+            const cols = pc.field("cols");
+
+            const cols_u32: u32 = cols >> 1;
+            const half_words: u64 = @as(u64, inter) *% @as(u64, cols_u32);
+            const total_words: u64 = half_words << 1;
+            const row_base_64: u64 = @as(u64, wg_id) *% rows_per_wg;
+            const bad = (@intFromBool(inter == 0) |
+                @intFromBool(cols == 0) |
+                @intFromBool((cols & 1) != 0) |
+                @intFromBool(hw_sg != subgroup_size) |
+                @intFromBool(row_base_64 >= @as(u64, inter)) |
+                @intFromBool(total_words > @as(u64, w.len())) |
+                @intFromBool(total_words > 0x3fff_ffff) |
+                @intFromBool(cols > x.len()) |
+                @intFromBool(cols > 0x3fff_ffff) |
+                @intFromBool(inter > out.len())) != 0;
+            if (bad) return;
+
+            const row: u32 = wg_id *% rows_per_wg +% sg_id;
+            const active_row = row < inter;
+            const eff_row: u32 = if (active_row) row else 0;
+            const gate_off: u32 = eff_row *% cols_u32;
+            const up_off: u32 = (inter +% eff_row) *% cols_u32;
+
+            var g_acc: f32 = 0.0;
+            var u_acc: f32 = 0.0;
+            var c: u32 = lane;
+
+            // 2-wide hoisted burst: 4 weight loads (2 gate + 2 up) per iteration sharing 4 x loads.
+            if (cols_u32 > s1) {
+                const limit2: u32 = cols_u32 -% s1;
+                while (c < limit2) {
+                    const wg0 = w.load((gate_off +% c) & 0x3fff_ffff);
+                    const wu0 = w.load((up_off +% c) & 0x3fff_ffff);
+                    const wg1 = w.load((gate_off +% c +% s1) & 0x3fff_ffff);
+                    const wu1 = w.load((up_off +% c +% s1) & 0x3fff_ffff);
+
+                    const x0 = c << 1;
+                    const xv0 = x.load(x0 & 0x3fff_ffff);
+                    const xv1 = x.load((x0 +% 1) & 0x3fff_ffff);
+                    g_acc += gk.Dispatch.f16ToF32(wg0) * xv0 + gk.Dispatch.f16ToF32(wg0 >> 16) * xv1;
+                    u_acc += gk.Dispatch.f16ToF32(wu0) * xv0 + gk.Dispatch.f16ToF32(wu0 >> 16) * xv1;
+
+                    const x1 = (c +% s1) << 1;
+                    const xv2 = x.load(x1 & 0x3fff_ffff);
+                    const xv3 = x.load((x1 +% 1) & 0x3fff_ffff);
+                    g_acc += gk.Dispatch.f16ToF32(wg1) * xv2 + gk.Dispatch.f16ToF32(wg1 >> 16) * xv3;
+                    u_acc += gk.Dispatch.f16ToF32(wu1) * xv2 + gk.Dispatch.f16ToF32(wu1 >> 16) * xv3;
+
+                    c +%= s2;
+                }
+            }
+
+            while (c < cols_u32) : (c +%= s1) {
+                const wg = w.load((gate_off +% c) & 0x3fff_ffff);
+                const wu = w.load((up_off +% c) & 0x3fff_ffff);
+                const xi = c << 1;
+                const xv0 = x.load(xi & 0x3fff_ffff);
+                const xv1 = x.load((xi +% 1) & 0x3fff_ffff);
+                g_acc += gk.Dispatch.f16ToF32(wg) * xv0 + gk.Dispatch.f16ToF32(wg >> 16) * xv1;
+                u_acc += gk.Dispatch.f16ToF32(wu) * xv0 + gk.Dispatch.f16ToF32(wu >> 16) * xv1;
+            }
+
+            const g_sum = gk.Dispatch.subgroupAdd(g_acc);
+            const u_sum = gk.Dispatch.subgroupAdd(u_acc);
+            if (lane == 0 and active_row) {
+                const silu_g: f32 = if (g_sum > -80.0) g_sum / (1.0 + @exp(-g_sum)) else 0.0;
+                out.store(row, silu_g * u_sum);
+            }
+        }
+    };
+}

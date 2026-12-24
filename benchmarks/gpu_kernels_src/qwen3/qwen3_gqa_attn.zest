@@ -1,0 +1,174 @@
+//! Pure Core Zest (`-fzest`-verified) causal Grouped-Query Attention (GQA) kernel with
+//! streaming online softmax for Qwen3 (`Qwen3ForCausalLM`), supporting BOTH single-token
+//! decode (`T = 1`) and batched prompt prefill (`T > 1`) up to arbitrary context lengths.
+//!
+//! Why: Online softmax eliminates the fixed shared-memory score buffer (no `seq_len <= 1024`
+//! cap!) and keeps all Q, K/V dot-product, and output accumulation in hardware registers.
+//! Parameterizing `wg_x` to match the hardware subgroup width (`32` on NVIDIA PTX, `64` on
+//! AMD `gfx90c`) puts every `(q_head, q_idx)` inside a single subgroup with ZERO
+//! `barrierWorkgroup()` calls and ZERO shared memory!
+//!
+//! How:
+//! - Grid: `(n_heads, T, 1)`, Workgroup: `(wg_x, 1, 1)` where `wg_x == subgroupSize()`.
+//! - Reads Q directly from `qkv[q_idx * qkv_stride + q_head * head_dim + d]` (zero copy).
+//! - Streams `t in 0 .. (pos_start + q_idx + 1)` from `k_cache` and `v_cache` for
+//!   `kv_head = q_head / (n_heads / n_kv_heads)`, reducing `Q · K[t]` via hardware
+//!   `subgroupAdd`, updating `(m_val, l_val, acc)` via exact online softmax, and writing
+//!   normalized `acc / l_val` to `out[q_idx * q_dim + q_head * head_dim + d]`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Descriptor-free push-constant root for `qwen3_gqa_attn` (96 bytes exact).
+pub const Qwen3GqaAttnPush = extern struct {
+    qkv: gk.ConstGlobalSlice(f32),
+    k_cache: gk.ConstGlobalSlice(f32),
+    v_cache: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    pos_start: u32,
+    seq_len: u32,
+    qkv_stride: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3GqaAttnPush) != 96) @compileError("Qwen3GqaAttnPush must be 96 bytes");
+}
+
+/// Instantiates a zero-barrier, zero-LDS single-subgroup online-softmax GQA kernel for `wg_x`
+/// (`32` for PTX Warp32 -> 4 floats/lane at `head_dim=128`; `64` for AMDGCN Wave64 -> 2 floats/lane).
+pub fn Kernel(comptime wg_x: u32) type {
+    comptime {
+        if (wg_x != 32 and wg_x != 64) {
+            @compileError("qwen3_gqa_attn wg_x must be 32 (PTX) or 64 (AMDGCN)");
+        }
+    }
+
+    const s1: u32 = wg_x;
+    const s2: u32 = wg_x * 2;
+    const s3: u32 = wg_x * 3;
+    const max_head_dim: u32 = wg_x * 4; // 128 on Wave32, 256 on Wave64
+
+    return struct {
+        /// Workgroup X dimension matching the `spirv_kernel` launch attribute.
+        pub const workgroup_x: u32 = wg_x;
+
+        const pc = gk.PushRoot(Qwen3GqaAttnPush, "pc");
+
+        /// Runs causal online-softmax GQA for `(q_head = groupIdX(), q_idx = groupIdY())`.
+        pub inline fn run() void {
+            const q_head = gk.Dispatch.groupIdX();
+            const q_idx = gk.Dispatch.groupIdY();
+            const tid = gk.Dispatch.localIdX();
+            const hw_sg = gk.Dispatch.subgroupSize();
+
+            const qkv = pc.field("qkv");
+            const k_cache = pc.field("k_cache");
+            const v_cache = pc.field("v_cache");
+            const out = pc.field("out");
+            const n_heads = pc.field("n_heads");
+            const n_kv_heads = pc.field("n_kv_heads");
+            const head_dim = pc.field("head_dim");
+            const pos_start = pc.field("pos_start");
+            const seq_len = pc.field("seq_len");
+            const qkv_stride = pc.field("qkv_stride");
+            const scale = pc.field("scale");
+
+            const safe_n_kv = @max(n_kv_heads, 1);
+            const q_dim_64: u64 = @as(u64, n_heads) *% @as(u64, head_dim);
+            const kv_dim_64: u64 = @as(u64, n_kv_heads) *% @as(u64, head_dim);
+            const qkv_needed: u64 = @as(u64, seq_len) *% @as(u64, qkv_stride);
+            const out_needed: u64 = @as(u64, seq_len) *% q_dim_64;
+            const total_seq_64: u64 = @as(u64, pos_start) +% @as(u64, seq_len);
+            const kv_needed: u64 = total_seq_64 *% kv_dim_64;
+
+            const bad = (@intFromBool(q_head >= n_heads) |
+                @intFromBool(q_idx >= seq_len) |
+                @intFromBool(hw_sg != wg_x) |
+                @intFromBool(n_heads == 0) |
+                @intFromBool(n_kv_heads == 0) |
+                @intFromBool(n_kv_heads > n_heads) |
+                @intFromBool((n_heads % safe_n_kv) != 0) |
+                @intFromBool(head_dim == 0) |
+                @intFromBool(head_dim > max_head_dim) |
+                @intFromBool(seq_len > 0x3fff_ffff) |
+                @intFromBool(total_seq_64 > 0x3fff_ffff) |
+                @intFromBool(q_dim_64 > 0x3fff_ffff) |
+                @intFromBool(kv_dim_64 > 0x3fff_ffff) |
+                @intFromBool(@as(u64, qkv_stride) < q_dim_64) |
+                @intFromBool(qkv_needed > @as(u64, qkv.len())) |
+                @intFromBool(qkv_needed > 0x3fff_ffff) |
+                @intFromBool(out_needed > @as(u64, out.len())) |
+                @intFromBool(out_needed > 0x3fff_ffff) |
+                @intFromBool(kv_needed > @as(u64, k_cache.len())) |
+                @intFromBool(kv_needed > @as(u64, v_cache.len())) |
+                @intFromBool(kv_needed > 0x3fff_ffff)) != 0;
+            if (bad) return;
+
+            const group_ratio: u32 = n_heads / n_kv_heads;
+            const kv_head: u32 = q_head / group_ratio;
+            const q_dim: u32 = n_heads *% head_dim;
+            const kv_dim: u32 = n_kv_heads *% head_dim;
+            const q_base: u32 = q_idx *% qkv_stride +% q_head *% head_dim;
+            const kv_head_off: u32 = kv_head *% head_dim;
+            const kv_len: u32 = pos_start +% q_idx +% 1;
+
+            const d0: u32 = tid;
+            const d1: u32 = tid +% s1;
+            const d2: u32 = tid +% s2;
+            const d3: u32 = tid +% s3;
+            const has0 = d0 < head_dim;
+            const has1 = d1 < head_dim;
+            const has2 = d2 < head_dim;
+            const has3 = d3 < head_dim;
+
+            // Hoist Q head vector into registers once for the entire KV sweep.
+            const q0: f32 = if (has0) qkv.load((q_base +% d0) & 0x3fff_ffff) else 0.0;
+            const q1: f32 = if (has1) qkv.load((q_base +% d1) & 0x3fff_ffff) else 0.0;
+            const q2: f32 = if (has2) qkv.load((q_base +% d2) & 0x3fff_ffff) else 0.0;
+            const q3: f32 = if (has3) qkv.load((q_base +% d3) & 0x3fff_ffff) else 0.0;
+
+            var acc0: f32 = 0.0;
+            var acc1: f32 = 0.0;
+            var acc2: f32 = 0.0;
+            var acc3: f32 = 0.0;
+            var m_val: f32 = -3.402823466e+38;
+            var l_val: f32 = 0.0;
+
+            var kv_base: u32 = kv_head_off;
+            var t: u32 = 0;
+            while (t < kv_len) : (t +%= 1) {
+                var partial: f32 = 0.0;
+                if (has0) partial += q0 * k_cache.load((kv_base +% d0) & 0x3fff_ffff);
+                if (has1) partial += q1 * k_cache.load((kv_base +% d1) & 0x3fff_ffff);
+                if (has2) partial += q2 * k_cache.load((kv_base +% d2) & 0x3fff_ffff);
+                if (has3) partial += q3 * k_cache.load((kv_base +% d3) & 0x3fff_ffff);
+
+                const score: f32 = gk.Dispatch.subgroupAdd(partial) * scale;
+                const new_m: f32 = if (t == 0) score else @max(m_val, score);
+                const alpha: f32 = if (t == 0) 0.0 else @exp(m_val - new_m);
+                const beta: f32 = @exp(score - new_m);
+
+                l_val = l_val * alpha + beta;
+                m_val = new_m;
+
+                if (has0) acc0 = acc0 * alpha + beta * v_cache.load((kv_base +% d0) & 0x3fff_ffff);
+                if (has1) acc1 = acc1 * alpha + beta * v_cache.load((kv_base +% d1) & 0x3fff_ffff);
+                if (has2) acc2 = acc2 * alpha + beta * v_cache.load((kv_base +% d2) & 0x3fff_ffff);
+                if (has3) acc3 = acc3 * alpha + beta * v_cache.load((kv_base +% d3) & 0x3fff_ffff);
+
+                kv_base +%= kv_dim;
+            }
+
+            const inv_l: f32 = if (l_val > 0.0) 1.0 / l_val else 0.0;
+            const out_base: u32 = q_idx *% q_dim +% q_head *% head_dim;
+            if (has0) out.store((out_base +% d0) & 0x3fff_ffff, acc0 * inv_l);
+            if (has1) out.store((out_base +% d1) & 0x3fff_ffff, acc1 * inv_l);
+            if (has2) out.store((out_base +% d2) & 0x3fff_ffff, acc2 * inv_l);
+            if (has3) out.store((out_base +% d3) & 0x3fff_ffff, acc3 * inv_l);
+        }
+    };
+}

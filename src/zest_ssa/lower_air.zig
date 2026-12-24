@@ -12238,6 +12238,7 @@ const LowerCtx = struct {
             subgroup: ir.GpuSubgroupOp,
             builtin: ir.GpuBuiltin,
             f16_to_f32,
+            pack_f16x2,
             mma_m16n8k16_f16_f32,
             mma_extract_f32,
             cp_async: ir.GpuCpAsyncMode,
@@ -12253,6 +12254,10 @@ const LowerCtx = struct {
             .{ .subgroup = .fadd }
         else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_fmax"))
             .{ .subgroup = .fmax }
+        else if (std.mem.eql(u8, name, "__zest_gpu_quad_fadd"))
+            .{ .subgroup = .quad_add }
+        else if (std.mem.eql(u8, name, "__zest_gpu_quad_fmax"))
+            .{ .subgroup = .quad_max }
         else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_lane_id"))
             .{ .builtin = .subgroup_lane_id }
         else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_id"))
@@ -12263,6 +12268,8 @@ const LowerCtx = struct {
             .{ .builtin = .subgroup_size }
         else if (std.mem.eql(u8, name, "__zest_gpu_f16_to_f32") or std.mem.eql(u8, name, "__zest_gpu_f16_to_f32_u16"))
             .f16_to_f32
+        else if (std.mem.eql(u8, name, "__zest_gpu_pack_f16x2"))
+            .pack_f16x2
         else if (std.mem.eql(u8, name, "__zest_gpu_mma_m16n8k16_f16_f32"))
             .mma_m16n8k16_f16_f32
         else if (std.mem.eql(u8, name, "__zest_gpu_mma_extract_f32"))
@@ -12348,6 +12355,30 @@ const LowerCtx = struct {
                 const a = try self.lowerScalarRef(args[0]);
                 const id = try self.func.appendInst(self.gpa, self.cur_bb, .f16_to_f32, .f32, .{
                     .un = .{ .a = a },
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+            .pack_f16x2 => {
+                if (args.len != 2 or fn_info.param_types.len != 2) return self.fail("gpu_intrinsic_sig");
+                if (ret_ty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                const ret_info = ret_ty.intInfo(zcu);
+                if (ret_info.signedness != .unsigned or ret_info.bits != 32) return self.fail("gpu_intrinsic_sig");
+                const ptypes = fn_info.param_types.get(ip);
+                if (Type.fromInterned(ptypes[0]).toIntern() != .f32_type or
+                    Type.fromInterned(ptypes[1]).toIntern() != .f32_type)
+                {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                if (self.air.typeOf(args[0], ip).toIntern() != .f32_type or
+                    self.air.typeOf(args[1], ip).toIntern() != .f32_type)
+                {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                const lo = try self.lowerScalarRef(args[0]);
+                const hi = try self.lowerScalarRef(args[1]);
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_pack_f16x2, .i32, .{
+                    .bin = .{ .a = lo, .b = hi },
                 });
                 self.vals[bi] = .{ .scalar = id };
                 return true;

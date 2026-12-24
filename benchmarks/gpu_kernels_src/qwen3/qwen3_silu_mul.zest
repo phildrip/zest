@@ -1,0 +1,53 @@
+//! Pure Core Zest (`-fzest`-verified) batched SwiGLU activation kernel for Qwen3 prefill.
+//!
+//! Why: During prompt prefill (`T > 1`), `gate_proj` and `up_proj` are computed together
+//! in one Tensor Core / tiled GEMM producing `gate_up[T, 2 * inter]`. This kernel fuses
+//! `mid[t, i] = silu(gate_up[t, i]) * gate_up[t, inter + i]` across all `T * inter` elements.
+//!
+//! How:
+//! - Grid: `(ceilDiv(seq_len * inter, 256), 1, 1)`, Workgroup: `(256, 1, 1)`.
+//! - Clamps `g <= -80.0` to `0.0` so `@exp(-g)` never overflows `f32` to `Inf`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Descriptor-free push-constant root for `qwen3_silu_mul` (48 bytes exact).
+pub const Qwen3SiluMulPush = extern struct {
+    gate_up: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    seq_len: u32,
+    inter: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3SiluMulPush) != 48) @compileError("Qwen3SiluMulPush must be 48 bytes");
+}
+
+const pc = gk.PushRoot(Qwen3SiluMulPush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const gid = gk.Dispatch.globalIdX();
+    const gate_up = pc.field("gate_up");
+    const out = pc.field("out");
+    const seq_len = pc.field("seq_len");
+    const inter = pc.field("inter");
+
+    const total: u64 = @as(u64, seq_len) *% @as(u64, inter);
+    const in_needed: u64 = total << 1;
+    const bad = (@intFromBool(seq_len == 0) |
+        @intFromBool(inter == 0) |
+        @intFromBool(@as(u64, gid) >= total) |
+        @intFromBool(total > 0x1fff_ffff) |
+        @intFromBool(in_needed > @as(u64, gate_up.len())) |
+        @intFromBool(total > @as(u64, out.len()))) != 0;
+    if (bad) return;
+
+    const t: u32 = gid / inter;
+    const c: u32 = gid % inter;
+    const row_base: u32 = t *% (inter << 1);
+    const g = gate_up.load((row_base +% c) & 0x3fff_ffff);
+    const u = gate_up.load((row_base +% inter +% c) & 0x3fff_ffff);
+    const silu_g: f32 = if (g > -80.0) g / (1.0 + @exp(-g)) else 0.0;
+    out.store(gid & 0x3fff_ffff, silu_g * u);
+}

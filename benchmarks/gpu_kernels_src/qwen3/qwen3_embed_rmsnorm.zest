@@ -1,0 +1,134 @@
+//! Pure Core Zest (`-fzest`-verified) fused FP16 token embedding lookup + layer-0
+//! batched RMSNorm kernel for Qwen3 (`Qwen3ForCausalLM`).
+//!
+//! Why: Eliminates a separate host-side embedding reconstruction pass and one GPU
+//! dispatch on every prefill and decode step by reading FP16 `embed_tokens[tok, :]`
+//! directly on GPU, writing both the residual stream `out_x` and the layer-0
+//! normalized activation `out_norm` in one pass (reading `embed` only once via LDS
+//! caching for `hidden_size <= 4096`).
+//!
+//! How:
+//! - Grid: `(T, 1, 1)`, Workgroup: `(256, 1, 1)` (portable across Wave32 PTX and
+//!   Wave64 AMDGCN via `numSubgroups() <= 16`).
+//! - Each workgroup owns one token row `row = groupIdX()`, looks up `tok = tokens[row]`,
+//!   converts FP16 rows via hardware `f16ToF32U16`, caches into `smem_x` when
+//!   `hidden_size <= 4096`, reduces sum-of-squares via `subgroupAdd` + `smem_red`,
+//!   and writes `out_norm[row, i] = x * inv_rms * norm_w[i]`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Descriptor-free push-constant root for `qwen3_embed_rmsnorm` (96 bytes exact).
+pub const Qwen3EmbedRmsNormPush = extern struct {
+    embed: gk.ConstGlobalSlice(u16),
+    tokens: gk.ConstGlobalSlice(u32),
+    norm_w: gk.ConstGlobalSlice(f32),
+    out_x: gk.GlobalSlice(f32),
+    out_norm: gk.GlobalSlice(f32),
+    hidden_size: u32,
+    vocab_size: u32,
+    eps: f32,
+    seq_len: u32,
+};
+
+comptime {
+    if (@sizeOf(Qwen3EmbedRmsNormPush) != 96) @compileError("Qwen3EmbedRmsNormPush must be 96 bytes");
+}
+
+const pc = gk.PushRoot(Qwen3EmbedRmsNormPush, "pc");
+const smem_red = gk.SharedBuf(f32, 16, "smem_red");
+const lds_cache_cap: u32 = 4096;
+const smem_x = gk.SharedBuf(f32, lds_cache_cap, "smem_x");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const row = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+
+    const embed = pc.field("embed");
+    const tokens = pc.field("tokens");
+    const norm_w = pc.field("norm_w");
+    const out_x = pc.field("out_x");
+    const out_norm = pc.field("out_norm");
+    const hidden = pc.field("hidden_size");
+    const vocab = pc.field("vocab_size");
+    const eps = pc.field("eps");
+    const seq_len = pc.field("seq_len");
+
+    const embed_needed: u64 = @as(u64, vocab) *% @as(u64, hidden);
+    const out_needed: u64 = @as(u64, seq_len) *% @as(u64, hidden);
+    const bad = (@intFromBool(row >= seq_len) |
+        @intFromBool(hidden == 0) |
+        @intFromBool(vocab == 0) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(!(eps >= 0.0)) |
+        @intFromBool(seq_len > tokens.len()) |
+        @intFromBool(hidden > norm_w.len()) |
+        @intFromBool(embed_needed > @as(u64, embed.len())) |
+        @intFromBool(embed_needed > 0x7fff_ffff) |
+        @intFromBool(out_needed > @as(u64, out_x.len())) |
+        @intFromBool(out_needed > @as(u64, out_norm.len())) |
+        @intFromBool(out_needed > 0x3fff_ffff)) != 0;
+    if (bad) return;
+
+    const raw_tok = tokens.load(row);
+    const tok: u32 = if (raw_tok < vocab) raw_tok else 0;
+    const emb_base: u32 = tok *% hidden;
+    const row_base: u32 = row *% hidden;
+    const use_lds = hidden <= lds_cache_cap;
+
+    var ss: f32 = 0.0;
+    if (use_lds) {
+        var i: u32 = tid;
+        while (i < hidden) : (i +%= wg_size) {
+            const v = gk.Dispatch.f16ToF32U16(embed.load((emb_base +% i) & 0x7fff_ffff));
+            out_x.store((row_base +% i) & 0x3fff_ffff, v);
+            smem_x.store(i, v);
+            ss += v * v;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < hidden) : (i +%= wg_size) {
+            const v = gk.Dispatch.f16ToF32U16(embed.load((emb_base +% i) & 0x7fff_ffff));
+            out_x.store((row_base +% i) & 0x3fff_ffff, v);
+            ss += v * v;
+            if (hidden -% i <= wg_size) break;
+        }
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(ss);
+    var total: f32 = 0.0;
+    if (n_sg == 1) {
+        total = sg_sum;
+    } else {
+        if (gk.Dispatch.laneId() == 0) {
+            smem_red.store(gk.Dispatch.subgroupId(), sg_sum);
+        }
+        gk.Dispatch.barrierWorkgroup();
+        var s: u32 = 0;
+        while (s < n_sg) : (s +%= 1) {
+            total += smem_red.load(s);
+        }
+    }
+
+    const denom: f32 = total / @as(f32, @floatFromInt(hidden)) + eps;
+    const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
+
+    if (use_lds) {
+        var i: u32 = tid;
+        while (i < hidden) : (i +%= wg_size) {
+            const v = smem_x.load(i);
+            const w = norm_w.load(i & 0x3fff_ffff);
+            out_norm.store((row_base +% i) & 0x3fff_ffff, v * inv_rms * w);
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < hidden) : (i +%= wg_size) {
+            const v = out_x.load((row_base +% i) & 0x3fff_ffff);
+            const w = norm_w.load(i & 0x3fff_ffff);
+            out_norm.store((row_base +% i) & 0x3fff_ffff, v * inv_rms * w);
+            if (hidden -% i <= wg_size) break;
+        }
+    }
+}

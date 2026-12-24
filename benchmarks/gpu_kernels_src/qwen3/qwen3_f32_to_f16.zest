@@ -1,0 +1,83 @@
+//! Pure Core Zest (`-fzest`-verified) portable IEEE-754 FP32 -> FP16 (`u16`) activation
+//! conversion kernel for feeding FP32 transformer activations into FP16 Tensor Core GEMMs.
+//!
+//! Why: Keeps activations in full FP32 across RMSNorm, RoPE, attention, and residual adds
+//! while converting `[T, K]` tiles on-device to IEEE-754 binary16 round-to-nearest-even
+//! right before Tensor Core `mma.sync.aligned.m16n8k16` prefill projections.
+//!
+//! How:
+//! - Grid: `(ceilDiv(n, 256), 1, 1)`, Workgroup: `(256, 1, 1)`.
+//! - Pure integer bit manipulation (100% portable across PTX 7.8 and AMDGCN `gfx90c`)
+//!   with exact IEEE-754 round-to-nearest-even for normals and subnormals, clamping large
+//!   finite activations (`|x| >= 65504.0`) to `+/-65504.0` (`0x7bff`) instead of `Inf`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Descriptor-free push-constant root for `qwen3_f32_to_f16` (48 bytes exact).
+pub const Qwen3F32ToF16Push = extern struct {
+    src: gk.ConstGlobalSlice(f32),
+    dst: gk.GlobalSlice(u16),
+    n: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3F32ToF16Push) != 48) @compileError("Qwen3F32ToF16Push must be 48 bytes");
+}
+
+const pc = gk.PushRoot(Qwen3F32ToF16Push, "pc");
+
+/// Converts an `f32` value to IEEE-754 binary16 bits (`u16`, round-to-nearest-even),
+/// clamping large finite magnitudes to `+/-65504.0` (`0x7bff`) and preserving NaN.
+pub inline fn f32ToF16Bits(val: f32) u16 {
+    const bits: u32 = @bitCast(val);
+    const sign: u32 = (bits >> 16) & 0x8000;
+    const abs_bits: u32 = bits & 0x7fff_ffff;
+
+    if (abs_bits > 0x7f80_0000) {
+        return @intCast(sign | 0x7e00);
+    }
+    if (abs_bits >= 0x477f_e000) {
+        return @intCast(sign | 0x7bff);
+    }
+    if (abs_bits < 0x3880_0000) {
+        if (abs_bits < 0x3300_0000) {
+            return @intCast(sign);
+        }
+        const exp_u: u32 = abs_bits >> 23;
+        const shift: u5 = @intCast(113 -% exp_u);
+        const mant: u32 = (abs_bits & 0x007f_ffff) | 0x0080_0000;
+        const half_bit: u32 = @as(u32, 1) << (shift +% 12);
+        const rem_mask: u32 = (half_bit << 1) -% 1;
+        const rem: u32 = mant & rem_mask;
+        const trunc: u32 = mant >> (shift +% 13);
+        const tie_odd = (@intFromBool(rem == half_bit) & @intFromBool((trunc & 1) != 0)) != 0;
+        const round_up: u32 = @intFromBool(rem > half_bit or tie_odd);
+        return @intCast(sign | (trunc +% round_up));
+    }
+
+    const exp_h: u32 = ((abs_bits >> 23) -% 112) << 10;
+    const mant_h: u32 = (abs_bits >> 13) & 0x03ff;
+    const rem: u32 = abs_bits & 0x1fff;
+    const tie_odd = (@intFromBool(rem == 0x1000) & @intFromBool((mant_h & 1) != 0)) != 0;
+    const round_up: u32 = @intFromBool(rem > 0x1000 or tie_odd);
+    return @intCast(sign | ((exp_h | mant_h) +% round_up));
+}
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const gid = gk.Dispatch.globalIdX();
+    const src = pc.field("src");
+    const dst = pc.field("dst");
+    const n = pc.field("n");
+
+    const bad = (@intFromBool(n == 0) |
+        @intFromBool(gid >= n) |
+        @intFromBool(n > src.len()) |
+        @intFromBool(n > dst.len()) |
+        @intFromBool(n > 0x3fff_ffff)) != 0;
+    if (bad) return;
+
+    dst.store(gid & 0x3fff_ffff, f32ToF16Bits(src.load(gid & 0x3fff_ffff)));
+}

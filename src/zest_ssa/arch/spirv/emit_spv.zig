@@ -1066,10 +1066,11 @@ const Emitter = struct {
                             .fmin => .group_non_uniform_f_min,
                             .smax => .group_non_uniform_s_max,
                             .umax => .group_non_uniform_u_max,
-                            .broadcast_first => unreachable,
+                            .broadcast_first, .quad_add, .quad_max => unreachable,
                         };
                         try self.emitOp(&self.body, op, &.{ ty_id, dst_id, sg_scope, group_op_reduce, src_id });
                     },
+                    .quad_add, .quad_max => return error.Unsupported,
                 }
             },
             .gpu_atomic => {
@@ -1301,7 +1302,7 @@ const Emitter = struct {
                     try self.emitOp(&self.body, .convert_u_to_f, &.{ ty_id, dst_id, src_id });
                 }
             },
-            .f16_to_f32, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
+            .f16_to_f32, .gpu_pack_f16x2, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
             .float_to_int_s => {
                 if (inst.ty == .i1) return error.Unsupported;
                 const ty_id = try self.getScalarType(inst.ty);

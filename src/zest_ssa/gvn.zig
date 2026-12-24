@@ -106,6 +106,7 @@ fn isPureForGvn(op: Opcode) bool {
         .fround_even,
         .fexp,
         .f16_to_f32,
+        .gpu_pack_f16x2,
         .fmin,
         .fmax,
         .icmp,
@@ -319,6 +320,7 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
         .fdiv,
         .fmin,
         .fmax,
+        .gpu_pack_f16x2,
         .ptr_add,
         => blk: {
             var a = inst.data.bin.a.index();

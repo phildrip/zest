@@ -1,0 +1,148 @@
+//! Pure Core Zest (`-fzest`-verified) batched RMSNorm kernel for Qwen3 (`T >= 1`).
+//!
+//! Why: Serves both single-token decode (`T = 1`) and batched prompt prefill (`T > 1`)
+//! across NVIDIA PTX 7.8 and AMD AMDGCN `gfx90c` with one unchanged Core `.zest` source.
+//! Caches `x[row, :]` in LDS for `n <= 4096` (covers both Qwen3-0.6B `1024` and
+//! Qwen3-4B `2560`) so input rows are read from global memory only once.
+//!
+//! How:
+//! - Grid: `(rows, 1, 1)`, Workgroup: `(256, 1, 1)`.
+//! - Pass 1 sweeps `x` in 4-wide hoisted bursts, populating `smem_x` and summing squares.
+//! - Subgroup reduction (`subgroupAdd`) + up-to-16-subgroup LDS sum computes `inv_rms`.
+//! - Pass 2 multiplies `smem_x[i] * inv_rms * w[i]` in 4-wide hoisted bursts.
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Descriptor-free push-constant root for `qwen3_rmsnorm` (64 bytes exact).
+pub const Qwen3RmsNormPush = extern struct {
+    x: gk.ConstGlobalSlice(f32),
+    w: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n: u32,
+    eps: f32,
+    rows: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3RmsNormPush) != 64) @compileError("Qwen3RmsNormPush must be 64 bytes");
+}
+
+const pc = gk.PushRoot(Qwen3RmsNormPush, "pc");
+const smem_red = gk.SharedBuf(f32, 16, "smem_red");
+const lds_cache_cap: u32 = 4096;
+const smem_x = gk.SharedBuf(f32, lds_cache_cap, "smem_x");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const row = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+
+    const x = pc.field("x");
+    const w = pc.field("w");
+    const out = pc.field("out");
+    const n = pc.field("n");
+    const eps = pc.field("eps");
+    const rows = pc.field("rows");
+
+    const row_end: u64 = (@as(u64, row) +% 1) *% @as(u64, n);
+    const bad = (@intFromBool(row >= rows) |
+        @intFromBool(n == 0) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(!(eps >= 0.0)) |
+        @intFromBool(n > w.len()) |
+        @intFromBool(row_end > @as(u64, x.len())) |
+        @intFromBool(row_end > @as(u64, out.len())) |
+        @intFromBool(row_end > 0x3fff_ffff)) != 0;
+    if (bad) return;
+
+    const row_base: u32 = row *% n;
+    const use_lds = n <= lds_cache_cap;
+    const s1 = wg_size;
+    const s2 = wg_size << 1;
+    const s3 = s2 +% wg_size;
+    const s4 = wg_size << 2;
+
+    var ss: f32 = 0.0;
+    if (use_lds) {
+        var i: u32 = tid;
+        if (n > s3) {
+            const limit4 = n -% s3;
+            while (i < limit4) {
+                const v0 = x.load((row_base +% i) & 0x3fff_ffff);
+                const v1 = x.load((row_base +% (i +% s1)) & 0x3fff_ffff);
+                const v2 = x.load((row_base +% (i +% s2)) & 0x3fff_ffff);
+                const v3 = x.load((row_base +% (i +% s3)) & 0x3fff_ffff);
+                smem_x.store(i, v0);
+                smem_x.store(i +% s1, v1);
+                smem_x.store(i +% s2, v2);
+                smem_x.store(i +% s3, v3);
+                ss += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+                i +%= s4;
+            }
+        }
+        while (i < n) : (i +%= wg_size) {
+            const v = x.load((row_base +% i) & 0x3fff_ffff);
+            smem_x.store(i, v);
+            ss += v * v;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const v = x.load((row_base +% i) & 0x3fff_ffff);
+            ss += v * v;
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(ss);
+    var total: f32 = 0.0;
+    if (n_sg == 1) {
+        total = sg_sum;
+    } else {
+        if (gk.Dispatch.laneId() == 0) {
+            smem_red.store(gk.Dispatch.subgroupId(), sg_sum);
+        }
+        gk.Dispatch.barrierWorkgroup();
+        var s: u32 = 0;
+        while (s < n_sg) : (s +%= 1) {
+            total += smem_red.load(s);
+        }
+    }
+
+    const denom: f32 = total / @as(f32, @floatFromInt(n)) + eps;
+    const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
+
+    if (use_lds) {
+        var i: u32 = tid;
+        if (n > s3) {
+            const limit4 = n -% s3;
+            while (i < limit4) {
+                const w0 = w.load(i & 0x3fff_ffff);
+                const w1 = w.load((i +% s1) & 0x3fff_ffff);
+                const w2 = w.load((i +% s2) & 0x3fff_ffff);
+                const w3 = w.load((i +% s3) & 0x3fff_ffff);
+                out.store((row_base +% i) & 0x3fff_ffff, smem_x.load(i) * inv_rms * w0);
+                out.store((row_base +% (i +% s1)) & 0x3fff_ffff, smem_x.load(i +% s1) * inv_rms * w1);
+                out.store((row_base +% (i +% s2)) & 0x3fff_ffff, smem_x.load(i +% s2) * inv_rms * w2);
+                out.store((row_base +% (i +% s3)) & 0x3fff_ffff, smem_x.load(i +% s3) * inv_rms * w3);
+                i +%= s4;
+            }
+        }
+        while (i < n) : (i +%= wg_size) {
+            const wi = w.load(i & 0x3fff_ffff);
+            out.store((row_base +% i) & 0x3fff_ffff, smem_x.load(i) * inv_rms * wi);
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const v = x.load((row_base +% i) & 0x3fff_ffff) * inv_rms;
+            out.store((row_base +% i) & 0x3fff_ffff, v * w.load(i & 0x3fff_ffff));
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
+    }
+}

@@ -1,0 +1,520 @@
+//! Pure Core Zest (`-fzest`-verified) NVIDIA Tensor Core FlashAttention-2 prefill kernel
+//! (`D = 128`, `Br = 64`, `Bc = 64`, 4 warps = 128 threads, 48 KiB static SMEM = 2 CTAs/SM),
+//! compiled zero-LLVM to PTX 7.8 (`sm_80+` / RTX 4090 `sm_89`).
+//!
+//! Why: Scalar single-warp attention becomes quadratic at `T = 512..1024`, consuming >80%
+//! of prefill runtime. Running both `S = Q * K^T` and `O += P * V` on `mma.sync.aligned.m16n8k16`
+//! Tensor Cores with register-only online softmax (`quadMax` / `quadAdd`) and direct
+//! `S -> P` register packing (`packF16x2`, zero SMEM for `P`) delivers FlashAttention-2
+//! throughput in pure safe Core `.zest` (zero raw pointers, zero LLVM, zero CUDA headers).
+//!
+//! How:
+//! - Grid: `(ceilDiv(seq_len, 64), n_heads, 1)`, Workgroup: `(128, 1, 1)` (4 warps).
+//! - Static SMEM: `tile_q` (16 KiB) + `tile_k` (16 KiB) + `tile_v` (16 KiB) = 48 KiB exact,
+//!   each `64 x 128` FP16 packed into `4096` `u32` words with 16-byte XOR swizzle `c16 ^ (r & 7)`
+//!   for 0-way 32-bank conflicts on both cooperative `f32 -> f16x2` stores and `ldmatrix` loads.
+//! - Each warp owns 16 query rows (`q_row_lo = cta_q + warp*16 + group`, `q_row_hi = q_row_lo + 8`)
+//!   and holds all `16 x 128` FP32 output accumulators (`64` scalar regs) in hardware registers.
+//! - Phase 1 (`S = Q * K^T`): non-transposed `ldMatrixX4` on both `tile_q` and `tile_k` -> `S[32]`.
+//! - Phase 2 (Online Softmax): causal + OOB mask (`-1e30`), 4-lane `quadMax`/`quadAdd` reductions,
+//!   in-register `O` rescaling, and direct `packF16x2` into `4 x MmaFragA` (`P[16]` regs).
+//! - Phase 3 (`O += P * V`): transposed `ldMatrixX4Trans` on `tile_v` -> `16 x 4` `mma.sync` into `O[64]`.
+//! - Push root layout matches `Qwen3GqaAttnPush` (96 bytes exact) for drop-in dispatch!
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+const schedule = std.zest.gpu.schedule;
+
+/// Descriptor-free push-constant root matching `qwen3_gqa_attn` (96 bytes exact).
+pub const Qwen3FlashAttnPush = extern struct {
+    qkv: gk.ConstGlobalSlice(f32),
+    k_cache: gk.ConstGlobalSlice(f32),
+    v_cache: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    pos_start: u32,
+    seq_len: u32,
+    qkv_stride: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3FlashAttnPush) != 96) @compileError("Qwen3FlashAttnPush must be 96 bytes");
+}
+
+const pc = gk.PushRoot(Qwen3FlashAttnPush, "pc");
+
+const tile_q = gk.SharedBuf(u32, 4096, "tile_q");
+const tile_k = gk.SharedBuf(u32, 4096, "tile_k");
+const tile_v = gk.SharedBuf(u32, 4096, "tile_v");
+
+const block_m: u32 = 64;
+const block_n: u32 = 64;
+const head_d: u32 = 128;
+const chunks_per_row: u32 = 16; // 128 f16 / 8 f16 per 16B chunk
+
+/// Returns the XOR-swizzled `u32` base offset of 16-byte chunk `(row, c16)` in a `64 x 128` FP16 tile.
+inline fn swizzledChunkBase(row: u32, c16: u32) u32 {
+    const sw = schedule.swizzleChunk16(chunks_per_row, row, c16);
+    return (row *% chunks_per_row +% sw) << 2;
+}
+
+/// Cooperatively loads `64 x 128` `f32` rows from `src` (strided by `row_stride` with per-head
+/// column offset `col_off`), packing pairs via `packF16x2` into XOR-swizzled SMEM `dst_tile`,
+/// zero-padding rows `>= row_limit`.
+inline fn loadTileF32ToSmem(
+    comptime dst_tile: type,
+    src: gk.ConstGlobalSlice(f32),
+    base_row: u32,
+    row_limit: u32,
+    row_stride: u32,
+    col_off: u32,
+    tid: u32,
+) void {
+    var step: u32 = 0;
+    while (step < 32) : (step +%= 1) {
+        const idx: u32 = tid +% (step << 7); // step * 128
+        const r: u32 = idx >> 6; // 0..63
+        const c_u32: u32 = idx & 63; // 0..63 (pair of f32s)
+        const gr: u32 = base_row +% r;
+        var packed_val: u32 = 0;
+        if (gr < row_limit) {
+            const d0: u32 = c_u32 << 1;
+            const elem_base: u32 = gr *% row_stride +% col_off +% d0;
+            const v0 = src.load(elem_base & 0x3fff_ffff);
+            const v1 = src.load((elem_base +% 1) & 0x3fff_ffff);
+            packed_val = gk.Dispatch.packF16x2(v0, v1);
+        }
+        const c16: u32 = c_u32 >> 2;
+        const w_in_c16: u32 = c_u32 & 3;
+        dst_tile.store(swizzledChunkBase(r, c16) +% w_in_c16, packed_val);
+    }
+}
+
+/// Runs the FlashAttention-2 KV-block loop over the caller's 64 scalar FP32 output
+/// accumulators (`o_acc[0..64]`) so ZestSSA `mem2reg` SROAs every accumulator into `%f` regs.
+inline fn executeFlashAttn(o_acc: anytype) void {
+    const q_block = gk.Dispatch.groupIdX();
+    const q_head = gk.Dispatch.groupIdY();
+    const tid = gk.Dispatch.localIdX();
+
+    const qkv = pc.field("qkv");
+    const k_cache = pc.field("k_cache");
+    const v_cache = pc.field("v_cache");
+    const out = pc.field("out");
+    const n_heads = pc.field("n_heads");
+    const n_kv_heads = pc.field("n_kv_heads");
+    const head_dim = pc.field("head_dim");
+    const pos_start = pc.field("pos_start");
+    const seq_len = pc.field("seq_len");
+    const qkv_stride = pc.field("qkv_stride");
+    const scale = pc.field("scale");
+
+    const safe_n_kv = @max(n_kv_heads, 1);
+    const q_blocks: u32 = if (seq_len == 0) 0 else (seq_len -% 1) / block_m +% 1;
+    const q_dim_64: u64 = @as(u64, n_heads) *% head_d;
+    const kv_dim_64: u64 = @as(u64, n_kv_heads) *% head_d;
+    const qkv_needed: u64 = @as(u64, seq_len) *% @as(u64, qkv_stride);
+    const out_needed: u64 = @as(u64, seq_len) *% q_dim_64;
+    const total_seq_64: u64 = @as(u64, pos_start) +% @as(u64, seq_len);
+    const kv_needed: u64 = total_seq_64 *% kv_dim_64;
+
+    const bad = (@intFromBool(q_block >= q_blocks) |
+        @intFromBool(q_head >= n_heads) |
+        @intFromBool(head_dim != head_d) |
+        @intFromBool(n_heads == 0) |
+        @intFromBool(n_kv_heads == 0) |
+        @intFromBool(n_kv_heads > n_heads) |
+        @intFromBool((n_heads % safe_n_kv) != 0) |
+        @intFromBool(seq_len == 0) |
+        @intFromBool(seq_len > 0x3fff_ffff) |
+        @intFromBool(total_seq_64 > 0x3fff_ffff) |
+        @intFromBool(q_dim_64 > 0x3fff_ffff) |
+        @intFromBool(kv_dim_64 > 0x3fff_ffff) |
+        @intFromBool(@as(u64, qkv_stride) < q_dim_64) |
+        @intFromBool(qkv_needed > @as(u64, qkv.len())) |
+        @intFromBool(qkv_needed > 0x3fff_ffff) |
+        @intFromBool(out_needed > @as(u64, out.len())) |
+        @intFromBool(out_needed > 0x3fff_ffff) |
+        @intFromBool(kv_needed > @as(u64, k_cache.len())) |
+        @intFromBool(kv_needed > @as(u64, v_cache.len())) |
+        @intFromBool(kv_needed > 0x3fff_ffff)) != 0;
+    if (bad) return;
+
+    const warp_id: u32 = tid >> 5;
+    const lane: u32 = tid & 31;
+    const group: u32 = lane >> 2;
+    const tid_in_grp: u32 = lane & 3;
+    const lane_r: u32 = lane & 15;
+    const lane_c: u32 = lane >> 4;
+
+    const group_ratio: u32 = n_heads / n_kv_heads;
+    const kv_head: u32 = q_head / group_ratio;
+    const q_dim: u32 = n_heads *% head_d;
+    const kv_dim: u32 = n_kv_heads *% head_d;
+    const q_head_off: u32 = q_head *% head_d;
+    const kv_head_off: u32 = kv_head *% head_d;
+    const total_seq: u32 = pos_start +% seq_len;
+
+    const cta_q_base: u32 = q_block *% block_m;
+    const warp_q_local: u32 = warp_id *% 16;
+    const q_row_lo: u32 = cta_q_base +% warp_q_local +% group;
+    const q_row_hi: u32 = q_row_lo +% 8;
+    const max_kv_lo: u32 = pos_start +% q_row_lo;
+    const max_kv_hi: u32 = pos_start +% q_row_hi;
+
+    // Load Q[64 x 128] once into SMEM before iterating KV blocks.
+    loadTileF32ToSmem(tile_q, qkv, cta_q_base, seq_len, qkv_stride, q_head_off, tid);
+    gk.Dispatch.barrierWorkgroup();
+
+    // CTA-uniform causal upper bound: skip KV blocks strictly past the CTA's last query token.
+    const cta_q_end: u32 = if (cta_q_base +% block_m < seq_len) cta_q_base +% block_m else seq_len;
+    const cta_kv_limit: u32 = pos_start +% cta_q_end;
+    const num_kv_blocks: u32 = (cta_kv_limit -% 1) / block_n +% 1;
+
+    var m_lo: f32 = -1.0e30;
+    var m_hi: f32 = -1.0e30;
+    var l_lo: f32 = 0.0;
+    var l_hi: f32 = 0.0;
+
+    var kb: u32 = 0;
+    while (kb < num_kv_blocks) : (kb +%= 1) {
+        const kb_base: u32 = kb *% block_n;
+        loadTileF32ToSmem(tile_k, k_cache, kb_base, total_seq, kv_dim, kv_head_off, tid);
+        loadTileF32ToSmem(tile_v, v_cache, kb_base, total_seq, kv_dim, kv_head_off, tid);
+        gk.Dispatch.barrierWorkgroup();
+
+        // Phase 1: S[16 x 64] = Q[16 x 128] * K[64 x 128]^T on Tensor Cores (8 N-tiles x 4 regs = 32 scalar f32s).
+        var s0: f32 = 0.0;
+        var s1: f32 = 0.0;
+        var s2: f32 = 0.0;
+        var s3: f32 = 0.0;
+        var s4: f32 = 0.0;
+        var s5: f32 = 0.0;
+        var s6: f32 = 0.0;
+        var s7: f32 = 0.0;
+        var s8: f32 = 0.0;
+        var s9: f32 = 0.0;
+        var s10: f32 = 0.0;
+        var s11: f32 = 0.0;
+        var s12: f32 = 0.0;
+        var s13: f32 = 0.0;
+        var s14: f32 = 0.0;
+        var s15: f32 = 0.0;
+        var s16: f32 = 0.0;
+        var s17: f32 = 0.0;
+        var s18: f32 = 0.0;
+        var s19: f32 = 0.0;
+        var s20: f32 = 0.0;
+        var s21: f32 = 0.0;
+        var s22: f32 = 0.0;
+        var s23: f32 = 0.0;
+        var s24: f32 = 0.0;
+        var s25: f32 = 0.0;
+        var s26: f32 = 0.0;
+        var s27: f32 = 0.0;
+        var s28: f32 = 0.0;
+        var s29: f32 = 0.0;
+        var s30: f32 = 0.0;
+        var s31: f32 = 0.0;
+        const s_acc = .{
+            &s0,  &s1,  &s2,  &s3,  &s4,  &s5,  &s6,  &s7,
+            &s8,  &s9,  &s10, &s11, &s12, &s13, &s14, &s15,
+            &s16, &s17, &s18, &s19, &s20, &s21, &s22, &s23,
+            &s24, &s25, &s26, &s27, &s28, &s29, &s30, &s31,
+        };
+
+        inline for (0..8) |kk| {
+            const k_c16: u32 = @as(u32, kk * 2) +% lane_c;
+            const qr: u32 = warp_q_local +% lane_r;
+            const qf = tile_q.ldMatrixX4(swizzledChunkBase(qr, k_c16));
+
+            inline for (0..4) |pair| {
+                const kr: u32 = @as(u32, pair * 16) +% lane_r;
+                const kf = tile_k.ldMatrixX4(swizzledChunkBase(kr, k_c16));
+                const even_base = (pair * 2) * 4;
+                const odd_base = (pair * 2 + 1) * 4;
+                // Non-transposed ldMatrixX4 on row-major K[16x16]: even wn uses (r0, r2), odd wn uses (r1, r3).
+                gk.Dispatch.mmaM16N8K16F16InPlace(
+                    qf.r0,
+                    qf.r1,
+                    qf.r2,
+                    qf.r3,
+                    kf.r0,
+                    kf.r2,
+                    s_acc[even_base + 0],
+                    s_acc[even_base + 1],
+                    s_acc[even_base + 2],
+                    s_acc[even_base + 3],
+                );
+                gk.Dispatch.mmaM16N8K16F16InPlace(
+                    qf.r0,
+                    qf.r1,
+                    qf.r2,
+                    qf.r3,
+                    kf.r1,
+                    kf.r3,
+                    s_acc[odd_base + 0],
+                    s_acc[odd_base + 1],
+                    s_acc[odd_base + 2],
+                    s_acc[odd_base + 3],
+                );
+            }
+        }
+
+        // Phase 2: Scale + Causal/OOB Mask + Register-Only Online Softmax + Direct S->P Pack.
+        const full_valid_block = (kb_base +% (block_n - 1) <= pos_start +% cta_q_base +% warp_q_local) and
+            (kb_base +% block_n <= total_seq);
+        var blk_max_lo: f32 = -1.0e30;
+        var blk_max_hi: f32 = -1.0e30;
+
+        inline for (0..8) |wn| {
+            const base = wn * 4;
+            var v0 = s_acc[base + 0].* * scale;
+            var v1 = s_acc[base + 1].* * scale;
+            var v2 = s_acc[base + 2].* * scale;
+            var v3 = s_acc[base + 3].* * scale;
+            if (!full_valid_block) {
+                const col0: u32 = kb_base +% @as(u32, wn * 8) +% (tid_in_grp << 1);
+                const col1: u32 = col0 +% 1;
+                if (col0 > max_kv_lo or col0 >= total_seq) v0 = -1.0e30;
+                if (col1 > max_kv_lo or col1 >= total_seq) v1 = -1.0e30;
+                if (col0 > max_kv_hi or col0 >= total_seq) v2 = -1.0e30;
+                if (col1 > max_kv_hi or col1 >= total_seq) v3 = -1.0e30;
+            }
+            s_acc[base + 0].* = v0;
+            s_acc[base + 1].* = v1;
+            s_acc[base + 2].* = v2;
+            s_acc[base + 3].* = v3;
+            blk_max_lo = @max(blk_max_lo, @max(v0, v1));
+            blk_max_hi = @max(blk_max_hi, @max(v2, v3));
+        }
+
+        const q_max_lo = gk.Dispatch.quadMax(blk_max_lo);
+        const q_max_hi = gk.Dispatch.quadMax(blk_max_hi);
+
+        const m_new_lo = @max(m_lo, q_max_lo);
+        const m_new_hi = @max(m_hi, q_max_hi);
+        const alpha_lo: f32 = if (m_lo > -1.0e29) @exp(m_lo - m_new_lo) else 0.0;
+        const alpha_hi: f32 = if (m_hi > -1.0e29) @exp(m_hi - m_new_hi) else 0.0;
+        m_lo = m_new_lo;
+        m_hi = m_new_hi;
+        l_lo *= alpha_lo;
+        l_hi *= alpha_hi;
+
+        inline for (0..16) |dn| {
+            o_acc[dn * 4 + 0].* *= alpha_lo;
+            o_acc[dn * 4 + 1].* *= alpha_lo;
+            o_acc[dn * 4 + 2].* *= alpha_hi;
+            o_acc[dn * 4 + 3].* *= alpha_hi;
+        }
+
+        var p_sum_lo: f32 = 0.0;
+        var p_sum_hi: f32 = 0.0;
+        inline for (0..8) |wn| {
+            const base = wn * 4;
+            const e0: f32 = if (s_acc[base + 0].* > -1.0e29) @exp(s_acc[base + 0].* - m_lo) else 0.0;
+            const e1: f32 = if (s_acc[base + 1].* > -1.0e29) @exp(s_acc[base + 1].* - m_lo) else 0.0;
+            const e2: f32 = if (s_acc[base + 2].* > -1.0e29) @exp(s_acc[base + 2].* - m_hi) else 0.0;
+            const e3: f32 = if (s_acc[base + 3].* > -1.0e29) @exp(s_acc[base + 3].* - m_hi) else 0.0;
+            s_acc[base + 0].* = e0;
+            s_acc[base + 1].* = e1;
+            s_acc[base + 2].* = e2;
+            s_acc[base + 3].* = e3;
+            p_sum_lo += e0 + e1;
+            p_sum_hi += e2 + e3;
+        }
+
+        l_lo += gk.Dispatch.quadAdd(p_sum_lo);
+        l_hi += gk.Dispatch.quadAdd(p_sum_hi);
+
+        // Pack P[16 x 64] directly from S registers into 4 x MmaFragA (0 SMEM, 0 shuffles!).
+        const p0_a0 = gk.Dispatch.packF16x2(s0, s1);
+        const p0_a1 = gk.Dispatch.packF16x2(s2, s3);
+        const p0_a2 = gk.Dispatch.packF16x2(s4, s5);
+        const p0_a3 = gk.Dispatch.packF16x2(s6, s7);
+
+        const p1_a0 = gk.Dispatch.packF16x2(s8, s9);
+        const p1_a1 = gk.Dispatch.packF16x2(s10, s11);
+        const p1_a2 = gk.Dispatch.packF16x2(s12, s13);
+        const p1_a3 = gk.Dispatch.packF16x2(s14, s15);
+
+        const p2_a0 = gk.Dispatch.packF16x2(s16, s17);
+        const p2_a1 = gk.Dispatch.packF16x2(s18, s19);
+        const p2_a2 = gk.Dispatch.packF16x2(s20, s21);
+        const p2_a3 = gk.Dispatch.packF16x2(s22, s23);
+
+        const p3_a0 = gk.Dispatch.packF16x2(s24, s25);
+        const p3_a1 = gk.Dispatch.packF16x2(s26, s27);
+        const p3_a2 = gk.Dispatch.packF16x2(s28, s29);
+        const p3_a3 = gk.Dispatch.packF16x2(s30, s31);
+
+        // Phase 3: O[16 x 128] += P[16 x 64] * V[64 x 128] on Tensor Cores (`ldMatrixX4Trans` on tile_v).
+        inline for (0..4) |kk| {
+            const pa0 = switch (kk) {
+                0 => p0_a0,
+                1 => p1_a0,
+                2 => p2_a0,
+                3 => p3_a0,
+                else => comptime unreachable,
+            };
+            const pa1 = switch (kk) {
+                0 => p0_a1,
+                1 => p1_a1,
+                2 => p2_a1,
+                3 => p3_a1,
+                else => comptime unreachable,
+            };
+            const pa2 = switch (kk) {
+                0 => p0_a2,
+                1 => p1_a2,
+                2 => p2_a2,
+                3 => p3_a2,
+                else => comptime unreachable,
+            };
+            const pa3 = switch (kk) {
+                0 => p0_a3,
+                1 => p1_a3,
+                2 => p2_a3,
+                3 => p3_a3,
+                else => comptime unreachable,
+            };
+            const v_row: u32 = @as(u32, kk * 16) +% lane_r;
+            inline for (0..8) |pair| {
+                const v_c16: u32 = @as(u32, pair * 2) +% lane_c;
+                const vf = tile_v.ldMatrixX4Trans(swizzledChunkBase(v_row, v_c16));
+                const even_base = (pair * 2) * 4;
+                const odd_base = (pair * 2 + 1) * 4;
+                gk.Dispatch.mmaM16N8K16F16InPlace(
+                    pa0,
+                    pa1,
+                    pa2,
+                    pa3,
+                    vf.r0,
+                    vf.r1,
+                    o_acc[even_base + 0],
+                    o_acc[even_base + 1],
+                    o_acc[even_base + 2],
+                    o_acc[even_base + 3],
+                );
+                gk.Dispatch.mmaM16N8K16F16InPlace(
+                    pa0,
+                    pa1,
+                    pa2,
+                    pa3,
+                    vf.r2,
+                    vf.r3,
+                    o_acc[odd_base + 0],
+                    o_acc[odd_base + 1],
+                    o_acc[odd_base + 2],
+                    o_acc[odd_base + 3],
+                );
+            }
+        }
+
+        // Synchronize before next KV block overwrites `tile_k` / `tile_v`.
+        gk.Dispatch.barrierWorkgroup();
+    }
+
+    // Epilogue: normalize by `l_lo`/`l_hi` and store boundary-masked `out[q_row, q_head, d]`.
+    const inv_l_lo: f32 = if (l_lo > 0.0) 1.0 / l_lo else 0.0;
+    const inv_l_hi: f32 = if (l_hi > 0.0) 1.0 / l_hi else 0.0;
+
+    if (q_row_lo < seq_len) {
+        const row_base_lo: u32 = q_row_lo *% q_dim +% q_head_off;
+        inline for (0..16) |dn| {
+            const d0: u32 = @as(u32, dn * 8) +% (tid_in_grp << 1);
+            out.store((row_base_lo +% d0) & 0x3fff_ffff, o_acc[dn * 4 + 0].* * inv_l_lo);
+            out.store((row_base_lo +% d0 +% 1) & 0x3fff_ffff, o_acc[dn * 4 + 1].* * inv_l_lo);
+        }
+    }
+    if (q_row_hi < seq_len) {
+        const row_base_hi: u32 = q_row_hi *% q_dim +% q_head_off;
+        inline for (0..16) |dn| {
+            const d0: u32 = @as(u32, dn * 8) +% (tid_in_grp << 1);
+            out.store((row_base_hi +% d0) & 0x3fff_ffff, o_acc[dn * 4 + 2].* * inv_l_hi);
+            out.store((row_base_hi +% d0 +% 1) & 0x3fff_ffff, o_acc[dn * 4 + 3].* * inv_l_hi);
+        }
+    }
+}
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 128, .y = 1, .z = 1 } }) void {
+    @setEvalBranchQuota(200_000);
+    var o0: f32 = 0.0;
+    var o1: f32 = 0.0;
+    var o2: f32 = 0.0;
+    var o3: f32 = 0.0;
+    var o4: f32 = 0.0;
+    var o5: f32 = 0.0;
+    var o6: f32 = 0.0;
+    var o7: f32 = 0.0;
+    var o8: f32 = 0.0;
+    var o9: f32 = 0.0;
+    var o10: f32 = 0.0;
+    var o11: f32 = 0.0;
+    var o12: f32 = 0.0;
+    var o13: f32 = 0.0;
+    var o14: f32 = 0.0;
+    var o15: f32 = 0.0;
+    var o16: f32 = 0.0;
+    var o17: f32 = 0.0;
+    var o18: f32 = 0.0;
+    var o19: f32 = 0.0;
+    var o20: f32 = 0.0;
+    var o21: f32 = 0.0;
+    var o22: f32 = 0.0;
+    var o23: f32 = 0.0;
+    var o24: f32 = 0.0;
+    var o25: f32 = 0.0;
+    var o26: f32 = 0.0;
+    var o27: f32 = 0.0;
+    var o28: f32 = 0.0;
+    var o29: f32 = 0.0;
+    var o30: f32 = 0.0;
+    var o31: f32 = 0.0;
+    var o32: f32 = 0.0;
+    var o33: f32 = 0.0;
+    var o34: f32 = 0.0;
+    var o35: f32 = 0.0;
+    var o36: f32 = 0.0;
+    var o37: f32 = 0.0;
+    var o38: f32 = 0.0;
+    var o39: f32 = 0.0;
+    var o40: f32 = 0.0;
+    var o41: f32 = 0.0;
+    var o42: f32 = 0.0;
+    var o43: f32 = 0.0;
+    var o44: f32 = 0.0;
+    var o45: f32 = 0.0;
+    var o46: f32 = 0.0;
+    var o47: f32 = 0.0;
+    var o48: f32 = 0.0;
+    var o49: f32 = 0.0;
+    var o50: f32 = 0.0;
+    var o51: f32 = 0.0;
+    var o52: f32 = 0.0;
+    var o53: f32 = 0.0;
+    var o54: f32 = 0.0;
+    var o55: f32 = 0.0;
+    var o56: f32 = 0.0;
+    var o57: f32 = 0.0;
+    var o58: f32 = 0.0;
+    var o59: f32 = 0.0;
+    var o60: f32 = 0.0;
+    var o61: f32 = 0.0;
+    var o62: f32 = 0.0;
+    var o63: f32 = 0.0;
+    executeFlashAttn(.{
+        &o0,  &o1,  &o2,  &o3,  &o4,  &o5,  &o6,  &o7,
+        &o8,  &o9,  &o10, &o11, &o12, &o13, &o14, &o15,
+        &o16, &o17, &o18, &o19, &o20, &o21, &o22, &o23,
+        &o24, &o25, &o26, &o27, &o28, &o29, &o30, &o31,
+        &o32, &o33, &o34, &o35, &o36, &o37, &o38, &o39,
+        &o40, &o41, &o42, &o43, &o44, &o45, &o46, &o47,
+        &o48, &o49, &o50, &o51, &o52, &o53, &o54, &o55,
+        &o56, &o57, &o58, &o59, &o60, &o61, &o62, &o63,
+    });
+}
