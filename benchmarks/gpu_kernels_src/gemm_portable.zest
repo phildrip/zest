@@ -1,0 +1,345 @@
+//! Portable register-blocked tiled FP32 GEMM kernel (100% Core Zest, `-fzest`-verified).
+//!
+//! Why: One unchanged `.zest` kernel source compiles zero-LLVM through
+//! `-fzest -> AIR -> ZestSSA -> gpu_uniformity` to all four GPU backends:
+//! - AMD `/dev/kfd` native AMDGCN `.hsaco` (`ZEST_SSA_AMDGCN=1`)
+//! - Vulkan SPIR-V 1.6 (`ZEST_SSA_SPIRV=1`)
+//! - NVIDIA CUDA PTX 7.8 (`ZEST_SSA_PTX=1`)
+//! - Apple Metal MSL 2.4+ (`ZEST_SSA_MSL=1`)
+//!
+//! How:
+//! - Parameterized solely by `comptime S: std.zest.gpu.schedule.GemmSchedule`.
+//! - Uses a 1D workgroup (`threads x 1 x 1`) and derives `(tx, ty) = (tid % wg_x, tid / wg_x)`
+//!   so all four backends (including AMDGCN 1D-workgroup emission) compile identically.
+//! - Uses scalar local `var` accumulators passed by pointer tuple into `inline` helpers
+//!   so ZestSSA's `mem2reg` SROA promotes every accumulator and fragment directly into
+//!   hardware scalar registers across all four backends (zero stack/local memory).
+//! - Hoists `b_frag[0..tn]` once per `kk` and `a_val` once per `mi`, cutting shared-memory
+//!   reads from `2 * tm * tn` down to `tm + tn` per `kk` step while keeping register pressure low.
+//! - Strided thread ownership `(ty + mi * wg_y, tx + ni * wg_x)` broadcasts `tile_a` across
+//!   `tx`, reads `tile_b` stride-1 across `tx`, and coalesces global `C` stores across threads.
+//! - Zero raw pointers, zero `@ptrFromInt`, zero `@extern`, zero backend `#ifdef`s.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+const schedule = std.zest.gpu.schedule;
+
+/// Descriptor-free push-constant / kernarg root struct shared by host and kernel.
+///
+/// Explicit `pad` keeps total size at 64 bytes with zero implicit padding bytes,
+/// satisfying `std.zest.pod.isPod` across Vulkan, KFD, CUDA, and Metal.
+pub const GemmPush = extern struct {
+    a: gk.ConstGlobalSlice(f32),
+    b: gk.ConstGlobalSlice(f32),
+    c: gk.GlobalSlice(f32),
+    m: u32,
+    n: u32,
+    k: u32,
+    pad: u32 = 0,
+};
+
+/// Instantiates the portable register-blocked GEMM kernel specialized for `S`.
+pub fn Kernel(comptime S: schedule.GemmSchedule) type {
+    comptime {
+        if (S.bm == 0 or S.bn == 0 or S.bk == 0 or S.tm == 0 or S.tn == 0) {
+            @compileError("GemmSchedule dimensions must be non-zero");
+        }
+        if (S.bm % S.tm != 0 or S.bn % S.tn != 0) {
+            @compileError("GemmSchedule block dims must be divisible by thread tile dims");
+        }
+        if (S.sharedBytesChecked() == null) {
+            @compileError("GemmSchedule shared-memory footprint overflows u32");
+        }
+        if (S.threadsPerWg() == 0) {
+            @compileError("GemmSchedule workgroup thread count must be non-zero and fit in u32");
+        }
+        const n_acc = S.tm * S.tn;
+        if (n_acc != 1 and n_acc != 4 and n_acc != 8 and n_acc != 16 and n_acc != 32) {
+            @compileError("GemmSchedule tm*tn must be 1, 4, 8, 16, or 32 for scalar SROA");
+        }
+        if (S.tn != 1 and S.tn != 2 and S.tn != 4 and S.tn != 8) {
+            @compileError("GemmSchedule tn must be 1, 2, 4, or 8");
+        }
+    }
+
+    const wg_x: u32 = S.wgX();
+    const wg_y: u32 = S.wgY();
+    const threads: u32 = S.threadsPerWg();
+    const stride_a: u32 = S.strideA();
+    const stride_b: u32 = S.strideB();
+    const elems_a: u32 = S.sharedElemsA();
+    const elems_b: u32 = S.sharedElemsB();
+    const raw_a: u32 = S.bm * S.bk;
+    const raw_b: u32 = S.bk * S.bn;
+    const n_acc: u32 = S.tm * S.tn;
+
+    return struct {
+        /// 1D workgroup dimensions matching all 4 ZestSSA GPU backends.
+        pub const workgroup_x: u32 = threads;
+        pub const workgroup_y: u32 = 1;
+        pub const workgroup_z: u32 = 1;
+
+        const pc = gk.PushRoot(GemmPush, "pc");
+        const tile_a = gk.SharedBuf(f32, elems_a, "tile_a");
+        const tile_b = gk.SharedBuf(f32, elems_b, "tile_b");
+
+        /// Runs the K-tile loop and coalesced writeback using the caller-provided
+        /// scalar accumulator pointer tuple so every backend promotes all accumulators
+        /// directly into hardware registers without stack/local arrays.
+        inline fn executeWithAcc(acc: anytype) void {
+            const tid = gk.Dispatch.localIdX();
+            const ty = tid / wg_x;
+            const tx = tid % wg_x;
+            const base_row = gk.Dispatch.groupIdY() *% S.bm;
+            const base_col = gk.Dispatch.groupIdX() *% S.bn;
+
+            const a = pc.field("a");
+            const b = pc.field("b");
+            const c = pc.field("c");
+            const m = pc.field("m");
+            const n = pc.field("n");
+            const k = pc.field("k");
+
+            // Uniform overflow-free size checks in u64 (no traps in Debug/ReleaseSafe).
+            const mk: u64 = @as(u64, m) *% @as(u64, k);
+            const kn: u64 = @as(u64, k) *% @as(u64, n);
+            const mn: u64 = @as(u64, m) *% @as(u64, n);
+            const bad = (@intFromBool(m == 0) |
+                @intFromBool(n == 0) |
+                @intFromBool(k == 0) |
+                @intFromBool(m > std.math.maxInt(u32) - S.bm) |
+                @intFromBool(n > std.math.maxInt(u32) - S.bn) |
+                @intFromBool(k > std.math.maxInt(u32) - S.bk) |
+                @intFromBool(mk > @as(u64, a.length())) |
+                @intFromBool(kn > @as(u64, b.length())) |
+                @intFromBool(mn > @as(u64, c.length()))) != 0;
+            if (bad) return;
+
+            var tk: u32 = 0;
+            while (tk < k) : (tk +%= S.bk) {
+                // Cooperative coalesced load of tile_a (BM x BK) into padded shared memory.
+                if (comptime (raw_a % threads == 0)) {
+                    const loads_a: u32 = raw_a / threads;
+                    inline for (0..loads_a) |la| {
+                        const idx = tid +% @as(u32, la) *% threads;
+                        const ar = idx / S.bk;
+                        const ac = idx % S.bk;
+                        const gr = base_row +% ar;
+                        const gc = tk +% ac;
+                        const val: f32 = if (gr < m and gc < k) a.load(gr *% k +% gc) else 0.0;
+                        tile_a.store(ar *% stride_a +% ac, val);
+                    }
+                } else {
+                    var idx = tid;
+                    while (idx < raw_a) : (idx +%= threads) {
+                        const ar = idx / S.bk;
+                        const ac = idx % S.bk;
+                        const gr = base_row +% ar;
+                        const gc = tk +% ac;
+                        const val: f32 = if (gr < m and gc < k) a.load(gr *% k +% gc) else 0.0;
+                        tile_a.store(ar *% stride_a +% ac, val);
+                    }
+                }
+
+                // Cooperative coalesced load of tile_b (BK x BN) into padded shared memory.
+                if (comptime (raw_b % threads == 0)) {
+                    const loads_b: u32 = raw_b / threads;
+                    inline for (0..loads_b) |lb| {
+                        const idx = tid +% @as(u32, lb) *% threads;
+                        const br = idx / S.bn;
+                        const bc = idx % S.bn;
+                        const gr = tk +% br;
+                        const gc = base_col +% bc;
+                        const val: f32 = if (gr < k and gc < n) b.load(gr *% n +% gc) else 0.0;
+                        tile_b.store(br *% stride_b +% bc, val);
+                    }
+                } else {
+                    var idx = tid;
+                    while (idx < raw_b) : (idx +%= threads) {
+                        const br = idx / S.bn;
+                        const bc = idx % S.bn;
+                        const gr = tk +% br;
+                        const gc = base_col +% bc;
+                        const val: f32 = if (gr < k and gc < n) b.load(gr *% n +% gc) else 0.0;
+                        tile_b.store(br *% stride_b +% bc, val);
+                    }
+                }
+
+                gk.Dispatch.barrierWorkgroup();
+
+                // Register-blocked outer-product accumulation across BK.
+                // Hoist B row fragment once per `kk` and A scalar once per `mi` so
+                // shared memory reads drop to `tm + tn` per `kk` step.
+                var kk: u32 = 0;
+                while (kk < S.bk) : (kk +%= 1) {
+                    const b_row = kk *% stride_b +% tx;
+                    switch (comptime S.tn) {
+                        1 => {
+                            const b0 = tile_b.load(b_row);
+                            inline for (0..S.tm) |mi| {
+                                const av = tile_a.load((ty +% @as(u32, mi) *% wg_y) *% stride_a +% kk);
+                                acc[mi * 1 + 0].* += av * b0;
+                            }
+                        },
+                        2 => {
+                            const b0 = tile_b.load(b_row);
+                            const b1 = tile_b.load(b_row +% wg_x);
+                            inline for (0..S.tm) |mi| {
+                                const av = tile_a.load((ty +% @as(u32, mi) *% wg_y) *% stride_a +% kk);
+                                acc[mi * 2 + 0].* += av * b0;
+                                acc[mi * 2 + 1].* += av * b1;
+                            }
+                        },
+                        4 => {
+                            const b0 = tile_b.load(b_row);
+                            const b1 = tile_b.load(b_row +% wg_x);
+                            const b2 = tile_b.load(b_row +% wg_x *% 2);
+                            const b3 = tile_b.load(b_row +% wg_x *% 3);
+                            inline for (0..S.tm) |mi| {
+                                const av = tile_a.load((ty +% @as(u32, mi) *% wg_y) *% stride_a +% kk);
+                                acc[mi * 4 + 0].* += av * b0;
+                                acc[mi * 4 + 1].* += av * b1;
+                                acc[mi * 4 + 2].* += av * b2;
+                                acc[mi * 4 + 3].* += av * b3;
+                            }
+                        },
+                        8 => {
+                            const b0 = tile_b.load(b_row);
+                            const b1 = tile_b.load(b_row +% wg_x);
+                            const b2 = tile_b.load(b_row +% wg_x *% 2);
+                            const b3 = tile_b.load(b_row +% wg_x *% 3);
+                            const b4 = tile_b.load(b_row +% wg_x *% 4);
+                            const b5 = tile_b.load(b_row +% wg_x *% 5);
+                            const b6 = tile_b.load(b_row +% wg_x *% 6);
+                            const b7 = tile_b.load(b_row +% wg_x *% 7);
+                            inline for (0..S.tm) |mi| {
+                                const av = tile_a.load((ty +% @as(u32, mi) *% wg_y) *% stride_a +% kk);
+                                acc[mi * 8 + 0].* += av * b0;
+                                acc[mi * 8 + 1].* += av * b1;
+                                acc[mi * 8 + 2].* += av * b2;
+                                acc[mi * 8 + 3].* += av * b3;
+                                acc[mi * 8 + 4].* += av * b4;
+                                acc[mi * 8 + 5].* += av * b5;
+                                acc[mi * 8 + 6].* += av * b6;
+                                acc[mi * 8 + 7].* += av * b7;
+                            }
+                        },
+                        else => comptime unreachable,
+                    }
+                }
+
+                gk.Dispatch.barrierWorkgroup();
+
+                // Guard against u32 wraparound when `k` is close to maxInt(u32).
+                if (k -% tk <= S.bk) break;
+            }
+
+            // Boundary-masked, coalesced writeback to global output matrix C.
+            inline for (0..S.tm) |mi| {
+                const gr = base_row +% ty +% @as(u32, mi) *% wg_y;
+                if (gr < m) {
+                    inline for (0..S.tn) |ni| {
+                        const gc = base_col +% tx +% @as(u32, ni) *% wg_x;
+                        if (gc < n) {
+                            c.store(gr *% n +% gc, acc[mi * S.tn + ni].*);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Entry point body: allocates the exact scalar accumulator register set
+        /// for `S.tm * S.tn` and invokes `executeWithAcc`.
+        pub inline fn run() void {
+            switch (comptime n_acc) {
+                1 => {
+                    var c0: f32 = 0.0;
+                    executeWithAcc(.{&c0});
+                },
+                4 => {
+                    var c0: f32 = 0.0;
+                    var c1: f32 = 0.0;
+                    var c2: f32 = 0.0;
+                    var c3: f32 = 0.0;
+                    executeWithAcc(.{ &c0, &c1, &c2, &c3 });
+                },
+                8 => {
+                    var c0: f32 = 0.0;
+                    var c1: f32 = 0.0;
+                    var c2: f32 = 0.0;
+                    var c3: f32 = 0.0;
+                    var c4: f32 = 0.0;
+                    var c5: f32 = 0.0;
+                    var c6: f32 = 0.0;
+                    var c7: f32 = 0.0;
+                    executeWithAcc(.{ &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7 });
+                },
+                16 => {
+                    var c0: f32 = 0.0;
+                    var c1: f32 = 0.0;
+                    var c2: f32 = 0.0;
+                    var c3: f32 = 0.0;
+                    var c4: f32 = 0.0;
+                    var c5: f32 = 0.0;
+                    var c6: f32 = 0.0;
+                    var c7: f32 = 0.0;
+                    var c8: f32 = 0.0;
+                    var c9: f32 = 0.0;
+                    var c10: f32 = 0.0;
+                    var c11: f32 = 0.0;
+                    var c12: f32 = 0.0;
+                    var c13: f32 = 0.0;
+                    var c14: f32 = 0.0;
+                    var c15: f32 = 0.0;
+                    executeWithAcc(.{
+                        &c0,  &c1,  &c2,  &c3,
+                        &c4,  &c5,  &c6,  &c7,
+                        &c8,  &c9,  &c10, &c11,
+                        &c12, &c13, &c14, &c15,
+                    });
+                },
+                32 => {
+                    var c0: f32 = 0.0;
+                    var c1: f32 = 0.0;
+                    var c2: f32 = 0.0;
+                    var c3: f32 = 0.0;
+                    var c4: f32 = 0.0;
+                    var c5: f32 = 0.0;
+                    var c6: f32 = 0.0;
+                    var c7: f32 = 0.0;
+                    var c8: f32 = 0.0;
+                    var c9: f32 = 0.0;
+                    var c10: f32 = 0.0;
+                    var c11: f32 = 0.0;
+                    var c12: f32 = 0.0;
+                    var c13: f32 = 0.0;
+                    var c14: f32 = 0.0;
+                    var c15: f32 = 0.0;
+                    var c16: f32 = 0.0;
+                    var c17: f32 = 0.0;
+                    var c18: f32 = 0.0;
+                    var c19: f32 = 0.0;
+                    var c20: f32 = 0.0;
+                    var c21: f32 = 0.0;
+                    var c22: f32 = 0.0;
+                    var c23: f32 = 0.0;
+                    var c24: f32 = 0.0;
+                    var c25: f32 = 0.0;
+                    var c26: f32 = 0.0;
+                    var c27: f32 = 0.0;
+                    var c28: f32 = 0.0;
+                    var c29: f32 = 0.0;
+                    var c30: f32 = 0.0;
+                    var c31: f32 = 0.0;
+                    executeWithAcc(.{
+                        &c0,  &c1,  &c2,  &c3,  &c4,  &c5,  &c6,  &c7,
+                        &c8,  &c9,  &c10, &c11, &c12, &c13, &c14, &c15,
+                        &c16, &c17, &c18, &c19, &c20, &c21, &c22, &c23,
+                        &c24, &c25, &c26, &c27, &c28, &c29, &c30, &c31,
+                    });
+                },
+                else => comptime unreachable,
+            }
+        }
+    };
+}

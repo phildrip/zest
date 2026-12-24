@@ -27,6 +27,7 @@ const DispatchDims = gpu.DispatchDims;
 const BarrierScope = gpu.BarrierScope;
 const TimelineTicket = gpu.TimelineTicket;
 const DeviceInfo = gpu.DeviceInfo;
+const schedule = @import("schedule.zest");
 
 /// Workgroup and intra-workgroup thread execution ordering policy.
 pub const ScheduleStrategy = union(enum) {
@@ -593,6 +594,14 @@ pub const SimGpu = struct {
         self.pipelines.deinit(self.allocator);
         self.touched_slots.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    /// Returns hardware capabilities describing this simulated GPU (`subgroup_size`
+    /// honors `Options.subgroup_size`).
+    pub fn deviceCaps(self: *const SimGpu) schedule.DeviceCaps {
+        var caps = schedule.DeviceCaps.simDefault();
+        caps.subgroup_size = self.subgroup_size;
+        return caps;
     }
 
     /// Returns synthetic device metadata declaring full Layer 0 capability parity.

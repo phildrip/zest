@@ -1,0 +1,272 @@
+//! Unit tests for `lib/std/zest/gpu/schedule.zest` (100% Core Zest, `-fzest`-verified).
+//!
+//! Verifies hardware capability presets, tile/memory/register geometry math,
+//! overflow-safe feasibility gating across backends, bank-conflict padding preference,
+//! small-shape vs large-shape tile selection, and deterministic top-K ranking.
+
+const std = @import("std");
+const testing = std.testing;
+const sched = std.zest.gpu.schedule;
+
+test "GemmSchedule geometry helpers compute exact dimensions, strides, and shared bytes" {
+    const naive = sched.default_gemm_schedules[0]; // 16x16x16, 1x1, pad=0
+    try testing.expectEqual(@as(u32, 16), naive.wgX());
+    try testing.expectEqual(@as(u32, 16), naive.wgY());
+    try testing.expectEqual(@as(u32, 256), naive.threadsPerWg());
+    try testing.expectEqual(@as(u32, 16), naive.strideA());
+    try testing.expectEqual(@as(u32, 16), naive.strideB());
+    try testing.expectEqual(@as(u32, 256), naive.sharedElemsA());
+    try testing.expectEqual(@as(u32, 256), naive.sharedElemsB());
+    try testing.expectEqual(@as(u32, 2048), naive.sharedBytes());
+    try testing.expectEqual(@as(u32, 23), naive.estRegsPerThread());
+
+    const g0 = naive.gridDims(512, 512);
+    try testing.expectEqual(@as(u32, 32), g0[0]);
+    try testing.expectEqual(@as(u32, 32), g0[1]);
+
+    // Non-multiple dimensions round up properly.
+    const g1 = naive.gridDims(17, 33);
+    try testing.expectEqual(@as(u32, 3), g1[0]); // ceil(33 / 16)
+    try testing.expectEqual(@as(u32, 2), g1[1]); // ceil(17 / 16)
+
+    // Zero dimensions yield zero grid dims without underflow.
+    const g2 = naive.gridDims(0, 64);
+    try testing.expectEqual(@as(u32, 4), g2[0]);
+    try testing.expectEqual(@as(u32, 0), g2[1]);
+
+    const t64 = sched.default_gemm_schedules[3]; // 64x64x16, 4x4, pad=1
+    try testing.expectEqual(@as(u32, 16), t64.wgX());
+    try testing.expectEqual(@as(u32, 16), t64.wgY());
+    try testing.expectEqual(@as(u32, 256), t64.threadsPerWg());
+    try testing.expectEqual(@as(u32, 17), t64.strideA());
+    try testing.expectEqual(@as(u32, 65), t64.strideB());
+    try testing.expectEqual(@as(u32, 1088), t64.sharedElemsA());
+    try testing.expectEqual(@as(u32, 1040), t64.sharedElemsB());
+    try testing.expectEqual(@as(u32, 8512), t64.sharedBytes());
+    try testing.expectEqual(@as(u32, 44), t64.estRegsPerThread());
+
+    const t128 = sched.default_gemm_schedules[5]; // 128x64x16, 8x4, pad=1
+    try testing.expectEqual(@as(u32, 16), t128.wgX());
+    try testing.expectEqual(@as(u32, 16), t128.wgY());
+    try testing.expectEqual(@as(u32, 256), t128.threadsPerWg());
+    try testing.expectEqual(@as(u32, 12864), t128.sharedBytes());
+    try testing.expectEqual(@as(u32, 64), t128.estRegsPerThread());
+}
+
+test "isFeasible enforces divisibility, subgroup alignment, shared mem, regs, and overflow safety" {
+    const caps = sched.DeviceCaps.nvidiaSm89(58);
+
+    // All 8 default schedules should be feasible on sm_89.
+    for (sched.default_gemm_schedules) |s| {
+        try testing.expect(sched.isFeasible(s, caps));
+    }
+
+    // Zero tile fields rejected.
+    try testing.expect(!sched.isFeasible(.{ .bm = 0, .bn = 16, .bk = 16, .tm = 1, .tn = 1, .smem_pad = 0 }, caps));
+    try testing.expect(!sched.isFeasible(.{ .bm = 16, .bn = 16, .bk = 0, .tm = 1, .tn = 1, .smem_pad = 0 }, caps));
+    try testing.expect(!sched.isFeasible(.{ .bm = 16, .bn = 16, .bk = 16, .tm = 0, .tn = 1, .smem_pad = 0 }, caps));
+
+    // Non-divisible tile/thread factor rejected.
+    try testing.expect(!sched.isFeasible(.{ .bm = 30, .bn = 32, .bk = 16, .tm = 4, .tn = 2, .smem_pad = 1 }, caps));
+    try testing.expect(!sched.isFeasible(.{ .bm = 32, .bn = 30, .bk = 16, .tm = 2, .tn = 4, .smem_pad = 1 }, caps));
+
+    // Fewer threads than subgroup_size rejected (AMD wave64 needs >= 64).
+    const amd = sched.DeviceCaps.amdGfx90c();
+    try testing.expect(!sched.isFeasible(.{ .bm = 16, .bn = 16, .bk = 16, .tm = 4, .tn = 2, .smem_pad = 0 }, amd)); // 32 threads < 64
+    // Non-multiple of subgroup_size rejected.
+    try testing.expect(!sched.isFeasible(.{ .bm = 24, .bn = 24, .bk = 8, .tm = 3, .tn = 2, .smem_pad = 0 }, amd)); // 96 % 64 != 0
+
+    // Exceeds max_threads_per_wg rejected.
+    var tight_thr = caps;
+    tight_thr.max_threads_per_wg = 128;
+    try testing.expect(!sched.isFeasible(sched.default_gemm_schedules[0], tight_thr)); // 256 > 128
+
+    // Exceeds shared memory limit rejected.
+    var tight_smem = caps;
+    tight_smem.max_shared_mem_per_wg = 4096;
+    try testing.expect(sched.isFeasible(sched.default_gemm_schedules[0], tight_smem)); // 2048 <= 4096
+    try testing.expect(!sched.isFeasible(sched.default_gemm_schedules[3], tight_smem)); // 8512 > 4096
+
+    // Exceeds register budget per CU rejected.
+    var tight_regs = caps;
+    tight_regs.regs_per_cu = 8192;
+    try testing.expect(sched.isFeasible(sched.default_gemm_schedules[0], tight_regs)); // 23*256=5888 <= 8192
+    try testing.expect(!sched.isFeasible(sched.default_gemm_schedules[3], tight_regs)); // 44*256=11264 > 8192
+
+    // AMDGCN VGPR cap (>96 est regs/thread rejected even if regs_per_cu is huge).
+    try testing.expect(!sched.isFeasible(.{ .bm = 256, .bn = 128, .bk = 8, .tm = 16, .tn = 8, .smem_pad = 1 }, amd));
+
+    // Overflowing dimensions rejected cleanly instead of wrapping past shared mem check.
+    try testing.expect(!sched.isFeasible(.{
+        .bm = 0x8000_0000,
+        .bn = 16,
+        .bk = 4,
+        .tm = 0x0800_0000,
+        .tn = 1,
+        .smem_pad = 0,
+    }, caps));
+    try testing.expect(!sched.isFeasible(.{
+        .bm = 16,
+        .bn = 0xFFFF_FFFF,
+        .bk = 1,
+        .tm = 1,
+        .tn = 0xFFFF_FFFF,
+        .smem_pad = 1,
+    }, caps));
+}
+
+test "scoreGemm prefers bank-conflict padding over unpadded identical tiles" {
+    const caps = sched.DeviceCaps.nvidiaSm89(58);
+    const unpadded = sched.GemmSchedule{ .bm = 64, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .smem_pad = 0 };
+    const padded = sched.GemmSchedule{ .bm = 64, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .smem_pad = 1 };
+
+    const s_unpadded = sched.scoreGemm(unpadded, caps, 1024, 1024, 1024);
+    const s_padded = sched.scoreGemm(padded, caps, 1024, 1024, 1024);
+    try testing.expect(s_padded > s_unpadded);
+}
+
+test "scoreGemm and rankGemmSchedules favor smaller tiles on tiny shapes and larger tiles on big shapes" {
+    const nvidia = sched.DeviceCaps.nvidiaSm89(58);
+
+    // Small 128x128x128 on 58 SMs: 128x64 only launches 2 WGs (~3.4% SM occupancy)
+    // whereas 16x16 launches 64 WGs (>100% SM occupancy).
+    const s_tiny_big_tile = sched.scoreGemm(sched.default_gemm_schedules[5], nvidia, 128, 128, 128);
+    const s_tiny_mid_tile = sched.scoreGemm(sched.default_gemm_schedules[1], nvidia, 128, 128, 128);
+    try testing.expect(s_tiny_mid_tile > s_tiny_big_tile);
+
+    // Large 2048x2048x2048 on 58 SMs: register-blocked 64x64/128x64 dominates naive 16x16.
+    var order_large: [sched.default_gemm_schedules.len]usize = @splat(0);
+    const n_large = sched.rankGemmSchedules(&sched.default_gemm_schedules, nvidia, 2048, 2048, 2048, &order_large);
+    try testing.expectEqual(sched.default_gemm_schedules.len, n_large);
+    try testing.expect(order_large[0] != 0); // Naive 16x16 must not win on 2048^3.
+    try testing.expectEqual(@as(usize, 0), order_large[n_large - 1]); // Naive 16x16 should rank last.
+
+    // Verify strictly non-increasing scores across ranked output.
+    var prev_score = sched.scoreGemm(sched.default_gemm_schedules[order_large[0]], nvidia, 2048, 2048, 2048);
+    for (order_large[1..n_large]) |idx| {
+        const cur = sched.scoreGemm(sched.default_gemm_schedules[idx], nvidia, 2048, 2048, 2048);
+        try testing.expect(prev_score >= cur);
+        prev_score = cur;
+    }
+
+    // Truncated out_indices still returns the top-K highest-scoring entries.
+    var top2: [2]usize = @splat(0);
+    const n_top2 = sched.rankGemmSchedules(&sched.default_gemm_schedules, nvidia, 2048, 2048, 2048, &top2);
+    try testing.expectEqual(@as(usize, 2), n_top2);
+    try testing.expectEqual(order_large[0], top2[0]);
+    try testing.expectEqual(order_large[1], top2[1]);
+}
+
+test "AMD gfx90c and NVIDIA sm_89 produce distinct hardware-aware rankings" {
+    const amd = sched.DeviceCaps.amdGfx90c();
+    const nvidia = sched.DeviceCaps.nvidiaSm89(58);
+
+    // At 256x256x256, AMD (8 CUs) saturates with 64x64 (16 WGs = 2 waves), while
+    // NVIDIA (58 SMs) is severely under-occupied by 64x64 (16/58 SMs) and prefers 32x32.
+    var amd_order: [sched.default_gemm_schedules.len]usize = @splat(0);
+    var nv_order: [sched.default_gemm_schedules.len]usize = @splat(0);
+    const na = sched.rankGemmSchedules(&sched.default_gemm_schedules, amd, 256, 256, 256, &amd_order);
+    const nn = sched.rankGemmSchedules(&sched.default_gemm_schedules, nvidia, 256, 256, 256, &nv_order);
+    try testing.expect(na >= 4);
+    try testing.expect(nn >= 4);
+
+    // At 256^3, AMD top-1 should be a larger register-blocked tile than NVIDIA top-1.
+    const amd_top = sched.default_gemm_schedules[amd_order[0]];
+    const nv_top = sched.default_gemm_schedules[nv_order[0]];
+    try testing.expect(amd_top.bm * amd_top.bn >= nv_top.bm * nv_top.bn);
+    try testing.expect(amd_top.tm * amd_top.tn > nv_top.tm * nv_top.tn);
+
+    // Infeasible candidates are excluded cleanly from rankGemmSchedules output.
+    var tiny = amd;
+    tiny.max_shared_mem_per_wg = 4500; // Only naive 16x16 (2048 B), 32x32 (4352 B), 64x64x8 (4384 B) fit.
+    var small_out: [8]usize = @splat(0);
+    const n_small = sched.rankGemmSchedules(&sched.default_gemm_schedules, tiny, 512, 512, 512, &small_out);
+    try testing.expectEqual(@as(usize, 3), n_small);
+    for (small_out[0..n_small]) |idx| {
+        try testing.expect(sched.isFeasible(sched.default_gemm_schedules[idx], tiny));
+    }
+}
+
+test "default_gemm_schedules contains all 8 curated tiles and DeviceCaps presets are valid" {
+    try testing.expectEqual(@as(usize, 8), sched.default_gemm_schedules.len);
+    const sim = sched.DeviceCaps.simDefault();
+    const amd = sched.DeviceCaps.amdGfx90c();
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    const m3 = sched.DeviceCaps.appleM3();
+
+    try testing.expectEqual(sched.BackendTag.sim, sim.backend);
+    try testing.expectEqual(sched.BackendTag.kfd, amd.backend);
+    try testing.expectEqual(@as(u32, 64), amd.subgroup_size);
+    try testing.expectEqual(sched.BackendTag.cuda, nv.backend);
+    try testing.expectEqual(@as(u32, 32), nv.subgroup_size);
+    try testing.expectEqual(sched.BackendTag.metal, m3.backend);
+    try testing.expectEqual(@as(u32, 32), m3.subgroup_size);
+}
+
+test "GemvSchedule geometry helpers and bank sizes are exact" {
+    const q4_base = sched.default_q4_gemv_schedules[0]; // (8, 64)
+    try testing.expectEqual(@as(u32, 8), q4_base.rows_per_wg);
+    try testing.expectEqual(@as(u32, 64), q4_base.wg_x);
+    try testing.expectEqual(@as(u32, 16), q4_base.gridX(128));
+    try testing.expectEqual(@as(u32, 17), q4_base.gridX(129));
+    try testing.expectEqual(@as(u32, 0), q4_base.gridX(0));
+    try testing.expectEqual(@as(u32, 128), q4_base.smemElems(16, false));
+    try testing.expectEqual(@as(u32, 256), q4_base.smemElems(16, true));
+    try testing.expectEqual(@as(u32, 64), sched.default_moe_gate_up_schedules[0].gridX(256));
+    try testing.expectEqual(@as(u32, 128), sched.default_moe_gate_up_schedules[0].smemElems(16, true));
+    try testing.expectEqual(@as(usize, 13), sched.default_q4_gemv_schedules.len);
+    try testing.expectEqual(@as(usize, 6), sched.default_moe_gate_up_schedules.len);
+    try testing.expectEqual(@as(usize, 9), sched.default_moe_down_schedules.len);
+}
+
+test "isGemvFeasible rejects Wave32 on AMD gfx90c and accepts it on NVIDIA sm_89" {
+    const amd = sched.DeviceCaps.amdGfx90c();
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    const wave32_4 = sched.default_q4_gemv_schedules[8]; // (4, 32)
+    const wave32_8 = sched.default_q4_gemv_schedules[9]; // (8, 32)
+
+    try testing.expect(!sched.isGemvFeasible(wave32_4, amd, false));
+    try testing.expect(!sched.isGemvFeasible(wave32_8, amd, false));
+    try testing.expect(sched.isGemvFeasible(wave32_4, nv, false));
+    try testing.expect(sched.isGemvFeasible(wave32_8, nv, false));
+
+    // Wave64 schedules feasible on both AMD Wave64 and NVIDIA Wave32.
+    try testing.expect(sched.isGemvFeasible(sched.default_q4_gemv_schedules[0], amd, false));
+    try testing.expect(sched.isGemvFeasible(sched.default_q4_gemv_schedules[0], nv, false));
+
+    // Invalid zero / oversized subgroup count rejected cleanly.
+    try testing.expect(!sched.isGemvFeasible(.{ .rows_per_wg = 0, .wg_x = 64 }, amd, false));
+    try testing.expect(!sched.isGemvFeasible(.{ .rows_per_wg = 4, .wg_x = 0 }, amd, false));
+    try testing.expect(!sched.isGemvFeasible(.{ .rows_per_wg = 4, .wg_x = 2048 }, nv, false)); // 64 > 16 subgroups
+}
+
+test "rankGemvSchedules prefers higher grid parallelism on small router vs LM head" {
+    const amd = sched.DeviceCaps.amdGfx90c();
+    var router_order: [sched.default_q4_gemv_schedules.len]usize = @splat(0);
+    var lm_order: [sched.default_q4_gemv_schedules.len]usize = @splat(0);
+
+    const nr = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 128, 2816, false, &router_order);
+    const nl = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 262144, 2816, false, &lm_order);
+    try testing.expectEqual(@as(usize, 11), nr); // 13 minus 2 Wave32 schedules
+    try testing.expectEqual(@as(usize, 11), nl);
+
+    const r_top = sched.default_q4_gemv_schedules[router_order[0]];
+    const l_top = sched.default_q4_gemv_schedules[lm_order[0]];
+    try testing.expect(r_top.gridX(128) >= l_top.gridX(128));
+    try testing.expect(l_top.rows_per_wg >= r_top.rows_per_wg);
+
+    // Zero shapes return 0 cleanly without NaN or division by zero.
+    try testing.expectEqual(@as(f64, 0.0), sched.scoreGemv(r_top, amd, 0, 2816, false));
+    try testing.expectEqual(@as(f64, 0.0), sched.scoreGemv(r_top, amd, 128, 0, false));
+}
+
+test "scoreGemv caps resident workgroups by shared memory capacity" {
+    var caps = sched.DeviceCaps.amdGfx90c();
+    // Dual Gate+Up (8 rows, wg=64): smem = 8*16*2*4 = 1024 B (fits comfortably).
+    // Constraining smem to 1024 B forces resident_wgs == 1 vs generous 64 KiB.
+    const s = sched.GemvSchedule{ .rows_per_wg = 8, .wg_x = 64 };
+    const generous_score = sched.scoreGemv(s, caps, 2048, 2816, true);
+    caps.max_shared_mem_per_wg = 1024;
+    const tight_score = sched.scoreGemv(s, caps, 2048, 2816, true);
+    try testing.expect(generous_score > tight_score);
+}

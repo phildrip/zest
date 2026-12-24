@@ -39,6 +39,12 @@ pub const cuda = @import("gpu/cuda.zig");
 /// Zero-sync unified CPU+GPU dispatch and Wave64 hardware execution tracer (Core Zest).
 pub const trace = @import("gpu/trace.zest");
 
+/// Hardware capability descriptors and analytical GEMM schedule ranker (Core Zest).
+pub const schedule = @import("gpu/schedule.zest");
+
+/// Disk-cached portable GPU kernel auto-tuner with atomic cache writes.
+pub const autotune = @import("gpu/autotune.zig");
+
 /// Backend-neutral allocation metadata returned by raw buffer allocators.
 pub const RawBuffer = struct {
     /// Generational backend registry handle used to release or validate the allocation.
@@ -490,6 +496,14 @@ pub const Device = union(BackendKind) {
         return switch (self.*) {
             .sim => |*s| s.deviceInfo(),
             .vulkan => |*v| v.deviceInfo(),
+        };
+    }
+
+    /// Returns portable hardware capability limits for scheduling and auto-tuning.
+    pub fn deviceCaps(self: *const Device) schedule.DeviceCaps {
+        return switch (self.*) {
+            .sim => |*s| s.deviceCaps(),
+            .vulkan => |*v| v.deviceCaps(),
         };
     }
 

@@ -1,0 +1,173 @@
+//! 100% Core Zest (`-fzest`-verified) fused residual-add + triple Gemma-4 RMSNorm
+//! (`pc_res1` + `pc_s_norm` + `pc_r_norm` + `pc_m_norm`) in ONE 256-thread dispatch.
+//!
+//! Why: In `enqueueKfdLayer`, the post-attention residual add (`local_x = x_in + attn_norm`)
+//! feeds three independent RMSNorms (shared MLP, router, MoE) that all share the exact same
+//! `inv_rms`. Fusing them eliminates 3 dispatches and 2 full-GPU barriers per layer (90
+//! dispatches + 60 barriers per token) and avoids 2 redundant reductions + global re-reads.
+//!
+//! Push root layout (128 bytes exact, zero implicit padding):
+//! - `x_in`:          `ConstGlobalSlice(f32)` (16 B, offset 0)
+//! - `attn_norm`:     `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `w_s`:           `ConstGlobalSlice(f32)` (16 B, offset 32)
+//! - `w_r`:           `ConstGlobalSlice(f32)` (16 B, offset 48)
+//! - `w_m`:           `ConstGlobalSlice(f32)` (16 B, offset 64)
+//! - `h_out`:         `GlobalSlice(f32)`      (16 B, offset 80)
+//! - `out_srm`:       `GlobalSlice(f32)`      (16 B, offset 96; `[shared | router | moe]`)
+//! - `n`:             `u32`                   (4 B, offset 112)
+//! - `eps`:           `f32`                   (4 B, offset 116)
+//! - `r_extra_scale`: `f32`                   (4 B, offset 120)
+//! - `pad`:           `u32`                   (4 B, offset 124)
+
+const gk = @import("std").zest.gpu.kernel;
+
+const ResTripleRmsNormPush = extern struct {
+    x_in: gk.ConstGlobalSlice(f32),
+    attn_norm: gk.ConstGlobalSlice(f32),
+    w_s: gk.ConstGlobalSlice(f32),
+    w_r: gk.ConstGlobalSlice(f32),
+    w_m: gk.ConstGlobalSlice(f32),
+    h_out: gk.GlobalSlice(f32),
+    out_srm: gk.GlobalSlice(f32),
+    n: u32,
+    eps: f32,
+    r_extra_scale: f32,
+    pad: u32,
+};
+
+comptime {
+    if (@sizeOf(ResTripleRmsNormPush) != 128) @compileError("ResTripleRmsNormPush must be 128 bytes");
+}
+
+const pc = gk.PushRoot(ResTripleRmsNormPush, "pc");
+const smem = gk.SharedBuf(f32, 16, "smem");
+const lds_cache_cap: u32 = 4096;
+const smem_x = gk.SharedBuf(f32, lds_cache_cap, "smem_x");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+    const x_in = pc.field("x_in");
+    const attn_norm = pc.field("attn_norm");
+    const w_s = pc.field("w_s");
+    const w_r = pc.field("w_r");
+    const w_m = pc.field("w_m");
+    const h_out = pc.field("h_out");
+    const out_srm = pc.field("out_srm");
+    const n = pc.field("n");
+    const eps = pc.field("eps");
+    const r_extra_scale = pc.field("r_extra_scale");
+
+    const srm_len: u64 = @as(u64, n) *% 3;
+    const bad = (@intFromBool(n == 0) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(!(eps >= 0.0)) |
+        @intFromBool(n > x_in.length()) |
+        @intFromBool(n > attn_norm.length()) |
+        @intFromBool(n > w_s.length()) |
+        @intFromBool(n > w_r.length()) |
+        @intFromBool(n > w_m.length()) |
+        @intFromBool(n > h_out.length()) |
+        @intFromBool(srm_len > @as(u64, out_srm.length())) |
+        @intFromBool(srm_len > 0x4000_0000)) != 0;
+    if (bad) return;
+
+    const use_lds = n <= lds_cache_cap;
+    const s1 = wg_size;
+    const s2 = wg_size << 1;
+    const s3 = s2 +% wg_size;
+    const s4 = wg_size << 2;
+    const n2 = n << 1;
+
+    var ss: f32 = 0.0;
+    if (use_lds) {
+        var i: u32 = tid;
+        if (n > s3) {
+            const limit4 = n -% s3;
+            while (i < limit4) {
+                const idx0 = i & 0x3fff_ffff;
+                const idx1 = (i +% s1) & 0x3fff_ffff;
+                const idx2 = (i +% s2) & 0x3fff_ffff;
+                const idx3 = (i +% s3) & 0x3fff_ffff;
+                const h0 = x_in.load(idx0) + attn_norm.load(idx0);
+                const h1 = x_in.load(idx1) + attn_norm.load(idx1);
+                const h2 = x_in.load(idx2) + attn_norm.load(idx2);
+                const h3 = x_in.load(idx3) + attn_norm.load(idx3);
+                h_out.store(idx0, h0);
+                h_out.store(idx1, h1);
+                h_out.store(idx2, h2);
+                h_out.store(idx3, h3);
+                smem_x.store(i, h0);
+                smem_x.store(i +% s1, h1);
+                smem_x.store(i +% s2, h2);
+                smem_x.store(i +% s3, h3);
+                ss += h0 * h0;
+                ss += h1 * h1;
+                ss += h2 * h2;
+                ss += h3 * h3;
+                i +%= s4;
+            }
+        }
+        if (n > s1 and i < n -% s1) {
+            const idx0 = i & 0x3fff_ffff;
+            const idx1 = (i +% s1) & 0x3fff_ffff;
+            const h0 = x_in.load(idx0) + attn_norm.load(idx0);
+            const h1 = x_in.load(idx1) + attn_norm.load(idx1);
+            h_out.store(idx0, h0);
+            h_out.store(idx1, h1);
+            smem_x.store(i, h0);
+            smem_x.store(i +% s1, h1);
+            ss += h0 * h0;
+            ss += h1 * h1;
+            i +%= s2;
+        }
+        while (i < n) {
+            const ii = i & 0x3fff_ffff;
+            const h = x_in.load(ii) + attn_norm.load(ii);
+            h_out.store(ii, h);
+            smem_x.store(i, h);
+            ss += h * h;
+            i +%= wg_size;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const ii = i & 0x3fff_ffff;
+            const h = x_in.load(ii) + attn_norm.load(ii);
+            h_out.store(ii, h);
+            ss += h * h;
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(ss);
+    var total: f32 = 0.0;
+    if (n_sg == 1) {
+        total = sg_sum;
+    } else {
+        if (gk.Dispatch.laneId() == 0) smem.store(gk.Dispatch.subgroupId(), sg_sum);
+        gk.Dispatch.barrierWorkgroup();
+        var s: u32 = 0;
+        while (s < n_sg) : (s +%= 1) total += smem.load(s);
+    }
+
+    const denom: f32 = total / @as(f32, @floatFromInt(n)) + eps;
+    const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
+    const r_factor: f32 = inv_rms * r_extra_scale;
+
+    var i: u32 = tid;
+    while (i < n) {
+        const ii = i & 0x3fff_ffff;
+        const h = if (use_lds) smem_x.load(i) else h_out.load(ii);
+        const base = h * inv_rms;
+        const r_base = h * r_factor;
+        out_srm.store(ii, base * w_s.load(ii));
+        out_srm.store((n +% i) & 0x3fff_ffff, r_base * w_r.load(ii));
+        out_srm.store((n2 +% i) & 0x3fff_ffff, base * w_m.load(ii));
+        if (n -% i <= wg_size) break;
+        i +%= wg_size;
+    }
+}

@@ -1,0 +1,629 @@
+//! Pure Core Zest (`.zest`, `-fzest`-verified) GPU hardware capability model
+//! and analytical GEMM schedule ranker.
+//!
+//! Why: Lets one unchanged Core Zest compute kernel adapt cleanly across NVIDIA
+//! CUDA, AMD `/dev/kfd`, Vulkan SPIR-V, Apple Metal, and `SimGpu` without backend
+//! `#ifdef`s or guessing tile sizes. Hardware backends populate a flat `DeviceCaps`
+//! snapshot at runtime, and this module filters out infeasible schedules and ranks
+//! the remaining candidates with a roofline/occupancy heuristic before (or instead
+//! of) empirical disk-cached auto-tuning.
+//!
+//! How:
+//! - Zero `@import("std")`, zero raw pointers, zero heap allocation, flat POD structs.
+//! - All feasibility geometry checks use `@mulWithOverflow` / `@addWithOverflow` so
+//!   even adversarial `GemmSchedule` inputs are rejected cleanly without wrapping or
+//!   trapping.
+//! - `rankGemmSchedules` performs an in-place top-K insertion sort over caller-owned
+//!   `out_indices`, breaking ties deterministically by lower candidate index.
+
+/// Target GPU runtime/backend tag used for backend-specific feasibility rules
+/// (such as AMDGCN VGPR caps) and deterministic auto-tune cache keys.
+pub const BackendTag = enum(u8) {
+    sim,
+    vulkan,
+    kfd,
+    cuda,
+    metal,
+};
+
+/// Flat hardware capability descriptor queried from a live GPU runtime (or preset).
+///
+/// Captures the subset of device limits that determine kernel legality and roofline
+/// performance: subgroup width, compute-unit count, shared-memory capacity, workgroup
+/// thread limit, per-CU 32-bit register file size, and L2 cache capacity.
+pub const DeviceCaps = struct {
+    backend: BackendTag,
+    /// Architecture identifier (e.g. `89` for `sm_89`, `90012` for KFD `gfx90c`,
+    /// or PCI `deviceID` for Vulkan).
+    arch_id: u32,
+    /// Hardware warp/wavefront/SIMD-group width (32 on NVIDIA/Apple/RDNA, 64 on Vega/CDNA).
+    subgroup_size: u32,
+    /// Number of SMs (CUDA), CUs (AMD), or shader cores (Apple/Vulkan estimate).
+    cu_count: u32,
+    /// Maximum static workgroup shared memory (LDS / threadgroup) per workgroup in bytes.
+    max_shared_mem_per_wg: u32,
+    /// Maximum invocations per workgroup.
+    max_threads_per_wg: u32,
+    /// Total 32-bit registers (VGPRs / registers) available per SM/CU.
+    regs_per_cu: u32,
+    /// L2 cache size in bytes (`0` when unknown/unreported).
+    l2_cache_bytes: u32,
+
+    /// Deterministic default capability profile representing `SimGpu`.
+    pub fn simDefault() DeviceCaps {
+        return .{
+            .backend = .sim,
+            .arch_id = 0,
+            .subgroup_size = 32,
+            .cu_count = 4,
+            .max_shared_mem_per_wg = 32 * 1024,
+            .max_threads_per_wg = 1024,
+            .regs_per_cu = 65536,
+            .l2_cache_bytes = 256 * 1024,
+        };
+    }
+
+    /// Reference profile for AMD Ryzen 7 5700G (Cezanne `gfx90c` Vega 8 iGPU).
+    pub fn amdGfx90c() DeviceCaps {
+        return .{
+            .backend = .kfd,
+            .arch_id = 90012,
+            .subgroup_size = 64,
+            .cu_count = 8,
+            .max_shared_mem_per_wg = 64 * 1024,
+            .max_threads_per_wg = 1024,
+            .regs_per_cu = 65536,
+            .l2_cache_bytes = 1024 * 1024,
+        };
+    }
+
+    /// Reference profile for an NVIDIA Ada Lovelace (`sm_89`) GPU with `sm_count` SMs.
+    pub fn nvidiaSm89(sm_count: u32) DeviceCaps {
+        return .{
+            .backend = .cuda,
+            .arch_id = 89,
+            .subgroup_size = 32,
+            .cu_count = sm_count,
+            .max_shared_mem_per_wg = 48 * 1024,
+            .max_threads_per_wg = 1024,
+            .regs_per_cu = 65536,
+            .l2_cache_bytes = 48 * 1024 * 1024,
+        };
+    }
+
+    /// Reference profile for an Apple M3 (10-core GPU, SIMD32, 32 KiB threadgroup memory).
+    pub fn appleM3() DeviceCaps {
+        return .{
+            .backend = .metal,
+            .arch_id = 3,
+            .subgroup_size = 32,
+            .cu_count = 10,
+            .max_shared_mem_per_wg = 32 * 1024,
+            .max_threads_per_wg = 1024,
+            .regs_per_cu = 65536,
+            .l2_cache_bytes = 8 * 1024 * 1024,
+        };
+    }
+};
+
+/// Comptime-friendly register-blocked tiled GEMM schedule parameters.
+///
+/// Each workgroup computes a `bm x bn` tile of `C = A * B`, stepping across `K` in
+/// chunks of `bk`. Each thread holds a `tm x tn` register accumulator micro-tile, so
+/// the workgroup shape is `(bn / tn) x (bm / tm)`. `smem_pad` adds trailing columns
+/// to `tile_a` and `tile_b` shared-memory rows to eliminate 32-bank conflicts.
+pub const GemmSchedule = struct {
+    bm: u32,
+    bn: u32,
+    bk: u32,
+    tm: u32,
+    tn: u32,
+    smem_pad: u32,
+
+    /// Workgroup X dimension (`bn / tn`); returns `0` if `tn == 0`.
+    pub fn wgX(self: GemmSchedule) u32 {
+        if (self.tn == 0) return 0;
+        return self.bn / self.tn;
+    }
+
+    /// Workgroup Y dimension (`bm / tm`); returns `0` if `tm == 0`.
+    pub fn wgY(self: GemmSchedule) u32 {
+        if (self.tm == 0) return 0;
+        return self.bm / self.tm;
+    }
+
+    /// Total threads per workgroup (`wgX * wgY`), wrapping-safe via `0` on overflow.
+    pub fn threadsPerWg(self: GemmSchedule) u32 {
+        const prod = @mulWithOverflow(self.wgX(), self.wgY());
+        if (prod[1] != 0) return 0;
+        return prod[0];
+    }
+
+    /// Padded row stride of shared-memory tile A (`bk + smem_pad`), `0` on overflow.
+    pub fn strideA(self: GemmSchedule) u32 {
+        const sum = @addWithOverflow(self.bk, self.smem_pad);
+        if (sum[1] != 0) return 0;
+        return sum[0];
+    }
+
+    /// Padded row stride of shared-memory tile B (`bn + smem_pad`), `0` on overflow.
+    pub fn strideB(self: GemmSchedule) u32 {
+        const sum = @addWithOverflow(self.bn, self.smem_pad);
+        if (sum[1] != 0) return 0;
+        return sum[0];
+    }
+
+    /// Number of `f32` elements in shared-memory tile A (`bm * strideA`), `0` on overflow.
+    pub fn sharedElemsA(self: GemmSchedule) u32 {
+        const sa = self.strideA();
+        if (sa == 0) return 0;
+        const prod = @mulWithOverflow(self.bm, sa);
+        if (prod[1] != 0) return 0;
+        return prod[0];
+    }
+
+    /// Number of `f32` elements in shared-memory tile B (`bk * strideB`), `0` on overflow.
+    pub fn sharedElemsB(self: GemmSchedule) u32 {
+        const sb = self.strideB();
+        if (sb == 0) return 0;
+        const prod = @mulWithOverflow(self.bk, sb);
+        if (prod[1] != 0) return 0;
+        return prod[0];
+    }
+
+    /// Total static shared-memory footprint in bytes for FP32 tiles A and B.
+    /// Returns `0` on overflow; callers performing validation should prefer `sharedBytesChecked`.
+    pub fn sharedBytes(self: GemmSchedule) u32 {
+        return self.sharedBytesChecked() orelse 0;
+    }
+
+    /// Overflow-checked shared-memory footprint in bytes for FP32 tiles A and B.
+    pub fn sharedBytesChecked(self: GemmSchedule) ?u32 {
+        const sa = @addWithOverflow(self.bk, self.smem_pad);
+        if (sa[1] != 0) return null;
+        const sb = @addWithOverflow(self.bn, self.smem_pad);
+        if (sb[1] != 0) return null;
+        const ea = @mulWithOverflow(self.bm, sa[0]);
+        if (ea[1] != 0) return null;
+        const eb = @mulWithOverflow(self.bk, sb[0]);
+        if (eb[1] != 0) return null;
+        const total_elems = @addWithOverflow(ea[0], eb[0]);
+        if (total_elems[1] != 0) return null;
+        const bytes = @mulWithOverflow(total_elems[0], @as(u32, 4));
+        if (bytes[1] != 0) return null;
+        return bytes[0];
+    }
+
+    /// Conservative estimate of live 32-bit registers per thread:
+    /// `tm * tn` accumulators + `tm` A-fragment + `tn` B-fragment + `20` loop/addr regs.
+    /// Returns `0xFFFF_FFFF` on overflow so feasibility gates reject it.
+    pub fn estRegsPerThread(self: GemmSchedule) u32 {
+        const acc = @mulWithOverflow(self.tm, self.tn);
+        if (acc[1] != 0) return 0xFFFF_FFFF;
+        const s1 = @addWithOverflow(acc[0], self.tm);
+        if (s1[1] != 0) return 0xFFFF_FFFF;
+        const s2 = @addWithOverflow(s1[0], self.tn);
+        if (s2[1] != 0) return 0xFFFF_FFFF;
+        const s3 = @addWithOverflow(s2[0], @as(u32, 20));
+        if (s3[1] != 0) return 0xFFFF_FFFF;
+        return s3[0];
+    }
+
+    /// Computes 2D launch grid dimensions `[grid_x, grid_y] = [ceil(n / bn), ceil(m / bm)]`.
+    /// Returns `[0, 0]` for invalid zero tile sizes.
+    pub fn gridDims(self: GemmSchedule, m: u32, n: u32) [2]u32 {
+        if (self.bm == 0 or self.bn == 0) return .{ 0, 0 };
+        return .{ ceilDivU32(n, self.bn), ceilDivU32(m, self.bm) };
+    }
+};
+
+/// Curated 8-entry GEMM schedule bank spanning naive baseline through high-reuse
+/// `8x4`/`4x8` register-blocked tiles and low-SMEM `bk=8` high-occupancy variants.
+pub const default_gemm_schedules = [_]GemmSchedule{
+    // 0: naive baseline — 256 threads, 2 KiB smem, no padding.
+    .{ .bm = 16, .bn = 16, .bk = 16, .tm = 1, .tn = 1, .smem_pad = 0 },
+    // 1: 2x2 micro-tile — 256 threads, 4.25 KiB smem, 2x reuse.
+    .{ .bm = 32, .bn = 32, .bk = 16, .tm = 2, .tn = 2, .smem_pad = 1 },
+    // 2: 4x2 micro-tile — 256 threads, 6.3 KiB smem, 2.67x reuse.
+    .{ .bm = 64, .bn = 32, .bk = 16, .tm = 4, .tn = 2, .smem_pad = 1 },
+    // 3: 4x4 micro-tile — 256 threads, 8.3 KiB smem, 4x reuse.
+    .{ .bm = 64, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .smem_pad = 1 },
+    // 4: 4x4 micro-tile, low smem (bk=8) — 256 threads, 4.3 KiB smem, high occupancy.
+    .{ .bm = 64, .bn = 64, .bk = 8, .tm = 4, .tn = 4, .smem_pad = 1 },
+    // 5: 8x4 micro-tile — 256 threads, 12.6 KiB smem, 5.33x reuse.
+    .{ .bm = 128, .bn = 64, .bk = 16, .tm = 8, .tn = 4, .smem_pad = 1 },
+    // 6: 8x4 micro-tile, low smem (bk=8) — 256 threads, 6.5 KiB smem, high occupancy.
+    .{ .bm = 128, .bn = 64, .bk = 8, .tm = 8, .tn = 4, .smem_pad = 1 },
+    // 7: 4x8 micro-tile, low smem (bk=8) — 256 threads, 6.3 KiB smem, wide N coalescing.
+    .{ .bm = 64, .bn = 128, .bk = 8, .tm = 4, .tn = 8, .smem_pad = 1 },
+};
+
+/// Overflow-free `ceil(num / den)` for `u32`, returning `0` when `num == 0` or `den == 0`.
+fn ceilDivU32(num: u32, den: u32) u32 {
+    if (num == 0 or den == 0) return 0;
+    return (num - 1) / den + 1;
+}
+
+/// Checks whether `sched` is legal and fits within `caps` without overflowing `u32`
+/// geometry, exceeding workgroup/shared-memory/register budgets, or violating
+/// backend subgroup-multiple requirements.
+pub fn isFeasible(sched: GemmSchedule, caps: DeviceCaps) bool {
+    if (sched.bm == 0 or sched.bn == 0 or sched.bk == 0 or sched.tm == 0 or sched.tn == 0) return false;
+    if (caps.subgroup_size == 0 or caps.cu_count == 0) return false;
+    if (caps.max_threads_per_wg == 0 or caps.max_shared_mem_per_wg == 0 or caps.regs_per_cu == 0) return false;
+
+    if (sched.bm % sched.tm != 0 or sched.bn % sched.tn != 0) return false;
+
+    const wg_x = sched.bn / sched.tn;
+    const wg_y = sched.bm / sched.tm;
+    const thr_prod = @mulWithOverflow(wg_x, wg_y);
+    if (thr_prod[1] != 0) return false;
+    const threads = thr_prod[0];
+
+    if (threads < caps.subgroup_size) return false;
+    if (threads > caps.max_threads_per_wg) return false;
+    if (threads % caps.subgroup_size != 0) return false;
+
+    const smem_bytes = sched.sharedBytesChecked() orelse return false;
+    if (smem_bytes > caps.max_shared_mem_per_wg) return false;
+
+    const est_regs = sched.estRegsPerThread();
+    // AMDGCN Wave64 Vega/CDNA hits severe occupancy drop and scratch spills above ~96 VGPRs.
+    if (caps.backend == .kfd and est_regs > 96) return false;
+
+    const wg_regs = @mulWithOverflow(est_regs, threads);
+    if (wg_regs[1] != 0) return false;
+    if (wg_regs[0] > caps.regs_per_cu) return false;
+
+    return true;
+}
+
+/// Analytical roofline + occupancy score for `sched` running `(m, n, k)` GEMM on `caps`.
+///
+/// Higher is better; returns `0.0` for infeasible schedules or empty shapes. Combines:
+/// - Register-tile arithmetic intensity `2*tm*tn / (tm+tn)` (FMAs per shared-mem load).
+/// - Block arithmetic intensity `sqrt((2*bm*bn / (bm+bn)) / 16)` (global BW reuse).
+/// - Shared-memory bank-conflict padding bonus vs power-of-two stride penalty.
+/// - Per-CU resident workgroup occupancy from both registers and shared memory.
+/// - Grid wave-tail utilization and boundary padding efficiency for the given `(m, n)`.
+pub fn scoreGemm(sched: GemmSchedule, caps: DeviceCaps, m: u32, n: u32, k: u32) f64 {
+    if (!isFeasible(sched, caps)) return 0.0;
+    if (m == 0 or n == 0 or k == 0) return 0.0;
+
+    const bm_f: f64 = @floatFromInt(sched.bm);
+    const bn_f: f64 = @floatFromInt(sched.bn);
+    const bk_f: f64 = @floatFromInt(sched.bk);
+    const tm_f: f64 = @floatFromInt(sched.tm);
+    const tn_f: f64 = @floatFromInt(sched.tn);
+
+    // 1. Register-tile reuse (dominant compute/LDS multiplier).
+    const reg_reuse: f64 = (2.0 * tm_f * tn_f) / (tm_f + tn_f);
+
+    // 2. Block-level global memory reuse factor (sublinear to avoid starving occupancy).
+    const block_ai: f64 = (2.0 * bm_f * bn_f) / (bm_f + bn_f);
+    const block_factor: f64 = @sqrt(block_ai / 16.0);
+
+    // 3. Shared-memory bank-conflict avoidance factor.
+    const sa = sched.strideA();
+    const sb = sched.strideB();
+    const a_conflict = (sa % 16) == 0;
+    const b_conflict = (sb % 16) == 0;
+    var bank_factor: f64 = 1.0;
+    if (sched.smem_pad > 0 and !a_conflict and !b_conflict) {
+        bank_factor = 1.06;
+    } else if (a_conflict or b_conflict) {
+        bank_factor = 0.78;
+    }
+
+    // 4. Per-CU occupancy estimate (resident workgroups capped by regs, smem, and threads).
+    const threads = sched.threadsPerWg();
+    const est_regs = sched.estRegsPerThread();
+    const smem_bytes = sched.sharedBytesChecked() orelse return 0.0;
+    const wg_regs = est_regs * threads;
+
+    const wgs_by_regs: u32 = caps.regs_per_cu / wg_regs;
+    const wgs_by_smem: u32 = if (smem_bytes == 0) 8 else caps.max_shared_mem_per_wg / smem_bytes;
+    const cu_thread_cap: u32 = if (caps.max_threads_per_wg > 1024) caps.max_threads_per_wg else 2048;
+    const wgs_by_thr: u32 = cu_thread_cap / threads;
+
+    var resident_wgs: u32 = wgs_by_regs;
+    if (wgs_by_smem < resident_wgs) resident_wgs = wgs_by_smem;
+    if (wgs_by_thr < resident_wgs) resident_wgs = wgs_by_thr;
+    if (resident_wgs < 1) resident_wgs = 1;
+
+    const occ_norm: f64 = if (resident_wgs >= 4) 1.0 else @as(f64, @floatFromInt(resident_wgs)) / 4.0;
+    var occ_factor: f64 = 0.62 + 0.38 * occ_norm;
+    // AMDGCN VGPR pressure: slightly penalize schedules above 48 est VGPRs per thread.
+    if (caps.backend == .kfd and est_regs > 48) {
+        const extra: f64 = @floatFromInt(est_regs - 48);
+        occ_factor *= 1.0 / (1.0 + extra * 0.012);
+    }
+
+    // 5. Wave utilization & tail efficiency across all CUs/SMs.
+    const grid = sched.gridDims(m, n);
+    const total_wgs: f64 = @as(f64, @floatFromInt(grid[0])) * @as(f64, @floatFromInt(grid[1]));
+    const cu_f: f64 = @floatFromInt(caps.cu_count);
+    const wave_cap: f64 = cu_f * @as(f64, @floatFromInt(if (resident_wgs > 2) 2 else resident_wgs));
+
+    var wave_eff: f64 = 1.0;
+    if (total_wgs < cu_f) {
+        // Severely penalize shapes too small to fill every SM/CU with even one WG.
+        const fill = total_wgs / cu_f;
+        wave_eff = fill * fill;
+    } else if (total_wgs < wave_cap) {
+        wave_eff = 0.65 + 0.35 * (total_wgs / wave_cap);
+    } else {
+        const waves_raw = total_wgs / wave_cap;
+        const waves_ceil = @ceil(waves_raw);
+        const raw_eff = total_wgs / (waves_ceil * wave_cap);
+        wave_eff = 0.45 + 0.55 * raw_eff;
+    }
+
+    // 6. Tile boundary padding waste factor (`(m*n) / (padded_m*padded_n)`).
+    const covered_m: f64 = @as(f64, @floatFromInt(grid[1])) * bm_f;
+    const covered_n: f64 = @as(f64, @floatFromInt(grid[0])) * bn_f;
+    const work_eff: f64 = (@as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(n))) / (covered_m * covered_n);
+
+    // 7. Small-K penalty if `bk` overshoots `k`.
+    const k_f: f64 = @floatFromInt(k);
+    const k_eff: f64 = if (k_f < bk_f) (0.5 + 0.5 * (k_f / bk_f)) else 1.0;
+
+    return reg_reuse * block_factor * bank_factor * occ_factor * wave_eff * work_eff * k_eff;
+}
+
+/// Writes indices of feasible `candidates` into `out_indices`, sorted descending by
+/// `scoreGemm` (tie-breaking deterministically by lower candidate index).
+///
+/// Maintains a top-K sorted window in-place so callers with `out_indices.len < candidates.len`
+/// still receive the globally highest-scoring schedules with zero allocations.
+/// Returns the number of indices written (`<= out_indices.len`).
+pub fn rankGemmSchedules(
+    candidates: []const GemmSchedule,
+    caps: DeviceCaps,
+    m: u32,
+    n: u32,
+    k: u32,
+    out_indices: []usize,
+) usize {
+    if (out_indices.len == 0 or candidates.len == 0) return 0;
+
+    var written: usize = 0;
+    var i: usize = 0;
+    while (i < candidates.len) : (i += 1) {
+        if (!isFeasible(candidates[i], caps)) continue;
+        const score_i = scoreGemm(candidates[i], caps, m, n, k);
+        if (!(score_i > 0.0)) continue;
+
+        // Find insertion position in descending score order (tie-break: lower index first).
+        var pos: usize = 0;
+        while (pos < written) : (pos += 1) {
+            const cur_idx = out_indices[pos];
+            const cur_score = scoreGemm(candidates[cur_idx], caps, m, n, k);
+            if (score_i > cur_score or (score_i == cur_score and i < cur_idx)) break;
+        }
+        if (pos >= out_indices.len) continue;
+
+        if (written < out_indices.len) {
+            written += 1;
+        }
+        var shift: usize = written - 1;
+        while (shift > pos) : (shift -= 1) {
+            out_indices[shift] = out_indices[shift - 1];
+        }
+        out_indices[pos] = i;
+    }
+    return written;
+}
+
+/// Comptime-friendly schedule parameters for split-plane Q4_0 GEMV kernels.
+///
+/// Each workgroup accumulates `rows_per_wg` output rows simultaneously across `wg_x`
+/// cooperating lanes streaming consecutive `u32` packed weight words along `K`.
+/// Higher `rows_per_wg` amortizes `x` vector loads and zero-point sums, while lower
+/// `rows_per_wg` cuts VGPR pressure and increases grid parallelism / wave occupancy.
+pub const GemvSchedule = struct {
+    rows_per_wg: u32,
+    wg_x: u32,
+
+    /// Computes 1D launch workgroup count `ceil(rows / rows_per_wg)`, `0` if invalid.
+    pub fn gridX(self: GemvSchedule, rows: u32) u32 {
+        return ceilDivU32(rows, self.rows_per_wg);
+    }
+
+    /// Shared-memory `f32` element count for subgroup partial reductions.
+    ///
+    /// Dual Gate+Up MoE kernels store Gate partials in `[0..rows*max_subgroups)` and
+    /// Up partials in `[rows*max_subgroups..2*rows*max_subgroups)`. Returns `0` on overflow.
+    pub fn smemElems(self: GemvSchedule, max_subgroups: u32, is_dual_gate_up: bool) u32 {
+        const mult: u32 = if (is_dual_gate_up) 2 else 1;
+        const p1 = @mulWithOverflow(self.rows_per_wg, max_subgroups);
+        if (p1[1] != 0) return 0;
+        const p2 = @mulWithOverflow(p1[0], mult);
+        if (p2[1] != 0) return 0;
+        return p2[0];
+    }
+
+    /// Conservative estimate of live 32-bit registers per thread for a Q4_0 GEMV kernel.
+    ///
+    /// Dual Gate+Up kernels maintain two accumulator vectors and two sets of row base
+    /// offsets simultaneously; accounts for the 8-element `xv` chunk plus loop/addr state.
+    pub fn estRegsPerThread(self: GemvSchedule, is_dual_gate_up: bool) u32 {
+        const row_regs: u32 = if (is_dual_gate_up) 6 else 3;
+        const prod = @mulWithOverflow(self.rows_per_wg, row_regs);
+        if (prod[1] != 0) return 0xFFFF_FFFF;
+        const total = @addWithOverflow(prod[0], @as(u32, 24));
+        if (total[1] != 0) return 0xFFFF_FFFF;
+        return total[0];
+    }
+};
+
+/// Curated schedule bank for standard row-major Q4_0 GEMV (`gemma4_q4_gemv`).
+///
+/// Indices `8` and `9` are Wave32 single-warp configs tailored for NVIDIA/Apple GPUs
+/// and are automatically excluded on AMD Wave64 via `isGemvFeasible`.
+pub const default_q4_gemv_schedules = [_]GemvSchedule{
+    .{ .rows_per_wg = 8, .wg_x = 64 }, // 0: hand-tuned Wave64 baseline
+    .{ .rows_per_wg = 4, .wg_x = 64 }, // 1: halves VGPR pressure (higher occupancy)
+    .{ .rows_per_wg = 2, .wg_x = 64 }, // 2: ultra-low VGPR, 4x WGs on router
+    .{ .rows_per_wg = 1, .wg_x = 64 }, // 3: max grid parallelism (128 WGs on router)
+    .{ .rows_per_wg = 4, .wg_x = 128 }, // 4: 2 waves/WG for wide K
+    .{ .rows_per_wg = 2, .wg_x = 128 }, // 5: 2 waves/WG, low VGPR
+    .{ .rows_per_wg = 8, .wg_x = 128 }, // 6: 2 waves/WG, high x-reuse
+    .{ .rows_per_wg = 4, .wg_x = 256 }, // 7: 4 waves/WG
+    .{ .rows_per_wg = 4, .wg_x = 32 }, // 8: NVIDIA/Apple Wave32 single-warp
+    .{ .rows_per_wg = 8, .wg_x = 32 }, // 9: NVIDIA/Apple Wave32 high x-reuse
+    .{ .rows_per_wg = 16, .wg_x = 64 }, // 10: Wave64 16x x-reuse, zero barrier
+    .{ .rows_per_wg = 16, .wg_x = 128 }, // 11: 2 waves/WG, 16x x-reuse
+    .{ .rows_per_wg = 8, .wg_x = 256 }, // 12: 4 waves/WG, 8x x-reuse
+};
+
+/// Curated schedule bank for fused Top-K expert Gate+Up+GeGLU (`gemma4_moe_gate_up_geglu`).
+pub const default_moe_gate_up_schedules = [_]GemvSchedule{
+    .{ .rows_per_wg = 4, .wg_x = 64 }, // 0: baseline (4 Gate + 4 Up = 8 rows/WG)
+    .{ .rows_per_wg = 2, .wg_x = 64 }, // 1: halves VGPR pressure
+    .{ .rows_per_wg = 1, .wg_x = 64 }, // 2: min VGPR, max wave occupancy
+    .{ .rows_per_wg = 2, .wg_x = 128 }, // 3: 2 waves/WG, low VGPR
+    .{ .rows_per_wg = 4, .wg_x = 128 }, // 4: 2 waves/WG, baseline reuse
+    .{ .rows_per_wg = 1, .wg_x = 128 }, // 5: 2 waves/WG, min VGPR
+};
+
+/// Curated schedule bank for fused Top-K expert Down + weighted sum (`gemma4_moe_down_sum`).
+pub const default_moe_down_schedules = [_]GemvSchedule{
+    .{ .rows_per_wg = 8, .wg_x = 64 }, // 0: baseline
+    .{ .rows_per_wg = 4, .wg_x = 64 }, // 1: halves VGPR pressure
+    .{ .rows_per_wg = 2, .wg_x = 64 }, // 2: ultra-low VGPR
+    .{ .rows_per_wg = 1, .wg_x = 64 }, // 3: max occupancy
+    .{ .rows_per_wg = 4, .wg_x = 128 }, // 4: single pass over 88 words (no loop tail)
+    .{ .rows_per_wg = 2, .wg_x = 128 }, // 5: single pass + low VGPR
+    .{ .rows_per_wg = 8, .wg_x = 128 }, // 6: single pass + high x-reuse
+    .{ .rows_per_wg = 16, .wg_x = 64 }, // 7: 16x x-reuse, zero barrier
+    .{ .rows_per_wg = 16, .wg_x = 128 }, // 8: single pass + 16x x-reuse
+};
+
+/// Checks whether a GEMV schedule is legal and fits within `caps`.
+///
+/// Enforces non-zero geometry, `subgroup_size` alignment, `<= 16` subgroups per WG
+/// (matching the kernel's `smem` slot stride of 16), shared-memory capacity, and
+/// register-file budget for at least one resident workgroup per CU.
+pub fn isGemvFeasible(sched: GemvSchedule, caps: DeviceCaps, is_dual_gate_up: bool) bool {
+    if (sched.rows_per_wg == 0 or sched.wg_x == 0) return false;
+    if (caps.subgroup_size == 0 or caps.cu_count == 0) return false;
+    if (caps.max_threads_per_wg == 0 or caps.max_shared_mem_per_wg == 0 or caps.regs_per_cu == 0) return false;
+
+    if (sched.wg_x < caps.subgroup_size) return false;
+    if (sched.wg_x > caps.max_threads_per_wg) return false;
+    if (sched.wg_x % caps.subgroup_size != 0) return false;
+    if (sched.wg_x / caps.subgroup_size > 16) return false;
+
+    const smem_elems = sched.smemElems(16, is_dual_gate_up);
+    if (smem_elems == 0) return false;
+    const smem_bytes = @mulWithOverflow(smem_elems, @as(u32, 4));
+    if (smem_bytes[1] != 0 or smem_bytes[0] > caps.max_shared_mem_per_wg) return false;
+
+    const est_regs = sched.estRegsPerThread(is_dual_gate_up);
+    if (caps.backend == .kfd and est_regs > 96) return false;
+    const wg_regs = @mulWithOverflow(est_regs, sched.wg_x);
+    if (wg_regs[1] != 0 or wg_regs[0] > caps.regs_per_cu) return false;
+    return true;
+}
+
+/// Analytical score for a memory-bandwidth-bound Q4_0 GEMV schedule on `(rows, cols)`.
+///
+/// Higher is better; returns `0.0` for infeasible schedules or empty shapes. Balances:
+/// - `x`-vector reuse across simultaneously accumulated rows (`rows_per_wg`).
+/// - Per-CU wave occupancy limited by VGPRs and thread slots.
+/// - Grid CU saturation (`ceil(rows / rows_per_wg)` vs `cu_count * target_wgs_per_cu`).
+/// - Loop-tail efficiency along `K` (`row_words = cols / 8` vs `wg_x`).
+pub fn scoreGemv(
+    sched: GemvSchedule,
+    caps: DeviceCaps,
+    rows: u32,
+    cols: u32,
+    is_dual_gate_up: bool,
+) f64 {
+    if (!isGemvFeasible(sched, caps, is_dual_gate_up)) return 0.0;
+    if (rows == 0 or cols == 0) return 0.0;
+
+    const rows_wg_f: f64 = @floatFromInt(sched.rows_per_wg);
+    const est_regs = sched.estRegsPerThread(is_dual_gate_up);
+    const wg_regs = est_regs * sched.wg_x;
+    const wgs_by_regs: u32 = caps.regs_per_cu / wg_regs;
+    const smem_elems = sched.smemElems(16, is_dual_gate_up);
+    if (smem_elems == 0) return 0.0;
+    const smem_bytes = @mulWithOverflow(smem_elems, @as(u32, 4));
+    if (smem_bytes[1] != 0) return 0.0;
+    const wgs_by_smem: u32 = if (smem_bytes[0] == 0) 16 else caps.max_shared_mem_per_wg / smem_bytes[0];
+    const cu_thread_cap: u32 = if (caps.max_threads_per_wg > 1024) caps.max_threads_per_wg else 2048;
+    const wgs_by_thr: u32 = cu_thread_cap / sched.wg_x;
+    var resident_wgs: u32 = wgs_by_regs;
+    if (wgs_by_smem < resident_wgs) resident_wgs = wgs_by_smem;
+    if (wgs_by_thr < resident_wgs) resident_wgs = wgs_by_thr;
+    if (resident_wgs < 1) resident_wgs = 1;
+
+    const target_waves: f64 = @as(f64, @floatFromInt(caps.cu_count)) *
+        @as(f64, @floatFromInt(if (resident_wgs > 4) 4 else resident_wgs));
+    const total_wgs: f64 = @floatFromInt(sched.gridX(rows));
+
+    // x-vector reuse grows sublinearly because DRAM weight reads dominate GEMV.
+    const reuse_factor: f64 = 0.72 + 0.28 * (@min(rows_wg_f, 8.0) / 8.0);
+
+    // Occupancy boost favors lower VGPR schedules that keep more waves in flight.
+    const active_threads_per_cu: f64 = @as(f64, @floatFromInt(resident_wgs * sched.wg_x));
+    const occ_norm: f64 = @min(active_threads_per_cu / 1024.0, 1.0);
+    const occ_factor: f64 = 0.55 + 0.45 * occ_norm;
+
+    // Penalize under-filled grids (e.g. 128-row router with huge rows_per_wg).
+    var sat_factor: f64 = 1.0;
+    if (total_wgs < target_waves) {
+        const fill = total_wgs / target_waves;
+        sat_factor = 0.20 + 0.80 * fill;
+    }
+
+    // K-iteration tail efficiency over 32-bit packed weight words (`cols / 8`).
+    const row_words_u32 = ceilDivU32(cols, 8);
+    const row_words: f64 = @floatFromInt(row_words_u32);
+    const wg_x_f: f64 = @floatFromInt(sched.wg_x);
+    const iters = @ceil(row_words / wg_x_f);
+    const k_eff = 0.65 + 0.35 * (row_words / (iters * wg_x_f));
+
+    return reuse_factor * occ_factor * sat_factor * k_eff;
+}
+
+/// Writes indices of feasible GEMV `candidates` into `out_indices`, sorted descending
+/// by `scoreGemv` (tie-breaking deterministically by lower candidate index).
+pub fn rankGemvSchedules(
+    candidates: []const GemvSchedule,
+    caps: DeviceCaps,
+    rows: u32,
+    cols: u32,
+    is_dual_gate_up: bool,
+    out_indices: []usize,
+) usize {
+    if (out_indices.len == 0 or candidates.len == 0) return 0;
+
+    var written: usize = 0;
+    var i: usize = 0;
+    while (i < candidates.len) : (i += 1) {
+        if (!isGemvFeasible(candidates[i], caps, is_dual_gate_up)) continue;
+        const score_i = scoreGemv(candidates[i], caps, rows, cols, is_dual_gate_up);
+        if (!(score_i > 0.0)) continue;
+
+        var pos: usize = 0;
+        while (pos < written) : (pos += 1) {
+            const cur_idx = out_indices[pos];
+            const cur_score = scoreGemv(candidates[cur_idx], caps, rows, cols, is_dual_gate_up);
+            if (score_i > cur_score or (score_i == cur_score and i < cur_idx)) break;
+        }
+        if (pos >= out_indices.len) continue;
+
+        if (written < out_indices.len) {
+            written += 1;
+        }
+        var shift: usize = written - 1;
+        while (shift > pos) : (shift -= 1) {
+            out_indices[shift] = out_indices[shift - 1];
+        }
+        out_indices[pos] = i;
+    }
+    return written;
+}

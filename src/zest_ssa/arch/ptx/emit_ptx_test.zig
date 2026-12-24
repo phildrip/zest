@@ -32,6 +32,7 @@ const ValidatedStats = struct {
     b64_decls: u32 = 0,
     f32_decls: u32 = 0,
     f64_decls: u32 = 0,
+    b16_decls: u32 = 0,
     param_size: ?u32 = null,
     shared_size: ?u32 = null,
     shared_align: ?u32 = null,
@@ -57,7 +58,7 @@ fn isSpecialReg(tok: []const u8) bool {
     return false;
 }
 
-fn parseVirtReg(tok: []const u8) ?struct { class: enum { pred, b32, b64, f32, f64 }, idx: u32 } {
+fn parseVirtReg(tok: []const u8) ?struct { class: enum { pred, b32, b64, f32, f64, b16 }, idx: u32 } {
     if (tok.len < 3 or tok[0] != '%') return null;
     if (std.mem.startsWith(u8, tok, "%rd")) {
         const n = std.fmt.parseInt(u32, tok[3..], 10) catch return null;
@@ -78,6 +79,10 @@ fn parseVirtReg(tok: []const u8) ?struct { class: enum { pred, b32, b64, f32, f6
     if (tok[1] == 'f') {
         const n = std.fmt.parseInt(u32, tok[2..], 10) catch return null;
         return .{ .class = .f32, .idx = n };
+    }
+    if (tok[1] == 'h') {
+        const n = std.fmt.parseInt(u32, tok[2..], 10) catch return null;
+        return .{ .class = .b16, .idx = n };
     }
     return null;
 }
@@ -106,6 +111,7 @@ fn checkRegInBounds(stats: *const ValidatedStats, tok: []const u8) !void {
         .b64 => stats.b64_decls,
         .f32 => stats.f32_decls,
         .f64 => stats.f64_decls,
+        .b16 => stats.b16_decls,
     };
     if (vr.idx >= limit) {
         std.debug.print("PTX validator: register '{s}' out of bounds (declared {d})\n", .{ tok, limit });
@@ -202,6 +208,11 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
         if (parseRegDeclCount(line, ".reg .f64 %fd<")) |n| {
             try testing.expect(std.mem.endsWith(u8, line, ">;"));
             stats.f64_decls = n;
+            continue;
+        }
+        if (parseRegDeclCount(line, ".reg .b16 %h<")) |n| {
+            try testing.expect(std.mem.endsWith(u8, line, ">;"));
+            stats.b16_decls = n;
             continue;
         }
         if (std.mem.startsWith(u8, line, ".shared .align ")) {
@@ -1279,4 +1290,35 @@ test "ptx: GPU atomic_rmw rejects non-monotonic orderings and non-global address
         try testing.expect(!exited_ok);
         try testing.expect(std.mem.indexOf(u8, res.stderr, p.want_err) != null);
     }
+}
+
+test "emit_ptx: f16_to_f32 lowers i16 and i32 IEEE-754 binary16 via cvt.f32.f16" {
+    const gpa = testing.allocator;
+    var func = Func.init("f16_to_f32_kernel", gpu_target);
+    defer func.deinit(gpa);
+
+    const bb0 = try func.addBlock(gpa);
+    const base_u64 = try func.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const out_u64 = try func.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const h_u32 = try func.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 16 });
+    const v16 = try func.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = base_u64, .off = 0, .flags = MemFlags.fromAlign(2) } });
+    const f_from_16 = try func.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = v16 } });
+    const f_from_32 = try func.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = h_u32 } });
+    const sum = try func.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = f_from_16, .b = f_from_32 } });
+    _ = try func.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_u64, .val = sum, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try func.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &func);
+
+    var stats = try emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 20,
+        .workgroup_size = .{ 32, 1, 1 },
+        .target_sm = "sm_89",
+    });
+    defer stats.deinit(gpa);
+
+    const v = try validatePtx(gpa, stats.ptx, "main");
+    try testing.expectEqual(@as(u32, 2), v.b16_decls);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "cvt.u16.u32") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "cvt.f32.f16") != null);
 }

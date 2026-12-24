@@ -1,32 +1,14 @@
-//! 100% Core Zest (`-fzest`-verified) single-token GQA decode attention kernel
-//! matching `model_speculative_moe.mojo`, compiled zero-LLVM via
+//! 100% Core Zest (`-fzest`-verified) coalesced `d`-parallel single-token GQA decode
+//! attention kernel for Gemma-4 26B-A4B, compiled zero-LLVM via
 //! `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
 //!
-//! Why: Gemma-4 uses pre-normalized Q/K heads with attention logit scale `1.0` and
-//! softmax denominator `sum_exp + 1e-10`. Uses only `std.zest.gpu.kernel` wrappers:
-//! zero `@ptrFromInt`, zero `[*]T`, zero `@extern`, zero `addrspace(...)` in user code.
+//! Why: With `wg_x = 64` (1 Wave64/head), 16 heads launched only 16 waves across 8 CUs
+//! (2 waves/CU — latency-starved). Raising `wg_x = 256` (4 Wave64s/head) launches 64
+//! concurrent waves (8 waves/CU = 4x occupancy), gives every lane exactly 1 `q` register
+//! on sliding layers (`head_dim = 256`) and 2 `q` registers on global layers (`512`),
+//! and batches 4 token scores (`t..t+3`) behind ONE `barrierWorkgroup()` per 4 tokens.
 //!
-//! How: One workgroup per query head; `smem_scores[1024]` holds attention scores and
-//! probabilities across `seq_len <= 1024`, while disjoint slices of `smem_red`
-//! (`[0..16)` for max, `[16..32)` for sum) eliminate inter-phase races.
-//!
-//! Push root layout (88 bytes exact, zero implicit padding):
-//! - `q`:           `ConstGlobalSlice(f32)` (16 B, offset 0)
-//! - `k_cache`:     `ConstGlobalSlice(f32)` (16 B, offset 16)
-//! - `v_cache`:     `ConstGlobalSlice(f32)` (16 B, offset 32)
-//! - `out`:         `GlobalSlice(f32)`      (16 B, offset 48)
-//! - `n_heads`:     `u32`                   (4 B, offset 64)
-//! - `n_kv_heads`:  `u32`                   (4 B, offset 68)
-//! - `head_dim`:    `u32`                   (4 B, offset 72)
-//! - `seq_len`:     `u32`                   (4 B, offset 76)
-//! - `scale`:       `f32`                   (4 B, offset 80)
-//! - `softmax_eps`: `f32`                   (4 B, offset 84)
-//!
-//! Invariants enforced by the single structured exit guard:
-//! `q_head < n_heads`, `head_dim > 0`, `1 <= seq_len <= 1024`, `1 <= n_kv_heads <= n_heads`,
-//! `n_heads % n_kv_heads == 0`, `1 <= numSubgroups <= 16`,
-//! `n_heads * head_dim <= min(q.length(), out.length())`, and
-//! `seq_len * n_kv_heads * head_dim <= min(k_cache.length(), v_cache.length())` (fits `u32`).
+//! Push root layout (88 bytes exact, zero implicit padding) — unchanged ABI.
 
 const gk = @import("std").zest.gpu.kernel;
 
@@ -49,9 +31,86 @@ comptime {
 
 const pc = gk.PushRoot(Gemma4AttnDecodePush, "pc");
 const smem_scores = gk.SharedBuf(f32, 1024, "smem_scores");
-const smem_red = gk.SharedBuf(f32, 32, "smem_red");
+// Layout: [0..64) = 4 batched token partials x up to 16 subgroups; [64] = global_max; [65..81) = softmax sums.
+const smem_red = gk.SharedBuf(f32, 96, "smem_red");
 
-export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+/// Reduces 4 token dot products across all subgroups, always issuing a workgroup
+/// barrier before cross-lane reads of `smem_scores` (required under SPIR-V/Vulkan/SimGpu).
+inline fn finishBatch4(
+    d0: f32,
+    d1: f32,
+    d2: f32,
+    d3: f32,
+    t: u32,
+    scale: f32,
+    n_sg: u32,
+    lane: u32,
+    sg_id: u32,
+    tid: u32,
+    global_max: *f32,
+) void {
+    const s0 = gk.Dispatch.subgroupAdd(d0);
+    const s1 = gk.Dispatch.subgroupAdd(d1);
+    const s2 = gk.Dispatch.subgroupAdd(d2);
+    const s3 = gk.Dispatch.subgroupAdd(d3);
+    if (lane == 0) {
+        smem_red.store(sg_id, s0);
+        smem_red.store(16 +% sg_id, s1);
+        smem_red.store(32 +% sg_id, s2);
+        smem_red.store(48 +% sg_id, s3);
+    }
+    gk.Dispatch.barrierWorkgroup();
+    if (tid == 0) {
+        var t0: f32 = 0.0;
+        var t1: f32 = 0.0;
+        var t2: f32 = 0.0;
+        var t3: f32 = 0.0;
+        var si: u32 = 0;
+        while (si < n_sg) : (si +%= 1) {
+            t0 += smem_red.load(si);
+            t1 += smem_red.load(16 +% si);
+            t2 += smem_red.load(32 +% si);
+            t3 += smem_red.load(48 +% si);
+        }
+        const sc0 = t0 * scale;
+        const sc1 = t1 * scale;
+        const sc2 = t2 * scale;
+        const sc3 = t3 * scale;
+        smem_scores.store(t, sc0);
+        smem_scores.store(t +% 1, sc1);
+        smem_scores.store(t +% 2, sc2);
+        smem_scores.store(t +% 3, sc3);
+        global_max.* = @max(global_max.*, @max(@max(sc0, sc1), @max(sc2, sc3)));
+    }
+    gk.Dispatch.barrierWorkgroup();
+}
+
+/// Reduces a single tail token dot product across all subgroups with full barrier ordering.
+inline fn finishScore1(
+    dot: f32,
+    t: u32,
+    scale: f32,
+    n_sg: u32,
+    lane: u32,
+    sg_id: u32,
+    tid: u32,
+    global_max: *f32,
+) void {
+    const sg_dot = gk.Dispatch.subgroupAdd(dot);
+    if (lane == 0) smem_red.store(sg_id, sg_dot);
+    gk.Dispatch.barrierWorkgroup();
+    if (tid == 0) {
+        var tot: f32 = 0.0;
+        var si: u32 = 0;
+        while (si < n_sg) : (si +%= 1) tot += smem_red.load(si);
+        const sc = tot * scale;
+        smem_scores.store(t, sc);
+        global_max.* = @max(global_max.*, sc);
+    }
+    gk.Dispatch.barrierWorkgroup();
+}
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
     const q_head = gk.Dispatch.groupIdX();
     const tid = gk.Dispatch.localIdX();
     const wg_size = gk.Dispatch.workgroupSizeX();
@@ -86,9 +145,11 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
         @intFromBool(n_sg > 16) |
         @intFromBool(q_needed > @as(u64, q.length())) |
         @intFromBool(q_needed > @as(u64, out.length())) |
+        @intFromBool(q_needed > 0x4000_0000) |
         @intFromBool(!kv_dim_fits) |
         @intFromBool(kv_needed > @as(u64, k_cache.length())) |
-        @intFromBool(kv_needed > @as(u64, v_cache.length()))) != 0;
+        @intFromBool(kv_needed > @as(u64, v_cache.length())) |
+        @intFromBool(kv_needed > 0x4000_0000)) != 0;
     if (bad) return;
 
     const group_ratio = n_heads / n_kv_heads;
@@ -96,63 +157,163 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
     const kv_dim = n_kv_heads *% head_dim;
     const q_base = q_head *% head_dim;
     const kv_head_off = kv_head *% head_dim;
-
-    // Guard guarantees `seq_len <= 1024`, `head_dim <= 4096`, and `wg_size <= 1024`,
-    // so single-exit strided loops with `+%` cannot wrap `u32`.
-    var local_max: f32 = -3.402823466e+38;
-    var t: u32 = tid;
-    while (t < seq_len) : (t +%= wg_size) {
-        const k_base = t *% kv_dim +% kv_head_off;
-        var dot: f32 = 0.0;
-        var d: u32 = 0;
-        while (d < head_dim) : (d +%= 1) {
-            dot += q.load(q_base +% d) * k_cache.load(k_base +% d);
-        }
-        const score = dot * scale;
-        smem_scores.store(t, score);
-        local_max = @max(local_max, score);
-    }
-
-    const sg_max = gk.Dispatch.subgroupMax(local_max);
-    if (gk.Dispatch.laneId() == 0) {
-        smem_red.store(gk.Dispatch.subgroupId(), sg_max);
-    }
-    gk.Dispatch.barrierWorkgroup();
+    const lane = gk.Dispatch.laneId();
+    const sg_id = gk.Dispatch.subgroupId();
 
     var global_max: f32 = -3.402823466e+38;
-    var s: u32 = 0;
-    while (s < n_sg) : (s +%= 1) {
-        global_max = @max(global_max, smem_red.load(s));
+    const use_wg256_256 = (wg_size == 256) and (head_dim <= 256);
+    const use_wg256_512 = (wg_size == 256) and (head_dim > 256) and (head_dim <= 512);
+
+    if (use_wg256_256) {
+        // Sliding fast path: 1 Q register per lane, 4 Wave64s/head = 64 concurrent waves.
+        const q0: f32 = if (tid < head_dim) q.load((q_base +% tid) & 0x3fff_ffff) else 0.0;
+        var k_base = kv_head_off +% tid;
+        var t: u32 = 0;
+        const limit4 = if (seq_len >= 4) seq_len -% 3 else 0;
+        while (t < limit4) : (t +%= 4) {
+            const kb0 = k_base;
+            const kb1 = k_base +% kv_dim;
+            const kb2 = kb1 +% kv_dim;
+            const kb3 = kb2 +% kv_dim;
+            var d0: f32 = 0.0;
+            var d1: f32 = 0.0;
+            var d2: f32 = 0.0;
+            var d3: f32 = 0.0;
+            if (tid < head_dim) {
+                d0 = q0 * k_cache.load(kb0 & 0x3fff_ffff);
+                d1 = q0 * k_cache.load(kb1 & 0x3fff_ffff);
+                d2 = q0 * k_cache.load(kb2 & 0x3fff_ffff);
+                d3 = q0 * k_cache.load(kb3 & 0x3fff_ffff);
+            }
+            finishBatch4(d0, d1, d2, d3, t, scale, n_sg, lane, sg_id, tid, &global_max);
+            k_base = kb3 +% kv_dim;
+        }
+        while (t < seq_len) : (t +%= 1) {
+            const d0: f32 = if (tid < head_dim) q0 * k_cache.load(k_base & 0x3fff_ffff) else 0.0;
+            finishScore1(d0, t, scale, n_sg, lane, sg_id, tid, &global_max);
+            k_base +%= kv_dim;
+        }
+        if (tid == 0) smem_red.store(64, global_max);
+        gk.Dispatch.barrierWorkgroup();
+        global_max = smem_red.load(64);
+    } else if (use_wg256_512) {
+        // Global fast path: 2 Q registers per lane (`tid` and `tid + 256`).
+        const q0: f32 = if (tid < head_dim) q.load((q_base +% tid) & 0x3fff_ffff) else 0.0;
+        const d1_idx = tid +% 256;
+        const has_d1 = d1_idx < head_dim;
+        const q1: f32 = if (has_d1) q.load((q_base +% d1_idx) & 0x3fff_ffff) else 0.0;
+
+        var k_base = kv_head_off +% tid;
+        var t: u32 = 0;
+        const limit4 = if (seq_len >= 4) seq_len -% 3 else 0;
+        while (t < limit4) : (t +%= 4) {
+            const kb0 = k_base;
+            const kb1 = k_base +% kv_dim;
+            const kb2 = kb1 +% kv_dim;
+            const kb3 = kb2 +% kv_dim;
+            var d0: f32 = q0 * k_cache.load(kb0 & 0x3fff_ffff);
+            var d1: f32 = q0 * k_cache.load(kb1 & 0x3fff_ffff);
+            var d2: f32 = q0 * k_cache.load(kb2 & 0x3fff_ffff);
+            var d3: f32 = q0 * k_cache.load(kb3 & 0x3fff_ffff);
+            if (has_d1) {
+                d0 += q1 * k_cache.load((kb0 +% 256) & 0x3fff_ffff);
+                d1 += q1 * k_cache.load((kb1 +% 256) & 0x3fff_ffff);
+                d2 += q1 * k_cache.load((kb2 +% 256) & 0x3fff_ffff);
+                d3 += q1 * k_cache.load((kb3 +% 256) & 0x3fff_ffff);
+            }
+            finishBatch4(d0, d1, d2, d3, t, scale, n_sg, lane, sg_id, tid, &global_max);
+            k_base = kb3 +% kv_dim;
+        }
+        while (t < seq_len) : (t +%= 1) {
+            var d0: f32 = q0 * k_cache.load(k_base & 0x3fff_ffff);
+            if (has_d1) d0 += q1 * k_cache.load((k_base +% 256) & 0x3fff_ffff);
+            finishScore1(d0, t, scale, n_sg, lane, sg_id, tid, &global_max);
+            k_base +%= kv_dim;
+        }
+        if (tid == 0) smem_red.store(64, global_max);
+        gk.Dispatch.barrierWorkgroup();
+        global_max = smem_red.load(64);
+    } else {
+        // General fallback for head_dim > 512 or non-256 workgroup launches.
+        var local_max: f32 = -3.402823466e+38;
+        var t: u32 = tid;
+        while (t < seq_len) : (t +%= wg_size) {
+            const k_base = t *% kv_dim +% kv_head_off;
+            var dot: f32 = 0.0;
+            var d: u32 = 0;
+            while (d < head_dim) : (d +%= 1) {
+                dot += q.load(q_base +% d) * k_cache.load(k_base +% d);
+            }
+            const sc = dot * scale;
+            smem_scores.store(t, sc);
+            local_max = @max(local_max, sc);
+        }
+        const sg_max = gk.Dispatch.subgroupMax(local_max);
+        if (lane == 0) smem_red.store(sg_id, sg_max);
+        gk.Dispatch.barrierWorkgroup();
+        var s: u32 = 0;
+        while (s < n_sg) : (s +%= 1) {
+            global_max = @max(global_max, smem_red.load(s));
+        }
     }
 
+    // Parallel softmax numerator + denominator in LDS.
     var local_sum: f32 = 0.0;
-    t = tid;
-    while (t < seq_len) : (t +%= wg_size) {
-        const e = @exp(smem_scores.load(t) - global_max);
-        smem_scores.store(t, e);
+    var te: u32 = tid;
+    while (te < seq_len) : (te +%= wg_size) {
+        const e = @exp(smem_scores.load(te) - global_max);
+        smem_scores.store(te, e);
         local_sum += e;
     }
 
     const sg_sum = gk.Dispatch.subgroupAdd(local_sum);
-    if (gk.Dispatch.laneId() == 0) {
-        smem_red.store(16 +% gk.Dispatch.subgroupId(), sg_sum);
-    }
-    gk.Dispatch.barrierWorkgroup();
-
     var total_sum: f32 = 0.0;
-    s = 0;
+    if (lane == 0) smem_red.store(65 +% sg_id, sg_sum);
+    gk.Dispatch.barrierWorkgroup();
+    var s: u32 = 0;
     while (s < n_sg) : (s +%= 1) {
-        total_sum += smem_red.load(16 +% s);
+        total_sum += smem_red.load(65 +% s);
     }
     const inv_sum: f32 = 1.0 / (total_sum + softmax_eps);
 
-    var d: u32 = tid;
-    while (d < head_dim) : (d +%= wg_size) {
-        var acc: f32 = 0.0;
+    // Coalesced V accumulation across all 4 waves (1 output float/lane for sliding, 2 for global).
+    if (use_wg256_256) {
+        if (tid < head_dim) {
+            var acc: f32 = 0.0;
+            var v_idx: u32 = kv_head_off +% tid;
+            var ti: u32 = 0;
+            while (ti < seq_len) : (ti +%= 1) {
+                acc += smem_scores.load(ti) * v_cache.load(v_idx & 0x3fff_ffff);
+                v_idx +%= kv_dim;
+            }
+            out.store((q_base +% tid) & 0x3fff_ffff, acc * inv_sum);
+        }
+    } else if (use_wg256_512) {
+        const d1_idx = tid +% 256;
+        const has_d1 = d1_idx < head_dim;
+        var a0: f32 = 0.0;
+        var a1: f32 = 0.0;
+        var v_idx: u32 = kv_head_off +% tid;
         var ti: u32 = 0;
         while (ti < seq_len) : (ti +%= 1) {
-            acc += smem_scores.load(ti) * v_cache.load(ti *% kv_dim +% kv_head_off +% d);
+            const w = smem_scores.load(ti);
+            a0 += w * v_cache.load(v_idx & 0x3fff_ffff);
+            if (has_d1) a1 += w * v_cache.load((v_idx +% 256) & 0x3fff_ffff);
+            v_idx +%= kv_dim;
         }
-        out.store(q_base +% d, acc * inv_sum);
+        out.store((q_base +% tid) & 0x3fff_ffff, a0 * inv_sum);
+        if (has_d1) out.store((q_base +% d1_idx) & 0x3fff_ffff, a1 * inv_sum);
+    } else {
+        var d: u32 = tid;
+        while (d < head_dim) : (d +%= wg_size) {
+            var acc: f32 = 0.0;
+            var v_idx: u32 = kv_head_off +% d;
+            var ti: u32 = 0;
+            while (ti < seq_len) : (ti +%= 1) {
+                acc += smem_scores.load(ti) * v_cache.load(v_idx);
+                v_idx +%= kv_dim;
+            }
+            out.store(q_base +% d, acc * inv_sum);
+        }
     }
 }
