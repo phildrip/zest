@@ -17,6 +17,30 @@ extern fn __zest_gpu_num_subgroups() u32;
 extern fn __zest_gpu_subgroup_size() u32;
 extern fn __zest_gpu_f16_to_f32(bits: u32) f32;
 extern fn __zest_gpu_f16_to_f32_u16(bits: u16) f32;
+extern fn __zest_gpu_mma_m16n8k16_f16_f32(
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    b0: u32,
+    b1: u32,
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    c3: f32,
+) u64;
+extern fn __zest_gpu_mma_extract_f32(tok: u64, lane: u32) f32;
+extern fn __zest_gpu_cp_async_16_l2_128b(
+    dst_shared: *addrspace(.shared) u32,
+    src_global: *addrspace(.physical_storage_buffer) const u16,
+) void;
+extern fn __zest_gpu_cp_async_commit_group() void;
+extern fn __zest_gpu_cp_async_wait_group(count: u32) void;
+extern fn __zest_gpu_ldmatrix_m8n8_x4(ptr: *addrspace(.shared) const u32) u64;
+extern fn __zest_gpu_ldmatrix_m8n8_x4_trans(ptr: *addrspace(.shared) const u32) u64;
+extern fn __zest_gpu_ldmatrix_m8n8_x2(ptr: *addrspace(.shared) const u32) u64;
+extern fn __zest_gpu_ldmatrix_m8n8_x2_trans(ptr: *addrspace(.shared) const u32) u64;
+extern fn __zest_gpu_ldmatrix_extract_u32(tok: u64, lane: u32) u32;
 
 /// Synchronizes execution and workgroup-shared memory visibility across all invocations
 /// in the current workgroup (`OpControlBarrier Workgroup Workgroup AcquireRelease|WorkgroupMemory`).
@@ -71,4 +95,86 @@ pub inline fn f16ToF32(bits: u32) f32 {
 /// `v_cvt_f32_f16` without emitting a redundant `u16 -> u32` zero-extension.
 pub inline fn f16ToF32U16(bits: u16) f32 {
     return __zest_gpu_f16_to_f32_u16(bits);
+}
+
+/// Executes warp-synchronous `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
+/// returning an opaque token consumed solely by `mmaExtractF32(tok, 0..3)`.
+///
+/// Must only be called in warp-uniform control flow (`gpu_uniformity` rejects divergent calls).
+pub inline fn mmaM16N8K16F16F32(
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    b0: u32,
+    b1: u32,
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    c3: f32,
+) u64 {
+    return __zest_gpu_mma_m16n8k16_f16_f32(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3);
+}
+
+/// Extracts FP32 accumulator lane `lane` (`0..3`, comptime constant) from a `.gpu_mma` token.
+/// Lowers to a zero-instruction virtual-register alias in `emit_ptx`.
+pub inline fn mmaExtractF32(tok: u64, comptime lane: u32) f32 {
+    comptime {
+        if (lane >= 4) @compileError("mmaExtractF32 lane must be in 0..3");
+    }
+    return __zest_gpu_mma_extract_f32(tok, lane);
+}
+
+/// Issues a 16-byte hardware async global->shared DMA copy (`cp.async.cg.shared.global.L2::128B`)
+/// on NVIDIA `sm_80+`. Both addresses must be 16-byte aligned.
+pub inline fn cpAsync16L2_128B(
+    dst_shared: *addrspace(.shared) u32,
+    src_global: *addrspace(.physical_storage_buffer) const u16,
+) void {
+    __zest_gpu_cp_async_16_l2_128b(dst_shared, src_global);
+}
+
+/// Seals all prior uncommitted `cp.async` transfers by this thread into one async group.
+/// Must be called in warp-uniform control flow (`gpu_uniformity` rejects divergent calls).
+pub inline fn cpAsyncCommitGroup() void {
+    __zest_gpu_cp_async_commit_group();
+}
+
+/// Blocks until at most `count` committed `cp.async` groups remain in flight.
+/// Must be called in warp-uniform control flow (`gpu_uniformity` rejects divergent calls).
+pub inline fn cpAsyncWaitGroup(comptime count: u8) void {
+    __zest_gpu_cp_async_wait_group(count);
+}
+
+/// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x4.shared.b16` (`sm_75+`), returning
+/// an opaque token consumed solely by `ldmatrixExtractU32(tok, 0..3)`.
+pub inline fn ldmatrixM8N8X4(ptr: *addrspace(.shared) const u32) u64 {
+    return __zest_gpu_ldmatrix_m8n8_x4(ptr);
+}
+
+/// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16` (`sm_75+`),
+/// transposing each `8x8` FP16 matrix on load and returning an opaque token for `0..3`.
+pub inline fn ldmatrixM8N8X4Trans(ptr: *addrspace(.shared) const u32) u64 {
+    return __zest_gpu_ldmatrix_m8n8_x4_trans(ptr);
+}
+
+/// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x2.shared.b16` (`sm_75+`), returning
+/// an opaque token consumed solely by `ldmatrixExtractU32(tok, 0..1)`.
+pub inline fn ldmatrixM8N8X2(ptr: *addrspace(.shared) const u32) u64 {
+    return __zest_gpu_ldmatrix_m8n8_x2(ptr);
+}
+
+/// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16` (`sm_75+`),
+/// transposing each `8x8` FP16 matrix on load and returning an opaque token for `0..1`.
+pub inline fn ldmatrixM8N8X2Trans(ptr: *addrspace(.shared) const u32) u64 {
+    return __zest_gpu_ldmatrix_m8n8_x2_trans(ptr);
+}
+
+/// Extracts packed `u32` (`f16x2`) register `lane` (`0..3` for x4, `0..1` for x2) from a
+/// `.gpu_ldmatrix` token. Lowers to a zero-instruction virtual-register alias in `emit_ptx`.
+pub inline fn ldmatrixExtractU32(tok: u64, comptime lane: u32) u32 {
+    comptime {
+        if (lane >= 4) @compileError("ldmatrixExtractU32 lane must be in 0..3");
+    }
+    return __zest_gpu_ldmatrix_extract_u32(tok, lane);
 }

@@ -71,6 +71,17 @@ pub const EmitOptions = struct {
     why_out: ?*?[]const u8 = null,
 };
 
+/// Shared-memory linkage mode emitted for `__zest_smem`.
+///
+/// `.static` emits kernel-scoped `.shared .align A .b8 __zest_smem[N];` (`<= 48 KiB`, zero
+/// launch-time dynamic shared memory required). `.dynamic` emits module-scoped
+/// `.extern .shared .align A .b8 __zest_smem[];` (`> 48 KiB` up to `99 KiB` opt-in limit on
+/// Ampere/Ada, requiring `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)` at launch).
+pub const SharedMemMode = enum(u8) {
+    static,
+    dynamic,
+};
+
 /// Owned PTX module text paired with static virtual register and resource telemetry.
 pub const EmitStats = struct {
     /// Owned UTF-8 PTX assembly text.
@@ -81,6 +92,7 @@ pub const EmitStats = struct {
     f32_regs: u32,
     f64_regs: u32,
     shared_bytes: u32,
+    shared_mode: SharedMemMode,
     blocks: u32,
     has_barrier: bool,
     has_warp_ops: bool,
@@ -92,8 +104,9 @@ pub const EmitStats = struct {
     }
 };
 
-// Conservative default static `.shared` and `.param` limits guaranteed on `sm_75`+.
-const max_shared_bytes: u32 = 49152; // 48 KiB default static shared memory limit
+// Default static `.shared` limit (48 KiB) and opt-in dynamic `.extern .shared` limit (99 KiB) on sm_80+/sm_89.
+const max_static_shared_bytes: u32 = 49152;
+const max_dynamic_shared_bytes: u32 = 101376;
 const max_param_bytes: u32 = 4096; // Universal CUDA kernel parameter bank limit on sm_75
 
 /// PTX virtual register classes matching hardware register files.
@@ -167,6 +180,7 @@ const SharedLayout = struct {
     slot_offsets: []u32,
     total_bytes: u32,
     max_align: u32 = 16,
+    mode: SharedMemMode = .static,
 
     fn deinit(self: *SharedLayout, gpa: Allocator) void {
         gpa.free(self.slot_offsets);
@@ -243,6 +257,19 @@ pub fn emitPtxWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions)
     const func = norm.activeFunc(func_in);
     const cfg = &norm.cfg;
 
+    // Guard against OOB `.gpu_mma` ExtraRange before `gpu_uniformity` walks operands.
+    for (cfg.rpo) |bb| {
+        for (func.blockConst(bb).insts.items) |iid| {
+            const inst = func.instConst(iid);
+            if (inst.op == .gpu_mma) {
+                const range = inst.data.gpu_mma.args;
+                if (@as(u64, range.start) + @as(u64, range.len) > func.extra.items.len or range.len != 10) {
+                    return failWhy(opts, error.Unsupported, "gpu_mma m16n8k16 requires valid 10-operand ExtraRange");
+                }
+            }
+        }
+    }
+
     if (opts.check_uniformity) {
         try gpu_uniformity.verifyWithPostDom(gpa, func, cfg, norm.ipdom);
     }
@@ -271,6 +298,7 @@ pub fn emitPtxWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions)
         .f32_regs = em.reg_counts[@backingInt(RegClass.f32)],
         .f64_regs = em.reg_counts[@backingInt(RegClass.f64)],
         .shared_bytes = shared.total_bytes,
+        .shared_mode = shared.mode,
         .blocks = @intCast(cfg.rpo.len),
         .has_barrier = em.has_barrier,
         .has_warp_ops = em.has_warp_ops,
@@ -308,20 +336,21 @@ fn layoutSharedSlots(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitE
         const end = std.math.add(u64, base, bytes) catch {
             return failWhy(opts, error.Unsupported, "shared memory size overflow");
         };
-        if (end > max_shared_bytes) {
-            return failWhy(opts, error.Unsupported, "shared memory exceeds 48 KiB default sm_75 limit");
+        if (end > max_dynamic_shared_bytes) {
+            return failWhy(opts, error.Unsupported, "shared memory exceeds 99 KiB opt-in limit");
         }
         offsets[i] = @intCast(base);
         cursor = end;
     }
     const total = std.mem.alignForward(u64, cursor, max_align);
-    if (total > max_shared_bytes) {
-        return failWhy(opts, error.Unsupported, "shared memory exceeds 48 KiB default sm_75 limit");
+    if (total > max_dynamic_shared_bytes) {
+        return failWhy(opts, error.Unsupported, "shared memory exceeds 99 KiB opt-in limit");
     }
     return .{
         .slot_offsets = offsets,
         .total_bytes = @intCast(total),
         .max_align = @intCast(max_align),
+        .mode = if (total > max_static_shared_bytes) .dynamic else .static,
     };
 }
 
@@ -359,7 +388,7 @@ fn analyzePtrProvenance(
                     const end = std.math.add(u64, shared.slot_offsets[so.slot.index()], so.off) catch {
                         return failWhy(opts, error.Unsupported, "gpu_shared_ptr offset overflow");
                     };
-                    if (end > max_shared_bytes) {
+                    if (end > max_dynamic_shared_bytes) {
                         return failWhy(opts, error.Unsupported, "gpu_shared_ptr offset exceeds shared limit");
                     }
                     is_shared[iid.index()] = true;
@@ -456,10 +485,19 @@ const Emitter = struct {
     is_shared: []const bool,
 
     val_regs: []VReg,
+    /// Four freshly allocated `.f32` destination registers per `.gpu_mma` instruction so
+    /// `.gpu_mma_extract` lowers to a zero-move alias and live `c0..c3` inputs are never clobbered.
+    mma_out_regs: [][4]VReg = &.{},
+    /// Freshly allocated `.b32` destination registers (2 or 4) per `.gpu_ldmatrix` instruction
+    /// so `.gpu_ldmatrix_extract` lowers to a zero-move virtual-register alias.
+    ldmatrix_out_regs: [][4]VReg = &.{},
     reg_counts: [6]u32 = @splat(0),
     next_edge_id: u32 = 0,
     has_barrier: bool = false,
     has_warp_ops: bool = false,
+    has_mma: bool = false,
+    has_cp_async: bool = false,
+    has_ldmatrix: bool = false,
 
     body: std.Io.Writer.Allocating,
     edges: std.Io.Writer.Allocating,
@@ -487,6 +525,8 @@ const Emitter = struct {
 
     fn deinit(self: *Emitter) void {
         if (self.val_regs.len > 0) self.gpa.free(self.val_regs);
+        if (self.mma_out_regs.len > 0) self.gpa.free(self.mma_out_regs);
+        if (self.ldmatrix_out_regs.len > 0) self.gpa.free(self.ldmatrix_out_regs);
         self.body.deinit();
         self.edges.deinit();
     }
@@ -507,6 +547,10 @@ const Emitter = struct {
         const n = self.func.insts.items.len;
         self.val_regs = try self.gpa.alloc(VReg, n);
         @memset(self.val_regs, VReg.none);
+        self.mma_out_regs = try self.gpa.alloc([4]VReg, n);
+        @memset(self.mma_out_regs, .{ VReg.none, VReg.none, VReg.none, VReg.none });
+        self.ldmatrix_out_regs = try self.gpa.alloc([4]VReg, n);
+        @memset(self.ldmatrix_out_regs, .{ VReg.none, VReg.none, VReg.none, VReg.none });
 
         for (self.cfg.rpo) |bb| {
             const blk = self.func.blockConst(bb);
@@ -519,11 +563,110 @@ const Emitter = struct {
             }
             for (blk.insts.items) |iid| {
                 const inst = self.func.instConst(iid);
+                if (inst.op == .gpu_cp_async or inst.op == .gpu_cp_async_ctl) {
+                    self.has_cp_async = true;
+                }
                 if (inst.op.isTerminator() or inst.ty == .void) continue;
+                if (inst.op == .gpu_mma) {
+                    self.has_mma = true;
+                    const range = inst.data.gpu_mma.args;
+                    const end = @as(u64, range.start) + @as(u64, range.len);
+                    if (end > self.func.extra.items.len or range.len != 10) {
+                        return failWhy(self.opts, error.Unsupported, "gpu_mma m16n8k16 requires valid 10-operand ExtraRange");
+                    }
+                    // Allocate 4 brand-new `.f32` destination registers per MMA so outputs
+                    // never clobber live input accumulators (`ptxas` coalesces in SASS).
+                    self.mma_out_regs[iid.index()] = .{
+                        self.allocReg(.f32),
+                        self.allocReg(.f32),
+                        self.allocReg(.f32),
+                        self.allocReg(.f32),
+                    };
+                    continue;
+                }
+                if (inst.op == .gpu_mma_extract) {
+                    const ex = inst.data.gpu_mma_extract;
+                    if (ex.lane >= 4 or self.func.instConst(ex.mma).op != .gpu_mma) {
+                        return failWhy(self.opts, error.Unsupported, "invalid gpu_mma_extract");
+                    }
+                    const src = self.mma_out_regs[ex.mma.index()][ex.lane];
+                    if (!src.isValid()) {
+                        return failWhy(self.opts, error.Unsupported, "gpu_mma_extract precedes gpu_mma def");
+                    }
+                    // Zero-move alias directly onto the MMA output register.
+                    self.val_regs[iid.index()] = src;
+                    continue;
+                }
+                if (inst.op == .gpu_ldmatrix) {
+                    self.has_ldmatrix = true;
+                    if (inst.ty != .i64) {
+                        return failWhy(self.opts, error.Unsupported, "gpu_ldmatrix result must be opaque i64 token");
+                    }
+                    const num_regs = inst.data.gpu_ldmatrix.kind.numRegs();
+                    var regs: [4]VReg = .{ VReg.none, VReg.none, VReg.none, VReg.none };
+                    for (0..num_regs) |ri| regs[ri] = self.allocReg(.b32);
+                    self.ldmatrix_out_regs[iid.index()] = regs;
+                    continue;
+                }
+                if (inst.op == .gpu_ldmatrix_extract) {
+                    const ex = inst.data.gpu_ldmatrix_extract;
+                    if (inst.ty != .i32 or ex.tok == .none or ex.tok.index() >= n) {
+                        return failWhy(self.opts, error.Unsupported, "invalid gpu_ldmatrix_extract");
+                    }
+                    const tok_inst = self.func.instConst(ex.tok);
+                    if (tok_inst.op != .gpu_ldmatrix or ex.lane >= tok_inst.data.gpu_ldmatrix.kind.numRegs()) {
+                        return failWhy(self.opts, error.Unsupported, "invalid gpu_ldmatrix_extract");
+                    }
+                    const src = self.ldmatrix_out_regs[ex.tok.index()][ex.lane];
+                    if (!src.isValid()) {
+                        return failWhy(self.opts, error.Unsupported, "gpu_ldmatrix_extract precedes gpu_ldmatrix def");
+                    }
+                    // Zero-move alias directly onto the ldmatrix `.b32` output register.
+                    self.val_regs[iid.index()] = src;
+                    continue;
+                }
                 const rc = RegClass.fromScalar(inst.ty) orelse {
                     return failWhy(self.opts, error.Unsupported, "unsupported instruction scalar type for PTX");
                 };
                 self.val_regs[iid.index()] = self.allocReg(rc);
+            }
+        }
+        // Defense in depth for unverified IR: reject escaping opaque `.gpu_mma` / `.gpu_ldmatrix`
+        // tokens before `emitInst` calls `regOf` (which asserts a valid virtual register).
+        for (self.cfg.rpo) |bb| {
+            const blk = self.func.blockConst(bb);
+            for (blk.insts.items) |iid| {
+                const inst = self.func.instConst(iid);
+                const UseCheck = struct { func: *const Func, opts: EmitOptions, use_op: ir.Opcode };
+                var uctx: UseCheck = .{ .func = self.func, .opts = self.opts, .use_op = inst.op };
+                try self.func.forEachOperand(inst, &uctx, EmitError, struct {
+                    fn cb(c: *UseCheck, op_id: InstId) EmitError!void {
+                        if (op_id == .none or op_id.index() >= c.func.insts.items.len) {
+                            return failWhy(c.opts, error.Unsupported, "invalid operand ref in PTX emitter");
+                        }
+                        const op_def = c.func.instConst(op_id).op;
+                        if (op_def == .gpu_mma and c.use_op != .gpu_mma_extract) {
+                            return failWhy(c.opts, error.Unsupported, "gpu_mma opaque token may only be consumed by gpu_mma_extract");
+                        }
+                        if (op_def == .gpu_ldmatrix and c.use_op != .gpu_ldmatrix_extract) {
+                            return failWhy(c.opts, error.Unsupported, "gpu_ldmatrix opaque token may only be consumed by gpu_ldmatrix_extract");
+                        }
+                    }
+                }.cb);
+                if (inst.op.isTerminator()) {
+                    const EdgeCheck = struct { func: *const Func, opts: EmitOptions };
+                    var ectx: EdgeCheck = .{ .func = self.func, .opts = self.opts };
+                    try self.func.forEachSuccEdge(inst, &ectx, EmitError, struct {
+                        fn cb(c: *EdgeCheck, _: BlockId, args_r: ExtraRange) EmitError!void {
+                            for (c.func.extraInsts(args_r)) |aid| {
+                                const arg_op = c.func.instConst(aid).op;
+                                if (arg_op == .gpu_mma or arg_op == .gpu_ldmatrix) {
+                                    return failWhy(c.opts, error.Unsupported, "opaque GPU token cannot escape across block edges");
+                                }
+                            }
+                        }
+                    }.cb);
+                }
             }
         }
     }
@@ -546,8 +689,16 @@ const Emitter = struct {
 
         try w.print("// Generated by ZestSSA zero-LLVM PTX backend\n", .{});
         try w.print(".version {s}\n", .{self.opts.ptx_version});
-        try w.print(".target {s}\n", .{self.opts.target_sm});
+        // `mma.sync.aligned.m16n8k16` and `cp.async.*` require sm_80+; `ldmatrix` works on sm_75+.
+        const req_sm = std.fmt.parseInt(u32, self.opts.target_sm[3..], 10) catch 75;
+        const needs_sm80 = self.has_mma or self.has_cp_async;
+        const effective_sm = if (needs_sm80 and req_sm < 80) "sm_80" else self.opts.target_sm;
+        try w.print(".target {s}\n", .{effective_sm});
         try w.print(".address_size 64\n\n", .{});
+
+        if (self.shared.total_bytes > 0 and self.shared.mode == .dynamic) {
+            try w.print(".extern .shared .align {d} .b8 __zest_smem[];\n\n", .{self.shared.max_align});
+        }
 
         try w.print(".visible .entry {s}(\n", .{self.opts.entry_name});
         if (self.opts.push_const_size > 0) {
@@ -567,7 +718,7 @@ const Emitter = struct {
                 try w.print("    .reg {s} {s}<{d}>;\n", .{ rc.declName(), rc.prefix(), cnt });
             }
         }
-        if (self.shared.total_bytes > 0) {
+        if (self.shared.total_bytes > 0 and self.shared.mode == .static) {
             try w.print("    .shared .align {d} .b8 __zest_smem[{d}];\n", .{ self.shared.max_align, self.shared.total_bytes });
         }
         try w.print("\n", .{});
@@ -815,7 +966,7 @@ const Emitter = struct {
     fn emitInst(self: *Emitter, iid: InstId) InternalError!void {
         const inst = self.func.instConst(iid);
         const w = &self.body.writer;
-        const dst: VReg = if (!inst.op.isTerminator() and inst.ty != .void)
+        const dst: VReg = if (!inst.op.isTerminator() and inst.ty != .void and inst.op != .gpu_mma and inst.op != .gpu_ldmatrix)
             self.regOf(iid)
         else
             VReg.none;
@@ -903,6 +1054,150 @@ const Emitter = struct {
                 self.has_warp_ops = true;
                 try self.emitSubgroup(w, dst, inst.ty, inst.data.gpu_subgroup.op, inst.data.gpu_subgroup.a);
             },
+            .gpu_mma => {
+                self.has_warp_ops = true;
+                const wg_total: u64 = @as(u64, self.opts.workgroup_size[0]) *
+                    @as(u64, self.opts.workgroup_size[1]) *
+                    @as(u64, self.opts.workgroup_size[2]);
+                if ((wg_total % 32) != 0) {
+                    return failWhy(self.opts, error.Unsupported, "mma.sync.aligned.m16n8k16 requires workgroup_size divisible by 32");
+                }
+                const args = self.func.extraInsts(inst.data.gpu_mma.args);
+                if (args.len != 10) {
+                    return failWhy(self.opts, error.Unsupported, "gpu_mma m16n8k16 requires 10 operands");
+                }
+                for (args[0..6]) |aid| {
+                    if (self.regOf(aid).class != .b32) {
+                        return failWhy(self.opts, error.Unsupported, "gpu_mma m16n8k16 matrix operands must be .b32");
+                    }
+                }
+                for (args[6..10]) |cid| {
+                    if (self.regOf(cid).class != .f32) {
+                        return failWhy(self.opts, error.Unsupported, "gpu_mma m16n8k16 accumulator operands must be .f32");
+                    }
+                }
+                const d = self.mma_out_regs[iid.index()];
+                const a0 = self.regOf(args[0]);
+                const a1 = self.regOf(args[1]);
+                const a2 = self.regOf(args[2]);
+                const a3 = self.regOf(args[3]);
+                const b0 = self.regOf(args[4]);
+                const b1 = self.regOf(args[5]);
+                const c0 = self.regOf(args[6]);
+                const c1 = self.regOf(args[7]);
+                const c2 = self.regOf(args[8]);
+                const c3 = self.regOf(args[9]);
+                try w.print(
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{{s}{d}, {s}{d}, {s}{d}, {s}{d}}}, {{{s}{d}, {s}{d}, {s}{d}, {s}{d}}}, {{{s}{d}, {s}{d}}}, {{{s}{d}, {s}{d}, {s}{d}, {s}{d}}};\n",
+                    .{
+                        d[0].class.prefix(), d[0].idx,
+                        d[1].class.prefix(), d[1].idx,
+                        d[2].class.prefix(), d[2].idx,
+                        d[3].class.prefix(), d[3].idx,
+                        a0.class.prefix(),   a0.idx,
+                        a1.class.prefix(),   a1.idx,
+                        a2.class.prefix(),   a2.idx,
+                        a3.class.prefix(),   a3.idx,
+                        b0.class.prefix(),   b0.idx,
+                        b1.class.prefix(),   b1.idx,
+                        c0.class.prefix(),   c0.idx,
+                        c1.class.prefix(),   c1.idx,
+                        c2.class.prefix(),   c2.idx,
+                        c3.class.prefix(),   c3.idx,
+                    },
+                );
+            },
+            .gpu_mma_extract => {},
+            .gpu_cp_async => {
+                const cp = inst.data.gpu_cp_async;
+                if (!self.is_shared[cp.dst_shared.index()]) {
+                    return failWhy(self.opts, error.Unsupported, "gpu_cp_async destination must have .shared provenance");
+                }
+                if (self.is_shared[cp.src_global.index()]) {
+                    return failWhy(self.opts, error.Unsupported, "gpu_cp_async source must have .global provenance");
+                }
+                const dst_gen = self.regOf(cp.dst_shared);
+                const src_gl = self.regOf(cp.src_global);
+                if (dst_gen.class != .b64 or src_gl.class != .b64) {
+                    return failWhy(self.opts, error.Unsupported, "gpu_cp_async pointers must be .b64");
+                }
+                const dst_sh = try self.toSharedAddr(w, dst_gen);
+                switch (cp.mode) {
+                    .cg_16_l2_128b => try w.print("    cp.async.cg.shared.global.L2::128B [{s}{d}], [{s}{d}], 16;\n", .{
+                        dst_sh.class.prefix(), dst_sh.idx, src_gl.class.prefix(), src_gl.idx,
+                    }),
+                }
+            },
+            .gpu_cp_async_ctl => {
+                const ctl = inst.data.gpu_cp_async_ctl;
+                switch (ctl.op) {
+                    .commit_group => {
+                        if (ctl.count != 0) {
+                            return failWhy(self.opts, error.Unsupported, "cp.async.commit_group requires count == 0");
+                        }
+                        try w.print("    cp.async.commit_group;\n", .{});
+                    },
+                    .wait_group => try w.print("    cp.async.wait_group {d};\n", .{ctl.count}),
+                }
+            },
+            .gpu_ldmatrix => {
+                self.has_warp_ops = true;
+                const wg_total: u64 = @as(u64, self.opts.workgroup_size[0]) *
+                    @as(u64, self.opts.workgroup_size[1]) *
+                    @as(u64, self.opts.workgroup_size[2]);
+                if ((wg_total % 32) != 0) {
+                    return failWhy(self.opts, error.Unsupported, "ldmatrix.sync.aligned requires workgroup_size divisible by 32");
+                }
+                const lm = inst.data.gpu_ldmatrix;
+                if (!self.is_shared[lm.ptr.index()]) {
+                    return failWhy(self.opts, error.Unsupported, "gpu_ldmatrix pointer must have .shared provenance");
+                }
+                const ptr_gen = self.regOf(lm.ptr);
+                if (ptr_gen.class != .b64) {
+                    return failWhy(self.opts, error.Unsupported, "gpu_ldmatrix pointer must be .b64");
+                }
+                const sh_addr = try self.toSharedAddr(w, ptr_gen);
+                const d = self.ldmatrix_out_regs[iid.index()];
+                switch (lm.kind) {
+                    .m8n8_x4 => try w.print(
+                        "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{s}{d}, {s}{d}, {s}{d}, {s}{d}}}, [{s}{d}];\n",
+                        .{
+                            d[0].class.prefix(),    d[0].idx,
+                            d[1].class.prefix(),    d[1].idx,
+                            d[2].class.prefix(),    d[2].idx,
+                            d[3].class.prefix(),    d[3].idx,
+                            sh_addr.class.prefix(), sh_addr.idx,
+                        },
+                    ),
+                    .m8n8_x4_trans => try w.print(
+                        "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{s}{d}, {s}{d}, {s}{d}, {s}{d}}}, [{s}{d}];\n",
+                        .{
+                            d[0].class.prefix(),    d[0].idx,
+                            d[1].class.prefix(),    d[1].idx,
+                            d[2].class.prefix(),    d[2].idx,
+                            d[3].class.prefix(),    d[3].idx,
+                            sh_addr.class.prefix(), sh_addr.idx,
+                        },
+                    ),
+                    .m8n8_x2 => try w.print(
+                        "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{s}{d}, {s}{d}}}, [{s}{d}];\n",
+                        .{
+                            d[0].class.prefix(),    d[0].idx,
+                            d[1].class.prefix(),    d[1].idx,
+                            sh_addr.class.prefix(), sh_addr.idx,
+                        },
+                    ),
+                    .m8n8_x2_trans => try w.print(
+                        "    ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{s}{d}, {s}{d}}}, [{s}{d}];\n",
+                        .{
+                            d[0].class.prefix(),    d[0].idx,
+                            d[1].class.prefix(),    d[1].idx,
+                            sh_addr.class.prefix(), sh_addr.idx,
+                        },
+                    ),
+                }
+            },
+            .gpu_ldmatrix_extract => {},
             .gpu_atomic => try self.emitGpuAtomic(w, dst, inst.ty, inst.data.gpu_atomic),
             .ptr_add => {
                 const base = self.regOf(inst.data.bin.a);

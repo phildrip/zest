@@ -404,6 +404,43 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.print(" {s} ", .{@tagName(inst.data.gpu_subgroup.op)});
             try writeInstId(w, inst.data.gpu_subgroup.a);
         },
+        .gpu_mma => {
+            try w.print(" {s} (", .{@tagName(inst.data.gpu_mma.kind)});
+            for (func.extraInsts(inst.data.gpu_mma.args), 0..) |aid, idx| {
+                if (idx > 0) try w.writeAll(", ");
+                try writeInstId(w, aid);
+            }
+            try w.writeAll(")");
+        },
+        .gpu_mma_extract => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.gpu_mma_extract.mma);
+            try w.print("[{d}]", .{inst.data.gpu_mma_extract.lane});
+        },
+        .gpu_cp_async => {
+            const cp = inst.data.gpu_cp_async;
+            try w.print(" {s} [", .{@tagName(cp.mode)});
+            try writeInstId(w, cp.dst_shared);
+            try w.writeAll("], [");
+            try writeInstId(w, cp.src_global);
+            try w.writeAll("]");
+        },
+        .gpu_cp_async_ctl => {
+            const ctl = inst.data.gpu_cp_async_ctl;
+            try w.print(" {s}", .{@tagName(ctl.op)});
+            if (ctl.op == .wait_group) try w.print(" {d}", .{ctl.count});
+        },
+        .gpu_ldmatrix => {
+            const lm = inst.data.gpu_ldmatrix;
+            try w.print(" {s} [", .{@tagName(lm.kind)});
+            try writeInstId(w, lm.ptr);
+            try w.writeAll("]");
+        },
+        .gpu_ldmatrix_extract => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.gpu_ldmatrix_extract.tok);
+            try w.print("[{d}]", .{inst.data.gpu_ldmatrix_extract.lane});
+        },
         .gpu_atomic => {
             const at = inst.data.gpu_atomic;
             try w.print(" {s} [", .{@tagName(at.op)});

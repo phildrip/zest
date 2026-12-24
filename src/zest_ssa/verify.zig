@@ -180,6 +180,7 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                 inst_pos: []const u32,
                 use_bb: BlockId,
                 use_pos: u32,
+                use_op: ir.Opcode,
                 is_reachable: bool,
                 num_insts: usize,
             };
@@ -189,6 +190,7 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                 .inst_pos = inst_pos,
                 .use_bb = bb,
                 .use_pos = use_pos,
+                .use_op = inst.op,
                 .is_reachable = is_reachable,
                 .num_insts = num_insts,
             };
@@ -200,6 +202,9 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                     if (def_pos == std.math.maxInt(u32)) return error.InvalidInstRef;
                     const def = c.func.instConst(op_id);
                     if (def.ty == .void) return error.VoidValueUse;
+                    // Opaque `.gpu_mma` / `.gpu_ldmatrix` tokens may only be consumed by their matching extract op.
+                    if (def.op == .gpu_mma and c.use_op != .gpu_mma_extract) return error.TypeMismatch;
+                    if (def.op == .gpu_ldmatrix and c.use_op != .gpu_ldmatrix_extract) return error.TypeMismatch;
                     if (!c.is_reachable) return;
                     if (!c.cfg.isReachable(def.block)) return error.UseDoesNotDominate;
                     if (def.block == c.use_bb) {
@@ -227,7 +232,9 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                             return error.BlockArgCountMismatch;
                         }
                         for (edge_args, target_blk.params.items) |arg_id, param_id| {
-                            if (c.func.instConst(arg_id).ty != c.func.instConst(param_id).ty) {
+                            const arg_inst = c.func.instConst(arg_id);
+                            if (arg_inst.op == .gpu_mma or arg_inst.op == .gpu_ldmatrix) return error.TypeMismatch;
+                            if (arg_inst.ty != c.func.instConst(param_id).ty) {
                                 return error.BlockArgTypeMismatch;
                             }
                         }
@@ -286,6 +293,7 @@ fn verifyExtraBounds(func: *const Func, inst: *const Inst, num_blocks: usize) Ve
             try checkExtraRange(func, inst.data.call.args);
         },
         .call_indirect => try checkExtraRange(func, inst.data.call.args),
+        .gpu_mma => try checkExtraRange(func, inst.data.gpu_mma.args),
         .ret => try checkExtraRange(func, inst.data.ret.vals),
         else => {},
     }
@@ -615,6 +623,49 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 .iadd, .smax, .umax => if (!inst.ty.isInt() or inst.ty == .i1 or inst.ty == .i128) return error.TypeMismatch,
                 .broadcast_first => if (inst.ty == .void or inst.ty.isVector() or inst.ty == .ptr) return error.TypeMismatch,
             }
+        },
+        .gpu_mma => {
+            if (inst.ty != .i64) return error.TypeMismatch;
+            const args = func.extraInsts(inst.data.gpu_mma.args);
+            switch (inst.data.gpu_mma.kind) {
+                .m16n8k16_f16_f32 => {
+                    if (args.len != 10) return error.TypeMismatch;
+                    for (args[0..6]) |aid| {
+                        if (func.instConst(aid).ty != .i32) return error.TypeMismatch;
+                    }
+                    for (args[6..10]) |cid| {
+                        if (func.instConst(cid).ty != .f32) return error.TypeMismatch;
+                    }
+                },
+            }
+        },
+        .gpu_mma_extract => {
+            const ex = inst.data.gpu_mma_extract;
+            if (inst.ty != .f32 or ex.lane >= 4) return error.TypeMismatch;
+            if (func.instConst(ex.mma).op != .gpu_mma) return error.TypeMismatch;
+        },
+        .gpu_cp_async => {
+            const cp = inst.data.gpu_cp_async;
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(cp.dst_shared).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(cp.src_global).ty != .ptr) return error.TypeMismatch;
+        },
+        .gpu_cp_async_ctl => {
+            const ctl = inst.data.gpu_cp_async_ctl;
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (ctl.op == .commit_group and ctl.count != 0) return error.TypeMismatch;
+        },
+        .gpu_ldmatrix => {
+            const lm = inst.data.gpu_ldmatrix;
+            if (inst.ty != .i64) return error.TypeMismatch;
+            if (func.instConst(lm.ptr).ty != .ptr) return error.TypeMismatch;
+        },
+        .gpu_ldmatrix_extract => {
+            const ex = inst.data.gpu_ldmatrix_extract;
+            if (inst.ty != .i32) return error.TypeMismatch;
+            const tok_inst = func.instConst(ex.tok);
+            if (tok_inst.op != .gpu_ldmatrix) return error.TypeMismatch;
+            if (ex.lane >= tok_inst.data.gpu_ldmatrix.kind.numRegs()) return error.TypeMismatch;
         },
         .gpu_atomic => {
             const at = inst.data.gpu_atomic;

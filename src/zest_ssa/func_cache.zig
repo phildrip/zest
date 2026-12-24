@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 20;
+pub const CACHE_FORMAT_VERSION: u32 = 22;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -377,7 +377,7 @@ pub fn computeKey(
     //    structurally identical monomorphized generics can share a cache entry).
     hashU8(&h, func.target.ptr_bits);
     hashU8(&h, @backingInt(func.target.endian));
-    hashU8(&h, @intFromEnum(func.abi_cc));
+    hashU8(&h, @backingInt(func.abi_cc));
     hashBool(&h, func.zest_verified);
     hashBool(&h, func.a64_sret);
     hashU64(&h, func.param_const_ro_mask);
@@ -648,6 +648,33 @@ pub fn computeKey(
             .gpu_subgroup => {
                 hashU8(&h, @backingInt(inst.data.gpu_subgroup.op));
                 hashU32(&h, @backingInt(inst.data.gpu_subgroup.a));
+            },
+            .gpu_mma => {
+                hashU8(&h, @backingInt(inst.data.gpu_mma.kind));
+                const args = func.extraInsts(inst.data.gpu_mma.args);
+                hashU32(&h, @intCast(args.len));
+                for (args) |aid| hashU32(&h, @backingInt(aid));
+            },
+            .gpu_mma_extract => {
+                hashU32(&h, @backingInt(inst.data.gpu_mma_extract.mma));
+                hashU8(&h, inst.data.gpu_mma_extract.lane);
+            },
+            .gpu_cp_async => {
+                hashU8(&h, @backingInt(inst.data.gpu_cp_async.mode));
+                hashU32(&h, @backingInt(inst.data.gpu_cp_async.dst_shared));
+                hashU32(&h, @backingInt(inst.data.gpu_cp_async.src_global));
+            },
+            .gpu_cp_async_ctl => {
+                hashU8(&h, @backingInt(inst.data.gpu_cp_async_ctl.op));
+                hashU8(&h, inst.data.gpu_cp_async_ctl.count);
+            },
+            .gpu_ldmatrix => {
+                hashU8(&h, @backingInt(inst.data.gpu_ldmatrix.kind));
+                hashU32(&h, @backingInt(inst.data.gpu_ldmatrix.ptr));
+            },
+            .gpu_ldmatrix_extract => {
+                hashU32(&h, @backingInt(inst.data.gpu_ldmatrix_extract.tok));
+                hashU8(&h, inst.data.gpu_ldmatrix_extract.lane);
             },
             .gpu_atomic => {
                 hashU8(&h, @backingInt(inst.data.gpu_atomic.op));

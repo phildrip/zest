@@ -60,9 +60,23 @@ test "push-constant ABI layouts match Zest PTX kernels" {
 
     // Verify GlobalSlice/ConstGlobalSlice internal offsets match ld.param offsets in PTX.
     try testing.expectEqual(@as(usize, 0), @offsetOf(gk.ConstGlobalSlice(f32), "addr"));
-    try testing.expectEqual(@as(usize, 8), @offsetOf(gk.ConstGlobalSlice(f32), "len"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(gk.ConstGlobalSlice(f32), "elem_count"));
     try testing.expectEqual(@as(usize, 0), @offsetOf(gk.GlobalSlice(f32), "addr"));
-    try testing.expectEqual(@as(usize, 8), @offsetOf(gk.GlobalSlice(f32), "len"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(gk.GlobalSlice(f32), "elem_count"));
+
+    // Verify `len()` / `length()` and `isAligned` without exposing raw 64-bit GPU address bits.
+    const c_aligned = gk.ConstGlobalSlice(u16).init(0x1000_0010, 64);
+    const c_unaligned = gk.ConstGlobalSlice(u16).init(0x1000_0008, 64);
+    try testing.expectEqual(@as(u32, 64), c_aligned.len());
+    try testing.expectEqual(@as(u32, 64), c_aligned.length());
+    try testing.expect(c_aligned.isAligned(16));
+    try testing.expect(!c_unaligned.isAligned(16));
+    try testing.expect(c_unaligned.isAligned(8));
+    const m_aligned = gk.GlobalSlice(f32).init(0x2000_0020, 64);
+    try testing.expectEqual(@as(u32, 64), m_aligned.len());
+    try testing.expectEqual(@as(u32, 64), m_aligned.length());
+    try testing.expect(m_aligned.isAligned(32));
+    try testing.expect(!m_aligned.isAligned(64));
 }
 
 test "checkedByteSize rejects overflow and handles zero" {
@@ -88,15 +102,22 @@ test "zero-length Buffer handles metadata, upload, download, and double deinit c
 
     var one: [1]f32 = .{1.0};
     try testing.expectError(error.LengthMismatch, buf.upload(&one));
+    try testing.expectError(error.LengthMismatch, buf.uploadAt(0, &one));
+    try testing.expectError(error.Overflow, buf.uploadAt(std.math.maxInt(usize), &one));
     try testing.expectError(error.LengthMismatch, buf.download(&one));
 
     buf.deinit();
     buf.deinit();
 }
 
-test "CudaDevice.init degrades cleanly when no NVIDIA driver is installed" {
+test "cuda.Device.init degrades cleanly when no NVIDIA driver is installed" {
     const builtin = @import("builtin");
-    var dev = cuda.CudaDevice.init(0) catch |err| switch (err) {
+    // Verify compatibility aliases resolve identically to primary Device/Error types.
+    comptime {
+        std.debug.assert(cuda.CudaDevice == cuda.Device);
+        std.debug.assert(cuda.CudaError == cuda.Error);
+    }
+    var dev = cuda.Device.init(0) catch |err| switch (err) {
         error.CudaDriverUnavailable, error.CudaInvalidDevice => {
             if (!cuda.cuda_dynlib_supported) {
                 try testing.expectEqual(error.CudaDriverUnavailable, err);
@@ -130,12 +151,12 @@ test "cuda_dynlib_supported gates non-Linux, !link_libc, and static musl" {
         !(builtin.abi == .musl and builtin.link_mode == .static);
     try testing.expectEqual(expected, cuda.cuda_dynlib_supported);
     if (!expected) {
-        try testing.expectError(error.CudaDriverUnavailable, cuda.CudaDevice.init(0));
+        try testing.expectError(error.CudaDriverUnavailable, cuda.Device.init(0));
     }
 }
 
 test "Function.launch and Module.loadPtx validate arguments before calling driver" {
-    var dev: cuda.CudaDevice = .{
+    var dev: cuda.Device = .{
         .lib = if (cuda.cuda_dynlib_supported) undefined else {},
         .api = undefined,
         .ctx = null,
@@ -157,14 +178,27 @@ test "Function.launch and Module.loadPtx validate arguments before calling drive
     // Misaligned buffer larger than the 256-byte aligned stack staging buffer must fail cleanly.
     var raw_big: [265]u8 align(8) = @splat(0);
     try testing.expectError(error.InvalidArgument, fake_fn.launch(.{ 1, 1, 1 }, .{ 64, 1, 1 }, raw_big[1..]));
+    try testing.expectError(error.InvalidArgument, fake_fn.launchWithShared(.{ 0, 1, 1 }, .{ 64, 1, 1 }, 65536, &.{}));
+    try testing.expectError(error.CudaDriverUnavailable, fake_fn.launchWithShared(.{ 1, 1, 1 }, .{ 64, 1, 1 }, 65536, &.{}));
+    try testing.expectError(error.InvalidArgument, fake_fn.setMaxDynamicSharedBytes(std.math.maxInt(u32)));
+    try testing.expectError(error.CudaDriverUnavailable, fake_fn.setMaxDynamicSharedBytes(65536));
+
+    // Event guards validate context and null handles cleanly without touching driver symbols.
+    try testing.expectError(error.CudaDriverUnavailable, cuda.Event.init(&dev));
+    var empty_ev: cuda.Event = .{ .dev = &dev, .handle = null };
+    try testing.expectError(error.InvalidArgument, empty_ev.record());
+    try testing.expectError(error.InvalidArgument, empty_ev.sync());
+    try testing.expectError(error.InvalidArgument, cuda.Event.elapsedUs(&empty_ev, &empty_ev));
+    empty_ev.deinit();
+    empty_ev.deinit();
 
     // Valid arguments on a closed context must fail with CudaDriverUnavailable (never jump to api.*).
     try testing.expectError(error.CudaDriverUnavailable, fake_fn.launch(.{ 1, 1, 1 }, .{ 64, 1, 1 }, &.{}));
     try testing.expectError(error.CudaDriverUnavailable, fake_fn.sync());
 }
 
-test "post-deinit CudaDevice and child handles never call unloaded driver symbols" {
-    var dev: cuda.CudaDevice = .{
+test "post-deinit cuda.Device and child handles never call unloaded driver symbols" {
+    var dev: cuda.Device = .{
         .lib = if (cuda.cuda_dynlib_supported) undefined else {},
         .api = undefined,
         .ctx = null,

@@ -246,6 +246,19 @@ pub fn emitMslWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions)
     const func = norm.activeFunc(func_in);
     const cfg = &norm.cfg;
 
+    // Guard against OOB `.gpu_mma` ExtraRange before `gpu_uniformity` walks operands.
+    for (cfg.rpo) |bb| {
+        for (func.blockConst(bb).insts.items) |iid| {
+            const inst = func.instConst(iid);
+            if (inst.op == .gpu_mma) {
+                const range = inst.data.gpu_mma.args;
+                if (@as(u64, range.start) + @as(u64, range.len) > func.extra.items.len or range.len != 10) {
+                    return failWhy(opts, error.Unsupported, "gpu_mma m16n8k16 requires valid 10-operand ExtraRange");
+                }
+            }
+        }
+    }
+
     if (opts.check_uniformity) {
         try gpu_uniformity.verifyWithPostDom(gpa, func, cfg, norm.ipdom);
     }
@@ -269,10 +282,14 @@ pub fn emitMslWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions)
     };
 
     const msl_bytes = em.finalizeModule() catch return error.OutOfMemory;
+    // Include per-simdgroup MMA staging arrays (`half[256] + half[128] + float[128]` = 1280 B/sg)
+    // so callers and auto-tuners observe the true Metal threadgroup memory footprint.
+    const total_shared_bytes: u32 = shared.total_bytes +
+        if (em.has_mma) em.mma_max_sg * 1280 else 0;
     return .{
         .msl = msl_bytes,
         .sanitized_entry = sanitized,
-        .shared_bytes = shared.total_bytes,
+        .shared_bytes = total_shared_bytes,
         .blocks = @intCast(cfg.rpo.len),
         .ssa_vars = em.declared_vars,
         .has_barrier = em.has_barrier,
@@ -463,8 +480,8 @@ fn computeUsedValues(gpa: Allocator, func: *const Func, cfg: *const Cfg) Allocat
         for (func.blockConst(bb).insts.items) |iid| {
             const inst = func.instConst(iid);
             switch (inst.op) {
-                .block_param, .iconst, .fconst, .undef, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .ret, .trap, .unreach => {},
-                .neg, .bit_not, .clz, .ctz, .popcnt, .bswap, .bit_reverse, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+                .block_param, .iconst, .fconst, .undef, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_cp_async_ctl, .ret, .trap, .unreach => {},
+                .neg, .bit_not, .clz, .ctz, .popcnt, .bswap, .bit_reverse, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
                     used[inst.data.un.a.index()] = true;
                 },
                 .ptr_add, .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
@@ -495,6 +512,25 @@ fn computeUsedValues(gpa: Allocator, func: *const Func, cfg: *const Cfg) Allocat
                     used[inst.data.store.val.index()] = true;
                 },
                 .gpu_subgroup => used[inst.data.gpu_subgroup.a.index()] = true,
+                .gpu_mma => {
+                    const range = inst.data.gpu_mma.args;
+                    const end = @as(u64, range.start) + @as(u64, range.len);
+                    if (end <= func.extra.items.len) {
+                        for (func.extraInsts(range)) |aid| {
+                            if (aid != .none and aid.index() < used.len) used[aid.index()] = true;
+                        }
+                    }
+                },
+                .gpu_mma_extract => {
+                    const mma_id = inst.data.gpu_mma_extract.mma;
+                    if (mma_id != .none and mma_id.index() < used.len) used[mma_id.index()] = true;
+                },
+                .gpu_cp_async => {
+                    used[inst.data.gpu_cp_async.dst_shared.index()] = true;
+                    used[inst.data.gpu_cp_async.src_global.index()] = true;
+                },
+                .gpu_ldmatrix => used[inst.data.gpu_ldmatrix.ptr.index()] = true,
+                .gpu_ldmatrix_extract => used[inst.data.gpu_ldmatrix_extract.tok.index()] = true,
                 .gpu_atomic => {
                     used[inst.data.gpu_atomic.ptr.index()] = true;
                     used[inst.data.gpu_atomic.val.index()] = true;
@@ -597,6 +633,8 @@ const Emitter = struct {
     used_helpers: UsedHelpers = .{},
     has_barrier: bool = false,
     has_simd_ops: bool = false,
+    has_mma: bool = false,
+    mma_max_sg: u32 = 0,
     declared_vars: u32 = 0,
     next_tmp: u32 = 0,
 
@@ -749,6 +787,54 @@ const Emitter = struct {
                     .gpu_subgroup => {
                         try self.validateSubgroupType(inst.data.gpu_subgroup.op, inst.ty);
                     },
+                    .f16_to_f32 => {
+                        const src_ty = self.func.instConst(inst.data.un.a).ty;
+                        if (inst.ty != .f32 or (src_ty != .i16 and src_ty != .i32)) {
+                            return failWhy(self.opts, error.Unsupported, "MSL f16_to_f32 requires i16/i32 -> f32");
+                        }
+                    },
+                    .gpu_mma => {
+                        if (inst.ty != .i64) {
+                            return failWhy(self.opts, error.Unsupported, "gpu_mma result must be opaque i64 token");
+                        }
+                        const range = inst.data.gpu_mma.args;
+                        const end = @as(u64, range.start) + @as(u64, range.len);
+                        if (end > self.func.extra.items.len or range.len != 10) {
+                            return failWhy(self.opts, error.Unsupported, "gpu_mma m16n8k16 requires valid 10-operand ExtraRange");
+                        }
+                        const args = self.func.extraInsts(range);
+                        for (args[0..6]) |aid| {
+                            if (self.func.instConst(aid).ty != .i32) {
+                                return failWhy(self.opts, error.Unsupported, "gpu_mma matrix operands must be i32");
+                            }
+                        }
+                        for (args[6..10]) |cid| {
+                            if (self.func.instConst(cid).ty != .f32) {
+                                return failWhy(self.opts, error.Unsupported, "gpu_mma accumulator operands must be f32");
+                            }
+                        }
+                        const wg = self.opts.workgroup_size;
+                        const wg_total: u64 = @as(u64, wg[0]) * @as(u64, wg[1]) * @as(u64, wg[2]);
+                        if (wg_total == 0 or (wg_total % 32) != 0) {
+                            return failWhy(self.opts, error.Unsupported, "MSL simdgroup MMA requires workgroup_size divisible by 32");
+                        }
+                        const max_sg: u32 = @intCast(wg_total / 32);
+                        const stage_bytes: u64 = @as(u64, max_sg) * 1280;
+                        if (@as(u64, self.shared.total_bytes) + stage_bytes > max_shared_bytes) {
+                            return failWhy(self.opts, error.Unsupported, "MSL threadgroup memory + MMA staging exceeds 32 KiB limit");
+                        }
+                        self.has_mma = true;
+                        self.mma_max_sg = max_sg;
+                        self.has_simd_ops = true;
+                        self.used_builtins.lane = true;
+                        self.used_builtins.sgid = true;
+                    },
+                    .gpu_mma_extract => {
+                        const ex = inst.data.gpu_mma_extract;
+                        if (inst.ty != .f32 or ex.lane >= 4 or self.func.instConst(ex.mma).op != .gpu_mma) {
+                            return failWhy(self.opts, error.Unsupported, "invalid gpu_mma_extract in MSL emitter");
+                        }
+                    },
                     .icmp => {
                         const a_id = inst.data.icmp.a;
                         const b_id = inst.data.icmp.b;
@@ -770,6 +856,32 @@ const Emitter = struct {
                         }
                     },
                     else => return failWhy(self.opts, error.Unsupported, "unsupported opcode for MSL backend"),
+                }
+                // Defense in depth for unverified IR: reject escaping opaque `.gpu_mma` tokens.
+                const UseCheck = struct { func: *const Func, opts: EmitOptions, use_op: ir.Opcode };
+                var uctx: UseCheck = .{ .func = self.func, .opts = self.opts, .use_op = inst.op };
+                try self.func.forEachOperand(inst, &uctx, EmitError, struct {
+                    fn cb(c: *UseCheck, op_id: InstId) EmitError!void {
+                        if (op_id == .none or op_id.index() >= c.func.insts.items.len) {
+                            return failWhy(c.opts, error.Unsupported, "invalid operand ref in MSL emitter");
+                        }
+                        if (c.func.instConst(op_id).op == .gpu_mma and c.use_op != .gpu_mma_extract) {
+                            return failWhy(c.opts, error.Unsupported, "gpu_mma opaque token may only be consumed by gpu_mma_extract");
+                        }
+                    }
+                }.cb);
+                if (inst.op.isTerminator()) {
+                    const EdgeCheck = struct { func: *const Func, opts: EmitOptions };
+                    var ectx: EdgeCheck = .{ .func = self.func, .opts = self.opts };
+                    try self.func.forEachSuccEdge(inst, &ectx, EmitError, struct {
+                        fn cb(c: *EdgeCheck, _: BlockId, args_r: ExtraRange) EmitError!void {
+                            for (c.func.extraInsts(args_r)) |aid| {
+                                if (c.func.instConst(aid).op == .gpu_mma) {
+                                    return failWhy(c.opts, error.Unsupported, "gpu_mma opaque token cannot escape across block edges");
+                                }
+                            }
+                        }
+                    }.cb);
                 }
             }
         }
@@ -834,7 +946,17 @@ const Emitter = struct {
             }
             for (blk.insts.items) |iid| {
                 const inst = self.func.instConst(iid);
-                if (inst.op.isTerminator() or inst.ty == .void or !self.is_used[iid.index()]) continue;
+                if (inst.op.isTerminator() or inst.ty == .void) continue;
+                // `.gpu_mma` has side effects and is always emitted even with 0 extract consumers,
+                // so declare its 4 output locals regardless of `self.is_used`.
+                if (inst.op == .gpu_mma) {
+                    try dw.print("    float _zest_mma_d{d}_0 = 0.0f, _zest_mma_d{d}_1 = 0.0f, _zest_mma_d{d}_2 = 0.0f, _zest_mma_d{d}_3 = 0.0f;\n", .{
+                        iid.index(), iid.index(), iid.index(), iid.index(),
+                    });
+                    self.declared_vars += 4;
+                    continue;
+                }
+                if (!self.is_used[iid.index()]) continue;
                 try dw.print("    {s} v{d} = {s};\n", .{ mslLocalType(inst.ty).?, iid.index(), mslZeroLit(inst.ty) });
                 self.declared_vars += 1;
             }
@@ -917,6 +1039,73 @@ const Emitter = struct {
                 \\
             );
         }
+        if (self.has_mma) {
+            // Stages PTX m16n8k16 fragments through per-simdgroup threadgroup tiles and
+            // executes 4 native Apple Silicon `simdgroup_multiply_accumulate` 8x8 ops.
+            // Trailing simdgroup_barrier prevents WAR races between consecutive MMAs.
+            try w.writeAll(
+                \\static inline void __zest_mma_m16n8k16_f16_f32(
+                \\    threadgroup half* smem_a,
+                \\    threadgroup half* smem_b,
+                \\    threadgroup float* smem_d,
+                \\    uint lane,
+                \\    uint a0, uint a1, uint a2, uint a3,
+                \\    uint b0, uint b1,
+                \\    float c0, float c1, float c2, float c3,
+                \\    thread float& d0, thread float& d1, thread float& d2, thread float& d3
+                \\) {
+                \\    const uint grp = lane >> 2u;
+                \\    const uint tid = lane & 3u;
+                \\    const uint k_lo = tid << 1u;
+                \\    const uint k_hi = k_lo + 8u;
+                \\    const uint r_lo = grp;
+                \\    const uint r_hi = grp + 8u;
+                \\    smem_a[r_lo * 16u + k_lo]      = as_type<half>(static_cast<ushort>(a0 & 0xffffu));
+                \\    smem_a[r_lo * 16u + k_lo + 1u] = as_type<half>(static_cast<ushort>(a0 >> 16u));
+                \\    smem_a[r_hi * 16u + k_lo]      = as_type<half>(static_cast<ushort>(a1 & 0xffffu));
+                \\    smem_a[r_hi * 16u + k_lo + 1u] = as_type<half>(static_cast<ushort>(a1 >> 16u));
+                \\    smem_a[r_lo * 16u + k_hi]      = as_type<half>(static_cast<ushort>(a2 & 0xffffu));
+                \\    smem_a[r_lo * 16u + k_hi + 1u] = as_type<half>(static_cast<ushort>(a2 >> 16u));
+                \\    smem_a[r_hi * 16u + k_hi]      = as_type<half>(static_cast<ushort>(a3 & 0xffffu));
+                \\    smem_a[r_hi * 16u + k_hi + 1u] = as_type<half>(static_cast<ushort>(a3 >> 16u));
+                \\    smem_b[k_lo * 8u + grp]        = as_type<half>(static_cast<ushort>(b0 & 0xffffu));
+                \\    smem_b[(k_lo + 1u) * 8u + grp] = as_type<half>(static_cast<ushort>(b0 >> 16u));
+                \\    smem_b[k_hi * 8u + grp]        = as_type<half>(static_cast<ushort>(b1 & 0xffffu));
+                \\    smem_b[(k_hi + 1u) * 8u + grp] = as_type<half>(static_cast<ushort>(b1 >> 16u));
+                \\    const uint c_col = tid << 1u;
+                \\    smem_d[r_lo * 8u + c_col]      = c0;
+                \\    smem_d[r_lo * 8u + c_col + 1u] = c1;
+                \\    smem_d[r_hi * 8u + c_col]      = c2;
+                \\    smem_d[r_hi * 8u + c_col + 1u] = c3;
+                \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                \\    metal::simdgroup_half8x8 a_t0, a_t1, a_b0, a_b1, b_0, b_1;
+                \\    metal::simdgroup_float8x8 d_t, d_b;
+                \\    metal::simdgroup_load(a_t0, smem_a + 0u, 16u);
+                \\    metal::simdgroup_load(a_t1, smem_a + 8u, 16u);
+                \\    metal::simdgroup_load(a_b0, smem_a + 128u, 16u);
+                \\    metal::simdgroup_load(a_b1, smem_a + 136u, 16u);
+                \\    metal::simdgroup_load(b_0, smem_b + 0u, 8u);
+                \\    metal::simdgroup_load(b_1, smem_b + 64u, 8u);
+                \\    metal::simdgroup_load(d_t, smem_d + 0u, 8u);
+                \\    metal::simdgroup_load(d_b, smem_d + 64u, 8u);
+                \\    metal::simdgroup_multiply_accumulate(d_t, a_t0, b_0, d_t);
+                \\    metal::simdgroup_multiply_accumulate(d_t, a_t1, b_1, d_t);
+                \\    metal::simdgroup_multiply_accumulate(d_b, a_b0, b_0, d_b);
+                \\    metal::simdgroup_multiply_accumulate(d_b, a_b1, b_1, d_b);
+                \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                \\    metal::simdgroup_store(d_t, smem_d + 0u, 8u);
+                \\    metal::simdgroup_store(d_b, smem_d + 64u, 8u);
+                \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                \\    d0 = smem_d[r_lo * 8u + c_col];
+                \\    d1 = smem_d[r_lo * 8u + c_col + 1u];
+                \\    d2 = smem_d[r_hi * 8u + c_col];
+                \\    d3 = smem_d[r_hi * 8u + c_col + 1u];
+                \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                \\}
+                \\
+                \\
+            );
+        }
 
         try w.print("kernel void {s}(", .{self.sanitized_entry});
         var first_param = true;
@@ -950,6 +1139,11 @@ const Emitter = struct {
                 self.shared.max_align,
                 self.shared.total_bytes,
             });
+        }
+        if (self.has_mma) {
+            try w.print("    threadgroup half _zest_mma_a[{d}][256];\n", .{self.mma_max_sg});
+            try w.print("    threadgroup half _zest_mma_b[{d}][128];\n", .{self.mma_max_sg});
+            try w.print("    threadgroup float _zest_mma_d[{d}][128];\n", .{self.mma_max_sg});
         }
         if (self.decls.written().len > 0) {
             try w.writeAll(self.decls.written());
@@ -1136,6 +1330,39 @@ const Emitter = struct {
                 self.has_simd_ops = true;
                 try self.emitSubgroup(w, indent, iid, inst.ty, inst.data.gpu_subgroup.op, inst.data.gpu_subgroup.a);
             },
+            .gpu_mma => {
+                const args = self.func.extraInsts(inst.data.gpu_mma.args);
+                if (self.single_block) {
+                    try w.print("{s}float _zest_mma_d{d}_0 = 0.0f, _zest_mma_d{d}_1 = 0.0f, _zest_mma_d{d}_2 = 0.0f, _zest_mma_d{d}_3 = 0.0f;\n", .{
+                        indent, iid.index(), iid.index(), iid.index(), iid.index(),
+                    });
+                }
+                try w.print(
+                    "{s}__zest_mma_m16n8k16_f16_f32(_zest_mma_a[__zest_sgid], _zest_mma_b[__zest_sgid], _zest_mma_d[__zest_sgid], __zest_lane, v{d}, v{d}, v{d}, v{d}, v{d}, v{d}, v{d}, v{d}, v{d}, v{d}, _zest_mma_d{d}_0, _zest_mma_d{d}_1, _zest_mma_d{d}_2, _zest_mma_d{d}_3);\n",
+                    .{
+                        indent,
+                        args[0].index(),
+                        args[1].index(),
+                        args[2].index(),
+                        args[3].index(),
+                        args[4].index(),
+                        args[5].index(),
+                        args[6].index(),
+                        args[7].index(),
+                        args[8].index(),
+                        args[9].index(),
+                        iid.index(),
+                        iid.index(),
+                        iid.index(),
+                        iid.index(),
+                    },
+                );
+            },
+            .gpu_mma_extract => {
+                const ex = inst.data.gpu_mma_extract;
+                try self.beginAssign(w, indent, iid, .f32);
+                try w.print("_zest_mma_d{d}_{d};\n", .{ ex.mma.index(), ex.lane });
+            },
             .gpu_atomic => try self.emitGpuAtomic(w, indent, iid, inst.ty, inst.data.gpu_atomic),
             .atomic_rmw => try self.emitAtomicRmw(w, indent, iid, inst.ty, inst.data.atomic_rmw),
             .atomic_cmpxchg => try self.emitAtomicCmpXchg(w, indent, iid, inst.ty, inst.data.atomic_cmpxchg),
@@ -1234,7 +1461,7 @@ const Emitter = struct {
                 try self.beginAssign(w, indent, iid, inst.ty);
                 try w.print("(v{d} ? v{d} : v{d});\n", .{ sel.cond.index(), sel.t.index(), sel.f.index() });
             },
-            .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
+            .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
                 try self.emitCast(w, indent, iid, inst.op, inst.ty, inst.data.un.a);
             },
             .jmp => {
@@ -1917,6 +2144,10 @@ const Emitter = struct {
                 try w.writeAll("static_cast<float>(");
                 try self.writeUnsignedExpr(w, src_id);
                 try w.writeAll(");\n");
+            },
+            .f16_to_f32 => {
+                if (dst_ty != .f32) return failWhy(self.opts, error.Unsupported, "MSL f16_to_f32 requires f32 destination");
+                try w.print("static_cast<float>(as_type<half>(static_cast<ushort>(v{d} & 0xffffu)));\n", .{src});
             },
             .float_to_int_s => {
                 if (dst_ty == .i1) return failWhy(self.opts, error.Unsupported, "float_to_int to i1 unsupported");

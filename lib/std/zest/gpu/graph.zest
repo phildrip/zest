@@ -1,0 +1,1409 @@
+//! Pure Core Zest (`.zest`, `-fzest`-verified) lazy compute-graph op-fusion
+//! optimizer and static 256-byte-aligned `GpuArena` lifetime planner.
+//!
+//! Why: Transformer and MoE inference submits dozens of tiny dependent kernels per
+//! layer (residual adds, RMSNorms, Q/K/V projections, Gate+Up+GeGLU, post-FFN
+//! chains) and historically allocates a dedicated GPU buffer for every intermediate
+//! activation. Capturing a layer into a flat, zero-allocation compute graph lets
+//! one portable Core Zest pass collapse producer-consumer chains into fused
+//! super-ops (cutting dispatch overhead) and statically alias non-overlapping
+//! `.scratch` buffers inside a single 256-byte-aligned arena (cutting peak VRAM).
+//!
+//! How:
+//! - Zero `@import("std")`, zero heap allocation, zero raw pointers, zero `bool`
+//!   configuration fields; all storage lives in fixed-capacity flat POD arrays.
+//! - All geometry and offset arithmetic uses `@addWithOverflow` / `@mulWithOverflow`
+//!   so adversarial buffer sizes and dimensions fail cleanly with `Error`.
+//! - Every fusion rule verifies buffer role, reference counts, `max_inputs`/
+//!   `max_outputs` capacity, `ExecHint` compatibility, and subgraph convexity
+//!   (`isConvexSet`) so fusion can never drop an observable output, clobber a live
+//!   reader, or introduce a dependency cycle.
+//! - `planMemory()` computes a deterministic Kahn topological order over active
+//!   nodes, derives conservative inclusive `[first_use, last_use]` liveness spans
+//!   for live `.scratch` buffers, and packs them largest-first using exact
+//!   first-fit 256-byte-aligned interval coloring. `verifyArenaPlan()` provides an
+//!   independent O(N^2) safety proof of alignment, bounds, liveness, and pairwise
+//!   non-overlap.
+
+/// Compact index identifying an `OpNode` within `Graph.nodes`.
+pub const NodeId = u16;
+
+/// Sentinel value representing the absence of a node (e.g. external buffer producer
+/// or an active node that has not been fused into another).
+pub const invalid_node: NodeId = 0xFFFF;
+
+/// Compact index identifying a `BufDesc` within `Graph.bufs`.
+pub const BufId = u16;
+
+/// Sentinel value representing the absence of a buffer or an unset liveness step.
+pub const invalid_buf: BufId = 0xFFFF;
+
+/// Sentinel value representing an unassigned topological execution step.
+const invalid_step: u16 = 0xFFFF;
+
+/// Fixed upper bound on nodes in a single `Graph` (fits in stack/POD memory).
+pub const max_nodes: usize = 256;
+
+/// Fixed upper bound on buffers in a single `Graph`.
+pub const max_bufs: usize = 256;
+
+/// Maximum distinct input buffers recorded on any single primitive or fused `OpNode`.
+pub const max_inputs: usize = 4;
+
+/// Maximum distinct output buffers recorded on any single primitive or fused `OpNode`.
+pub const max_outputs: usize = 4;
+
+/// Hardware buffer/descriptor alignment required across AMD KFD, CUDA, Vulkan, and Metal.
+pub const arena_align: u64 = 256;
+
+/// Primitive and fused operation tags stored in `OpNode.op`.
+///
+/// Unfused ops describe atomic GPU/CPU kernels; `fused_*` variants are emitted by
+/// `Graph.fuse` to represent multi-op super-kernels that eliminate global
+/// memory round-trips and dispatch launches.
+pub const OpKind = enum(u8) {
+    matmul,
+    gemv_q4,
+    rmsnorm,
+    residual_add,
+    residual_scale,
+    rope,
+    attention,
+    geglu,
+    silu,
+    mul,
+    add,
+    copy,
+    moe_router,
+    moe_expert_gemv,
+    lm_head,
+    /// `residual_add -> rmsnorm`, preserving the residual buffer when still read.
+    fused_residual_rmsnorm,
+    /// `residual_add`/`add -> 3x rmsnorm` sharing the exact same residual output.
+    fused_triple_rmsnorm,
+    /// `add`/`residual_add -> rmsnorm -> residual_scale` post-FFN collapse.
+    fused_ffn_post,
+    /// Three `matmul`/`gemv_q4` projections sharing activation input and `(m, k)`.
+    fused_qkv_proj,
+    /// Two `matmul`/`gemv_q4` projections sharing activation input feeding `geglu`.
+    fused_gate_up_geglu,
+    /// Adjacent pure elementwise ops connected by a single-consumer `.scratch` tensor.
+    fused_elemwise_chain,
+};
+
+/// Lifetime and ownership classification for a graph buffer.
+///
+/// Only `.scratch` buffers are aliased inside `GpuArena`; `.input`, `.weight`, and
+/// `.output` buffers are externally owned and treated as live for the entire graph.
+pub const BufRole = enum(u8) {
+    input,
+    weight,
+    output,
+    scratch,
+};
+
+/// Liveness state of an `OpNode` slot in `Graph.nodes`.
+pub const NodeState = enum(u8) {
+    active,
+    fused_away,
+};
+
+/// Execution placement preference controlling heterogeneous fusion compatibility.
+///
+/// Nodes pinned to `.gpu_only` and `.cpu_only` are never merged together; `.auto`
+/// adopts the partner's explicit placement hint when fused.
+pub const ExecHint = enum(u8) {
+    auto,
+    gpu_only,
+    cpu_only,
+    hetero_split,
+};
+
+/// Errors returned by graph construction, validation, fusion, and arena planning.
+pub const Error = error{
+    TooManyNodes,
+    TooManyBufs,
+    InvalidBuf,
+    InvalidNode,
+    BufferSizeOverflow,
+    CycleDetected,
+    ArenaOverflow,
+};
+
+/// Static metadata and planned arena placement for one tensor buffer.
+///
+/// `first_use` and `last_use` are inclusive topological step indices for live
+/// `.scratch` buffers (and `0xFFFF` for dead/eliminated scratch buffers).
+pub const BufDesc = struct {
+    size_bytes: u64,
+    role: BufRole,
+    producer: NodeId,
+    first_use: u16,
+    last_use: u16,
+    arena_offset: u64,
+};
+
+/// Flat fixed-width operation node inside `Graph`.
+///
+/// All tensor edges are compact `BufId` indices; when `state == .fused_away`,
+/// `fused_into` points to the surviving super-op node that absorbed this work.
+pub const OpNode = struct {
+    op: OpKind,
+    state: NodeState,
+    hint: ExecHint,
+    m: u32,
+    n: u32,
+    k: u32,
+    input_count: u8,
+    output_count: u8,
+    inputs: [max_inputs]BufId,
+    outputs: [max_outputs]BufId,
+    fused_into: NodeId,
+};
+
+/// Deterministic accounting report produced by `Graph.fuse`.
+pub const FusionStats = struct {
+    initial_active_nodes: u16,
+    final_active_nodes: u16,
+    dispatches_eliminated: u16,
+    residual_rmsnorm_fusions: u16,
+    triple_rmsnorm_fusions: u16,
+    ffn_post_fusions: u16,
+    qkv_fusions: u16,
+    gate_up_geglu_fusions: u16,
+    elemwise_fusions: u16,
+};
+
+/// Summary of static `GpuArena` scratch-memory planning returned by `planMemory`.
+///
+/// `naive_scratch_bytes` sums the 256-byte-aligned sizes of all originally declared
+/// `.scratch` buffers so `savings_pct_x10` (integer tenths of a percent, e.g. `542`
+/// = `54.2%`) captures both fusion-eliminated intermediates and lifetime aliasing.
+pub const ArenaPlan = struct {
+    naive_scratch_bytes: u64,
+    planned_arena_bytes: u64,
+    scratch_buf_count: u16,
+    reused_buf_count: u16,
+    savings_pct_x10: u16,
+};
+
+/// Half-open byte interval `[start, end)` occupied by a conflicting scratch buffer.
+const ByteSpan = struct {
+    start: u64,
+    end: u64,
+};
+
+/// Fixed-size set of unique `BufId`s used when assembling fused node inputs/outputs.
+const BufSet = struct {
+    items: [max_inputs]BufId = @splat(invalid_buf),
+    len: usize = 0,
+
+    fn contains(self: *const BufSet, id: BufId) bool {
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            if (self.items[i] == id) return true;
+        }
+        return false;
+    }
+
+    fn pushUnique(self: *BufSet, id: BufId) bool {
+        if (self.contains(id)) return true;
+        if (self.len >= max_inputs) return false;
+        self.items[self.len] = id;
+        self.len += 1;
+        return true;
+    }
+};
+
+/// Rounds `size_bytes` up to a multiple of `arena_align` (256 bytes) with overflow checking.
+pub fn alignUp256(size_bytes: u64) Error!u64 {
+    const rem = size_bytes & (arena_align - 1);
+    if (rem == 0) return size_bytes;
+    const sum = @addWithOverflow(size_bytes, arena_align - rem);
+    if (sum[1] != 0) return error.BufferSizeOverflow;
+    return sum[0];
+}
+
+/// Saturating `u32` addition used when combining projection output widths (`n`).
+fn saturatingAddU32(a: u32, b: u32) u32 {
+    const sum = @addWithOverflow(a, b);
+    if (sum[1] != 0) return 0xFFFF_FFFF;
+    return sum[0];
+}
+
+/// Returns whether two execution hints can merge into one fused super-op and yields
+/// the resulting hint, or `null` when explicitly incompatible (e.g. GPU vs CPU).
+fn mergeHints(a: ExecHint, b: ExecHint) ?ExecHint {
+    if (a == .auto) return b;
+    if (b == .auto) return a;
+    if (a == b) return a;
+    return null;
+}
+
+/// Returns whether `op` is a pure elementwise kernel eligible for `fused_elemwise_chain`.
+fn isElemwiseOp(op: OpKind) bool {
+    return switch (op) {
+        .silu, .mul, .add, .residual_scale, .fused_elemwise_chain => true,
+        else => false,
+    };
+}
+
+/// Returns whether `op` is a linear projection eligible for QKV or Gate+Up fusion.
+fn isProjOp(op: OpKind) bool {
+    return switch (op) {
+        .matmul, .gemv_q4 => true,
+        else => false,
+    };
+}
+
+/// Returns true if `a` and `b` are inclusively overlapping liveness intervals.
+fn intervalsOverlap(a_first: u16, a_last: u16, b_first: u16, b_last: u16) bool {
+    return a_first <= b_last and b_first <= a_last;
+}
+
+/// Computes exact truncating integer tenths-of-a-percent saved:
+/// `((naive - planned) * 1000) / naive`, clamped safely into `u16` (`0..1000`).
+fn computeSavingsPctX10(naive: u64, planned: u64) u16 {
+    if (naive == 0 or planned >= naive) return 0;
+    const saved: u128 = @as(u128, naive - planned);
+    const pct: u128 = (saved * 1000) / @as(u128, naive);
+    if (pct > 1000) return 1000;
+    return @intCast(pct);
+}
+
+/// Empty `BufDesc` initializer for fixed-capacity arrays.
+fn emptyBuf() BufDesc {
+    return .{
+        .size_bytes = 0,
+        .role = .scratch,
+        .producer = invalid_node,
+        .first_use = invalid_step,
+        .last_use = invalid_step,
+        .arena_offset = 0,
+    };
+}
+
+/// Empty `OpNode` initializer for fixed-capacity arrays.
+fn emptyNode() OpNode {
+    return .{
+        .op = .copy,
+        .state = .fused_away,
+        .hint = .auto,
+        .m = 0,
+        .n = 0,
+        .k = 0,
+        .input_count = 0,
+        .output_count = 0,
+        .inputs = @splat(invalid_buf),
+        .outputs = @splat(invalid_buf),
+        .fused_into = invalid_node,
+    };
+}
+
+/// Flat, zero-allocation compute graph supporting automatic producer-consumer fusion
+/// and static 256-byte-aligned `GpuArena` scratch-memory planning.
+pub const Graph = struct {
+    nodes: [max_nodes]OpNode,
+    bufs: [max_bufs]BufDesc,
+    node_count: u16,
+    buf_count: u16,
+    planned_arena_bytes: u64,
+    exec_order: [max_nodes]NodeId,
+    exec_len: u16,
+
+    /// Initializes an empty `Graph` with zero nodes, zero buffers, and zero arena bytes.
+    pub fn init() Graph {
+        return .{
+            .nodes = @splat(emptyNode()),
+            .bufs = @splat(emptyBuf()),
+            .node_count = 0,
+            .buf_count = 0,
+            .planned_arena_bytes = 0,
+            .exec_order = @splat(invalid_node),
+            .exec_len = 0,
+        };
+    }
+
+    /// Declares a tensor buffer in the graph and verifies its 256-byte-aligned size
+    /// fits within `u64`.
+    pub fn addBuf(self: *Graph, size_bytes: u64, role: BufRole) Error!BufId {
+        if (self.buf_count >= max_bufs) return error.TooManyBufs;
+        _ = try alignUp256(size_bytes);
+        const id: BufId = self.buf_count;
+        self.bufs[id] = .{
+            .size_bytes = size_bytes,
+            .role = role,
+            .producer = invalid_node,
+            .first_use = invalid_step,
+            .last_use = invalid_step,
+            .arena_offset = 0,
+        };
+        self.buf_count += 1;
+        return id;
+    }
+
+    /// Appends an active operation node referencing previously declared buffers.
+    ///
+    /// Enforces `max_inputs`/`max_outputs` bounds, rejects invalid buffer IDs, forbids
+    /// writes to read-only `.input`/`.weight` buffers, enforces single-producer SSA on
+    /// `.scratch` buffers, and rejects duplicate output buffers in the same node.
+    pub fn addOp(
+        self: *Graph,
+        op: OpKind,
+        inputs: []const BufId,
+        outputs: []const BufId,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) Error!NodeId {
+        if (self.node_count >= max_nodes) return error.TooManyNodes;
+        if (inputs.len > max_inputs or outputs.len > max_outputs) return error.InvalidBuf;
+
+        // Validate all inputs and outputs before mutating graph state so failed calls
+        // leave the graph completely clean.
+        var i: usize = 0;
+        while (i < inputs.len) : (i += 1) {
+            if (inputs[i] >= self.buf_count) return error.InvalidBuf;
+        }
+        i = 0;
+        while (i < outputs.len) : (i += 1) {
+            const bid = outputs[i];
+            if (bid >= self.buf_count) return error.InvalidBuf;
+            const b = self.bufs[bid];
+            if (b.role == .input or b.role == .weight) return error.InvalidBuf;
+            if (b.role == .scratch and b.producer != invalid_node) return error.InvalidBuf;
+            // Reject duplicate output slots referencing the same buffer.
+            var j: usize = i + 1;
+            while (j < outputs.len) : (j += 1) {
+                if (outputs[j] == bid) return error.InvalidBuf;
+            }
+        }
+
+        const nid: NodeId = self.node_count;
+        var node = emptyNode();
+        node.op = op;
+        node.state = .active;
+        node.hint = .auto;
+        node.m = m;
+        node.n = n;
+        node.k = k;
+        node.input_count = @intCast(inputs.len);
+        node.output_count = @intCast(outputs.len);
+
+        i = 0;
+        while (i < inputs.len) : (i += 1) {
+            node.inputs[i] = inputs[i];
+        }
+        i = 0;
+        while (i < outputs.len) : (i += 1) {
+            node.outputs[i] = outputs[i];
+            self.bufs[outputs[i]].producer = nid;
+        }
+
+        self.nodes[nid] = node;
+        self.node_count += 1;
+        return nid;
+    }
+
+    /// Assigns an execution placement hint (`auto`, `gpu_only`, `cpu_only`, `hetero_split`)
+    /// to an existing node.
+    pub fn setNodeHint(self: *Graph, node_id: NodeId, hint: ExecHint) Error!void {
+        if (node_id >= self.node_count) return error.InvalidNode;
+        self.nodes[node_id].hint = hint;
+    }
+
+    /// Counts how many active input slots across the entire graph reference `buf_id`.
+    /// Counting slots rather than distinct consumer nodes guarantees a fused-away
+    /// scratch buffer cannot leave a second operand slot dangling inside the same op.
+    pub fn countBufRefs(self: *const Graph, buf_id: BufId) u16 {
+        var refs: u16 = 0;
+        var ni: usize = 0;
+        while (ni < self.node_count) : (ni += 1) {
+            const node = &self.nodes[ni];
+            if (node.state != .active) continue;
+            var si: usize = 0;
+            while (si < node.input_count) : (si += 1) {
+                if (node.inputs[si] == buf_id) refs += 1;
+            }
+        }
+        return refs;
+    }
+
+    /// Counts currently active operation nodes.
+    pub fn activeNodeCount(self: *const Graph) u16 {
+        var count: u16 = 0;
+        var ni: usize = 0;
+        while (ni < self.node_count) : (ni += 1) {
+            if (self.nodes[ni].state == .active) count += 1;
+        }
+        return count;
+    }
+
+    /// Returns whether node `v` reads at least one buffer produced by `u`.
+    fn hasDirectEdge(self: *const Graph, u: NodeId, v: NodeId) bool {
+        const vn = &self.nodes[v];
+        if (vn.state != .active) return false;
+        var si: usize = 0;
+        while (si < vn.input_count) : (si += 1) {
+            const bid = vn.inputs[si];
+            if (bid < self.buf_count and self.bufs[bid].producer == u) return true;
+        }
+        return false;
+    }
+
+    /// Returns whether a buffer is live in the active graph (either produced by an
+    /// active node or read by at least one active node).
+    fn isScratchLive(self: *const Graph, bid: BufId) bool {
+        const b = &self.bufs[bid];
+        if (b.role != .scratch) return false;
+        if (b.producer != invalid_node and b.producer < self.node_count and self.nodes[b.producer].state == .active) {
+            return true;
+        }
+        return self.countBufRefs(bid) > 0;
+    }
+
+    /// Computes a deterministic Kahn topological execution order over all active nodes,
+    /// picking the lowest ready `NodeId` at each step. Fails with `error.CycleDetected`
+    /// if any dependency cycle (including self-loops) exists.
+    fn computeTopoOrder(self: *const Graph, out_order: *[max_nodes]NodeId) Error!u16 {
+        var in_deg: [max_nodes]u16 = @splat(0);
+        var emitted: [max_nodes]u8 = @splat(0);
+        var active_total: u16 = 0;
+
+        var ni: usize = 0;
+        while (ni < self.node_count) : (ni += 1) {
+            const node = &self.nodes[ni];
+            if (node.state != .active) continue;
+            active_total += 1;
+
+            // Deduplicate parallel edges from the same producer into `ni`.
+            var si: usize = 0;
+            while (si < node.input_count) : (si += 1) {
+                const bid = node.inputs[si];
+                if (bid >= self.buf_count) return error.InvalidBuf;
+                const prod = self.bufs[bid].producer;
+                if (prod == invalid_node) continue;
+                if (prod >= self.node_count) return error.InvalidNode;
+                if (self.nodes[prod].state != .active) continue;
+
+                var dup: usize = 0;
+                var seen: u8 = 0;
+                while (dup < si) : (dup += 1) {
+                    const prev_bid = node.inputs[dup];
+                    if (prev_bid < self.buf_count and self.bufs[prev_bid].producer == prod) {
+                        seen = 1;
+                        break;
+                    }
+                }
+                if (seen == 0) in_deg[ni] += 1;
+            }
+        }
+
+        var order_len: u16 = 0;
+        while (order_len < active_total) {
+            var chosen: NodeId = invalid_node;
+            var ci: usize = 0;
+            while (ci < self.node_count) : (ci += 1) {
+                if (self.nodes[ci].state != .active) continue;
+                if (emitted[ci] != 0) continue;
+                if (in_deg[ci] == 0) {
+                    chosen = @intCast(ci);
+                    break;
+                }
+            }
+            if (chosen == invalid_node) return error.CycleDetected;
+
+            emitted[chosen] = 1;
+            out_order[order_len] = chosen;
+            order_len += 1;
+
+            var vi: usize = 0;
+            while (vi < self.node_count) : (vi += 1) {
+                if (self.nodes[vi].state != .active) continue;
+                if (emitted[vi] != 0) continue;
+                if (self.hasDirectEdge(chosen, @intCast(vi))) {
+                    in_deg[vi] -= 1;
+                }
+            }
+        }
+        return order_len;
+    }
+
+    /// Verifies that the active subgraph is a valid DAG (no cycles or self-loops).
+    pub fn verifyAcyclic(self: *const Graph) Error!void {
+        var order: [max_nodes]NodeId = @splat(invalid_node);
+        _ = try self.computeTopoOrder(&order);
+    }
+
+    /// Checks whether `target` is contained in `slice`.
+    fn sliceContainsNode(slice: []const NodeId, target: NodeId) bool {
+        for (slice) |id| {
+            if (id == target) return true;
+        }
+        return false;
+    }
+
+    /// Checks subgraph convexity of `members` in the active DAG.
+    ///
+    /// Contracting `members` into one fused super-node preserves acyclicity if and
+    /// only if no path leaves `members` to an outside active node and later re-enters
+    /// `members`.
+    fn isConvexSet(self: *const Graph, members: []const NodeId) bool {
+        var visited: [max_nodes]u8 = @splat(0);
+        var stack: [max_nodes]NodeId = @splat(invalid_node);
+        var sp: usize = 0;
+
+        // Seed DFS from every active direct consumer strictly outside `members`.
+        for (members) |m_id| {
+            const mn = &self.nodes[m_id];
+            var oi: usize = 0;
+            while (oi < mn.output_count) : (oi += 1) {
+                const out_bid = mn.outputs[oi];
+                var ni: usize = 0;
+                while (ni < self.node_count) : (ni += 1) {
+                    const cn = &self.nodes[ni];
+                    if (cn.state != .active) continue;
+                    const nid: NodeId = @intCast(ni);
+                    if (sliceContainsNode(members, nid)) continue;
+                    if (visited[ni] != 0) continue;
+                    var si: usize = 0;
+                    while (si < cn.input_count) : (si += 1) {
+                        if (cn.inputs[si] == out_bid) {
+                            visited[ni] = 1;
+                            stack[sp] = nid;
+                            sp += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If any reachable outside node feeds back into `members`, contracting creates a cycle.
+        while (sp > 0) {
+            sp -= 1;
+            const cur = stack[sp];
+            const cn = &self.nodes[cur];
+            var oi: usize = 0;
+            while (oi < cn.output_count) : (oi += 1) {
+                const out_bid = cn.outputs[oi];
+                var ni: usize = 0;
+                while (ni < self.node_count) : (ni += 1) {
+                    const nn = &self.nodes[ni];
+                    if (nn.state != .active) continue;
+                    const nid: NodeId = @intCast(ni);
+                    var si: usize = 0;
+                    while (si < nn.input_count) : (si += 1) {
+                        if (nn.inputs[si] != out_bid) continue;
+                        if (sliceContainsNode(members, nid)) return false;
+                        if (visited[ni] == 0) {
+                            visited[ni] = 1;
+                            stack[sp] = nid;
+                            sp += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Returns whether `node_id` reads `buf_id` in at least one input slot.
+    fn nodeReadsBuf(self: *const Graph, node_id: NodeId, buf_id: BufId) bool {
+        const node = &self.nodes[node_id];
+        var si: usize = 0;
+        while (si < node.input_count) : (si += 1) {
+            if (node.inputs[si] == buf_id) return true;
+        }
+        return false;
+    }
+
+    /// Rewrites `survivor` with the fused op metadata, marks every absorbed member as
+    /// `.fused_away`, detaches eliminated `.scratch` producers, and re-parents live
+    /// outputs to `survivor`.
+    fn commitFusion(
+        self: *Graph,
+        survivor: NodeId,
+        new_op: OpKind,
+        new_hint: ExecHint,
+        inputs: []const BufId,
+        outputs: []const BufId,
+        eliminated_bufs: []const BufId,
+        absorbed: []const NodeId,
+    ) void {
+        var sn = &self.nodes[survivor];
+        sn.op = new_op;
+        sn.hint = new_hint;
+        sn.input_count = @intCast(inputs.len);
+        sn.output_count = @intCast(outputs.len);
+
+        var i: usize = 0;
+        while (i < max_inputs) : (i += 1) {
+            sn.inputs[i] = if (i < inputs.len) inputs[i] else invalid_buf;
+        }
+        i = 0;
+        while (i < max_outputs) : (i += 1) {
+            sn.outputs[i] = if (i < outputs.len) outputs[i] else invalid_buf;
+        }
+
+        for (absorbed) |aid| {
+            self.nodes[aid].state = .fused_away;
+            self.nodes[aid].fused_into = survivor;
+        }
+        for (eliminated_bufs) |eb| {
+            self.bufs[eb].producer = invalid_node;
+        }
+        for (outputs) |ob| {
+            self.bufs[ob].producer = survivor;
+        }
+    }
+
+    /// Collects all unique input buffers of `members` excluding buffers listed in
+    /// `internal_bufs`. Returns `null` if more than `max_inputs` unique inputs are needed.
+    fn collectExternalInputs(
+        self: *const Graph,
+        members: []const NodeId,
+        internal_bufs: []const BufId,
+    ) ?BufSet {
+        var set = BufSet{};
+        for (members) |mid| {
+            const mn = &self.nodes[mid];
+            var si: usize = 0;
+            while (si < mn.input_count) : (si += 1) {
+                const bid = mn.inputs[si];
+                var is_internal: u8 = 0;
+                for (internal_bufs) |ib| {
+                    if (ib == bid) {
+                        is_internal = 1;
+                        break;
+                    }
+                }
+                if (is_internal != 0) continue;
+                if (!set.pushUnique(bid)) return null;
+            }
+        }
+        return set;
+    }
+
+    /// Priority 1: `residual_add`/`add -> 3x rmsnorm` sharing one residual buffer.
+    fn tryFuseTripleRmsNorm(self: *Graph) u16 {
+        var fused: u16 = 0;
+        var pi: usize = 0;
+        while (pi < self.node_count) : (pi += 1) {
+            const p_id: NodeId = @intCast(pi);
+            const p_state = self.nodes[pi].state;
+            const p_op = self.nodes[pi].op;
+            const p_out_count = self.nodes[pi].output_count;
+            const p_hint = self.nodes[pi].hint;
+            const p_m = self.nodes[pi].m;
+            const p_n = self.nodes[pi].n;
+            if (p_state != .active) continue;
+            if (p_op != .residual_add and p_op != .add) continue;
+            if (p_out_count != 1) continue;
+            const r_bid = self.nodes[pi].outputs[0];
+            // Guard against hijacking a multi-writer `.output` buffer owned by a later op.
+            if (self.bufs[r_bid].producer != p_id) continue;
+
+            var norms: [3]NodeId = @splat(invalid_node);
+            var norm_count: usize = 0;
+            var ci: usize = 0;
+            while (ci < self.node_count and norm_count < 3) : (ci += 1) {
+                const cn = self.nodes[ci];
+                if (cn.state != .active or cn.op != .rmsnorm or cn.output_count != 1) continue;
+                if (cn.input_count == 0 or cn.inputs[0] != r_bid) continue;
+                if (cn.m != p_m or cn.n != p_n) continue;
+                if (cn.outputs[0] == r_bid) continue;
+                norms[norm_count] = @intCast(ci);
+                norm_count += 1;
+            }
+            if (norm_count != 3) continue;
+
+            const o0 = self.nodes[norms[0]].outputs[0];
+            const o1 = self.nodes[norms[1]].outputs[0];
+            const o2 = self.nodes[norms[2]].outputs[0];
+            if (o0 == o1 or o0 == o2 or o1 == o2) continue;
+
+            var hint: ExecHint = p_hint;
+            hint = mergeHints(hint, self.nodes[norms[0]].hint) orelse continue;
+            hint = mergeHints(hint, self.nodes[norms[1]].hint) orelse continue;
+            hint = mergeHints(hint, self.nodes[norms[2]].hint) orelse continue;
+
+            const members = [_]NodeId{ p_id, norms[0], norms[1], norms[2] };
+            const internal = [_]BufId{r_bid};
+            const ext_inputs = self.collectExternalInputs(&members, &internal) orelse continue;
+            if (!self.isConvexSet(&members)) continue;
+
+            // Only eliminate `r_bid` if it is a `.scratch` buffer read solely by these 3 rmsnorms.
+            var r_internal_refs: u16 = 0;
+            for (norms) |nid| {
+                const nn = &self.nodes[nid];
+                var si: usize = 0;
+                while (si < nn.input_count) : (si += 1) {
+                    if (nn.inputs[si] == r_bid) r_internal_refs += 1;
+                }
+            }
+            const keep_r = self.bufs[r_bid].role != .scratch or self.countBufRefs(r_bid) != r_internal_refs;
+
+            if (keep_r) {
+                const outs = [_]BufId{ o0, o1, o2, r_bid };
+                self.commitFusion(p_id, .fused_triple_rmsnorm, hint, ext_inputs.items[0..ext_inputs.len], &outs, &[_]BufId{}, &norms);
+            } else {
+                const outs = [_]BufId{ o0, o1, o2 };
+                const elim = [_]BufId{r_bid};
+                self.commitFusion(p_id, .fused_triple_rmsnorm, hint, ext_inputs.items[0..ext_inputs.len], &outs, &elim, &norms);
+            }
+            fused += 1;
+        }
+        return fused;
+    }
+
+    /// Priority 2: `add`/`residual_add -> rmsnorm -> residual_scale`.
+    fn tryFuseFfnPost(self: *Graph) u16 {
+        var fused: u16 = 0;
+        var pi: usize = 0;
+        while (pi < self.node_count) : (pi += 1) {
+            const p_id: NodeId = @intCast(pi);
+            const p_state = self.nodes[pi].state;
+            const p_op = self.nodes[pi].op;
+            const p_out_count = self.nodes[pi].output_count;
+            const p_hint = self.nodes[pi].hint;
+            const p_m = self.nodes[pi].m;
+            const p_n = self.nodes[pi].n;
+            if (p_state != .active) continue;
+            if (p_op != .add and p_op != .residual_add) continue;
+            if (p_out_count != 1) continue;
+            const r_bid = self.nodes[pi].outputs[0];
+            // Guard against hijacking a multi-writer `.output` buffer owned by a later op.
+            if (self.bufs[r_bid].producer != p_id) continue;
+
+            // Find a single active `rmsnorm` reading `r_bid` with matching elementwise shape.
+            var n_id: NodeId = invalid_node;
+            var ci: usize = 0;
+            while (ci < self.node_count) : (ci += 1) {
+                const cn = self.nodes[ci];
+                if (cn.state != .active or cn.op != .rmsnorm or cn.output_count != 1) continue;
+                if (cn.input_count == 0 or cn.inputs[0] != r_bid) continue;
+                if (cn.m != p_m or cn.n != p_n) continue;
+                n_id = @intCast(ci);
+                break;
+            }
+            if (n_id == invalid_node) continue;
+            const rn_bid = self.nodes[n_id].outputs[0];
+            if (rn_bid == r_bid) continue;
+            // The intermediate normed activation must be an unshared `.scratch` tensor.
+            if (self.bufs[rn_bid].role != .scratch or self.countBufRefs(rn_bid) != 1) continue;
+
+            // Find the single active `residual_scale` consuming `rn_bid` with matching shape.
+            var s_id: NodeId = invalid_node;
+            ci = 0;
+            while (ci < self.node_count) : (ci += 1) {
+                const cn = self.nodes[ci];
+                if (cn.state != .active or cn.op != .residual_scale or cn.output_count != 1) continue;
+                if (cn.m != p_m or cn.n != p_n) continue;
+                if (self.nodeReadsBuf(@intCast(ci), rn_bid)) {
+                    s_id = @intCast(ci);
+                    break;
+                }
+            }
+            if (s_id == invalid_node) continue;
+            const y_bid = self.nodes[s_id].outputs[0];
+            if (y_bid == rn_bid or y_bid == r_bid) continue;
+
+            var hint: ExecHint = p_hint;
+            hint = mergeHints(hint, self.nodes[n_id].hint) orelse continue;
+            hint = mergeHints(hint, self.nodes[s_id].hint) orelse continue;
+
+            const members = [_]NodeId{ p_id, n_id, s_id };
+            const internal = [_]BufId{ r_bid, rn_bid };
+            const ext_inputs = self.collectExternalInputs(&members, &internal) orelse continue;
+            if (!self.isConvexSet(&members)) continue;
+
+            const absorbed = [_]NodeId{ n_id, s_id };
+            var r_internal_refs: u16 = 0;
+            var si: usize = 0;
+            while (si < self.nodes[n_id].input_count) : (si += 1) {
+                if (self.nodes[n_id].inputs[si] == r_bid) r_internal_refs += 1;
+            }
+            si = 0;
+            while (si < self.nodes[s_id].input_count) : (si += 1) {
+                if (self.nodes[s_id].inputs[si] == r_bid) r_internal_refs += 1;
+            }
+            const keep_r = self.bufs[r_bid].role != .scratch or self.countBufRefs(r_bid) != r_internal_refs;
+
+            if (keep_r) {
+                const outs = [_]BufId{ y_bid, r_bid };
+                const elim = [_]BufId{rn_bid};
+                self.commitFusion(p_id, .fused_ffn_post, hint, ext_inputs.items[0..ext_inputs.len], &outs, &elim, &absorbed);
+            } else {
+                const outs = [_]BufId{y_bid};
+                const elim = [_]BufId{ r_bid, rn_bid };
+                self.commitFusion(p_id, .fused_ffn_post, hint, ext_inputs.items[0..ext_inputs.len], &outs, &elim, &absorbed);
+            }
+            fused += 1;
+        }
+        return fused;
+    }
+
+    /// Priority 3: two projections sharing input `x` feeding `geglu`.
+    fn tryFuseGateUpGeglu(self: *Graph) u16 {
+        var fused: u16 = 0;
+        var ai: usize = 0;
+        while (ai < self.node_count) : (ai += 1) {
+            const act_id: NodeId = @intCast(ai);
+            const an = self.nodes[ai];
+            if (an.state != .active or an.op != .geglu) continue;
+            if (an.input_count != 2 or an.output_count != 1) continue;
+
+            const gb = an.inputs[0];
+            const ub = an.inputs[1];
+            if (gb == ub) continue;
+            if (self.bufs[gb].role != .scratch or self.bufs[ub].role != .scratch) continue;
+            if (self.countBufRefs(gb) != 1 or self.countBufRefs(ub) != 1) continue;
+
+            const g_id = self.bufs[gb].producer;
+            const u_id = self.bufs[ub].producer;
+            if (g_id == invalid_node or u_id == invalid_node or g_id == u_id) continue;
+            const gn = self.nodes[g_id];
+            const un = self.nodes[u_id];
+            if (gn.state != .active or un.state != .active) continue;
+            if (!isProjOp(gn.op) or gn.op != un.op) continue;
+            if (gn.output_count != 1 or un.output_count != 1) continue;
+            if (gn.input_count == 0 or un.input_count == 0) continue;
+            if (gn.inputs[0] != un.inputs[0]) continue;
+            if (gn.m != un.m or gn.n != un.n or gn.k != un.k) continue;
+            if (an.m != gn.m or an.n != gn.n) continue;
+
+            const y_bid = an.outputs[0];
+            if (y_bid == gb or y_bid == ub) continue;
+
+            var hint: ExecHint = gn.hint;
+            hint = mergeHints(hint, un.hint) orelse continue;
+            hint = mergeHints(hint, an.hint) orelse continue;
+
+            const members = [_]NodeId{ g_id, u_id, act_id };
+            const internal = [_]BufId{ gb, ub };
+            const ext_inputs = self.collectExternalInputs(&members, &internal) orelse continue;
+            if (!self.isConvexSet(&members)) continue;
+
+            const absorbed = [_]NodeId{ u_id, act_id };
+            const outs = [_]BufId{y_bid};
+            const elim = [_]BufId{ gb, ub };
+            self.commitFusion(g_id, .fused_gate_up_geglu, hint, ext_inputs.items[0..ext_inputs.len], &outs, &elim, &absorbed);
+            fused += 1;
+        }
+        return fused;
+    }
+
+    /// Priority 4: three independent projections sharing input `x` and `(m, k)`.
+    fn tryFuseQkvProj(self: *Graph) u16 {
+        var fused: u16 = 0;
+        var qi: usize = 0;
+        while (qi < self.node_count) : (qi += 1) {
+            const q_id: NodeId = @intCast(qi);
+            const qn = self.nodes[qi];
+            if (qn.state != .active or !isProjOp(qn.op)) continue;
+            if (qn.input_count == 0 or qn.output_count != 1) continue;
+
+            const x_bid = qn.inputs[0];
+            var found = [_]NodeId{ q_id, invalid_node, invalid_node };
+            var f_count: usize = 1;
+
+            var ci: usize = qi + 1;
+            while (ci < self.node_count and f_count < 3) : (ci += 1) {
+                const cn = self.nodes[ci];
+                if (cn.state != .active or cn.op != qn.op) continue;
+                if (cn.input_count == 0 or cn.output_count != 1) continue;
+                if (cn.inputs[0] != x_bid) continue;
+                if (cn.m != qn.m or cn.k != qn.k) continue;
+
+                // Ensure candidate outputs are distinct and no projection feeds another.
+                const c_out = cn.outputs[0];
+                var ok: u8 = 1;
+                var fi: usize = 0;
+                while (fi < f_count) : (fi += 1) {
+                    const f_id = found[fi];
+                    const f_out = self.nodes[f_id].outputs[0];
+                    if (c_out == f_out) ok = 0;
+                    if (self.nodeReadsBuf(@intCast(ci), f_out) or self.nodeReadsBuf(f_id, c_out)) ok = 0;
+                }
+                if (ok == 0) continue;
+
+                found[f_count] = @intCast(ci);
+                f_count += 1;
+            }
+            if (f_count != 3) continue;
+
+            const k_id = found[1];
+            const v_id = found[2];
+            var hint: ExecHint = qn.hint;
+            hint = mergeHints(hint, self.nodes[k_id].hint) orelse continue;
+            hint = mergeHints(hint, self.nodes[v_id].hint) orelse continue;
+
+            const ext_inputs = self.collectExternalInputs(&found, &[_]BufId{}) orelse continue;
+            if (!self.isConvexSet(&found)) continue;
+
+            const qb = qn.outputs[0];
+            const kb = self.nodes[k_id].outputs[0];
+            const vb = self.nodes[v_id].outputs[0];
+            const combined_n = saturatingAddU32(saturatingAddU32(qn.n, self.nodes[k_id].n), self.nodes[v_id].n);
+            const outs = [_]BufId{ qb, kb, vb };
+            const absorbed = [_]NodeId{ k_id, v_id };
+            self.nodes[q_id].n = combined_n;
+            self.commitFusion(q_id, .fused_qkv_proj, hint, ext_inputs.items[0..ext_inputs.len], &outs, &[_]BufId{}, &absorbed);
+            fused += 1;
+        }
+        return fused;
+    }
+
+    /// Priority 5: `residual_add -> rmsnorm`, preserving residual output if still read.
+    fn tryFuseResidualRmsNorm(self: *Graph) u16 {
+        var fused: u16 = 0;
+        var pi: usize = 0;
+        while (pi < self.node_count) : (pi += 1) {
+            const p_id: NodeId = @intCast(pi);
+            const pn = self.nodes[pi];
+            if (pn.state != .active or pn.op != .residual_add or pn.output_count != 1) continue;
+            const r_bid = pn.outputs[0];
+            // Guard against hijacking a multi-writer `.output` buffer owned by a later op.
+            if (self.bufs[r_bid].producer != p_id) continue;
+
+            var c_id: NodeId = invalid_node;
+            var ci: usize = 0;
+            while (ci < self.node_count) : (ci += 1) {
+                const cn = self.nodes[ci];
+                if (cn.state != .active or cn.op != .rmsnorm or cn.output_count != 1) continue;
+                if (cn.input_count == 0 or cn.inputs[0] != r_bid) continue;
+                if (cn.m != pn.m or cn.n != pn.n) continue;
+                c_id = @intCast(ci);
+                break;
+            }
+            if (c_id == invalid_node) continue;
+
+            const rn_bid = self.nodes[c_id].outputs[0];
+            if (rn_bid == r_bid) continue;
+            const hint = mergeHints(pn.hint, self.nodes[c_id].hint) orelse continue;
+
+            const members = [_]NodeId{ p_id, c_id };
+            const internal = [_]BufId{r_bid};
+            const ext_inputs = self.collectExternalInputs(&members, &internal) orelse continue;
+            if (!self.isConvexSet(&members)) continue;
+
+            var r_internal_refs: u16 = 0;
+            var si: usize = 0;
+            while (si < self.nodes[c_id].input_count) : (si += 1) {
+                if (self.nodes[c_id].inputs[si] == r_bid) r_internal_refs += 1;
+            }
+            const keep_r = self.bufs[r_bid].role != .scratch or self.countBufRefs(r_bid) != r_internal_refs;
+            const absorbed = [_]NodeId{c_id};
+
+            if (keep_r) {
+                const outs = [_]BufId{ rn_bid, r_bid };
+                self.commitFusion(p_id, .fused_residual_rmsnorm, hint, ext_inputs.items[0..ext_inputs.len], &outs, &[_]BufId{}, &absorbed);
+            } else {
+                const outs = [_]BufId{rn_bid};
+                const elim = [_]BufId{r_bid};
+                self.commitFusion(p_id, .fused_residual_rmsnorm, hint, ext_inputs.items[0..ext_inputs.len], &outs, &elim, &absorbed);
+            }
+            fused += 1;
+        }
+        return fused;
+    }
+
+    /// Priority 6: adjacent pure elementwise ops linked by a single-consumer `.scratch`.
+    fn tryFuseElemwiseChain(self: *Graph) u16 {
+        var fused: u16 = 0;
+        var pi: usize = 0;
+        while (pi < self.node_count) : (pi += 1) {
+            const p_id: NodeId = @intCast(pi);
+            const pn = self.nodes[pi];
+            if (pn.state != .active or !isElemwiseOp(pn.op) or pn.output_count != 1) continue;
+            const t_bid = pn.outputs[0];
+            if (self.bufs[t_bid].role != .scratch or self.countBufRefs(t_bid) != 1) continue;
+
+            var c_id: NodeId = invalid_node;
+            var ci: usize = 0;
+            while (ci < self.node_count) : (ci += 1) {
+                const cn = self.nodes[ci];
+                if (cn.state != .active or !isElemwiseOp(cn.op) or cn.output_count != 1) continue;
+                if (cn.m != pn.m or cn.n != pn.n) continue;
+                if (self.nodeReadsBuf(@intCast(ci), t_bid)) {
+                    c_id = @intCast(ci);
+                    break;
+                }
+            }
+            if (c_id == invalid_node or c_id == p_id) continue;
+
+            const y_bid = self.nodes[c_id].outputs[0];
+            if (y_bid == t_bid) continue;
+            const hint = mergeHints(pn.hint, self.nodes[c_id].hint) orelse continue;
+
+            const members = [_]NodeId{ p_id, c_id };
+            const internal = [_]BufId{t_bid};
+            const ext_inputs = self.collectExternalInputs(&members, &internal) orelse continue;
+            if (!self.isConvexSet(&members)) continue;
+
+            const absorbed = [_]NodeId{c_id};
+            const outs = [_]BufId{y_bid};
+            const elim = [_]BufId{t_bid};
+            self.commitFusion(p_id, .fused_elemwise_chain, hint, ext_inputs.items[0..ext_inputs.len], &outs, &elim, &absorbed);
+            fused += 1;
+        }
+        return fused;
+    }
+
+    /// Runs the deterministic priority-ordered fixed-point op-fusion pass.
+    ///
+    /// Higher-impact multi-op patterns (`fused_triple_rmsnorm`, `fused_ffn_post`,
+    /// `fused_gate_up_geglu`, `fused_qkv_proj`) always fire before pairwise rules
+    /// (`fused_residual_rmsnorm`, `fused_elemwise_chain`). Rejects cyclic graphs
+    /// before mutating any node or buffer metadata.
+    pub fn fuse(self: *Graph) Error!FusionStats {
+        try self.verifyAcyclic();
+
+        const initial_active = self.activeNodeCount();
+        var stats = FusionStats{
+            .initial_active_nodes = initial_active,
+            .final_active_nodes = initial_active,
+            .dispatches_eliminated = 0,
+            .residual_rmsnorm_fusions = 0,
+            .triple_rmsnorm_fusions = 0,
+            .ffn_post_fusions = 0,
+            .qkv_fusions = 0,
+            .gate_up_geglu_fusions = 0,
+            .elemwise_fusions = 0,
+        };
+
+        // Restart from highest priority after any fusion fires so newly exposed
+        // super-op opportunities are always captured deterministically.
+        var iter: usize = 0;
+        while (iter < max_nodes) : (iter += 1) {
+            const t = self.tryFuseTripleRmsNorm();
+            if (t > 0) {
+                stats.triple_rmsnorm_fusions += t;
+                continue;
+            }
+            const fp = self.tryFuseFfnPost();
+            if (fp > 0) {
+                stats.ffn_post_fusions += fp;
+                continue;
+            }
+            const gg = self.tryFuseGateUpGeglu();
+            if (gg > 0) {
+                stats.gate_up_geglu_fusions += gg;
+                continue;
+            }
+            const qkv = self.tryFuseQkvProj();
+            if (qkv > 0) {
+                stats.qkv_fusions += qkv;
+                continue;
+            }
+            const rr = self.tryFuseResidualRmsNorm();
+            if (rr > 0) {
+                stats.residual_rmsnorm_fusions += rr;
+                continue;
+            }
+            const el = self.tryFuseElemwiseChain();
+            if (el > 0) {
+                stats.elemwise_fusions += el;
+                continue;
+            }
+            break;
+        }
+
+        stats.final_active_nodes = self.activeNodeCount();
+        stats.dispatches_eliminated = initial_active - stats.final_active_nodes;
+        return stats;
+    }
+
+    /// Computes topological execution order, inclusive buffer liveness intervals, and
+    /// a static 256-byte-aligned `GpuArena` layout using largest-first exact interval coloring.
+    ///
+    /// Dead/eliminated `.scratch` buffers receive `arena_offset = 0`, unset liveness,
+    /// and contribute zero bytes to `planned_arena_bytes`, while `naive_scratch_bytes`
+    /// sums all originally declared `.scratch` buffers.
+    pub fn planMemory(self: *Graph) Error!ArenaPlan {
+        var order: [max_nodes]NodeId = @splat(invalid_node);
+        const order_len = try self.computeTopoOrder(&order);
+        self.exec_order = order;
+        self.exec_len = order_len;
+
+        // Reset liveness and offsets across all buffers before recomputing.
+        var bi: usize = 0;
+        while (bi < self.buf_count) : (bi += 1) {
+            self.bufs[bi].arena_offset = 0;
+            if (self.bufs[bi].role == .scratch) {
+                self.bufs[bi].first_use = invalid_step;
+                self.bufs[bi].last_use = invalid_step;
+            } else {
+                // External buffers stay live for the full execution window.
+                self.bufs[bi].first_use = 0;
+                self.bufs[bi].last_use = if (order_len > 0) order_len - 1 else 0;
+            }
+        }
+
+        // Compute conservative inclusive [first_use, last_use] intervals across active steps.
+        var step: u16 = 0;
+        while (step < order_len) : (step += 1) {
+            const node = &self.nodes[order[step]];
+            var si: usize = 0;
+            while (si < node.input_count) : (si += 1) {
+                const bid = node.inputs[si];
+                if (self.bufs[bid].role != .scratch) continue;
+                if (self.bufs[bid].first_use == invalid_step or step < self.bufs[bid].first_use) {
+                    self.bufs[bid].first_use = step;
+                }
+                if (self.bufs[bid].last_use == invalid_step or step > self.bufs[bid].last_use) {
+                    self.bufs[bid].last_use = step;
+                }
+            }
+            si = 0;
+            while (si < node.output_count) : (si += 1) {
+                const bid = node.outputs[si];
+                if (self.bufs[bid].role != .scratch) continue;
+                if (self.bufs[bid].first_use == invalid_step or step < self.bufs[bid].first_use) {
+                    self.bufs[bid].first_use = step;
+                }
+                if (self.bufs[bid].last_use == invalid_step or step > self.bufs[bid].last_use) {
+                    self.bufs[bid].last_use = step;
+                }
+            }
+        }
+
+        // Gather all live `.scratch` buffers and accumulate naive baseline bytes.
+        var live_ids: [max_bufs]BufId = @splat(invalid_buf);
+        var live_sizes: [max_bufs]u64 = @splat(0);
+        var live_count: usize = 0;
+        var naive_bytes: u64 = 0;
+
+        bi = 0;
+        while (bi < self.buf_count) : (bi += 1) {
+            const b = self.bufs[bi];
+            if (b.role != .scratch) continue;
+            const aligned = try alignUp256(b.size_bytes);
+            const sum = @addWithOverflow(naive_bytes, aligned);
+            if (sum[1] != 0) return error.ArenaOverflow;
+            naive_bytes = sum[0];
+
+            if (!self.isScratchLive(@intCast(bi))) continue;
+            if (b.first_use == invalid_step or b.last_use == invalid_step) continue;
+
+            live_ids[live_count] = @intCast(bi);
+            live_sizes[live_count] = aligned;
+            live_count += 1;
+        }
+
+        // Sort live scratch buffers largest-first (tie-break: earliest `first_use`, lower BufId).
+        // Insertion sort keeps implementation compact and deterministic for <= 256 buffers.
+        var i: usize = 1;
+        while (i < live_count) : (i += 1) {
+            const key_id = live_ids[i];
+            const key_size = live_sizes[i];
+            const key_first = self.bufs[key_id].first_use;
+            var j: usize = i;
+            while (j > 0) : (j -= 1) {
+                const prev_id = live_ids[j - 1];
+                const prev_size = live_sizes[j - 1];
+                const prev_first = self.bufs[prev_id].first_use;
+                const swap = key_size > prev_size or
+                    (key_size == prev_size and key_first < prev_first) or
+                    (key_size == prev_size and key_first == prev_first and key_id < prev_id);
+                if (!swap) break;
+                live_ids[j] = prev_id;
+                live_sizes[j] = prev_size;
+            }
+            live_ids[j] = key_id;
+            live_sizes[j] = key_size;
+        }
+
+        // Greedy exact first-fit interval coloring at 256-byte granularity.
+        var placed_ids: [max_bufs]BufId = @splat(invalid_buf);
+        var placed_sizes: [max_bufs]u64 = @splat(0);
+        var placed_count: usize = 0;
+        var peak_bytes: u64 = 0;
+        var reused_count: u16 = 0;
+
+        i = 0;
+        while (i < live_count) : (i += 1) {
+            const bid = live_ids[i];
+            const sz = live_sizes[i];
+            if (sz == 0) {
+                self.bufs[bid].arena_offset = 0;
+                placed_ids[placed_count] = bid;
+                placed_sizes[placed_count] = 0;
+                placed_count += 1;
+                continue;
+            }
+
+            const bf = self.bufs[bid].first_use;
+            const bl = self.bufs[bid].last_use;
+
+            // Collect occupied byte spans of already-placed buffers with overlapping liveness.
+            var conflicts: [max_bufs]ByteSpan = @splat(.{ .start = 0, .end = 0 });
+            var conflict_count: usize = 0;
+            var p: usize = 0;
+            while (p < placed_count) : (p += 1) {
+                const psz = placed_sizes[p];
+                if (psz == 0) continue;
+                const pid = placed_ids[p];
+                const pb = &self.bufs[pid];
+                if (!intervalsOverlap(bf, bl, pb.first_use, pb.last_use)) continue;
+                const pend = @addWithOverflow(pb.arena_offset, psz);
+                if (pend[1] != 0) return error.ArenaOverflow;
+                conflicts[conflict_count] = .{ .start = pb.arena_offset, .end = pend[0] };
+                conflict_count += 1;
+            }
+
+            // Sort conflict spans by ascending `start` so one linear scan finds the lowest gap.
+            var ci: usize = 1;
+            while (ci < conflict_count) : (ci += 1) {
+                const key = conflicts[ci];
+                var cj: usize = ci;
+                while (cj > 0 and key.start < conflicts[cj - 1].start) : (cj -= 1) {
+                    conflicts[cj] = conflicts[cj - 1];
+                }
+                conflicts[cj] = key;
+            }
+
+            var off: u64 = 0;
+            ci = 0;
+            while (ci < conflict_count) : (ci += 1) {
+                const cand_end = @addWithOverflow(off, sz);
+                if (cand_end[1] != 0) return error.ArenaOverflow;
+                if (cand_end[0] <= conflicts[ci].start) break;
+                if (conflicts[ci].end > off) {
+                    off = alignUp256(conflicts[ci].end) catch return error.ArenaOverflow;
+                }
+            }
+
+            const final_end = @addWithOverflow(off, sz);
+            if (final_end[1] != 0) return error.ArenaOverflow;
+            self.bufs[bid].arena_offset = off;
+
+            // Count physical byte-range reuse against earlier non-overlapping buffers.
+            p = 0;
+            while (p < placed_count) : (p += 1) {
+                const psz = placed_sizes[p];
+                if (psz == 0) continue;
+                const poff = self.bufs[placed_ids[p]].arena_offset;
+                const pend = poff + psz;
+                if (off < pend and poff < final_end[0]) {
+                    reused_count += 1;
+                    break;
+                }
+            }
+
+            if (final_end[0] > peak_bytes) peak_bytes = final_end[0];
+            placed_ids[placed_count] = bid;
+            placed_sizes[placed_count] = sz;
+            placed_count += 1;
+        }
+
+        self.planned_arena_bytes = peak_bytes;
+        return .{
+            .naive_scratch_bytes = naive_bytes,
+            .planned_arena_bytes = peak_bytes,
+            .scratch_buf_count = @intCast(live_count),
+            .reused_buf_count = reused_count,
+            .savings_pct_x10 = computeSavingsPctX10(naive_bytes, peak_bytes),
+        };
+    }
+
+    /// Independent O(N^2) safety verifier proving every live `.scratch` buffer is
+    /// 256-byte aligned, fits inside `planned_arena_bytes`, covers every active
+    /// producer/consumer step in `exec_order`, and never overlaps another live
+    /// `.scratch` buffer with an intersecting `[first_use, last_use]` span.
+    pub fn verifyArenaPlan(self: *const Graph) Error!void {
+        var live_ids: [max_bufs]BufId = @splat(invalid_buf);
+        var live_sizes: [max_bufs]u64 = @splat(0);
+        var live_count: usize = 0;
+
+        var bi: usize = 0;
+        while (bi < self.buf_count) : (bi += 1) {
+            const bid: BufId = @intCast(bi);
+            const b = &self.bufs[bi];
+            if (b.role != .scratch) continue;
+            if (!self.isScratchLive(bid)) continue;
+
+            const sz = try alignUp256(b.size_bytes);
+            if ((b.arena_offset & (arena_align - 1)) != 0) return error.ArenaOverflow;
+            if (b.first_use == invalid_step or b.last_use == invalid_step) return error.InvalidBuf;
+            if (b.first_use > b.last_use) return error.InvalidBuf;
+
+            const end = @addWithOverflow(b.arena_offset, sz);
+            if (end[1] != 0 or end[0] > self.planned_arena_bytes) return error.ArenaOverflow;
+
+            live_ids[live_count] = bid;
+            live_sizes[live_count] = sz;
+            live_count += 1;
+        }
+
+        // Verify `exec_order` matches the current active node set with no duplicates
+        // or fused-away entries, catching stale plans after `addOp()` or `fuse()`.
+        if (self.exec_len != self.activeNodeCount()) return error.InvalidNode;
+        var seen_step: [max_nodes]u16 = @splat(invalid_step);
+        var step: u16 = 0;
+        while (step < self.exec_len) : (step += 1) {
+            const nid = self.exec_order[step];
+            if (nid >= self.node_count) return error.InvalidNode;
+            if (self.nodes[nid].state != .active) return error.InvalidNode;
+            if (seen_step[nid] != invalid_step) return error.InvalidNode;
+            seen_step[nid] = step;
+        }
+
+        // Verify strict topological ordering and that every active step accessing a
+        // `.scratch` buffer lies inside its recorded `[first_use, last_use]` span.
+        step = 0;
+        while (step < self.exec_len) : (step += 1) {
+            const nid = self.exec_order[step];
+            const node = &self.nodes[nid];
+            var si: usize = 0;
+            while (si < node.input_count) : (si += 1) {
+                const bid = node.inputs[si];
+                if (bid >= self.buf_count) return error.InvalidBuf;
+                const prod = self.bufs[bid].producer;
+                if (prod != invalid_node and prod < self.node_count and self.nodes[prod].state == .active) {
+                    if (seen_step[prod] == invalid_step or seen_step[prod] >= step) {
+                        return error.CycleDetected;
+                    }
+                }
+                const b = &self.bufs[bid];
+                if (b.role != .scratch) continue;
+                if (b.first_use == invalid_step or step < b.first_use or step > b.last_use) {
+                    return error.ArenaOverflow;
+                }
+            }
+            si = 0;
+            while (si < node.output_count) : (si += 1) {
+                const bid = node.outputs[si];
+                if (bid >= self.buf_count) return error.InvalidBuf;
+                const b = &self.bufs[bid];
+                if (b.role != .scratch) continue;
+                if (b.first_use == invalid_step or step < b.first_use or step > b.last_use) {
+                    return error.ArenaOverflow;
+                }
+            }
+        }
+
+        // Pairwise non-overlap check across all live scratch buffers.
+        var i: usize = 0;
+        while (i < live_count) : (i += 1) {
+            const sz_i = live_sizes[i];
+            if (sz_i == 0) continue;
+            const a = &self.bufs[live_ids[i]];
+            const a_end = a.arena_offset + sz_i;
+
+            var j: usize = i + 1;
+            while (j < live_count) : (j += 1) {
+                const sz_j = live_sizes[j];
+                if (sz_j == 0) continue;
+                const b = &self.bufs[live_ids[j]];
+                if (!intervalsOverlap(a.first_use, a.last_use, b.first_use, b.last_use)) continue;
+                const b_end = b.arena_offset + sz_j;
+                if (a.arena_offset < b_end and b.arena_offset < a_end) {
+                    return error.ArenaOverflow;
+                }
+            }
+        }
+    }
+};

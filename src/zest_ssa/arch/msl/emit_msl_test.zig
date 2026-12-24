@@ -1014,3 +1014,757 @@ test "MSL R1 regressions: unaligned load/store byte reassembly, volatile fail-cl
         try testing.expect(std.mem.indexOf(u8, msl, "& 0xffffu") != null);
     }
 }
+
+/// Resolves `ZEST_BIN` or local build output binary, skipping cleanly when absent.
+fn resolveZestBinMsl(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(gpa);
+    defer env_map.deinit();
+
+    if (env_map.get("ZEST_BIN")) |override| {
+        if (override.len > 0) {
+            cwd.access(io, override, .{}) catch return error.SkipZigTest;
+            return try gpa.dupe(u8, override);
+        }
+    }
+    const candidates = [_][]const u8{
+        "./zest-out/bin/zest",
+        "./zig-out/bin/zest",
+    };
+    for (candidates) |cand| {
+        cwd.access(io, cand, .{}) catch continue;
+        return try gpa.dupe(u8, cand);
+    }
+    return error.SkipZigTest;
+}
+
+/// Portable C++20 `metal_stdlib` compatibility header implementing real IEEE-754
+/// binary16 conversions, `simdgroup_half8x8`/`simdgroup_float8x8`, and race-free
+/// multi-threaded `threadgroup_barrier`/`simdgroup_barrier` via `std::barrier<>`.
+const metal_cpp20_stub =
+    \\#pragma once
+    \\#include <algorithm>
+    \\#include <barrier>
+    \\#include <bit>
+    \\#include <cmath>
+    \\#include <cstdint>
+    \\#include <cstring>
+    \\#include <thread>
+    \\#include <vector>
+    \\using zest_host_thread = std::thread;
+    \\
+    \\#define kernel
+    \\#define device
+    \\#define constant const
+    \\#define thread
+    \\#define threadgroup
+    \\
+    \\namespace metal {
+    \\using uchar = uint8_t;
+    \\using ushort = uint16_t;
+    \\using uint = uint32_t;
+    \\using ulong = uint64_t;
+    \\
+    \\struct uint3 { uint x, y, z; };
+    \\
+    \\struct half {
+    \\    uint16_t bits = 0;
+    \\    constexpr half() = default;
+    \\    explicit constexpr half(uint16_t b) : bits(b) {}
+    \\    explicit operator float() const noexcept {
+    \\        uint32_t s = static_cast<uint32_t>(bits & 0x8000u) << 16u;
+    \\        uint32_t e = (bits >> 10u) & 0x1fu;
+    \\        uint32_t m = bits & 0x03ffu;
+    \\        uint32_t out = 0;
+    \\        if (e == 0u) {
+    \\            if (m == 0u) { out = s; }
+    \\            else {
+    \\                int exp = -14;
+    \\                while ((m & 0x0400u) == 0u) { m <<= 1u; exp--; }
+    \\                m &= 0x03ffu;
+    \\                out = s | (static_cast<uint32_t>(exp + 127) << 23u) | (m << 13u);
+    \\            }
+    \\        } else if (e == 31u) {
+    \\            out = s | 0x7f800000u | (m << 13u);
+    \\        } else {
+    \\            out = s | ((e + 112u) << 23u) | (m << 13u);
+    \\        }
+    \\        return std::bit_cast<float>(out);
+    \\    }
+    \\};
+    \\static_assert(sizeof(half) == 2);
+    \\
+    \\template <typename To, typename From>
+    \\inline To as_type(From v) noexcept { return std::bit_cast<To>(v); }
+    \\
+    \\namespace mem_flags {
+    \\inline constexpr uint mem_device = 1u;
+    \\inline constexpr uint mem_threadgroup = 2u;
+    \\}
+    \\
+    \\inline std::barrier<>* g_tg_bar = nullptr;
+    \\inline std::vector<std::barrier<>*>* g_sg_bars = nullptr;
+    \\inline thread_local uint g_sg_id = 0;
+    \\inline thread_local uint g_lane_id = 0;
+    \\
+    \\inline void threadgroup_barrier(uint) { if (g_tg_bar) g_tg_bar->arrive_and_wait(); }
+    \\inline void simdgroup_barrier(uint) { if (g_sg_bars) (*g_sg_bars)[g_sg_id]->arrive_and_wait(); }
+    \\
+    \\struct simdgroup_half8x8 { half m[8][8]{}; };
+    \\struct simdgroup_float8x8 { float m[8][8]{}; };
+    \\
+    \\inline void simdgroup_load(simdgroup_half8x8& dst, const half* src, uint stride) {
+    \\    for (uint r = 0; r < 8; ++r)
+    \\        for (uint c = 0; c < 8; ++c)
+    \\            dst.m[r][c] = src[r * stride + c];
+    \\}
+    \\inline void simdgroup_load(simdgroup_float8x8& dst, const float* src, uint stride) {
+    \\    for (uint r = 0; r < 8; ++r)
+    \\        for (uint c = 0; c < 8; ++c)
+    \\            dst.m[r][c] = src[r * stride + c];
+    \\}
+    \\inline void simdgroup_store(const simdgroup_float8x8& src, float* dst, uint stride) {
+    \\    if (g_lane_id == 0u) {
+    \\        for (uint r = 0; r < 8; ++r)
+    \\            for (uint c = 0; c < 8; ++c)
+    \\                dst[r * stride + c] = src.m[r][c];
+    \\    }
+    \\}
+    \\inline void simdgroup_multiply_accumulate(
+    \\    simdgroup_float8x8& d,
+    \\    const simdgroup_half8x8& a,
+    \\    const simdgroup_half8x8& b,
+    \\    const simdgroup_float8x8& c
+    \\) {
+    \\    simdgroup_float8x8 out{};
+    \\    for (uint r = 0; r < 8; ++r) {
+    \\        for (uint n = 0; n < 8; ++n) {
+    \\            float acc = c.m[r][n];
+    \\            for (uint k = 0; k < 8; ++k)
+    \\                acc += static_cast<float>(a.m[r][k]) * static_cast<float>(b.m[k][n]);
+    \\            out.m[r][n] = acc;
+    \\        }
+    \\    }
+    \\    d = out;
+    \\}
+    \\inline uint clz(uint x) { return x ? static_cast<uint>(__builtin_clz(x)) : 32u; }
+    \\inline uint ctz(uint x) { return x ? static_cast<uint>(__builtin_ctz(x)) : 32u; }
+    \\inline uint popcount(uint x) { return static_cast<uint>(__builtin_popcount(x)); }
+    \\} // namespace metal
+    \\
+;
+
+/// Writes `metal_stdlib` + `driver_cpp` into `tmp`, compiles with `clang++-17 -std=c++20 -Wall -Wextra -Werror`,
+/// and executes the resulting binary, verifying exit code `0`.
+fn compileAndRunMslCpp20(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    msl_src: []const u8,
+    driver_src: []const u8,
+) !void {
+    const stub_path = try std.fs.path.join(gpa, &.{ dir_path, "metal_stdlib" });
+    defer gpa.free(stub_path);
+    const shader_path = try std.fs.path.join(gpa, &.{ dir_path, "shader.inc" });
+    defer gpa.free(shader_path);
+    const driver_path = try std.fs.path.join(gpa, &.{ dir_path, "driver.cpp" });
+    defer gpa.free(driver_path);
+    const exe_path = try std.fs.path.join(gpa, &.{ dir_path, "driver_bin" });
+    defer gpa.free(exe_path);
+
+    const cwd = std.Io.Dir.cwd();
+    // Make kernel-local `threadgroup` arrays `static` strictly in the C++20 host copy so
+    // multiple `std::thread`s share one threadgroup memory bank while keeping emitted MSL pure.
+    const tmp1 = try std.mem.replaceOwned(u8, gpa, msl_src, "    alignas(16) threadgroup uchar __zest_smem[", "    alignas(16) static uchar __zest_smem[");
+    defer gpa.free(tmp1);
+    const tmp2 = try std.mem.replaceOwned(u8, gpa, tmp1, "    threadgroup half _zest_mma_", "    static half _zest_mma_");
+    defer gpa.free(tmp2);
+    const host_msl = try std.mem.replaceOwned(u8, gpa, tmp2, "    threadgroup float _zest_mma_", "    static float _zest_mma_");
+    defer gpa.free(host_msl);
+
+    try cwd.writeFile(io, .{ .sub_path = stub_path, .data = metal_cpp20_stub });
+    try cwd.writeFile(io, .{ .sub_path = shader_path, .data = host_msl });
+    try cwd.writeFile(io, .{ .sub_path = driver_path, .data = driver_src });
+
+    const inc_flag = try std.fmt.allocPrint(gpa, "-I{s}", .{dir_path});
+    defer gpa.free(inc_flag);
+
+    const cc = std.process.run(gpa, io, .{
+        .argv = &.{
+            "clang++-17",
+            "-std=c++20",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unknown-attributes",
+            "-pthread",
+            inc_flag,
+            driver_path,
+            "-o",
+            exe_path,
+        },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch return error.SkipZigTest;
+    defer gpa.free(cc.stdout);
+    defer gpa.free(cc.stderr);
+    switch (cc.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("clang++-17 failed (code={d}):\n{s}\n", .{ code, cc.stderr });
+            return error.MslCppCompileFailed;
+        },
+        else => return error.MslCppCompileFailed,
+    }
+
+    const run = try std.process.run(gpa, io, .{
+        .argv = &.{exe_path},
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer gpa.free(run.stdout);
+    defer gpa.free(run.stderr);
+    switch (run.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("MSL host sim failed (code={d}):\nstdout: {s}\nstderr: {s}\n", .{ code, run.stdout, run.stderr });
+            return error.MslHostSimFailed;
+        },
+        else => return error.MslHostSimFailed,
+    }
+}
+
+test "MSL: gpu_mma + gpu_mma_extract + f16_to_f32 lower to simdgroup_multiply_accumulate with exact parity" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = Func.init("mma_msl_unit", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb0 = try f.addBlock(gpa);
+    const a_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const b_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const c_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 16 });
+    const h_bits = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 24 });
+    const lane = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_lane_id });
+    const sgid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_id });
+    const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+    const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+    const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+    const c64 = try f.addIconst(gpa, bb0, .i32, 64);
+    const c128 = try f.addIconst(gpa, bb0, .i32, 128);
+    const z0 = try f.addFconst(gpa, bb0, .f32, 0);
+
+    // Each simdgroup reads its own 16x16 A (offset sg*1024 B) and 16x8 B (offset sg*512 B).
+    const sg_a_off = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = sgid, .b = try f.addIconst(gpa, bb0, .i32, 512) } });
+    const sg_b_off = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = sgid, .b = try f.addIconst(gpa, bb0, .i32, 256) } });
+    const sg_c_off = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = sgid, .b = try f.addIconst(gpa, bb0, .i32, 512) } });
+    const lane_b = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = lane, .b = c4 } });
+    const a_off64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = sg_a_off, .b = lane_b } }) } });
+    const b_off64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = sg_b_off, .b = lane_b } }) } });
+    const c_off64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = sg_c_off, .b = lane_b } }) } });
+    const a_base = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = a_ptr, .b = a_off64 } });
+    const b_base = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = b_ptr, .b = b_off64 } });
+    const c_base = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = c_ptr, .b = c_off64 } });
+
+    const a0 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = a_base, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    const a1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = a_base, .off = 128, .flags = MemFlags.fromAlign(4) } });
+    const a2 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = a_base, .off = 256, .flags = MemFlags.fromAlign(4) } });
+    const a3 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = a_base, .off = 384, .flags = MemFlags.fromAlign(4) } });
+    const b0 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = b_base, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    const b1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = b_base, .off = 128, .flags = MemFlags.fromAlign(4) } });
+    _ = c16;
+    _ = c32;
+    _ = c64;
+    _ = c128;
+
+    const h_f32 = try f.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = h_bits } });
+    const args = try f.addInstList(gpa, &.{ a0, a1, a2, a3, b0, b1, h_f32, z0, z0, z0 });
+    const tok = try f.appendInst(gpa, bb0, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+    const d0 = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 0 } });
+    const d1 = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 1 } });
+    const d2 = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 2 } });
+    const d3 = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 3 } });
+
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = c_base, .val = d0, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = c_base, .val = d1, .off = 128, .flags = MemFlags.fromAlign(4) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = c_base, .val = d2, .off = 256, .flags = MemFlags.fromAlign(4) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = c_base, .val = d3, .off = 384, .flags = MemFlags.fromAlign(4) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &f);
+
+    // Reject non-32-divisible workgroup_size cleanly.
+    try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{
+        .workgroup_size = .{ 16, 1, 1 },
+        .push_const_size = 28,
+        .entry_name = "mma_msl_unit",
+    }));
+
+    var stats = try emit_msl.emitMslWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 28,
+        .entry_name = "mma_msl_unit",
+    });
+    defer stats.deinit(gpa);
+    const msl = stats.msl;
+    _ = try validateMsl(msl, "mma_msl_unit");
+    // EmitStats.shared_bytes must include per-simdgroup MMA staging (2 * 1280 B = 2560 B).
+    try testing.expectEqual(@as(u32, 2 * 1280), stats.shared_bytes);
+    try testing.expect(std.mem.indexOf(u8, msl, "metal::simdgroup_multiply_accumulate(") != null);
+    try testing.expect(std.mem.indexOf(u8, msl, "as_type<half>(static_cast<ushort>(") != null);
+    // Assert WAR barrier exists between `simdgroup_load(d_b, ...)` and `simdgroup_store(d_t, ...)`.
+    const load_db_pos = std.mem.indexOf(u8, msl, "metal::simdgroup_load(d_b, smem_d + 64u, 8u);") orelse return error.MissingLoadDb;
+    const store_dt_pos = std.mem.indexOfPos(u8, msl, load_db_pos, "metal::simdgroup_store(d_t, smem_d + 0u, 8u);") orelse return error.MissingStoreDt;
+    try testing.expect(std.mem.indexOf(u8, msl[load_db_pos..store_dt_pos], "metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);") != null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+
+    const driver =
+        \\#include "shader.inc"
+        \\#include <cstdio>
+        \\#include <cstdlib>
+        \\static uint16_t f32_to_f16(float x) {
+        \\    uint32_t f = std::bit_cast<uint32_t>(x);
+        \\    uint32_t s = (f >> 16u) & 0x8000u;
+        \\    int32_t e = static_cast<int32_t>((f >> 23u) & 0xffu) - 127 + 15;
+        \\    uint32_t m = f & 0x007fffffu;
+        \\    if (e <= 0) return static_cast<uint16_t>(s);
+        \\    if (e >= 31) return static_cast<uint16_t>(s | 0x7c00u);
+        \\    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10u) | (m >> 13u));
+        \\}
+        \\static float h2f(uint16_t h) { return static_cast<float>(metal::half(h)); }
+        \\int main() {
+        \\    constexpr uint32_t SG = 2;
+        \\    std::vector<uint32_t> a(SG * 128), b(SG * 64);
+        \\    std::vector<float> c(SG * 128, 0.0f);
+        \\    uint16_t A[SG][16][16], B[SG][16][8];
+        \\    for (uint32_t s = 0; s < SG; ++s) {
+        \\        for (uint32_t r = 0; r < 16; ++r)
+        \\            for (uint32_t k = 0; k < 16; ++k)
+        \\                A[s][r][k] = f32_to_f16(((int)(s*7 + r*3 + k) % 9 - 4) * 0.25f);
+        \\        for (uint32_t k = 0; k < 16; ++k)
+        \\            for (uint32_t n = 0; n < 8; ++n)
+        \\                B[s][k][n] = f32_to_f16(((int)(s*5 + k*2 + n*3) % 7 - 3) * 0.25f);
+        \\        for (uint32_t l = 0; l < 32; ++l) {
+        \\            uint32_t g = l >> 2u, t = l & 3u, kl = t << 1u, kh = kl + 8u;
+        \\            a[s*128 + l]      = uint32_t(A[s][g][kl])     | (uint32_t(A[s][g][kl+1]) << 16u);
+        \\            a[s*128 + 32 + l] = uint32_t(A[s][g+8][kl])   | (uint32_t(A[s][g+8][kl+1]) << 16u);
+        \\            a[s*128 + 64 + l] = uint32_t(A[s][g][kh])     | (uint32_t(A[s][g][kh+1]) << 16u);
+        \\            a[s*128 + 96 + l] = uint32_t(A[s][g+8][kh])   | (uint32_t(A[s][g+8][kh+1]) << 16u);
+        \\            b[s*64 + l]       = uint32_t(B[s][kl][g])     | (uint32_t(B[s][kl+1][g]) << 16u);
+        \\            b[s*64 + 32 + l]  = uint32_t(B[s][kh][g])     | (uint32_t(B[s][kh+1][g]) << 16u);
+        \\        }
+        \\    }
+        \\    struct PC { uint64_t ap, bp, cp; uint32_t hb; } pc{
+        \\        reinterpret_cast<uint64_t>(a.data()),
+        \\        reinterpret_cast<uint64_t>(b.data()),
+        \\        reinterpret_cast<uint64_t>(c.data()),
+        \\        0xdead3e00u /* dirty upper 16 bits; low 16 bits 0x3e00 = 1.5f in binary16 */
+        \\    };
+        \\    std::barrier<> tg_bar(64);
+        \\    std::barrier<> sg0(32), sg1(32);
+        \\    std::vector<std::barrier<>*> sgs{&sg0, &sg1};
+        \\    metal::g_tg_bar = &tg_bar;
+        \\    metal::g_sg_bars = &sgs;
+        \\    std::vector<zest_host_thread> ths;
+        \\    for (uint32_t i = 0; i < 64; ++i) {
+        \\        ths.emplace_back([&, i]() {
+        \\            metal::g_sg_id = i / 32;
+        \\            metal::g_lane_id = i % 32;
+        \\            mma_msl_unit(reinterpret_cast<const uchar*>(&pc), i % 32, i / 32);
+        \\        });
+        \\    }
+        \\    for (auto& t : ths) t.join();
+        \\    double max_err = 0.0;
+        \\    for (uint32_t s = 0; s < SG; ++s) {
+        \\        for (uint32_t l = 0; l < 32; ++l) {
+        \\            uint32_t g = l >> 2u, t = l & 3u, col = t << 1u;
+        \\            uint32_t rs[4] = {g, g, g + 8, g + 8};
+        \\            uint32_t cs[4] = {col, col + 1, col, col + 1};
+        \\            for (uint32_t j = 0; j < 4; ++j) {
+        \\                double ref = (j == 0) ? 1.5 : 0.0;
+        \\                for (uint32_t k = 0; k < 16; ++k) ref += double(h2f(A[s][rs[j]][k])) * double(h2f(B[s][k][cs[j]]));
+        \\                double got = c[s*128 + j*32 + l];
+        \\                max_err = std::max(max_err, std::abs(got - ref));
+        \\            }
+        \\        }
+        \\    }
+        \\    if (max_err > 1e-4) { std::fprintf(stderr, "max_err=%e\n", max_err); return 1; }
+        \\    return 0;
+        \\}
+    ;
+    try compileAndRunMslCpp20(gpa, io, dir_path, msl, driver);
+}
+
+test "MSL: end-to-end gemm_mma_f16.zest S0 compiles via ZEST_SSA_MSL=1 and passes 32x32x32 + odd 19x17x21 parity" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const zest_bin = try resolveZestBinMsl(gpa, io);
+    defer gpa.free(zest_bin);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const wrap_path = try std.fs.path.join(gpa, &.{ dir_path, "mma_s0_msl.zest" });
+    defer gpa.free(wrap_path);
+    const out_path = try std.fs.path.join(gpa, &.{ dir_path, "mma_s0.metal" });
+    defer gpa.free(out_path);
+
+    const wrap_src =
+        \\const sched = @import("std").zest.gpu.schedule;
+        \\const mma_gemm = @import("gemm_mma_f16");
+        \\const K = mma_gemm.Kernel(sched.default_mma_gemm_schedules[0]);
+        \\export fn main() callconv(.{ .spirv_kernel = .{ .x = K.workgroup_x, .y = K.workgroup_y, .z = K.workgroup_z } }) void {
+        \\    K.run();
+        \\}
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wrap_path, .data = wrap_src });
+
+    var env_map = try testing.environ.createMap(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZEST_SSA_MSL", "1");
+
+    const dep_mod = try std.fmt.allocPrint(gpa, "-Mgemm_mma_f16=benchmarks/gpu_kernels_src/gemm_mma_f16.zest", .{});
+    defer gpa.free(dep_mod);
+    const root_mod = try std.fmt.allocPrint(gpa, "-Mroot={s}", .{wrap_path});
+    defer gpa.free(root_mod);
+    const emit_flag = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{out_path});
+    defer gpa.free(emit_flag);
+
+    const res = try std.process.run(gpa, io, .{
+        .argv = &.{
+            zest_bin,
+            "build-obj",
+            "-fzest",
+            "-fno-llvm",
+            "-target",
+            "spirv64-vulkan-none",
+            "-O",
+            "ReleaseFast",
+            "--zig-lib-dir",
+            "lib",
+            "--dep",
+            "gemm_mma_f16",
+            root_mod,
+            dep_mod,
+            emit_flag,
+        },
+        .environ_map = &env_map,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("ZEST_SSA_MSL compile failed:\n{s}\n", .{res.stderr});
+            return error.MslCompileFailed;
+        },
+        else => return error.MslCompileFailed,
+    }
+
+    const msl = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .limited(2 * 1024 * 1024));
+    defer gpa.free(msl);
+    _ = try validateMsl(msl, "main_k");
+    try testing.expect(std.mem.indexOf(u8, msl, "metal::simdgroup_multiply_accumulate(") != null);
+
+    const driver =
+        \\#include "shader.inc"
+        \\#include <cstdio>
+        \\static uint16_t f32_to_f16(float x) {
+        \\    uint32_t f = std::bit_cast<uint32_t>(x);
+        \\    uint32_t s = (f >> 16u) & 0x8000u;
+        \\    int32_t e = static_cast<int32_t>((f >> 23u) & 0xffu) - 127 + 15;
+        \\    uint32_t m = f & 0x007fffffu;
+        \\    if (e <= 0) return static_cast<uint16_t>(s);
+        \\    if (e >= 31) return static_cast<uint16_t>(s | 0x7c00u);
+        \\    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10u) | (m >> 13u));
+        \\}
+        \\static float h2f(uint16_t h) { return static_cast<float>(metal::half(h)); }
+        \\static int run_case(uint32_t M, uint32_t N, uint32_t K) {
+        \\    std::vector<uint16_t> a(M * K), b(K * N);
+        \\    std::vector<float> c(M * N, -999.0f);
+        \\    for (uint32_t i = 0; i < M * K; ++i) a[i] = f32_to_f16(((int)(i * 13 + 3) % 11 - 5) * 0.25f);
+        \\    for (uint32_t i = 0; i < K * N; ++i) b[i] = f32_to_f16(((int)(i * 7 + 5) % 9 - 4) * 0.25f);
+        \\    struct PC {
+        \\        uint64_t aa; uint32_t al; uint32_t ap;
+        \\        uint64_t ba; uint32_t bl; uint32_t bp;
+        \\        uint64_t ca; uint32_t cl; uint32_t cp;
+        \\        uint32_t m, n, k, pad;
+        \\    } pc{
+        \\        reinterpret_cast<uint64_t>(a.data()), M * K, 0,
+        \\        reinterpret_cast<uint64_t>(b.data()), K * N, 0,
+        \\        reinterpret_cast<uint64_t>(c.data()), M * N, 0,
+        \\        M, N, K, 0
+        \\    };
+        \\    std::barrier<> tg_bar(128);
+        \\    std::barrier<> sg0(32), sg1(32), sg2(32), sg3(32);
+        \\    std::vector<std::barrier<>*> sgs{&sg0, &sg1, &sg2, &sg3};
+        \\    metal::g_tg_bar = &tg_bar;
+        \\    metal::g_sg_bars = &sgs;
+        \\    std::vector<zest_host_thread> ths;
+        \\    for (uint32_t i = 0; i < 128; ++i) {
+        \\        ths.emplace_back([&, i]() {
+        \\            metal::g_sg_id = i / 32;
+        \\            metal::g_lane_id = i % 32;
+        \\            main_k(reinterpret_cast<const uchar*>(&pc), metal::uint3{i, 0, 0}, metal::uint3{0, 0, 0}, i % 32, i / 32);
+        \\        });
+        \\    }
+        \\    for (auto& t : ths) t.join();
+        \\    double max_err = 0.0;
+        \\    for (uint32_t r = 0; r < M; ++r) {
+        \\        for (uint32_t n = 0; n < N; ++n) {
+        \\            double ref = 0.0;
+        \\            for (uint32_t k = 0; k < K; ++k) ref += double(h2f(a[r * K + k])) * double(h2f(b[k * N + n]));
+        \\            double got = c[r * N + n];
+        \\            if (!std::isfinite(got)) return 1;
+        \\            max_err = std::max(max_err, std::abs(got - ref));
+        \\        }
+        \\    }
+        \\    if (max_err > 1e-4) { std::fprintf(stderr, "%ux%ux%u max_err=%e\n", M, N, K, max_err); return 1; }
+        \\    return 0;
+        \\}
+        \\int main() {
+        \\    if (run_case(32, 32, 32) != 0) return 1;
+        \\    if (run_case(19, 17, 21) != 0) return 1;
+        \\    return 0;
+        \\}
+    ;
+    try compileAndRunMslCpp20(gpa, io, dir_path, msl, driver);
+}
+
+test "MSL: dead gpu_mma in multi-block CFG, OOB ExtraRange, escaping token, and 32 KiB staging overflow" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Dead .gpu_mma (0 .gpu_mma_extract consumers) inside multi-block CFG must still declare
+    // `_zest_mma_d*_0..3` and compile cleanly under `clang++-17 -std=c++20 -Wall -Wextra -Werror`.
+    {
+        var f = Func.init("mma_dead_multiblock", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const flag = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 0 });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = flag, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_exit, &.{});
+        const a0 = try f.addIconst(gpa, bb_then, .i32, 0);
+        const z0 = try f.addFconst(gpa, bb_then, .f32, 0);
+        const args = try f.addInstList(gpa, &.{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        _ = try f.appendInst(gpa, bb_then, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+        _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var stats = try emit_msl.emitMslWithStats(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 4,
+            .entry_name = "mma_dead_mb",
+        });
+        defer stats.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1280), stats.shared_bytes);
+        _ = try validateMsl(stats.msl, "mma_dead_mb");
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir_buf: [512]u8 = undefined;
+        const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+        const driver =
+            \\#include "shader.inc"
+            \\int main() { return 0; }
+        ;
+        try compileAndRunMslCpp20(gpa, io, dir_path, stats.msl, driver);
+    }
+
+    // 2. OOB .gpu_mma ExtraRange must return error.Unsupported instead of panicking in computeUsedValues.
+    {
+        var f = Func.init("mma_oob_msl", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.appendInst(gpa, bb0, .gpu_mma, .i64, .{
+            .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = .{ .start = 999, .len = 10 } },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+
+    // 3. Escaping .gpu_mma token consumed by `add` must fail closed with error.Unsupported.
+    {
+        var f = Func.init("mma_escape_msl", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const one64 = try f.addIconst(gpa, bb0, .i64, 1);
+        const args = try f.addInstList(gpa, &.{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        const tok = try f.appendInst(gpa, bb0, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+        _ = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = tok, .b = one64 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+
+    // 4. Threadgroup shared memory + MMA staging exceeding 32 KiB must fail closed.
+    {
+        var f = Func.init("mma_smem_overflow_msl", gpu_target);
+        defer f.deinit(gpa);
+        // 28 KiB static shared memory + 8 simdgroups * 1280 B (10 KiB) = 38 KiB > 32 KiB.
+        _ = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 7 * 1024, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const args = try f.addInstList(gpa, &.{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        _ = try f.appendInst(gpa, bb0, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{
+            .workgroup_size = .{ 256, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+}
+
+test "MSL: end-to-end gemm_mma_f16.zest stages=2 (64x64x16) passes k=16, k=17, k=49 parity" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const zest_bin = try resolveZestBinMsl(gpa, io);
+    defer gpa.free(zest_bin);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+    const wrap_path = try std.fs.path.join(gpa, &.{ dir_path, "mma_s2_msl.zest" });
+    defer gpa.free(wrap_path);
+    const out_path = try std.fs.path.join(gpa, &.{ dir_path, "mma_s2.metal" });
+    defer gpa.free(out_path);
+
+    const wrap_src =
+        \\const sched = @import("std").zest.gpu.schedule;
+        \\const mma_gemm = @import("gemm_mma_f16");
+        \\const s2: sched.MmaGemmSchedule = .{ .bm = 64, .bn = 64, .bk = 16, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 4, .stages = 2, .pipeline = .staged2_reg_prefetch };
+        \\const K = mma_gemm.Kernel(s2);
+        \\export fn main() callconv(.{ .spirv_kernel = .{ .x = K.workgroup_x, .y = K.workgroup_y, .z = K.workgroup_z } }) void {
+        \\    K.run();
+        \\}
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wrap_path, .data = wrap_src });
+
+    var env_map = try testing.environ.createMap(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZEST_SSA_MSL", "1");
+
+    const root_mod = try std.fmt.allocPrint(gpa, "-Mroot={s}", .{wrap_path});
+    defer gpa.free(root_mod);
+    const emit_flag = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{out_path});
+    defer gpa.free(emit_flag);
+
+    const res = try std.process.run(gpa, io, .{
+        .argv = &.{
+            zest_bin,
+            "build-obj",
+            "-fzest",
+            "-fno-llvm",
+            "-target",
+            "spirv64-vulkan-none",
+            "-O",
+            "ReleaseFast",
+            "--zig-lib-dir",
+            "lib",
+            "--dep",
+            "gemm_mma_f16",
+            root_mod,
+            "-Mgemm_mma_f16=benchmarks/gpu_kernels_src/gemm_mma_f16.zest",
+            emit_flag,
+        },
+        .environ_map = &env_map,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("ZEST_SSA_MSL stages=2 compile failed:\n{s}\n", .{res.stderr});
+            return error.MslCompileFailed;
+        },
+        else => return error.MslCompileFailed,
+    }
+
+    const msl = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .limited(2 * 1024 * 1024));
+    defer gpa.free(msl);
+    _ = try validateMsl(msl, "main_k");
+    try testing.expect(std.mem.indexOf(u8, msl, "metal::simdgroup_multiply_accumulate(") != null);
+
+    const driver =
+        \\#include "shader.inc"
+        \\#include <cstdio>
+        \\static uint16_t f32_to_f16(float x) {
+        \\    uint32_t f = std::bit_cast<uint32_t>(x);
+        \\    uint32_t s = (f >> 16u) & 0x8000u;
+        \\    int32_t e = static_cast<int32_t>((f >> 23u) & 0xffu) - 127 + 15;
+        \\    uint32_t m = f & 0x007fffffu;
+        \\    if (e <= 0) return static_cast<uint16_t>(s);
+        \\    if (e >= 31) return static_cast<uint16_t>(s | 0x7c00u);
+        \\    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10u) | (m >> 13u));
+        \\}
+        \\static float h2f(uint16_t h) { return static_cast<float>(metal::half(h)); }
+        \\static int run_case(uint32_t M, uint32_t N, uint32_t K) {
+        \\    std::vector<uint16_t> a(M * K), b(K * N);
+        \\    std::vector<float> c(M * N, -999.0f);
+        \\    for (uint32_t i = 0; i < M * K; ++i) a[i] = f32_to_f16(((int)(i * 11 + 5) % 9 - 4) * 0.25f);
+        \\    for (uint32_t i = 0; i < K * N; ++i) b[i] = f32_to_f16(((int)(i * 7 + 3) % 7 - 3) * 0.25f);
+        \\    struct PC {
+        \\        uint64_t aa; uint32_t al; uint32_t ap;
+        \\        uint64_t ba; uint32_t bl; uint32_t bp;
+        \\        uint64_t ca; uint32_t cl; uint32_t cp;
+        \\        uint32_t m, n, k, pad;
+        \\    } pc{
+        \\        reinterpret_cast<uint64_t>(a.data()), M * K, 0,
+        \\        reinterpret_cast<uint64_t>(b.data()), K * N, 0,
+        \\        reinterpret_cast<uint64_t>(c.data()), M * N, 0,
+        \\        M, N, K, 0
+        \\    };
+        \\    std::barrier<> tg_bar(128);
+        \\    std::barrier<> sg0(32), sg1(32), sg2(32), sg3(32);
+        \\    std::vector<std::barrier<>*> sgs{&sg0, &sg1, &sg2, &sg3};
+        \\    metal::g_tg_bar = &tg_bar;
+        \\    metal::g_sg_bars = &sgs;
+        \\    std::vector<zest_host_thread> ths;
+        \\    for (uint32_t i = 0; i < 128; ++i) {
+        \\        ths.emplace_back([&, i]() {
+        \\            metal::g_sg_id = i / 32;
+        \\            metal::g_lane_id = i % 32;
+        \\            main_k(reinterpret_cast<const uchar*>(&pc), metal::uint3{i, 0, 0}, metal::uint3{0, 0, 0}, i % 32, i / 32);
+        \\        });
+        \\    }
+        \\    for (auto& t : ths) t.join();
+        \\    double max_err = 0.0;
+        \\    for (uint32_t r = 0; r < M; ++r) {
+        \\        for (uint32_t n = 0; n < N; ++n) {
+        \\            double ref = 0.0;
+        \\            for (uint32_t k = 0; k < K; ++k) ref += double(h2f(a[r * K + k])) * double(h2f(b[k * N + n]));
+        \\            double got = c[r * N + n];
+        \\            if (!std::isfinite(got)) return 1;
+        \\            max_err = std::max(max_err, std::abs(got - ref));
+        \\        }
+        \\    }
+        \\    if (max_err > 1e-4) { std::fprintf(stderr, "s2 %ux%ux%u max_err=%e\n", M, N, K, max_err); return 1; }
+        \\    return 0;
+        \\}
+        \\int main() {
+        \\    if (run_case(32, 32, 16) != 0) return 1;
+        \\    if (run_case(19, 17, 17) != 0) return 1;
+        \\    if (run_case(23, 29, 49) != 0) return 1;
+        \\    return 0;
+        \\}
+    ;
+    try compileAndRunMslCpp20(gpa, io, dir_path, msl, driver);
+}

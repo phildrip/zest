@@ -16,23 +16,46 @@
 //! - `rankGemmSchedules` performs an in-place top-K insertion sort over caller-owned
 //!   `out_indices`, breaking ties deterministically by lower candidate index.
 
-/// Target GPU runtime/backend tag used for backend-specific feasibility rules
+/// Target compute runtime/backend used for backend-specific feasibility rules
 /// (such as AMDGCN VGPR caps) and deterministic auto-tune cache keys.
-pub const BackendTag = enum(u8) {
+pub const Backend = enum(u8) {
     sim,
     vulkan,
     kfd,
     cuda,
     metal,
+    cpu,
+};
+
+/// Hardware matrix-multiply-accumulate unit exposed by a GPU device.
+///
+/// Using an explicit enum instead of booleans lets schedulers gate ISA-specific
+/// cooperative/warp-level kernels (e.g. NVIDIA `mma.sync.aligned.m16n8k16` vs AMD
+/// CDNA MFMA / RDNA WMMA) cleanly and fall back to portable scalar tiles on `.none`.
+pub const MatrixUnitKind = enum(u8) {
+    none,
+    nvidia_mma_m16n8k16_f16,
+    amd_wmma_m16n16k16_f16,
+    amd_mfma_m16n16k16_f16,
+    apple_simdgroup_8x8_f16,
+    vulkan_coop_matrix_f16,
+};
+
+/// Host-device memory interconnect topology governing placement and copy cost.
+pub const MemoryTopology = enum(u8) {
+    unified_shared_bus,
+    discrete_pcie,
+    unified_high_bw,
 };
 
 /// Flat hardware capability descriptor queried from a live GPU runtime (or preset).
 ///
 /// Captures the subset of device limits that determine kernel legality and roofline
 /// performance: subgroup width, compute-unit count, shared-memory capacity, workgroup
-/// thread limit, per-CU 32-bit register file size, and L2 cache capacity.
+/// thread limit, per-CU 32-bit register file size, L2 cache capacity, hardware matrix
+/// unit kind, memory topology, and coherent memory domain identifier.
 pub const DeviceCaps = struct {
-    backend: BackendTag,
+    backend: Backend,
     /// Architecture identifier (e.g. `89` for `sm_89`, `90012` for KFD `gfx90c`,
     /// or PCI `deviceID` for Vulkan).
     arch_id: u32,
@@ -48,6 +71,12 @@ pub const DeviceCaps = struct {
     regs_per_cu: u32,
     /// L2 cache size in bytes (`0` when unknown/unreported).
     l2_cache_bytes: u32,
+    /// Hardware matrix unit ISA available for warp/subgroup MMA acceleration.
+    matrix_unit: MatrixUnitKind = .none,
+    /// Interconnect topology between host CPU RAM and device memory.
+    memory_topology: MemoryTopology = .unified_shared_bus,
+    /// Memory domain identifier (`0` for host/unified DRAM, `1+` for discrete VRAM).
+    memory_domain_id: u16 = 0,
 
     /// Deterministic default capability profile representing `SimGpu`.
     pub fn simDefault() DeviceCaps {
@@ -60,6 +89,9 @@ pub const DeviceCaps = struct {
             .max_threads_per_wg = 1024,
             .regs_per_cu = 65536,
             .l2_cache_bytes = 256 * 1024,
+            .matrix_unit = .none,
+            .memory_topology = .unified_shared_bus,
+            .memory_domain_id = 0,
         };
     }
 
@@ -74,20 +106,27 @@ pub const DeviceCaps = struct {
             .max_threads_per_wg = 1024,
             .regs_per_cu = 65536,
             .l2_cache_bytes = 1024 * 1024,
+            .matrix_unit = .none,
+            .memory_topology = .unified_shared_bus,
+            .memory_domain_id = 0,
         };
     }
 
     /// Reference profile for an NVIDIA Ada Lovelace (`sm_89`) GPU with `sm_count` SMs.
+    /// Reports the 99 KiB opt-in per-block shared memory budget (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`).
     pub fn nvidiaSm89(sm_count: u32) DeviceCaps {
         return .{
             .backend = .cuda,
             .arch_id = 89,
             .subgroup_size = 32,
             .cu_count = sm_count,
-            .max_shared_mem_per_wg = 48 * 1024,
+            .max_shared_mem_per_wg = 99 * 1024,
             .max_threads_per_wg = 1024,
             .regs_per_cu = 65536,
             .l2_cache_bytes = 48 * 1024 * 1024,
+            .matrix_unit = .nvidia_mma_m16n8k16_f16,
+            .memory_topology = .discrete_pcie,
+            .memory_domain_id = 1,
         };
     }
 
@@ -102,6 +141,9 @@ pub const DeviceCaps = struct {
             .max_threads_per_wg = 1024,
             .regs_per_cu = 65536,
             .l2_cache_bytes = 8 * 1024 * 1024,
+            .matrix_unit = .apple_simdgroup_8x8_f16,
+            .memory_topology = .unified_high_bw,
+            .memory_domain_id = 0,
         };
     }
 };
@@ -215,6 +257,133 @@ pub const GemmSchedule = struct {
         if (self.bm == 0 or self.bn == 0) return .{ 0, 0 };
         return .{ ceilDivU32(n, self.bn), ceilDivU32(m, self.bm) };
     }
+
+    /// Checks whether `self` is legal and fits within `caps` without overflowing `u32`
+    /// geometry, exceeding workgroup/shared-memory/register budgets, or violating
+    /// backend subgroup-multiple requirements.
+    pub fn isFeasible(self: GemmSchedule, caps: DeviceCaps) bool {
+        if (self.bm == 0 or self.bn == 0 or self.bk == 0 or self.tm == 0 or self.tn == 0) return false;
+        if (caps.subgroup_size == 0 or caps.cu_count == 0) return false;
+        if (caps.max_threads_per_wg == 0 or caps.max_shared_mem_per_wg == 0 or caps.regs_per_cu == 0) return false;
+
+        if (self.bm % self.tm != 0 or self.bn % self.tn != 0) return false;
+
+        const wg_x = self.bn / self.tn;
+        const wg_y = self.bm / self.tm;
+        const thr_prod = @mulWithOverflow(wg_x, wg_y);
+        if (thr_prod[1] != 0) return false;
+        const threads = thr_prod[0];
+
+        if (threads < caps.subgroup_size) return false;
+        if (threads > caps.max_threads_per_wg) return false;
+        if (threads % caps.subgroup_size != 0) return false;
+
+        const smem_bytes = self.sharedBytesChecked() orelse return false;
+        if (smem_bytes > caps.max_shared_mem_per_wg) return false;
+
+        const est_regs = self.estRegsPerThread();
+        // AMDGCN Wave64 Vega/CDNA hits severe occupancy drop and scratch spills above ~96 VGPRs.
+        if (caps.backend == .kfd and est_regs > 96) return false;
+
+        const wg_regs = @mulWithOverflow(est_regs, threads);
+        if (wg_regs[1] != 0) return false;
+        if (wg_regs[0] > caps.regs_per_cu) return false;
+
+        return true;
+    }
+
+    /// Analytical roofline + occupancy score for `self` running `(m, n, k)` GEMM on `caps`.
+    ///
+    /// Higher is better; returns `0.0` for infeasible schedules or empty shapes. Combines:
+    /// - Register-tile arithmetic intensity `2*tm*tn / (tm+tn)` (FMAs per shared-mem load).
+    /// - Block arithmetic intensity `sqrt((2*bm*bn / (bm+bn)) / 16)` (global BW reuse).
+    /// - Shared-memory bank-conflict padding bonus vs power-of-two stride penalty.
+    /// - Per-CU resident workgroup occupancy from both registers and shared memory.
+    /// - Grid wave-tail utilization and boundary padding efficiency for the given `(m, n)`.
+    pub fn score(self: GemmSchedule, caps: DeviceCaps, m: u32, n: u32, k: u32) f64 {
+        if (!self.isFeasible(caps)) return 0.0;
+        if (m == 0 or n == 0 or k == 0) return 0.0;
+
+        const bm_f: f64 = @floatFromInt(self.bm);
+        const bn_f: f64 = @floatFromInt(self.bn);
+        const bk_f: f64 = @floatFromInt(self.bk);
+        const tm_f: f64 = @floatFromInt(self.tm);
+        const tn_f: f64 = @floatFromInt(self.tn);
+
+        // 1. Register-tile reuse (dominant compute/LDS multiplier).
+        const reg_reuse: f64 = (2.0 * tm_f * tn_f) / (tm_f + tn_f);
+
+        // 2. Block-level global memory reuse factor (sublinear to avoid starving occupancy).
+        const block_ai: f64 = (2.0 * bm_f * bn_f) / (bm_f + bn_f);
+        const block_factor: f64 = @sqrt(block_ai / 16.0);
+
+        // 3. Shared-memory bank-conflict avoidance factor.
+        const sa = self.strideA();
+        const sb = self.strideB();
+        const a_conflict = (sa % 16) == 0;
+        const b_conflict = (sb % 16) == 0;
+        var bank_factor: f64 = 1.0;
+        if (self.smem_pad > 0 and !a_conflict and !b_conflict) {
+            bank_factor = 1.06;
+        } else if (a_conflict or b_conflict) {
+            bank_factor = 0.78;
+        }
+
+        // 4. Per-CU occupancy estimate (resident workgroups capped by regs, smem, and threads).
+        const threads = self.threadsPerWg();
+        const est_regs = self.estRegsPerThread();
+        const smem_bytes = self.sharedBytesChecked() orelse return 0.0;
+        const wg_regs = est_regs * threads;
+
+        const wgs_by_regs: u32 = caps.regs_per_cu / wg_regs;
+        const wgs_by_smem: u32 = if (smem_bytes == 0) 8 else caps.max_shared_mem_per_wg / smem_bytes;
+        const cu_thread_cap: u32 = if (caps.max_threads_per_wg > 1024) caps.max_threads_per_wg else 2048;
+        const wgs_by_thr: u32 = cu_thread_cap / threads;
+
+        var resident_wgs: u32 = wgs_by_regs;
+        if (wgs_by_smem < resident_wgs) resident_wgs = wgs_by_smem;
+        if (wgs_by_thr < resident_wgs) resident_wgs = wgs_by_thr;
+        if (resident_wgs < 1) resident_wgs = 1;
+
+        const occ_norm: f64 = if (resident_wgs >= 4) 1.0 else @as(f64, @floatFromInt(resident_wgs)) / 4.0;
+        var occ_factor: f64 = 0.62 + 0.38 * occ_norm;
+        // AMDGCN VGPR pressure: slightly penalize schedules above 48 est VGPRs per thread.
+        if (caps.backend == .kfd and est_regs > 48) {
+            const extra: f64 = @floatFromInt(est_regs - 48);
+            occ_factor *= 1.0 / (1.0 + extra * 0.012);
+        }
+
+        // 5. Wave utilization & tail efficiency across all CUs/SMs.
+        const grid = self.gridDims(m, n);
+        const total_wgs: f64 = @as(f64, @floatFromInt(grid[0])) * @as(f64, @floatFromInt(grid[1]));
+        const cu_f: f64 = @floatFromInt(caps.cu_count);
+        const wave_cap: f64 = cu_f * @as(f64, @floatFromInt(if (resident_wgs > 2) 2 else resident_wgs));
+
+        var wave_eff: f64 = 1.0;
+        if (total_wgs < cu_f) {
+            // Severely penalize shapes too small to fill every SM/CU with even one WG.
+            const fill = total_wgs / cu_f;
+            wave_eff = fill * fill;
+        } else if (total_wgs < wave_cap) {
+            wave_eff = 0.65 + 0.35 * (total_wgs / wave_cap);
+        } else {
+            const waves_raw = total_wgs / wave_cap;
+            const waves_ceil = @ceil(waves_raw);
+            const raw_eff = total_wgs / (waves_ceil * wave_cap);
+            wave_eff = 0.45 + 0.55 * raw_eff;
+        }
+
+        // 6. Tile boundary padding waste factor (`(m*n) / (padded_m*padded_n)`).
+        const covered_m: f64 = @as(f64, @floatFromInt(grid[1])) * bm_f;
+        const covered_n: f64 = @as(f64, @floatFromInt(grid[0])) * bn_f;
+        const work_eff: f64 = (@as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(n))) / (covered_m * covered_n);
+
+        // 7. Small-K penalty if `bk` overshoots `k`.
+        const k_f: f64 = @floatFromInt(k);
+        const k_eff: f64 = if (k_f < bk_f) (0.5 + 0.5 * (k_f / bk_f)) else 1.0;
+
+        return reg_reuse * block_factor * bank_factor * occ_factor * wave_eff * work_eff * k_eff;
+    }
 };
 
 /// Curated 8-entry GEMM schedule bank spanning naive baseline through high-reuse
@@ -244,135 +413,8 @@ fn ceilDivU32(num: u32, den: u32) u32 {
     return (num - 1) / den + 1;
 }
 
-/// Checks whether `sched` is legal and fits within `caps` without overflowing `u32`
-/// geometry, exceeding workgroup/shared-memory/register budgets, or violating
-/// backend subgroup-multiple requirements.
-pub fn isFeasible(sched: GemmSchedule, caps: DeviceCaps) bool {
-    if (sched.bm == 0 or sched.bn == 0 or sched.bk == 0 or sched.tm == 0 or sched.tn == 0) return false;
-    if (caps.subgroup_size == 0 or caps.cu_count == 0) return false;
-    if (caps.max_threads_per_wg == 0 or caps.max_shared_mem_per_wg == 0 or caps.regs_per_cu == 0) return false;
-
-    if (sched.bm % sched.tm != 0 or sched.bn % sched.tn != 0) return false;
-
-    const wg_x = sched.bn / sched.tn;
-    const wg_y = sched.bm / sched.tm;
-    const thr_prod = @mulWithOverflow(wg_x, wg_y);
-    if (thr_prod[1] != 0) return false;
-    const threads = thr_prod[0];
-
-    if (threads < caps.subgroup_size) return false;
-    if (threads > caps.max_threads_per_wg) return false;
-    if (threads % caps.subgroup_size != 0) return false;
-
-    const smem_bytes = sched.sharedBytesChecked() orelse return false;
-    if (smem_bytes > caps.max_shared_mem_per_wg) return false;
-
-    const est_regs = sched.estRegsPerThread();
-    // AMDGCN Wave64 Vega/CDNA hits severe occupancy drop and scratch spills above ~96 VGPRs.
-    if (caps.backend == .kfd and est_regs > 96) return false;
-
-    const wg_regs = @mulWithOverflow(est_regs, threads);
-    if (wg_regs[1] != 0) return false;
-    if (wg_regs[0] > caps.regs_per_cu) return false;
-
-    return true;
-}
-
-/// Analytical roofline + occupancy score for `sched` running `(m, n, k)` GEMM on `caps`.
-///
-/// Higher is better; returns `0.0` for infeasible schedules or empty shapes. Combines:
-/// - Register-tile arithmetic intensity `2*tm*tn / (tm+tn)` (FMAs per shared-mem load).
-/// - Block arithmetic intensity `sqrt((2*bm*bn / (bm+bn)) / 16)` (global BW reuse).
-/// - Shared-memory bank-conflict padding bonus vs power-of-two stride penalty.
-/// - Per-CU resident workgroup occupancy from both registers and shared memory.
-/// - Grid wave-tail utilization and boundary padding efficiency for the given `(m, n)`.
-pub fn scoreGemm(sched: GemmSchedule, caps: DeviceCaps, m: u32, n: u32, k: u32) f64 {
-    if (!isFeasible(sched, caps)) return 0.0;
-    if (m == 0 or n == 0 or k == 0) return 0.0;
-
-    const bm_f: f64 = @floatFromInt(sched.bm);
-    const bn_f: f64 = @floatFromInt(sched.bn);
-    const bk_f: f64 = @floatFromInt(sched.bk);
-    const tm_f: f64 = @floatFromInt(sched.tm);
-    const tn_f: f64 = @floatFromInt(sched.tn);
-
-    // 1. Register-tile reuse (dominant compute/LDS multiplier).
-    const reg_reuse: f64 = (2.0 * tm_f * tn_f) / (tm_f + tn_f);
-
-    // 2. Block-level global memory reuse factor (sublinear to avoid starving occupancy).
-    const block_ai: f64 = (2.0 * bm_f * bn_f) / (bm_f + bn_f);
-    const block_factor: f64 = @sqrt(block_ai / 16.0);
-
-    // 3. Shared-memory bank-conflict avoidance factor.
-    const sa = sched.strideA();
-    const sb = sched.strideB();
-    const a_conflict = (sa % 16) == 0;
-    const b_conflict = (sb % 16) == 0;
-    var bank_factor: f64 = 1.0;
-    if (sched.smem_pad > 0 and !a_conflict and !b_conflict) {
-        bank_factor = 1.06;
-    } else if (a_conflict or b_conflict) {
-        bank_factor = 0.78;
-    }
-
-    // 4. Per-CU occupancy estimate (resident workgroups capped by regs, smem, and threads).
-    const threads = sched.threadsPerWg();
-    const est_regs = sched.estRegsPerThread();
-    const smem_bytes = sched.sharedBytesChecked() orelse return 0.0;
-    const wg_regs = est_regs * threads;
-
-    const wgs_by_regs: u32 = caps.regs_per_cu / wg_regs;
-    const wgs_by_smem: u32 = if (smem_bytes == 0) 8 else caps.max_shared_mem_per_wg / smem_bytes;
-    const cu_thread_cap: u32 = if (caps.max_threads_per_wg > 1024) caps.max_threads_per_wg else 2048;
-    const wgs_by_thr: u32 = cu_thread_cap / threads;
-
-    var resident_wgs: u32 = wgs_by_regs;
-    if (wgs_by_smem < resident_wgs) resident_wgs = wgs_by_smem;
-    if (wgs_by_thr < resident_wgs) resident_wgs = wgs_by_thr;
-    if (resident_wgs < 1) resident_wgs = 1;
-
-    const occ_norm: f64 = if (resident_wgs >= 4) 1.0 else @as(f64, @floatFromInt(resident_wgs)) / 4.0;
-    var occ_factor: f64 = 0.62 + 0.38 * occ_norm;
-    // AMDGCN VGPR pressure: slightly penalize schedules above 48 est VGPRs per thread.
-    if (caps.backend == .kfd and est_regs > 48) {
-        const extra: f64 = @floatFromInt(est_regs - 48);
-        occ_factor *= 1.0 / (1.0 + extra * 0.012);
-    }
-
-    // 5. Wave utilization & tail efficiency across all CUs/SMs.
-    const grid = sched.gridDims(m, n);
-    const total_wgs: f64 = @as(f64, @floatFromInt(grid[0])) * @as(f64, @floatFromInt(grid[1]));
-    const cu_f: f64 = @floatFromInt(caps.cu_count);
-    const wave_cap: f64 = cu_f * @as(f64, @floatFromInt(if (resident_wgs > 2) 2 else resident_wgs));
-
-    var wave_eff: f64 = 1.0;
-    if (total_wgs < cu_f) {
-        // Severely penalize shapes too small to fill every SM/CU with even one WG.
-        const fill = total_wgs / cu_f;
-        wave_eff = fill * fill;
-    } else if (total_wgs < wave_cap) {
-        wave_eff = 0.65 + 0.35 * (total_wgs / wave_cap);
-    } else {
-        const waves_raw = total_wgs / wave_cap;
-        const waves_ceil = @ceil(waves_raw);
-        const raw_eff = total_wgs / (waves_ceil * wave_cap);
-        wave_eff = 0.45 + 0.55 * raw_eff;
-    }
-
-    // 6. Tile boundary padding waste factor (`(m*n) / (padded_m*padded_n)`).
-    const covered_m: f64 = @as(f64, @floatFromInt(grid[1])) * bm_f;
-    const covered_n: f64 = @as(f64, @floatFromInt(grid[0])) * bn_f;
-    const work_eff: f64 = (@as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(n))) / (covered_m * covered_n);
-
-    // 7. Small-K penalty if `bk` overshoots `k`.
-    const k_f: f64 = @floatFromInt(k);
-    const k_eff: f64 = if (k_f < bk_f) (0.5 + 0.5 * (k_f / bk_f)) else 1.0;
-
-    return reg_reuse * block_factor * bank_factor * occ_factor * wave_eff * work_eff * k_eff;
-}
-
 /// Writes indices of feasible `candidates` into `out_indices`, sorted descending by
-/// `scoreGemm` (tie-breaking deterministically by lower candidate index).
+/// `GemmSchedule.score` (tie-breaking deterministically by lower candidate index).
 ///
 /// Maintains a top-K sorted window in-place so callers with `out_indices.len < candidates.len`
 /// still receive the globally highest-scoring schedules with zero allocations.
@@ -390,15 +432,15 @@ pub fn rankGemmSchedules(
     var written: usize = 0;
     var i: usize = 0;
     while (i < candidates.len) : (i += 1) {
-        if (!isFeasible(candidates[i], caps)) continue;
-        const score_i = scoreGemm(candidates[i], caps, m, n, k);
+        if (!candidates[i].isFeasible(caps)) continue;
+        const score_i = candidates[i].score(caps, m, n, k);
         if (!(score_i > 0.0)) continue;
 
         // Find insertion position in descending score order (tie-break: lower index first).
         var pos: usize = 0;
         while (pos < written) : (pos += 1) {
             const cur_idx = out_indices[pos];
-            const cur_score = scoreGemm(candidates[cur_idx], caps, m, n, k);
+            const cur_score = candidates[cur_idx].score(caps, m, n, k);
             if (score_i > cur_score or (score_i == cur_score and i < cur_idx)) break;
         }
         if (pos >= out_indices.len) continue;
@@ -414,6 +456,16 @@ pub fn rankGemmSchedules(
     }
     return written;
 }
+
+/// Q4_0 GEMV kernel output-projection variant (composable enum replacing `bool` flags).
+///
+/// - `.single`: standard single-matrix GEMV (`y = W * x`).
+/// - `.dual_gate_up`: fused dual Gate+Up MoE GEMV accumulating two projections per row
+///   (2x shared-memory reduction slots and higher VGPR footprint per row).
+pub const GemvVariant = enum(u8) {
+    single,
+    dual_gate_up,
+};
 
 /// Comptime-friendly schedule parameters for split-plane Q4_0 GEMV kernels.
 ///
@@ -432,10 +484,13 @@ pub const GemvSchedule = struct {
 
     /// Shared-memory `f32` element count for subgroup partial reductions.
     ///
-    /// Dual Gate+Up MoE kernels store Gate partials in `[0..rows*max_subgroups)` and
+    /// `.dual_gate_up` kernels store Gate partials in `[0..rows*max_subgroups)` and
     /// Up partials in `[rows*max_subgroups..2*rows*max_subgroups)`. Returns `0` on overflow.
-    pub fn smemElems(self: GemvSchedule, max_subgroups: u32, is_dual_gate_up: bool) u32 {
-        const mult: u32 = if (is_dual_gate_up) 2 else 1;
+    pub fn smemElems(self: GemvSchedule, max_subgroups: u32, variant: GemvVariant) u32 {
+        const mult: u32 = switch (variant) {
+            .single => 1,
+            .dual_gate_up => 2,
+        };
         const p1 = @mulWithOverflow(self.rows_per_wg, max_subgroups);
         if (p1[1] != 0) return 0;
         const p2 = @mulWithOverflow(p1[0], mult);
@@ -445,22 +500,108 @@ pub const GemvSchedule = struct {
 
     /// Conservative estimate of live 32-bit registers per thread for a Q4_0 GEMV kernel.
     ///
-    /// Dual Gate+Up kernels maintain two accumulator vectors and two sets of row base
+    /// `.dual_gate_up` kernels maintain two accumulator vectors and two sets of row base
     /// offsets simultaneously; accounts for the 8-element `xv` chunk plus loop/addr state.
-    pub fn estRegsPerThread(self: GemvSchedule, is_dual_gate_up: bool) u32 {
-        const row_regs: u32 = if (is_dual_gate_up) 6 else 3;
+    pub fn estRegsPerThread(self: GemvSchedule, variant: GemvVariant) u32 {
+        const row_regs: u32 = switch (variant) {
+            .single => 3,
+            .dual_gate_up => 6,
+        };
         const prod = @mulWithOverflow(self.rows_per_wg, row_regs);
         if (prod[1] != 0) return 0xFFFF_FFFF;
         const total = @addWithOverflow(prod[0], @as(u32, 24));
         if (total[1] != 0) return 0xFFFF_FFFF;
         return total[0];
     }
+
+    /// Checks whether `self` is legal and fits within `caps`.
+    ///
+    /// Enforces non-zero geometry, `subgroup_size` alignment, `<= 16` subgroups per WG
+    /// (matching the kernel's `smem` slot stride of 16), shared-memory capacity, and
+    /// register-file budget for at least one resident workgroup per CU.
+    pub fn isFeasible(self: GemvSchedule, caps: DeviceCaps, variant: GemvVariant) bool {
+        if (self.rows_per_wg == 0 or self.wg_x == 0) return false;
+        if (caps.subgroup_size == 0 or caps.cu_count == 0) return false;
+        if (caps.max_threads_per_wg == 0 or caps.max_shared_mem_per_wg == 0 or caps.regs_per_cu == 0) return false;
+
+        if (self.wg_x < caps.subgroup_size) return false;
+        if (self.wg_x > caps.max_threads_per_wg) return false;
+        if (self.wg_x % caps.subgroup_size != 0) return false;
+        if (self.wg_x / caps.subgroup_size > 16) return false;
+
+        const smem_elems = self.smemElems(16, variant);
+        if (smem_elems == 0) return false;
+        const smem_bytes = @mulWithOverflow(smem_elems, @as(u32, 4));
+        if (smem_bytes[1] != 0 or smem_bytes[0] > caps.max_shared_mem_per_wg) return false;
+
+        const est_regs = self.estRegsPerThread(variant);
+        if (caps.backend == .kfd and est_regs > 96) return false;
+        const wg_regs = @mulWithOverflow(est_regs, self.wg_x);
+        if (wg_regs[1] != 0 or wg_regs[0] > caps.regs_per_cu) return false;
+        return true;
+    }
+
+    /// Analytical score for a memory-bandwidth-bound Q4_0 GEMV schedule on `(rows, k)`.
+    ///
+    /// Higher is better; returns `0.0` for infeasible schedules or empty shapes. Balances:
+    /// - `x`-vector reuse across simultaneously accumulated rows (`rows_per_wg`).
+    /// - Per-CU wave occupancy limited by VGPRs and thread slots.
+    /// - Grid CU saturation (`ceil(rows / rows_per_wg)` vs `cu_count * target_wgs_per_cu`).
+    /// - Loop-tail efficiency along `K` (`row_words = k / 8` vs `wg_x`).
+    pub fn score(self: GemvSchedule, caps: DeviceCaps, rows: u32, k: u32, variant: GemvVariant) f64 {
+        if (!self.isFeasible(caps, variant)) return 0.0;
+        if (rows == 0 or k == 0) return 0.0;
+
+        const rows_wg_f: f64 = @floatFromInt(self.rows_per_wg);
+        const est_regs = self.estRegsPerThread(variant);
+        const wg_regs = est_regs * self.wg_x;
+        const wgs_by_regs: u32 = caps.regs_per_cu / wg_regs;
+        const smem_elems = self.smemElems(16, variant);
+        if (smem_elems == 0) return 0.0;
+        const smem_bytes = @mulWithOverflow(smem_elems, @as(u32, 4));
+        if (smem_bytes[1] != 0) return 0.0;
+        const wgs_by_smem: u32 = if (smem_bytes[0] == 0) 16 else caps.max_shared_mem_per_wg / smem_bytes[0];
+        const cu_thread_cap: u32 = if (caps.max_threads_per_wg > 1024) caps.max_threads_per_wg else 2048;
+        const wgs_by_thr: u32 = cu_thread_cap / self.wg_x;
+        var resident_wgs: u32 = wgs_by_regs;
+        if (wgs_by_smem < resident_wgs) resident_wgs = wgs_by_smem;
+        if (wgs_by_thr < resident_wgs) resident_wgs = wgs_by_thr;
+        if (resident_wgs < 1) resident_wgs = 1;
+
+        const target_waves: f64 = @as(f64, @floatFromInt(caps.cu_count)) *
+            @as(f64, @floatFromInt(if (resident_wgs > 4) 4 else resident_wgs));
+        const total_wgs: f64 = @floatFromInt(self.gridX(rows));
+
+        // x-vector reuse grows sublinearly because DRAM weight reads dominate GEMV.
+        const reuse_factor: f64 = 0.72 + 0.28 * (@min(rows_wg_f, 8.0) / 8.0);
+
+        // Occupancy boost favors lower VGPR schedules that keep more waves in flight.
+        const active_threads_per_cu: f64 = @as(f64, @floatFromInt(resident_wgs * self.wg_x));
+        const occ_norm: f64 = @min(active_threads_per_cu / 1024.0, 1.0);
+        const occ_factor: f64 = 0.55 + 0.45 * occ_norm;
+
+        // Penalize under-filled grids (e.g. 128-row router with huge rows_per_wg).
+        var sat_factor: f64 = 1.0;
+        if (total_wgs < target_waves) {
+            const fill = total_wgs / target_waves;
+            sat_factor = 0.20 + 0.80 * fill;
+        }
+
+        // K-iteration tail efficiency over 32-bit packed weight words (`k / 8`).
+        const row_words_u32 = ceilDivU32(k, 8);
+        const row_words: f64 = @floatFromInt(row_words_u32);
+        const wg_x_f: f64 = @floatFromInt(self.wg_x);
+        const iters = @ceil(row_words / wg_x_f);
+        const k_eff = 0.65 + 0.35 * (row_words / (iters * wg_x_f));
+
+        return reuse_factor * occ_factor * sat_factor * k_eff;
+    }
 };
 
 /// Curated schedule bank for standard row-major Q4_0 GEMV (`gemma4_q4_gemv`).
 ///
 /// Indices `8` and `9` are Wave32 single-warp configs tailored for NVIDIA/Apple GPUs
-/// and are automatically excluded on AMD Wave64 via `isGemvFeasible`.
+/// and are automatically excluded on AMD Wave64 via `GemvSchedule.isFeasible`.
 pub const default_q4_gemv_schedules = [_]GemvSchedule{
     .{ .rows_per_wg = 8, .wg_x = 64 }, // 0: hand-tuned Wave64 baseline
     .{ .rows_per_wg = 4, .wg_x = 64 }, // 1: halves VGPR pressure (higher occupancy)
@@ -500,103 +641,14 @@ pub const default_moe_down_schedules = [_]GemvSchedule{
     .{ .rows_per_wg = 16, .wg_x = 128 }, // 8: single pass + 16x x-reuse
 };
 
-/// Checks whether a GEMV schedule is legal and fits within `caps`.
-///
-/// Enforces non-zero geometry, `subgroup_size` alignment, `<= 16` subgroups per WG
-/// (matching the kernel's `smem` slot stride of 16), shared-memory capacity, and
-/// register-file budget for at least one resident workgroup per CU.
-pub fn isGemvFeasible(sched: GemvSchedule, caps: DeviceCaps, is_dual_gate_up: bool) bool {
-    if (sched.rows_per_wg == 0 or sched.wg_x == 0) return false;
-    if (caps.subgroup_size == 0 or caps.cu_count == 0) return false;
-    if (caps.max_threads_per_wg == 0 or caps.max_shared_mem_per_wg == 0 or caps.regs_per_cu == 0) return false;
-
-    if (sched.wg_x < caps.subgroup_size) return false;
-    if (sched.wg_x > caps.max_threads_per_wg) return false;
-    if (sched.wg_x % caps.subgroup_size != 0) return false;
-    if (sched.wg_x / caps.subgroup_size > 16) return false;
-
-    const smem_elems = sched.smemElems(16, is_dual_gate_up);
-    if (smem_elems == 0) return false;
-    const smem_bytes = @mulWithOverflow(smem_elems, @as(u32, 4));
-    if (smem_bytes[1] != 0 or smem_bytes[0] > caps.max_shared_mem_per_wg) return false;
-
-    const est_regs = sched.estRegsPerThread(is_dual_gate_up);
-    if (caps.backend == .kfd and est_regs > 96) return false;
-    const wg_regs = @mulWithOverflow(est_regs, sched.wg_x);
-    if (wg_regs[1] != 0 or wg_regs[0] > caps.regs_per_cu) return false;
-    return true;
-}
-
-/// Analytical score for a memory-bandwidth-bound Q4_0 GEMV schedule on `(rows, cols)`.
-///
-/// Higher is better; returns `0.0` for infeasible schedules or empty shapes. Balances:
-/// - `x`-vector reuse across simultaneously accumulated rows (`rows_per_wg`).
-/// - Per-CU wave occupancy limited by VGPRs and thread slots.
-/// - Grid CU saturation (`ceil(rows / rows_per_wg)` vs `cu_count * target_wgs_per_cu`).
-/// - Loop-tail efficiency along `K` (`row_words = cols / 8` vs `wg_x`).
-pub fn scoreGemv(
-    sched: GemvSchedule,
-    caps: DeviceCaps,
-    rows: u32,
-    cols: u32,
-    is_dual_gate_up: bool,
-) f64 {
-    if (!isGemvFeasible(sched, caps, is_dual_gate_up)) return 0.0;
-    if (rows == 0 or cols == 0) return 0.0;
-
-    const rows_wg_f: f64 = @floatFromInt(sched.rows_per_wg);
-    const est_regs = sched.estRegsPerThread(is_dual_gate_up);
-    const wg_regs = est_regs * sched.wg_x;
-    const wgs_by_regs: u32 = caps.regs_per_cu / wg_regs;
-    const smem_elems = sched.smemElems(16, is_dual_gate_up);
-    if (smem_elems == 0) return 0.0;
-    const smem_bytes = @mulWithOverflow(smem_elems, @as(u32, 4));
-    if (smem_bytes[1] != 0) return 0.0;
-    const wgs_by_smem: u32 = if (smem_bytes[0] == 0) 16 else caps.max_shared_mem_per_wg / smem_bytes[0];
-    const cu_thread_cap: u32 = if (caps.max_threads_per_wg > 1024) caps.max_threads_per_wg else 2048;
-    const wgs_by_thr: u32 = cu_thread_cap / sched.wg_x;
-    var resident_wgs: u32 = wgs_by_regs;
-    if (wgs_by_smem < resident_wgs) resident_wgs = wgs_by_smem;
-    if (wgs_by_thr < resident_wgs) resident_wgs = wgs_by_thr;
-    if (resident_wgs < 1) resident_wgs = 1;
-
-    const target_waves: f64 = @as(f64, @floatFromInt(caps.cu_count)) *
-        @as(f64, @floatFromInt(if (resident_wgs > 4) 4 else resident_wgs));
-    const total_wgs: f64 = @floatFromInt(sched.gridX(rows));
-
-    // x-vector reuse grows sublinearly because DRAM weight reads dominate GEMV.
-    const reuse_factor: f64 = 0.72 + 0.28 * (@min(rows_wg_f, 8.0) / 8.0);
-
-    // Occupancy boost favors lower VGPR schedules that keep more waves in flight.
-    const active_threads_per_cu: f64 = @as(f64, @floatFromInt(resident_wgs * sched.wg_x));
-    const occ_norm: f64 = @min(active_threads_per_cu / 1024.0, 1.0);
-    const occ_factor: f64 = 0.55 + 0.45 * occ_norm;
-
-    // Penalize under-filled grids (e.g. 128-row router with huge rows_per_wg).
-    var sat_factor: f64 = 1.0;
-    if (total_wgs < target_waves) {
-        const fill = total_wgs / target_waves;
-        sat_factor = 0.20 + 0.80 * fill;
-    }
-
-    // K-iteration tail efficiency over 32-bit packed weight words (`cols / 8`).
-    const row_words_u32 = ceilDivU32(cols, 8);
-    const row_words: f64 = @floatFromInt(row_words_u32);
-    const wg_x_f: f64 = @floatFromInt(sched.wg_x);
-    const iters = @ceil(row_words / wg_x_f);
-    const k_eff = 0.65 + 0.35 * (row_words / (iters * wg_x_f));
-
-    return reuse_factor * occ_factor * sat_factor * k_eff;
-}
-
 /// Writes indices of feasible GEMV `candidates` into `out_indices`, sorted descending
-/// by `scoreGemv` (tie-breaking deterministically by lower candidate index).
+/// by `GemvSchedule.score` (tie-breaking deterministically by lower candidate index).
 pub fn rankGemvSchedules(
     candidates: []const GemvSchedule,
     caps: DeviceCaps,
     rows: u32,
-    cols: u32,
-    is_dual_gate_up: bool,
+    k: u32,
+    variant: GemvVariant,
     out_indices: []usize,
 ) usize {
     if (out_indices.len == 0 or candidates.len == 0) return 0;
@@ -604,14 +656,14 @@ pub fn rankGemvSchedules(
     var written: usize = 0;
     var i: usize = 0;
     while (i < candidates.len) : (i += 1) {
-        if (!isGemvFeasible(candidates[i], caps, is_dual_gate_up)) continue;
-        const score_i = scoreGemv(candidates[i], caps, rows, cols, is_dual_gate_up);
+        if (!candidates[i].isFeasible(caps, variant)) continue;
+        const score_i = candidates[i].score(caps, rows, k, variant);
         if (!(score_i > 0.0)) continue;
 
         var pos: usize = 0;
         while (pos < written) : (pos += 1) {
             const cur_idx = out_indices[pos];
-            const cur_score = scoreGemv(candidates[cur_idx], caps, rows, cols, is_dual_gate_up);
+            const cur_score = candidates[cur_idx].score(caps, rows, k, variant);
             if (score_i > cur_score or (score_i == cur_score and i < cur_idx)) break;
         }
         if (pos >= out_indices.len) continue;
@@ -624,6 +676,953 @@ pub fn rankGemvSchedules(
             out_indices[shift] = out_indices[shift - 1];
         }
         out_indices[pos] = i;
+    }
+    return written;
+}
+
+/// Execution pipeline strategy for `MmaGemmSchedule` (composable enum, zero bool flags).
+///
+/// - `.sync_scalar`: Single-buffered (`stages = 1`) synchronous scalar packed shared-memory loads.
+///   Portable across NVIDIA PTX (`sm_80+`) and Apple Metal (`simdgroup_8x8`).
+/// - `.staged2_reg_prefetch`: Double-buffered (`stages = 2`) scalar register prefetch overlapping
+///   global loads with Tensor Core MMAs (portable across NVIDIA PTX and Apple Metal).
+/// - `.cp_async_ldmatrix`: NVIDIA Ampere/Ada (`sm_80+`) hardware `cp.async.cg.shared.global.L2::128B`
+///   multi-stage pipeline (`stages >= 3`) + 16-byte XOR-swizzled row-major shared memory (zero
+///   padding, 0-way bank conflicts) + warp-wide `ldmatrix.sync.aligned.m8n8.{x4,x4.trans}`.
+pub const MmaPipelineMode = enum(u8) {
+    sync_scalar,
+    staged2_reg_prefetch,
+    cp_async_ldmatrix,
+};
+
+/// Computes the bank-conflict-free 16-byte chunk column index inside a row-major
+/// shared-memory tile with `chunks_per_row` 16-byte chunks (`row_halfs / 8`) per row.
+///
+/// Bijective on `[0, chunks_per_row)` for every `row`, guaranteeing 0-way 32-bank
+/// conflicts on both 16-byte `cp.async` stores and `ldmatrix.sync.aligned.m8n8` loads:
+/// - `chunks_per_row == 2` (32 B/row):       `col_c16 ^ ((row >> 2) & 1)`
+/// - `chunks_per_row == 4` (64 B/row):       `col_c16 ^ ((row >> 1) & 3)`
+/// - `chunks_per_row in {8, 16, 32}` (128/256/512 B/row): `col_c16 ^ (row & 7)`
+pub inline fn swizzleChunk16(comptime chunks_per_row: u32, row: u32, col_c16: u32) u32 {
+    comptime {
+        if (chunks_per_row != 2 and chunks_per_row != 4 and chunks_per_row != 8 and chunks_per_row != 16 and chunks_per_row != 32) {
+            @compileError("swizzleChunk16 supports chunks_per_row in {2, 4, 8, 16, 32}");
+        }
+    }
+    return switch (comptime chunks_per_row) {
+        2 => col_c16 ^ ((row >> 2) & 1),
+        4 => col_c16 ^ ((row >> 1) & 3),
+        8, 16, 32 => col_c16 ^ (row & 7),
+        else => comptime unreachable,
+    };
+}
+
+/// Comptime-friendly warp-level Tensor Core GEMM schedule for `mma.sync.aligned.m16n8k16`
+/// (`f32 = f16 * f16 + f32`).
+///
+/// Each workgroup computes a `bm x bn` tile of `C` partitioned across `warps_m x warps_n`
+/// warps (32 threads each). Under `.sync_scalar`/`.staged2_reg_prefetch`, `tile_a` (`bm x bk/2`)
+/// and transposed `tile_b` (`bn x bk/2`) pack adjacent FP16 values along `K` with `smem_pad_u32`
+/// padding. Under `.cp_async_ldmatrix`, both `tile_a` (`bm x bk`) and row-major `tile_b`
+/// (`bk x bn`) use unpadded 16-byte XOR-swizzled layout (`smem_pad_u32 == 0`).
+pub const MmaGemmSchedule = struct {
+    bm: u32,
+    bn: u32,
+    bk: u32,
+    warps_m: u32,
+    warps_n: u32,
+    smem_pad_u32: u32,
+    /// Shared-memory pipeline depth (`1` for `.sync_scalar`, `2` for `.staged2_reg_prefetch`,
+    /// `3..8` for `.cp_async_ldmatrix`).
+    stages: u32 = 1,
+    /// Memory & fragment loading pipeline mode.
+    pipeline: MmaPipelineMode = .sync_scalar,
+    /// Number of parallel K-axis reduction slices (`1` = standard single-pass GEMM;
+    /// `2..16` = Split-K writing `[split_k, M, N]` partials followed by `splitk_reduce`).
+    split_k: u32 = 1,
+
+    /// Total warps per workgroup (`warps_m * warps_n`), `0` on overflow.
+    pub fn warpCount(self: MmaGemmSchedule) u32 {
+        const prod = @mulWithOverflow(self.warps_m, self.warps_n);
+        if (prod[1] != 0) return 0;
+        return prod[0];
+    }
+
+    /// Total invocations per workgroup (`warpCount * 32`), `0` on overflow.
+    pub fn threadsPerWg(self: MmaGemmSchedule) u32 {
+        const prod = @mulWithOverflow(self.warpCount(), @as(u32, 32));
+        if (prod[1] != 0) return 0;
+        return prod[0];
+    }
+
+    /// Rows of `C` computed by a single warp (`bm / warps_m`), `0` when `warps_m == 0`.
+    pub fn warpTileM(self: MmaGemmSchedule) u32 {
+        if (self.warps_m == 0) return 0;
+        return self.bm / self.warps_m;
+    }
+
+    /// Columns of `C` computed by a single warp (`bn / warps_n`), `0` when `warps_n == 0`.
+    pub fn warpTileN(self: MmaGemmSchedule) u32 {
+        if (self.warps_n == 0) return 0;
+        return self.bn / self.warps_n;
+    }
+
+    /// Number of `m16` MMA instructions per warp along `M`.
+    pub fn mmaM(self: MmaGemmSchedule) u32 {
+        return self.warpTileM() / 16;
+    }
+
+    /// Number of `n8` MMA instructions per warp along `N`.
+    pub fn mmaN(self: MmaGemmSchedule) u32 {
+        return self.warpTileN() / 8;
+    }
+
+    /// Number of `k16` MMA steps per shared-memory `bk` tile.
+    pub fn mmaK(self: MmaGemmSchedule) u32 {
+        return self.bk / 16;
+    }
+
+    /// Padded row stride of packed `u32` shared-memory `tile_a` (`bk / 2 + smem_pad_u32`).
+    pub fn strideAWords(self: MmaGemmSchedule) u32 {
+        const sum = @addWithOverflow(self.bk / 2, self.smem_pad_u32);
+        if (sum[1] != 0) return 0;
+        return sum[0];
+    }
+
+    /// Padded row stride of transposed packed `u32` shared-memory `tile_b` (`bk / 2 + smem_pad_u32`).
+    pub fn strideBWords(self: MmaGemmSchedule) u32 {
+        const sum = @addWithOverflow(self.bk / 2, self.smem_pad_u32);
+        if (sum[1] != 0) return 0;
+        return sum[0];
+    }
+
+    /// Number of `u32` elements in shared-memory `tile_a` (`bm * strideAWords`), `0` on overflow.
+    pub fn sharedElemsAWords(self: MmaGemmSchedule) u32 {
+        const sa = self.strideAWords();
+        if (sa == 0) return 0;
+        const prod = @mulWithOverflow(self.bm, sa);
+        if (prod[1] != 0) return 0;
+        return prod[0];
+    }
+
+    /// Number of `u32` elements in transposed shared-memory `tile_b` (`bn * strideBWords`), `0` on overflow.
+    pub fn sharedElemsBWords(self: MmaGemmSchedule) u32 {
+        const sb = self.strideBWords();
+        if (sb == 0) return 0;
+        const prod = @mulWithOverflow(self.bn, sb);
+        if (prod[1] != 0) return 0;
+        return prod[0];
+    }
+
+    /// Overflow-checked shared-memory footprint in bytes for packed `tile_a` and `tile_b`
+    /// multiplied by pipeline depth `stages`.
+    ///
+    /// For `.cp_async_ldmatrix`, computes the exact unpadded XOR-swizzled footprint
+    /// `stages * (bm * bk * 2 + bk * bn * 2)` bytes (so `128x128x32 stages=3` = `49,152 B`).
+    pub fn sharedBytesChecked(self: MmaGemmSchedule) ?u32 {
+        if (self.stages == 0) return null;
+        if (self.pipeline == .cp_async_ldmatrix) {
+            const ea = @mulWithOverflow(self.bm, self.bk);
+            if (ea[1] != 0) return null;
+            const eb = @mulWithOverflow(self.bk, self.bn);
+            if (eb[1] != 0) return null;
+            const halfs = @addWithOverflow(ea[0], eb[0]);
+            if (halfs[1] != 0) return null;
+            const stage_bytes = @mulWithOverflow(halfs[0], @as(u32, 2));
+            if (stage_bytes[1] != 0) return null;
+            const total = @mulWithOverflow(stage_bytes[0], self.stages);
+            if (total[1] != 0) return null;
+            return total[0];
+        }
+        const sa = @addWithOverflow(self.bk / 2, self.smem_pad_u32);
+        if (sa[1] != 0) return null;
+        const sb = @addWithOverflow(self.bk / 2, self.smem_pad_u32);
+        if (sb[1] != 0) return null;
+        const ea = @mulWithOverflow(self.bm, sa[0]);
+        if (ea[1] != 0) return null;
+        const eb = @mulWithOverflow(self.bn, sb[0]);
+        if (eb[1] != 0) return null;
+        const total = @addWithOverflow(ea[0], eb[0]);
+        if (total[1] != 0) return null;
+        const staged = @mulWithOverflow(total[0], self.stages);
+        if (staged[1] != 0) return null;
+        const bytes = @mulWithOverflow(staged[0], @as(u32, 4));
+        if (bytes[1] != 0) return null;
+        return bytes[0];
+    }
+
+    /// Required dynamic shared memory size in bytes (`> 48 KiB`), or `0` when the kernel fits
+    /// in default static `.shared` memory (`<= 49,152 B`).
+    pub fn dynamicSharedBytes(self: MmaGemmSchedule) u32 {
+        const total = self.sharedBytesChecked() orelse return 0;
+        return if (total > 49152) total else 0;
+    }
+
+    /// Conservative estimate of live 32-bit registers per thread for `m16n8k16`:
+    /// `4 * mmaM * mmaN` FP32 accumulators + `4 * mmaM` A-frag + `2 * mmaN` B-frag + `24` addr/loop regs.
+    pub fn estRegsPerThread(self: MmaGemmSchedule) u32 {
+        const mm = self.mmaM();
+        const mn = self.mmaN();
+        const tiles = @mulWithOverflow(mm, mn);
+        if (tiles[1] != 0) return 0xFFFF_FFFF;
+        const acc = @mulWithOverflow(tiles[0], @as(u32, 4));
+        if (acc[1] != 0) return 0xFFFF_FFFF;
+        const afr = @mulWithOverflow(mm, @as(u32, 4));
+        if (afr[1] != 0) return 0xFFFF_FFFF;
+        const bfr = @mulWithOverflow(mn, @as(u32, 2));
+        if (bfr[1] != 0) return 0xFFFF_FFFF;
+        const s1 = @addWithOverflow(acc[0], afr[0]);
+        if (s1[1] != 0) return 0xFFFF_FFFF;
+        const s2 = @addWithOverflow(s1[0], bfr[0]);
+        if (s2[1] != 0) return 0xFFFF_FFFF;
+        const s3 = @addWithOverflow(s2[0], @as(u32, 24));
+        if (s3[1] != 0) return 0xFFFF_FFFF;
+        return s3[0];
+    }
+
+    /// Computes 3D launch grid dimensions `[grid_x, grid_y, grid_z] = [ceil(n / bn), ceil(m / bm), split_k]`.
+    pub fn gridDims(self: MmaGemmSchedule, m: u32, n: u32) [3]u32 {
+        if (self.bm == 0 or self.bn == 0 or self.split_k == 0) return .{ 0, 0, 0 };
+        return .{ ceilDivU32(n, self.bn), ceilDivU32(m, self.bm), self.split_k };
+    }
+
+    /// Computes the effective per-workgroup shared-memory footprint in bytes for `self` on `caps`.
+    ///
+    /// On `.apple_simdgroup_8x8_f16`, adds the per-simdgroup MSL staging buffers
+    /// (`half[256]` A + `half[128]` B + `float[128]` D = `1280` bytes/simdgroup) so both
+    /// feasibility gating and occupancy scoring reflect real Metal threadgroup memory usage.
+    pub fn effectiveSharedBytes(self: MmaGemmSchedule, caps: DeviceCaps) ?u32 {
+        const base = self.sharedBytesChecked() orelse return null;
+        if (caps.matrix_unit != .apple_simdgroup_8x8_f16) return base;
+        const stage_bytes = @mulWithOverflow(self.warpCount(), @as(u32, 1280));
+        if (stage_bytes[1] != 0) return null;
+        const total = @addWithOverflow(base, stage_bytes[0]);
+        if (total[1] != 0) return null;
+        return total[0];
+    }
+
+    /// Checks whether this `m16n8k16` Tensor Core / Apple `simdgroup_8x8` schedule is legal on `caps`.
+    ///
+    /// Accepts `.nvidia_mma_m16n8k16_f16` and `.apple_simdgroup_8x8_f16` (accounting for the
+    /// 1,280 B/simdgroup MSL staging buffers on Apple Metal). Rejects `.none` devices (such as
+    /// AMD `gfx90c`), non-32 subgroups, invalid `stages`, or budgets exceeding device limits.
+    pub fn isFeasible(self: MmaGemmSchedule, caps: DeviceCaps) bool {
+        const is_nvidia = caps.matrix_unit == .nvidia_mma_m16n8k16_f16;
+        const is_apple = caps.matrix_unit == .apple_simdgroup_8x8_f16;
+        if (!is_nvidia and !is_apple) return false;
+        if (caps.subgroup_size != 32 or caps.cu_count == 0) return false;
+        if (caps.max_threads_per_wg == 0 or caps.max_shared_mem_per_wg == 0 or caps.regs_per_cu == 0) return false;
+
+        if (self.bm == 0 or self.bn == 0 or self.bk == 0 or self.warps_m == 0 or self.warps_n == 0) return false;
+        if (self.split_k == 0 or self.split_k > 16) return false;
+        if (self.split_k > 1 and self.pipeline != .cp_async_ldmatrix) return false;
+        switch (self.pipeline) {
+            .sync_scalar => if (self.stages != 1) return false,
+            .staged2_reg_prefetch => if (self.stages != 2) return false,
+            .cp_async_ldmatrix => {
+                // `cp.async` + `ldmatrix` are NVIDIA PTX sm_80+ instructions (never Apple Metal).
+                if (!is_nvidia) return false;
+                if (self.stages < 3 or self.stages > 8) return false;
+                if (self.smem_pad_u32 != 0) return false;
+                // Paired `ldmatrix.x4.trans` loads two adjacent N-tiles (16 cols/warp), so `mmaN` must be even >= 2.
+                const wn_pair = @mulWithOverflow(self.warps_n, @as(u32, 16));
+                if (wn_pair[1] != 0 or (self.bn % wn_pair[0]) != 0) return false;
+                const c_a = self.bk / 8;
+                const c_b = self.bn / 8;
+                if (c_a != 2 and c_a != 4 and c_a != 8 and c_a != 16 and c_a != 32) return false;
+                if (c_b != 4 and c_b != 8 and c_b != 16 and c_b != 32) return false;
+            },
+        }
+        if (self.bk % 16 != 0) return false;
+
+        const wm_step = @mulWithOverflow(self.warps_m, @as(u32, 16));
+        const wn_step = @mulWithOverflow(self.warps_n, @as(u32, 8));
+        if (wm_step[1] != 0 or wn_step[1] != 0) return false;
+        if (self.bm % wm_step[0] != 0 or self.bn % wn_step[0] != 0) return false;
+
+        const threads = self.threadsPerWg();
+        if (threads == 0 or threads < 32 or threads > caps.max_threads_per_wg) return false;
+
+        const smem_bytes = self.effectiveSharedBytes(caps) orelse return false;
+        if (smem_bytes > caps.max_shared_mem_per_wg) return false;
+
+        const est_regs = self.estRegsPerThread();
+        if (est_regs > 255) return false;
+        const wg_regs = @mulWithOverflow(est_regs, threads);
+        if (wg_regs[1] != 0 or wg_regs[0] > caps.regs_per_cu) return false;
+
+        return true;
+    }
+
+    /// Analytical roofline + occupancy score for this `m16n8k16` Tensor Core schedule on `caps`.
+    ///
+    /// Higher is better; returns `0.0` for infeasible schedules or empty shapes. Balances:
+    /// - Warp-level Tensor Core fragment reuse (`2 * warpTileM * warpTileN / (warpTileM + warpTileN)`).
+    /// - Block-level global memory reuse (`sqrt(2 * bm * bn / (bm + bn) / 32)`).
+    /// - K-tile depth amortization of `bar.sync` overhead (`sqrt(bk / 16)`).
+    /// - Shared-memory bank-conflict padding bonus vs power-of-8 stride penalty.
+    /// - Per-SM resident workgroup occupancy from registers, shared memory, and thread slots.
+    /// - SM wave-tail utilization, Split-K saturation, and tile boundary efficiency for `(m, n, k)`.
+    pub fn score(self: MmaGemmSchedule, caps: DeviceCaps, m: u32, n: u32, k: u32) f64 {
+        if (!self.isFeasible(caps)) return 0.0;
+        if (m == 0 or n == 0 or k == 0) return 0.0;
+        // Reject Split-K when K cannot provide at least one BK tile per reduction slice.
+        if (self.split_k > 1) {
+            const min_k = @mulWithOverflow(self.bk, self.split_k);
+            if (min_k[1] != 0 or k < min_k[0]) return 0.0;
+        }
+
+        const bm_f: f64 = @floatFromInt(self.bm);
+        const bn_f: f64 = @floatFromInt(self.bn);
+        const bk_f: f64 = @floatFromInt(self.bk);
+        const wm_f: f64 = @floatFromInt(self.warpTileM());
+        const wn_f: f64 = @floatFromInt(self.warpTileN());
+
+        // 1. Warp-tile operand reuse across MMA instructions.
+        const warp_reuse: f64 = (2.0 * wm_f * wn_f) / (wm_f + wn_f);
+
+        // 2. Block-level global memory reuse factor.
+        const block_ai: f64 = (2.0 * bm_f * bn_f) / (bm_f + bn_f);
+        const block_factor: f64 = @sqrt(block_ai / 32.0);
+
+        // 3. Deeper K tiles amortize barrier synchronization across more MMA steps.
+        // Under multi-stage cp.async, latency is already overlapped so deep K yields modest gains.
+        const k_reuse: f64 = if (self.pipeline == .cp_async_ldmatrix)
+            1.0 + 0.08 * ((bk_f / 16.0) - 1.0)
+        else
+            @sqrt(bk_f / 16.0);
+
+        // 4. Shared-memory bank-conflict factor (XOR-swizzled cp.async is 0-conflict with 0 padding).
+        const sa = self.strideAWords();
+        const conflict = (sa % 8) == 0;
+        const bank_factor: f64 = if (self.pipeline == .cp_async_ldmatrix)
+            1.08
+        else if (self.smem_pad_u32 > 0 and !conflict)
+            1.06
+        else if (conflict)
+            0.78
+        else
+            1.0;
+
+        // 5. Per-SM occupancy estimate.
+        const threads = self.threadsPerWg();
+        const est_regs = self.estRegsPerThread();
+        const smem_bytes = self.effectiveSharedBytes(caps) orelse return 0.0;
+        const wg_regs = est_regs * threads;
+
+        const wgs_by_regs: u32 = caps.regs_per_cu / wg_regs;
+        const wgs_by_smem: u32 = if (smem_bytes == 0) 8 else caps.max_shared_mem_per_wg / smem_bytes;
+        const cu_thread_cap: u32 = if (caps.max_threads_per_wg > 1024) caps.max_threads_per_wg else 2048;
+        const wgs_by_thr: u32 = cu_thread_cap / threads;
+
+        var resident_wgs: u32 = wgs_by_regs;
+        if (wgs_by_smem < resident_wgs) resident_wgs = wgs_by_smem;
+        if (wgs_by_thr < resident_wgs) resident_wgs = wgs_by_thr;
+        if (resident_wgs < 1) resident_wgs = 1;
+
+        const active_warps: u32 = resident_wgs * self.warpCount();
+        const occ_norm: f64 = if (active_warps >= 16) 1.0 else @as(f64, @floatFromInt(active_warps)) / 16.0;
+        // >= 2 resident CTAs/SM decouples bar.sync stalls across independent workgroups.
+        const cta_overlap: f64 = if (resident_wgs >= 2) 1.12 else 1.0;
+        const occ_factor: f64 = (0.55 + 0.45 * occ_norm) * cta_overlap;
+
+        // 6. Wave utilization, Split-K SM saturation, & tail efficiency across all SMs.
+        const grid = self.gridDims(m, n);
+        const base_ctas: f64 = @as(f64, @floatFromInt(grid[0])) * @as(f64, @floatFromInt(grid[1]));
+        const total_ctas: f64 = base_ctas * @as(f64, @floatFromInt(grid[2]));
+        const cu_f: f64 = @floatFromInt(caps.cu_count);
+        const ctas_per_sm: u32 = if (resident_wgs > 4) 4 else resident_wgs;
+        const wave_slots: f64 = cu_f * @as(f64, @floatFromInt(ctas_per_sm));
+
+        var wave_eff: f64 = 1.0;
+        if (total_ctas < cu_f) {
+            // Heavily penalize SM under-occupancy (idle SMs).
+            const fill = total_ctas / cu_f;
+            wave_eff = fill * fill;
+        } else if (total_ctas < wave_slots) {
+            wave_eff = 0.50 + 0.25 * (total_ctas / wave_slots);
+        } else if (total_ctas < 2.0 * wave_slots) {
+            // Single-wave grids cannot hide ramp-up/epilogue tails; reward >= 2 full waves.
+            wave_eff = 0.75 + 0.25 * ((total_ctas - wave_slots) / wave_slots);
+        } else {
+            const waves_raw = total_ctas / wave_slots;
+            const waves_ceil = @ceil(waves_raw);
+            const raw_eff = total_ctas / (waves_ceil * wave_slots);
+            wave_eff = 0.55 + 0.45 * raw_eff;
+        }
+
+        // 7. Tile boundary efficiency, small-K overshoot, and Split-K reduction overhead.
+        const covered_m: f64 = @as(f64, @floatFromInt(grid[1])) * bm_f;
+        const covered_n: f64 = @as(f64, @floatFromInt(grid[0])) * bn_f;
+        const work_eff: f64 = (@as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(n))) / (covered_m * covered_n);
+        const k_f: f64 = @floatFromInt(k);
+        const k_eff: f64 = if (k_f < bk_f) (0.5 + 0.5 * (k_f / bk_f)) else 1.0;
+
+        // Penalize Split-K workspace/reduction cost when base grid already saturates >= 4 CTAs/SM
+        // (preserving split_k=1 as #1 on 4096^3) while rewarding Split-K on SM-starved shapes.
+        var splitk_factor: f64 = 1.0;
+        if (self.split_k > 1) {
+            const k_tiles_per_slice: f64 = @floatFromInt(k / (self.bk * self.split_k));
+            const slice_eff: f64 = @min(k_tiles_per_slice / 4.0, 1.0);
+            const sk_f: f64 = @floatFromInt(self.split_k);
+            const red_penalty: f64 = if (base_ctas >= 4.0 * cu_f)
+                0.72
+            else if (base_ctas >= 2.0 * cu_f)
+                (0.97 - 0.025 * (sk_f - 1.0))
+            else
+                (0.96 - 0.012 * (sk_f - 1.0));
+            splitk_factor = red_penalty * (0.65 + 0.35 * slice_eff);
+        }
+
+        // Multi-stage hardware cp.async + ldmatrix overlaps DRAM/L2 DMA with Tensor Core compute;
+        // 4+ stages gets a slight tie-breaker when resident CTA occupancy is equal (e.g. S28/S29 vs S27/S16).
+        const stage_bonus: f64 = switch (self.pipeline) {
+            .sync_scalar => 1.0,
+            .staged2_reg_prefetch => 1.12,
+            .cp_async_ldmatrix => if (self.stages >= 4) 1.41 else 1.38,
+        };
+
+        return warp_reuse * block_factor * k_reuse * bank_factor * occ_factor * wave_eff * work_eff * k_eff * splitk_factor * stage_bonus;
+    }
+};
+
+/// Curated 32-entry Tensor Core `m16n8k16` FP16->FP32 GEMM schedule bank.
+///
+/// - `S0..S7`: Portable single-buffered `.sync_scalar` schedules (`smem_pad_u32 = 4`, <= 48 KiB).
+/// - `S8..S10`: Portable double-buffered `.staged2_reg_prefetch` schedules (<= 48 KiB).
+/// - `S11..S19`: High-throughput Ampere/Ada (`sm_80+`) `.cp_async_ldmatrix` schedules (`split_k = 1`,
+///   3-4 stage async DMA pipelines, 0-padding 16-byte XOR-swizzled row-major SMEM, 36–96 KiB).
+/// - `S20..S26`: Small-tile (`64x64x32` 4 CTAs/SM) and Auto-Scheduled Split-K (`split_k = 2/4/8`)
+///   `.cp_async_ldmatrix` schedules saturating 128-SM GPUs on `512^3`–`2048^3`.
+/// - `S27..S31`: 2-wave zero-Split-K `128x64` / `64x128` 3-4 stage & deep-K `.cp_async_ldmatrix`
+///   schedules (`512` CTAs on `2048^3` = 2 full waves on 128 SMs with zero reduction overhead).
+pub const default_mma_gemm_schedules = [_]MmaGemmSchedule{
+    // 0: 64x64x16, 2x2 warps (128 threads, warp 32x32 = 2x4 MMA, 6.0 KiB smem padded).
+    .{ .bm = 64, .bn = 64, .bk = 16, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 4 },
+    // 1: 64x64x32, 2x2 warps (128 threads, warp 32x32 = 2x4 MMA, 10.0 KiB smem padded).
+    .{ .bm = 64, .bn = 64, .bk = 32, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 4 },
+    // 2: 128x64x32, 4x2 warps (256 threads, warp 32x32 = 2x4 MMA, 15.0 KiB smem padded).
+    .{ .bm = 128, .bn = 64, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 4 },
+    // 3: 64x128x32, 2x4 warps (256 threads, warp 32x32 = 2x4 MMA, 15.0 KiB smem padded).
+    .{ .bm = 64, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 4 },
+    // 4: 128x128x32, 2x4 warps (256 threads, warp 64x32 = 4x4 MMA, 20.0 KiB smem padded).
+    .{ .bm = 128, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 4 },
+    // 5: 128x128x32, 4x2 warps (256 threads, warp 32x64 = 2x8 MMA, 20.0 KiB smem padded).
+    .{ .bm = 128, .bn = 128, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 4 },
+    // 6: 128x128x16, 2x4 warps (256 threads, warp 64x32 = 4x4 MMA, 12.0 KiB smem padded — high occ).
+    .{ .bm = 128, .bn = 128, .bk = 16, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 4 },
+    // 7: 128x64x64, 4x2 warps (256 threads, warp 32x32 = 2x4 MMA, 27.0 KiB smem padded — deep K).
+    .{ .bm = 128, .bn = 64, .bk = 64, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 4, .stages = 1 },
+    // 8: 128x64x32, 4x2 warps, double-buffered prefetch (30.0 KiB smem, 12 prefetch u32s/thread).
+    .{ .bm = 128, .bn = 64, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 4, .stages = 2, .pipeline = .staged2_reg_prefetch },
+    // 9: 64x128x32, 2x4 warps, double-buffered prefetch (30.0 KiB smem, 12 prefetch u32s/thread).
+    .{ .bm = 64, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 4, .stages = 2, .pipeline = .staged2_reg_prefetch },
+    // 10: 128x128x16, 2x4 warps, double-buffered prefetch (24.0 KiB smem, 8 prefetch u32s/thread).
+    .{ .bm = 128, .bn = 128, .bk = 16, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 4, .stages = 2, .pipeline = .staged2_reg_prefetch },
+    // 11: 128x128x32, 2x4 warps (256 thr), 3-stage cp.async + ldmatrix (48.0 KiB static, 2 CTAs/SM).
+    .{ .bm = 128, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 12: 128x128x32, 2x4 warps (256 thr), 4-stage cp.async + ldmatrix (64.0 KiB dynamic).
+    .{ .bm = 128, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 4, .pipeline = .cp_async_ldmatrix },
+    // 13: 128x256x32, 2x4 warps (256 thr, 32 MMA/warp), 3-stage cp.async + ldmatrix (72.0 KiB dynamic).
+    .{ .bm = 128, .bn = 256, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 14: 256x128x32, 4x2 warps (256 thr, 32 MMA/warp), 3-stage cp.async + ldmatrix (72.0 KiB dynamic).
+    .{ .bm = 256, .bn = 128, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 15: 128x128x64, 2x4 warps (256 thr), 3-stage deep-K cp.async + ldmatrix (96.0 KiB dynamic).
+    .{ .bm = 128, .bn = 128, .bk = 64, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 16: 64x128x32, 2x4 warps (256 thr, 8 MMA/warp), 3-stage cp.async + ldmatrix (36.0 KiB static, 2 CTAs/SM).
+    .{ .bm = 64, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 17: 128x128x32, 4x2 warps (256 thr, 2x8 MMA/warp), 3-stage cp.async + ldmatrix (48.0 KiB static, 2 CTAs/SM).
+    .{ .bm = 128, .bn = 128, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 18: 128x256x32, 4x4 warps (512 thr, 16 MMA/warp -> 16 warps/SM!), 3-stage cp.async + ldmatrix (72.0 KiB dynamic).
+    .{ .bm = 128, .bn = 256, .bk = 32, .warps_m = 4, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 19: 256x128x32, 4x4 warps (512 thr, 16 MMA/warp -> 16 warps/SM!), 3-stage cp.async + ldmatrix (72.0 KiB dynamic).
+    .{ .bm = 256, .bn = 128, .bk = 32, .warps_m = 4, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix },
+    // 20: 64x64x32, 2x2 warps (128 thr), 3-stage cp.async + ldmatrix (24.0 KiB static -> 4 CTAs/SM!).
+    .{ .bm = 64, .bn = 64, .bk = 32, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 1 },
+    // 21: 128x128x32, 4x2 warps (256 thr), 3-stage Split-K=2 (48.0 KiB static, 512 CTAs on 2048^3).
+    .{ .bm = 128, .bn = 128, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 2 },
+    // 22: 128x128x32, 4x2 warps (256 thr), 3-stage Split-K=4 (48.0 KiB static, 256 CTAs on 1024^3).
+    .{ .bm = 128, .bn = 128, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 4 },
+    // 23: 64x128x32, 2x4 warps (256 thr), 3-stage Split-K=2 (36.0 KiB static, 1024 CTAs on 2048^3).
+    .{ .bm = 64, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 2 },
+    // 24: 64x128x32, 2x4 warps (256 thr), 3-stage Split-K=4 (36.0 KiB static, 512 CTAs on 1024^3 / 128 on 512^3).
+    .{ .bm = 64, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 4 },
+    // 25: 64x64x32, 2x2 warps (128 thr), 3-stage Split-K=4 (24.0 KiB static, 256 CTAs on 512^3).
+    .{ .bm = 64, .bn = 64, .bk = 32, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 4 },
+    // 26: 64x64x32, 2x2 warps (128 thr), 3-stage Split-K=8 (24.0 KiB static, 512 CTAs on 512^3).
+    .{ .bm = 64, .bn = 64, .bk = 32, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 8 },
+    // 27: 128x64x32, 4x2 warps (256 thr, 8 MMA/warp), 3-stage cp.async + ldmatrix (36.0 KiB static, 2 CTAs/SM, 512 CTAs on 2048^3).
+    .{ .bm = 128, .bn = 64, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 1 },
+    // 28: 128x64x32, 4x2 warps (256 thr, 8 MMA/warp), 4-stage cp.async + ldmatrix (48.0 KiB static, 2 CTAs/SM, 512 CTAs on 2048^3).
+    .{ .bm = 128, .bn = 64, .bk = 32, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 0, .stages = 4, .pipeline = .cp_async_ldmatrix, .split_k = 1 },
+    // 29: 64x128x32, 2x4 warps (256 thr, 8 MMA/warp), 4-stage cp.async + ldmatrix (48.0 KiB static, 2 CTAs/SM, 512 CTAs on 2048^3).
+    .{ .bm = 64, .bn = 128, .bk = 32, .warps_m = 2, .warps_n = 4, .smem_pad_u32 = 0, .stages = 4, .pipeline = .cp_async_ldmatrix, .split_k = 1 },
+    // 30: 128x64x64, 4x2 warps (256 thr, 8 MMA/warp, mma_k=4), 3-stage deep-K cp.async + ldmatrix (72.0 KiB dynamic).
+    .{ .bm = 128, .bn = 64, .bk = 64, .warps_m = 4, .warps_n = 2, .smem_pad_u32 = 0, .stages = 3, .pipeline = .cp_async_ldmatrix, .split_k = 1 },
+    // 31: 128x64x32, 2x2 warps (128 thr, 16 MMA/warp), 4-stage cp.async + ldmatrix (48.0 KiB static, 2 CTAs/SM, low-barrier 4-warp CTA).
+    .{ .bm = 128, .bn = 64, .bk = 32, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 0, .stages = 4, .pipeline = .cp_async_ldmatrix, .split_k = 1 },
+};
+
+/// Writes indices of feasible MMA `candidates` into `out_indices`, sorted descending by
+/// `MmaGemmSchedule.score` (tie-breaking deterministically by lower candidate index).
+/// Returns `0` cleanly on non-MMA devices so callers fall back to scalar `GemmSchedule`.
+pub fn rankMmaGemmSchedules(
+    candidates: []const MmaGemmSchedule,
+    caps: DeviceCaps,
+    m: u32,
+    n: u32,
+    k: u32,
+    out_indices: []usize,
+) usize {
+    if (out_indices.len == 0 or candidates.len == 0) return 0;
+
+    var written: usize = 0;
+    var i: usize = 0;
+    while (i < candidates.len) : (i += 1) {
+        if (!candidates[i].isFeasible(caps)) continue;
+        const score_i = candidates[i].score(caps, m, n, k);
+        if (!(score_i > 0.0)) continue;
+
+        var pos: usize = 0;
+        while (pos < written) : (pos += 1) {
+            const cur_idx = out_indices[pos];
+            const cur_score = candidates[cur_idx].score(caps, m, n, k);
+            if (score_i > cur_score or (score_i == cur_score and i < cur_idx)) break;
+        }
+        if (pos >= out_indices.len) continue;
+
+        if (written < out_indices.len) {
+            written += 1;
+        }
+        var shift: usize = written - 1;
+        while (shift > pos) : (shift -= 1) {
+            out_indices[shift] = out_indices[shift - 1];
+        }
+        out_indices[pos] = i;
+    }
+    return written;
+}
+
+/// Memory-bus relationship between a host CPU and a paired GPU accelerator.
+///
+/// Governs whether concurrent CPU+GPU bandwidth-bound execution is additive
+/// (`.independent_memory_domains`, e.g. host DDR4/5 + discrete PCIe VRAM) or
+/// destructive shared-bus contention (`.same_memory_domain`, e.g. Ryzen APU or
+/// Apple Silicon unified memory where CPU and GPU share one physical memory controller).
+pub const DomainRelation = enum(u8) {
+    same_memory_domain,
+    independent_memory_domains,
+};
+
+/// Heterogeneous CPU+GPU execution target policy (zero booleans).
+///
+/// Pass `.auto` to `rankHeteroPlans` for physics-guided roofline ranking, or pass
+/// `.gpu_only`, `.cpu_only`, or `.hetero_split` to override scheduling explicitly.
+pub const ExecTarget = enum(u8) {
+    auto,
+    gpu_only,
+    cpu_only,
+    hetero_split,
+};
+
+/// Dominant hardware bottleneck class for a compute operation and tensor shape.
+///
+/// - `.launch_bound`: Total FLOPs fall below GPU dispatch/sync break-even overhead.
+/// - `.compute_bound`: High arithmetic intensity; CPU SIMD FMA + GPU ALUs add cleanly.
+/// - `.bandwidth_bound`: Memory-streaming; concurrent CPU+GPU only adds across separate domains.
+pub const WorkloadClass = enum(u8) {
+    launch_bound,
+    compute_bound,
+    bandwidth_bound,
+};
+
+/// Canonical compute operator family classified by `OpProfile.workloadClass` and `rankHeteroPlans`.
+pub const OpProfile = enum(u8) {
+    gemm_f32,
+    gemm_f16,
+    gemv_q4,
+    moe_experts_q4,
+    rmsnorm,
+    elemwise,
+
+    /// Classifies this operator and tensor shape into `.launch_bound`, `.compute_bound`, or `.bandwidth_bound`.
+    ///
+    /// Uses `u128` FLOP accounting so arbitrary `u32` dimensions never overflow:
+    /// - Any op at or below `launch_bound_flops_threshold` (`1_000_000` FLOPs) is `.launch_bound`
+    ///   because GPU submission + fence latency dominates compute time.
+    /// - Dense GEMM (`gemm_f32` / `gemm_f16`) above threshold with `m >= 64, n >= 64, k >= 64`
+    ///   has high arithmetic intensity and is `.compute_bound`.
+    /// - Skinny GEMMs (`m <= 16` or any dim `< 64`), Q4 GEMV, MoE experts, RMSNorm, and
+    ///   large elementwise ops are `.bandwidth_bound`.
+    pub fn workloadClass(self: OpProfile, m: u32, n: u32, k: u32) WorkloadClass {
+        switch (self) {
+            .gemm_f32, .gemm_f16 => {
+                const flops: u128 = 2 * @as(u128, m) * @as(u128, n) * @as(u128, k);
+                if (flops <= launch_bound_flops_threshold) return .launch_bound;
+                if (m >= 64 and n >= 64 and k >= 64) return .compute_bound;
+                return .bandwidth_bound;
+            },
+            .gemv_q4, .moe_experts_q4 => {
+                const n_eff: u128 = if (n == 0) 1 else @as(u128, n);
+                const flops: u128 = 2 * @as(u128, m) * n_eff * @as(u128, k);
+                if (flops <= launch_bound_flops_threshold) return .launch_bound;
+                return .bandwidth_bound;
+            },
+            .rmsnorm, .elemwise => {
+                const n_eff: u128 = if (n == 0) 1 else @as(u128, n);
+                const k_eff: u128 = if (k == 0) 1 else @as(u128, k);
+                const flops: u128 = 2 * @as(u128, m) * n_eff * k_eff;
+                if (flops <= launch_bound_flops_threshold) return .launch_bound;
+                return .bandwidth_bound;
+            },
+        }
+    }
+};
+
+/// FLOPs threshold at or below which GPU kernel submission + synchronization overhead
+/// (~40–60 us) exceeds inline single-threaded SIMD CPU execution (~10–20 us).
+pub const launch_bound_flops_threshold: u64 = 1_000_000;
+
+/// Canonical candidate GPU workload share percentages (`0` = CPU-only, `100` = GPU-only).
+pub const default_hetero_gpu_shares = [_]u8{ 0, 25, 50, 65, 75, 85, 100 };
+
+/// Flat POD hardware capability descriptor for the host CPU executor.
+///
+/// Captures core/thread topology, SIMD vector width, cache sizes, memory domain
+/// identity, and optional analytical peak compute/bandwidth overrides (`0` derives
+/// conservative estimates from core count, SIMD width, and memory topology).
+pub const CpuDeviceCaps = struct {
+    physical_cores: u32,
+    logical_threads: u32,
+    /// Native SIMD register width in bits (e.g. `256` AVX2, `512` AVX-512, `128` NEON/SSE2).
+    simd_width_bits: u32,
+    l2_cache_bytes: u32,
+    l3_cache_bytes: u32,
+    memory_topology: MemoryTopology = .unified_shared_bus,
+    memory_domain_id: u16 = 0,
+    /// Optional sustained FP32 GEMM peak in GFLOP/s (`0` => derive from cores * SIMD lanes).
+    est_peak_gflops_f32: u32 = 0,
+    /// Optional sustained DRAM bandwidth in GB/s (`0` => derive from memory topology).
+    est_mem_bw_gbps: u32 = 0,
+
+    /// Reference profile for AMD Ryzen 7 5700G (8c/16t Zen 3, AVX2 256-bit, 512 KiB L2,
+    /// 16 MiB L3, unified shared DDR4 bus on `memory_domain_id = 0`).
+    pub fn ryzen5700g() CpuDeviceCaps {
+        return .{
+            .physical_cores = 8,
+            .logical_threads = 16,
+            .simd_width_bits = 256,
+            .l2_cache_bytes = 512 * 1024,
+            .l3_cache_bytes = 16 * 1024 * 1024,
+            .memory_topology = .unified_shared_bus,
+            .memory_domain_id = 0,
+            .est_peak_gflops_f32 = 300,
+            .est_mem_bw_gbps = 44,
+        };
+    }
+
+    /// Reference host CPU profile paired with a discrete PCIe GPU (`memory_domain_id = 0`).
+    pub fn hostDiscrete(cores: u32, simd_bits: u32) CpuDeviceCaps {
+        const safe_cores: u32 = if (cores == 0) 1 else cores;
+        const safe_simd: u32 = if (simd_bits < 128) 128 else simd_bits;
+        const doubled = @mulWithOverflow(safe_cores, @as(u32, 2));
+        const threads: u32 = if (doubled[1] != 0) safe_cores else doubled[0];
+        return .{
+            .physical_cores = safe_cores,
+            .logical_threads = threads,
+            .simd_width_bits = safe_simd,
+            .l2_cache_bytes = 512 * 1024,
+            .l3_cache_bytes = 16 * 1024 * 1024,
+            .memory_topology = .discrete_pcie,
+            .memory_domain_id = 0,
+            .est_peak_gflops_f32 = 0,
+            .est_mem_bw_gbps = 0,
+        };
+    }
+
+    /// Analytical sustained FP32 compute rate in GFLOP/s used to size heterogeneous splits.
+    pub fn effectivePeakGflopsF32(self: CpuDeviceCaps) f64 {
+        if (self.est_peak_gflops_f32 > 0) return @floatFromInt(self.est_peak_gflops_f32);
+        const cores: u32 = if (self.physical_cores > 0) self.physical_cores else 1;
+        const lanes: u32 = if (self.simd_width_bits >= 32) self.simd_width_bits / 32 else 1;
+        // Conservative sustained FP32 GEMM throughput: ~5 GFLOP/s per physical core per SIMD f32 lane.
+        return @as(f64, @floatFromInt(cores)) * @as(f64, @floatFromInt(lanes)) * 5.0;
+    }
+
+    /// Analytical sustained host DRAM bandwidth in GB/s used to size heterogeneous splits.
+    pub fn effectiveMemBwGbps(self: CpuDeviceCaps) f64 {
+        if (self.est_mem_bw_gbps > 0) return @floatFromInt(self.est_mem_bw_gbps);
+        return switch (self.memory_topology) {
+            .unified_high_bw => 120.0,
+            .unified_shared_bus => 44.0,
+            .discrete_pcie => 48.0,
+        };
+    }
+
+    /// Classifies whether `self` and `gpu` share a single physical memory bus or operate
+    /// over independent memory domains (e.g. host DDR4/5 vs discrete PCIe VRAM).
+    ///
+    /// Unified memory systems (`.unified_shared_bus` APUs and `.unified_high_bw` Apple
+    /// Silicon) sharing the same `memory_domain_id` return `.same_memory_domain` because
+    /// concurrent CPU+GPU memory streaming still contends for the single unified memory
+    /// controller. Separate `memory_domain_id`s or `.discrete_pcie` GPUs return
+    /// `.independent_memory_domains`.
+    pub fn domainRelation(self: CpuDeviceCaps, gpu: DeviceCaps) DomainRelation {
+        if (self.memory_domain_id != gpu.memory_domain_id) return .independent_memory_domains;
+        if (gpu.memory_topology == .discrete_pcie) return .independent_memory_domains;
+        return .same_memory_domain;
+    }
+};
+
+/// Row/work partition returned by `HeteroPlan.splitRows`.
+pub const RowSplit = struct {
+    gpu_rows: u32,
+    cpu_rows: u32,
+};
+
+/// Concrete heterogeneous execution plan assigning work between GPU and CPU executors.
+///
+/// Carries the resolved execution target (`.cpu_only`, `.gpu_only`, or `.hetero_split`),
+/// GPU share percentage (`0..100`), memory-domain relation, workload bottleneck class, and
+/// recommended CPU worker thread count (`0` when `.gpu_only`).
+pub const HeteroPlan = struct {
+    target: ExecTarget,
+    gpu_share_pct: u8,
+    domain_relation: DomainRelation,
+    workload_class: WorkloadClass,
+    cpu_threads: u16,
+
+    /// Partitions `total_rows` into `(gpu_rows, cpu_rows)` with overflow-safe `u64` math.
+    ///
+    /// Guarantees `gpu_rows + cpu_rows == total_rows` for every `u32` input and aligns
+    /// `gpu_rows` to `align_rows` (treating `0` as `1`) whenever `total_rows >= align_rows`,
+    /// avoiding partial GPU workgroup tiles (e.g. `align_rows = 64` for tiled GEMM or
+    /// `align_rows = 1` for discrete MoE experts).
+    pub fn splitRows(self: HeteroPlan, total_rows: u32, align_rows: u32) RowSplit {
+        if (total_rows == 0) return .{ .gpu_rows = 0, .cpu_rows = 0 };
+        if (self.target == .cpu_only or self.gpu_share_pct == 0) {
+            return .{ .gpu_rows = 0, .cpu_rows = total_rows };
+        }
+        if (self.target == .gpu_only or self.gpu_share_pct >= 100) {
+            return .{ .gpu_rows = total_rows, .cpu_rows = 0 };
+        }
+
+        const align_u64: u64 = if (align_rows == 0) 1 else @as(u64, align_rows);
+        const total_u64: u64 = @as(u64, total_rows);
+        const raw_gpu: u64 = (total_u64 * @as(u64, self.gpu_share_pct) + 50) / 100;
+        const aligned_gpu: u64 = ((raw_gpu + align_u64 / 2) / align_u64) * align_u64;
+
+        const max_aligned: u64 = (total_u64 / align_u64) * align_u64;
+        const gpu_u64: u64 = if (aligned_gpu > total_u64)
+            (if (max_aligned > 0) max_aligned else total_u64)
+        else
+            aligned_gpu;
+
+        const gpu_rows: u32 = @intCast(gpu_u64);
+        return .{
+            .gpu_rows = gpu_rows,
+            .cpu_rows = total_rows - gpu_rows,
+        };
+    }
+};
+
+/// Estimates sustained GPU compute throughput in GFLOP/s for analytical split sizing.
+fn estGpuPeakGflops(gpu: DeviceCaps, op: OpProfile) f64 {
+    const cu_f: f64 = @floatFromInt(if (gpu.cu_count > 0) gpu.cu_count else 1);
+    const sg_f: f64 = @floatFromInt(if (gpu.subgroup_size > 0) gpu.subgroup_size else 32);
+    const base_f32: f64 = switch (gpu.backend) {
+        .kfd, .vulkan => cu_f * sg_f * 0.75,
+        .cuda => cu_f * 350.0,
+        .metal => cu_f * 140.0,
+        .sim, .cpu => cu_f * 32.0,
+    };
+    if (op == .gemm_f16 and gpu.matrix_unit != .none) return base_f32 * 4.0;
+    return base_f32;
+}
+
+/// Estimates sustained GPU memory bandwidth in GB/s for analytical split sizing.
+fn estGpuMemBwGbps(gpu: DeviceCaps) f64 {
+    return switch (gpu.memory_topology) {
+        .unified_shared_bus => 44.0,
+        .unified_high_bw => 150.0,
+        .discrete_pcie => blk: {
+            const scaled: f64 = @as(f64, @floatFromInt(gpu.cu_count)) * 8.0;
+            break :blk if (scaled > 120.0) scaled else 120.0;
+        },
+    };
+}
+
+/// Clamps a `u32` worker count into `[1, 65535]` for `HeteroPlan.cpu_threads`.
+fn clampThreadsU16(threads: u32) u16 {
+    if (threads == 0) return 1;
+    if (threads > 65535) return 65535;
+    return @intCast(threads);
+}
+
+/// Selects the CPU worker thread count suited to `workload`:
+/// - `.launch_bound`: `1` thread (avoids OS thread-spawn overhead on micro-ops).
+/// - `.compute_bound`: all logical threads (saturates FMA pipelines).
+/// - `.bandwidth_bound`: physical cores (saturates DRAM channels without SMT thrash).
+fn recommendedCpuThreads(cpu: CpuDeviceCaps, workload: WorkloadClass) u16 {
+    return switch (workload) {
+        .launch_bound => 1,
+        .compute_bound => clampThreadsU16(if (cpu.logical_threads > 0) cpu.logical_threads else cpu.physical_cores),
+        .bandwidth_bound => clampThreadsU16(if (cpu.physical_cores > 0) cpu.physical_cores else cpu.logical_threads),
+    };
+}
+
+/// Returns the 5 interior split ratios `{ 25, 50, 65, 75, 85 }` ordered by proximity to
+/// `ideal_gpu_pct` (breaking exact ties toward higher GPU share).
+fn rankInteriorSplitShares(ideal_gpu_pct: f64) [5]u8 {
+    var shares = [_]u8{ 25, 50, 65, 75, 85 };
+    var i: usize = 1;
+    while (i < shares.len) : (i += 1) {
+        const key = shares[i];
+        const key_dist = @abs(@as(f64, @floatFromInt(key)) - ideal_gpu_pct);
+        var j: usize = i;
+        while (j > 0) : (j -= 1) {
+            const prev = shares[j - 1];
+            const prev_dist = @abs(@as(f64, @floatFromInt(prev)) - ideal_gpu_pct);
+            if (key_dist < prev_dist or (key_dist == prev_dist and key > prev)) {
+                shares[j] = prev;
+            } else {
+                break;
+            }
+        }
+        shares[j] = key;
+    }
+    return shares;
+}
+
+/// Appends `plan` into `out_plans` if capacity remains and advances `written`.
+fn emitHeteroPlan(out_plans: []HeteroPlan, written: *usize, plan: HeteroPlan) void {
+    if (written.* < out_plans.len) {
+        out_plans[written.*] = plan;
+        written.* += 1;
+    }
+}
+
+/// Ranks heterogeneous CPU+GPU execution plans into caller-owned `out_plans` with zero
+/// heap allocation, returning the number of plans written (`<= out_plans.len`).
+///
+/// Honors explicit overrides (`.gpu_only`, `.cpu_only`, `.hetero_split`) verbatim; under
+/// `.auto`, applies roofline and memory-domain physics:
+/// 1. `.launch_bound`: ranks `cpu_only (0%, 1 thread)` first to beat GPU dispatch latency,
+///    followed by `gpu_only (100%)` as an empirical fallback.
+/// 2. `.bandwidth_bound` + `.same_memory_domain`: ranks `gpu_only (100%)` first and
+///    `cpu_only (0%)` second, omitting split plans that would thrash the shared bus.
+/// 3. `.bandwidth_bound` + `.independent_memory_domains`: ranks `hetero_split` plans
+///    proportional to `gpu_bw / (gpu_bw + cpu_bw)` first for additive VRAM + DRAM
+///    bandwidth, followed by `gpu_only` and `cpu_only`.
+/// 4. `.compute_bound`: ranks `hetero_split` plans proportional to
+///    `gpu_gflops / (gpu_gflops + cpu_gflops)` first because CPU SIMD and GPU ALUs are
+///    independent compute engines even on unified-memory APUs, followed by `gpu_only`
+///    and `cpu_only`.
+pub fn rankHeteroPlans(
+    cpu: CpuDeviceCaps,
+    gpu: DeviceCaps,
+    op: OpProfile,
+    m: u32,
+    n: u32,
+    k: u32,
+    policy: ExecTarget,
+    out_plans: []HeteroPlan,
+) usize {
+    if (out_plans.len == 0) return 0;
+
+    const rel = cpu.domainRelation(gpu);
+    const wc = op.workloadClass(m, n, k);
+    const cpu_thr = recommendedCpuThreads(cpu, wc);
+
+    const gpu_only_plan: HeteroPlan = .{
+        .target = .gpu_only,
+        .gpu_share_pct = 100,
+        .domain_relation = rel,
+        .workload_class = wc,
+        .cpu_threads = 0,
+    };
+    const cpu_only_plan: HeteroPlan = .{
+        .target = .cpu_only,
+        .gpu_share_pct = 0,
+        .domain_relation = rel,
+        .workload_class = wc,
+        .cpu_threads = cpu_thr,
+    };
+
+    const ideal_gpu_pct: f64 = switch (wc) {
+        .compute_bound => blk: {
+            const g = estGpuPeakGflops(gpu, op);
+            const c = cpu.effectivePeakGflopsF32();
+            break :blk (g / (g + c)) * 100.0;
+        },
+        .bandwidth_bound, .launch_bound => blk: {
+            const g = estGpuMemBwGbps(gpu);
+            const c = cpu.effectiveMemBwGbps();
+            break :blk (g / (g + c)) * 100.0;
+        },
+    };
+
+    var written: usize = 0;
+    switch (policy) {
+        .gpu_only => {
+            emitHeteroPlan(out_plans, &written, gpu_only_plan);
+        },
+        .cpu_only => {
+            emitHeteroPlan(out_plans, &written, cpu_only_plan);
+        },
+        .hetero_split => {
+            const split_thr = recommendedCpuThreads(cpu, if (wc == .launch_bound) .compute_bound else wc);
+            const ranked = rankInteriorSplitShares(ideal_gpu_pct);
+            for (ranked) |share| {
+                emitHeteroPlan(out_plans, &written, .{
+                    .target = .hetero_split,
+                    .gpu_share_pct = share,
+                    .domain_relation = rel,
+                    .workload_class = wc,
+                    .cpu_threads = split_thr,
+                });
+            }
+        },
+        .auto => switch (wc) {
+            .launch_bound => {
+                emitHeteroPlan(out_plans, &written, cpu_only_plan);
+                emitHeteroPlan(out_plans, &written, gpu_only_plan);
+            },
+            .bandwidth_bound => switch (rel) {
+                .same_memory_domain => {
+                    emitHeteroPlan(out_plans, &written, gpu_only_plan);
+                    emitHeteroPlan(out_plans, &written, cpu_only_plan);
+                },
+                .independent_memory_domains => {
+                    const ranked = rankInteriorSplitShares(ideal_gpu_pct);
+                    for (ranked) |share| {
+                        emitHeteroPlan(out_plans, &written, .{
+                            .target = .hetero_split,
+                            .gpu_share_pct = share,
+                            .domain_relation = rel,
+                            .workload_class = wc,
+                            .cpu_threads = cpu_thr,
+                        });
+                    }
+                    emitHeteroPlan(out_plans, &written, gpu_only_plan);
+                    emitHeteroPlan(out_plans, &written, cpu_only_plan);
+                },
+            },
+            .compute_bound => {
+                const ranked = rankInteriorSplitShares(ideal_gpu_pct);
+                for (ranked) |share| {
+                    emitHeteroPlan(out_plans, &written, .{
+                        .target = .hetero_split,
+                        .gpu_share_pct = share,
+                        .domain_relation = rel,
+                        .workload_class = wc,
+                        .cpu_threads = cpu_thr,
+                    });
+                }
+                emitHeteroPlan(out_plans, &written, gpu_only_plan);
+                emitHeteroPlan(out_plans, &written, cpu_only_plan);
+            },
+        },
     }
     return written;
 }

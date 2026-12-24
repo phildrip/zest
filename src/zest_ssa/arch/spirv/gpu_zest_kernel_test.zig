@@ -220,8 +220,8 @@ fn runZestCompileStderrTarget(
     return res.stderr;
 }
 
-/// Rejects direct unsafe builtins, raw pointers, `asm`, `.init(`, `.addr`, `.len` (but
-/// allows `.length()`), and `.ptr(` in non-comment lines of Core `.zest` GPU kernels.
+/// Rejects direct unsafe builtins, raw pointers, `asm`, `.init(`, `.addr`, `.elem_count`, `.len`
+/// (but allows `.len()` / `.length()`), and `.ptr(` in non-comment lines of Core `.zest` GPU kernels.
 fn assertCleanZestKernelSource(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8) !void {
     const src = try std.Io.Dir.cwd().readFileAlloc(io, src_path, gpa, .limited(256 * 1024));
     defer gpa.free(src);
@@ -243,6 +243,7 @@ fn assertCleanZestKernelSource(gpa: std.mem.Allocator, io: std.Io, src_path: []c
         "asm(",
         ".init(",
         ".addr",
+        ".elem_count",
         "._pad",
         ".ptr(",
     };
@@ -254,11 +255,11 @@ fn assertCleanZestKernelSource(gpa: std.mem.Allocator, io: std.Io, src_path: []c
         for (banned) |tok| {
             try testing.expect(std.mem.indexOf(u8, line, tok) == null);
         }
-        // Reject raw `.len` field access while permitting `.length()`.
+        // Reject raw `.len` field access while permitting `.len()` and `.length()`.
         var pos: usize = 0;
         while (std.mem.indexOfPos(u8, line, pos, ".len")) |idx| {
             const after = line[idx + 4 ..];
-            try testing.expect(std.mem.startsWith(u8, after, "gth("));
+            try testing.expect(std.mem.startsWith(u8, after, "()") or std.mem.startsWith(u8, after, "gth("));
             pos = idx + 4;
         }
     }
@@ -777,7 +778,7 @@ test "gpu-zest: negative safety tests (-fzest slice forgery/tampering, SharedBuf
             \\const pc = gk.PushRoot(P, "pc");
             \\export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
             \\    var y = pc.field("y");
-            \\    y.len = 9999;
+            \\    y.elem_count = 9999;
             \\    y.store(0, 1.0);
             \\}
             ,
@@ -790,7 +791,7 @@ test "gpu-zest: negative safety tests (-fzest slice forgery/tampering, SharedBuf
             \\const P = extern struct { a: u64, n: u32, pad: u32 = 0 };
             \\const pc = gk.PushRoot(P, "pc");
             \\export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
-            \\    const forged: gk.GlobalSlice(f32) = .{ .addr = pc.field("a"), .len = pc.field("n") };
+            \\    const forged: gk.GlobalSlice(f32) = .{ .addr = pc.field("a"), .elem_count = pc.field("n") };
             \\    forged.store(0, 1.0);
             \\}
             ,
@@ -801,7 +802,7 @@ test "gpu-zest: negative safety tests (-fzest slice forgery/tampering, SharedBuf
             .src =
             \\const gk = @import("std").zest.gpu.kernel;
             \\export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
-            \\    const forged: gk.GlobalSlice(f32) = .{ .addr = 0x1000, .len = 4 };
+            \\    const forged: gk.GlobalSlice(f32) = .{ .addr = 0x1000, .elem_count = 4 };
             \\    forged.store(0, 1.0);
             \\}
             ,
@@ -837,7 +838,7 @@ test "gpu-zest: negative safety tests (-fzest slice forgery/tampering, SharedBuf
             \\const S8 = struct { x: S7 };
             \\const S9 = struct { x: S8 };
             \\export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
-            \\    const forged: S9 = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .g = .{ .addr = 0x1000, .len = 4 } } } } } } } } } };
+            \\    const forged: S9 = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .x = .{ .g = .{ .addr = 0x1000, .elem_count = 4 } } } } } } } } } };
             \\    var s: S9 = forged;
             \\    s.x.x.x.x.x.x.x.x.g.store(0, 1.0);
             \\}

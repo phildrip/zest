@@ -224,8 +224,8 @@ pub const FenceScope = enum(u2) {
 pub inline fn aqlKernelHeader(barrier: bool, acquire: FenceScope, release: FenceScope) u16 {
     return 2 |
         (@as(u16, @intFromBool(barrier)) << 8) |
-        (@as(u16, @intFromEnum(acquire)) << 9) |
-        (@as(u16, @intFromEnum(release)) << 11);
+        (@as(u16, @backingInt(acquire)) << 9) |
+        (@as(u16, @backingInt(release)) << 11);
 }
 
 /// AQL packet header constants (HSA Platform System Architecture spec 2.11):
@@ -402,15 +402,38 @@ pub const TopologyInfo = struct {
         else
             65536;
         const regs_per_cu: u32 = @max(computed_regs, 65536);
+        const gfx_ver = self.gfx_target_version;
+        const gfx_major = gfx_ver / 10000;
+        const is_cdna = gfx_ver == 90008 or gfx_ver == 90010 or
+            (gfx_ver >= 90400 and gfx_ver < 90500);
+        const is_rdna34 = gfx_major == 11 or gfx_major == 12;
+        const matrix_unit: schedule.MatrixUnitKind = if (is_cdna)
+            .amd_mfma_m16n16k16_f16
+        else if (is_rdna34)
+            .amd_wmma_m16n16k16_f16
+        else
+            .none;
+        const is_known_apu = gfx_ver == 0 or
+            gfx_ver == 90002 or
+            gfx_ver == 90009 or
+            gfx_ver == 90012 or
+            gfx_ver == 100303 or
+            gfx_ver == 100305 or
+            gfx_ver == 110003 or
+            (gfx_ver >= 110500 and gfx_ver < 110600);
+        const is_discrete = !is_known_apu and (is_cdna or cus >= 16);
         return .{
             .backend = .kfd,
-            .arch_id = self.gfx_target_version,
+            .arch_id = gfx_ver,
             .subgroup_size = wave,
             .cu_count = if (cus > 0) cus else 1,
             .max_shared_mem_per_wg = lds_bytes,
             .max_threads_per_wg = 1024,
             .regs_per_cu = regs_per_cu,
             .l2_cache_bytes = 1024 * 1024,
+            .matrix_unit = matrix_unit,
+            .memory_topology = if (is_discrete) .discrete_pcie else .unified_shared_bus,
+            .memory_domain_id = if (is_discrete) 1 else 0,
         };
     }
 };

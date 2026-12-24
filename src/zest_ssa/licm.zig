@@ -189,7 +189,7 @@ pub const AliasCtx = struct {
             for (blk.insts.items) |iid| {
                 const inst = func.instConst(iid);
                 switch (inst.op) {
-                    .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+                    .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_cp_async_ctl, .trap, .unreach => {},
                     .asm_barrier, .a64_xpaclri, .a64_capture_context => try cap_ctx.mark(inst.data.un.a),
                     .ptr_add => {
                         // Base pointer derivation does not capture; offset cannot be a slot ptr.
@@ -542,7 +542,7 @@ fn blockHasHardBarrier(func: *const Func, bid: BlockId) bool {
             .vload_ext => if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return true,
             .store => if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return true,
             .memcpy, .memmove, .memset => if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return true,
-            .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return true,
+            .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return true,
             else => {},
         }
     }
@@ -579,7 +579,7 @@ fn blockMayClobberLoc(
             },
             .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
             .vload_ext => if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return true,
-            .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return true,
+            .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return true,
             else => {},
         }
     }
@@ -735,7 +735,7 @@ fn runLocalMemOpt(
                     try out_insts.append(gpa, iid);
                     continue;
                 },
-                .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
+                .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                     // GPU synchronization, subgroup collectives, and atomics are full ordering barriers.
                     entry_len = 0;
                     try out_insts.append(gpa, iid);
@@ -1351,7 +1351,7 @@ fn runLicm(
                             has_opaque_non_atomic_write = true;
                         }
                     },
-                    .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
+                    .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                         has_atomic_or_volatile = true;
                     },
                     else => {},
@@ -1392,7 +1392,7 @@ fn runLicm(
 
                     // Track whether any earlier instruction in `loop.header` may trap/exit/side-effect.
                     const inst_may_trap_or_effect = switch (inst.op) {
-                        .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => true,
+                        .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => true,
                         .load => inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic,
                         .vload_ext => inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic,
                         else => false,
@@ -1556,7 +1556,7 @@ fn isLocationDereferencedBeforePreheader(
                 }
                 if (!isProvenInBoundsSlotLoad(func, aa, inst)) break;
             },
-            .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => break,
+            .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => break,
             else => {},
         }
     }
@@ -1573,7 +1573,7 @@ fn isLocationDereferencedBeforePreheader(
             const inst = func.instConst(insts[i]);
             switch (inst.op) {
                 .call, .call_indirect => if (!aa.isConstRoPtr(ptr)) return false,
-                .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return false,
+                .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => return false,
                 .vload_ext => {
                     if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return false;
                 },
@@ -1679,6 +1679,10 @@ fn instMayTrapOrEffectForDiamond(func: *const Func, aa: *const AliasCtx, inst: *
         .memset,
         .gpu_barrier,
         .gpu_subgroup,
+        .gpu_mma,
+        .gpu_cp_async,
+        .gpu_cp_async_ctl,
+        .gpu_ldmatrix,
         .gpu_atomic,
         .atomic_rmw,
         .atomic_cmpxchg,
@@ -1930,7 +1934,7 @@ fn hoistPureDiamonds(
                                 has_opaque_non_atomic_write = true;
                             }
                         },
-                        .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
+                        .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                             has_atomic_or_volatile = true;
                         },
                         else => {},
@@ -1939,9 +1943,9 @@ fn hoistPureDiamonds(
             }
 
             const pre_bb = findDedicatedPreheader(func, cfg, loop, lblocks, in_loop_blk) orelse continue;
-        // Guard: skip if any unreachable block still targets `loop.header` (adding a header
-        // block param would leave an unreachable edge with mismatched arg count).
-        if (hasUnreachablePredTargeting(func, cfg, loop.header)) continue;
+            // Guard: skip if any unreachable block still targets `loop.header` (adding a header
+            // block param would leave an unreachable edge with mismatched arg count).
+            if (hasUnreachablePredTargeting(func, cfg, loop.header)) continue;
 
             rpo_lblocks.clearRetainingCapacity();
             for (cfg.rpo) |bid| {
@@ -2422,7 +2426,7 @@ fn promoteLoopMemory(
                             .val_ty = vty,
                         });
                     },
-                    .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
+                    .call, .call_indirect, .memcpy, .memmove, .memset, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => {
                         has_blocker = true;
                     },
                     .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
@@ -2451,7 +2455,7 @@ fn promoteLoopMemory(
         for (hdr_insts) |cand_id| {
             const cand = func.instConst(cand_id);
             const stops_prefix = switch (cand.op) {
-                .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => true,
+                .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => true,
                 .load => cand.data.load.flags.is_volatile or cand.data.load.flags.is_atomic,
                 else => false,
             };
@@ -2965,7 +2969,7 @@ fn runLoopUnswitch(
             for (blk.insts.items) |iid| {
                 in_loop_def[iid.index()] = true;
                 switch (func.instConst(iid).op) {
-                    .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => has_gpu_sync = true,
+                    .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context => has_gpu_sync = true,
                     else => {},
                 }
             }
@@ -3310,7 +3314,7 @@ fn remapClonedInst(
 ) Allocator.Error!void {
     const op = func.instConst(new_iid).op;
     switch (op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_cp_async_ctl, .trap, .unreach => {},
         .neg,
         .bit_not,
         .asm_barrier,
@@ -3453,6 +3457,28 @@ fn remapClonedInst(
         .gpu_subgroup => {
             const p = func.instPtr(new_iid);
             p.data.gpu_subgroup.a = mapInst(inst_map, p.data.gpu_subgroup.a);
+        },
+        .gpu_mma => {
+            const old_range = func.instConst(new_iid).data.gpu_mma.args;
+            const new_range = try cloneMappedList(gpa, func, old_range, inst_map, mapInst, tmp_args);
+            func.instPtr(new_iid).data.gpu_mma.args = new_range;
+        },
+        .gpu_mma_extract => {
+            const p = func.instPtr(new_iid);
+            p.data.gpu_mma_extract.mma = mapInst(inst_map, p.data.gpu_mma_extract.mma);
+        },
+        .gpu_cp_async => {
+            const p = func.instPtr(new_iid);
+            p.data.gpu_cp_async.dst_shared = mapInst(inst_map, p.data.gpu_cp_async.dst_shared);
+            p.data.gpu_cp_async.src_global = mapInst(inst_map, p.data.gpu_cp_async.src_global);
+        },
+        .gpu_ldmatrix => {
+            const p = func.instPtr(new_iid);
+            p.data.gpu_ldmatrix.ptr = mapInst(inst_map, p.data.gpu_ldmatrix.ptr);
+        },
+        .gpu_ldmatrix_extract => {
+            const p = func.instPtr(new_iid);
+            p.data.gpu_ldmatrix_extract.tok = mapInst(inst_map, p.data.gpu_ldmatrix_extract.tok);
         },
         .gpu_atomic => {
             const p = func.instPtr(new_iid);
@@ -4211,7 +4237,7 @@ fn cloneHeaderTestInto(
             .a64_pmull2,
             .a64_tbl,
             .a64_ext12,
-        .add,
+            .add,
             .sub,
             .mul,
             .mul_hi_u,
@@ -5498,7 +5524,7 @@ pub fn strengthReduceScaledIvs(gpa: Allocator, func: *Func, cfg: *const Cfg) All
             const c_lim_s = try insertIconstBeforeTerm(gpa, func, preheader, iv_ty, limit_scaled);
 
             // Update preheader edge arg, `iv_next` step, and `guard_cmp` limit in place.
-            func.extra.items[pre_args_range.start + pidx] = @intFromEnum(c_init_s);
+            func.extra.items[pre_args_range.start + pidx] = @backingInt(c_init_s);
             if (step_is_b) {
                 func.instPtr(iv_next).data.bin.b = c_step_s;
             } else {

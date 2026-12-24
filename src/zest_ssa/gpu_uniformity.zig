@@ -79,6 +79,9 @@ pub const UniformityResult = struct {
                         .subgroup => if (cu == .divergent) return error.DivergentSubgroupOp,
                     },
                     .gpu_subgroup => if (cu == .divergent) return error.DivergentSubgroupOp,
+                    .gpu_mma => if (cu == .divergent) return error.DivergentSubgroupOp,
+                    .gpu_ldmatrix => if (cu == .divergent) return error.DivergentSubgroupOp,
+                    .gpu_cp_async_ctl => if (cu == .divergent) return error.DivergentSubgroupOp,
                     else => {},
                 }
             }
@@ -128,7 +131,8 @@ fn intrinsicUniformity(inst: *const Inst) Uniformity {
             => .divergent,
         },
         .gpu_subgroup => .subgroup_uniform,
-        .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
+        // Warp MMA/ldmatrix outputs are per-lane matrix fragments, so tokens and extracted lanes are divergent.
+        .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
         .load => switch (inst.data.load.flags.addr_space) {
             .push_constant => .grid_uniform,
             .global, .shared, .generic, .private => .divergent,

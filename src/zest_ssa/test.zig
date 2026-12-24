@@ -4811,7 +4811,7 @@ fn evalVecSsa(func: *const Func, mem: []u8, entry_args: []const u64) u64 {
                     }
                     vals[iid.index()] = .{ .vec = out };
                 },
-                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic => unreachable,
+                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_mma_extract, .gpu_atomic => unreachable,
                 .load => {
                     const base = vals[inst.data.load.ptr.index()].scalar;
                     const addr = base +% @as(u64, @bitCast(@as(i64, inst.data.load.off)));
@@ -27804,7 +27804,7 @@ test "f16_to_f32: verify type rejections, eval edge cases, licm header rotation,
     const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
 
     // 1. func_cache version bump & distinct opcode key vs float_cast/ptr_to_int.
-    try testing.expectEqual(@as(u32, 20), func_cache.CACHE_FORMAT_VERSION);
+    try testing.expectEqual(@as(u32, 22), func_cache.CACHE_FORMAT_VERSION);
     {
         var f_h = Func.init("fc_f16_to_f32", t64);
         defer f_h.deinit(gpa);
@@ -27960,4 +27960,353 @@ test "func_cache: retpoline indirect thunk flags differentiate cache key" {
     try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_calls.digest));
     try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_branches.digest));
     try testing.expect(!std.mem.eql(u8, &key_calls.digest, &key_branches.digest));
+}
+
+test "gpu_mma & gpu_mma_extract: verify, uniformity, func_cache, eval, and licm safety" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    try testing.expectEqual(@as(u32, 22), func_cache.CACHE_FORMAT_VERSION);
+
+    const appendMma = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            f: *Func,
+            bb: ir.BlockId,
+            args: [10]ir.InstId,
+        ) !ir.InstId {
+            const arg_range = try f.addInstList(alloc, &args);
+            return f.appendInst(alloc, bb, .gpu_mma, .i64, .{
+                .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = arg_range },
+            });
+        }
+    }.go;
+
+    // 1. Valid 10-arg gpu_mma + 4 lane extracts passes verify & has expected side-effect flags.
+    {
+        var f = Func.init("mma_valid", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const tok = try appendMma(gpa, &f, bb0, .{ a0, a0, a0, a0, a0, a0, c0, c0, c0, c0 });
+        try testing.expect(f.instConst(tok).op.hasSideEffects());
+        const d0 = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 0 } });
+        const d3 = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 3 } });
+        try testing.expect(f.instConst(d0).op.isPure());
+        const sum = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = d0, .b = d3 } });
+        const out_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_p, .val = sum, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        // eval handles GPU MMA ops cleanly without panicking.
+        const ev_res = eval_mod.evalSsaFunc(&f, &.{});
+        try testing.expect(ev_res == .trapped);
+    }
+
+    // 2. Verify rejects wrong arg count, wrong arg types, wrong ret type, lane >= 4, bad extract src.
+    {
+        var f = Func.init("mma_bad_arity", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const arg_range = try f.addInstList(gpa, &.{ a0, a0, a0, a0, a0, a0, c0, c0, c0 });
+        _ = try f.appendInst(gpa, bb0, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = arg_range } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("mma_bad_arg_ty", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c0 = try f.addFconst(gpa, bb0, .f32, 0);
+        _ = try appendMma(gpa, &f, bb0, .{ c0, a0, a0, a0, a0, a0, c0, c0, c0, c0 });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("mma_bad_lane", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const tok = try appendMma(gpa, &f, bb0, .{ a0, a0, a0, a0, a0, a0, c0, c0, c0, c0 });
+        _ = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 4 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("mma_bad_extract_src", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addIconst(gpa, bb0, .i64, 0);
+        _ = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = x, .lane = 0 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+
+    // 3. func_cache key distinguishes gpu_mma_extract lane index.
+    {
+        var f0 = Func.init("mma_cache", t64);
+        defer f0.deinit(gpa);
+        try f0.addRetType(gpa, .f32);
+        const b0 = try f0.addBlock(gpa);
+        const a0 = try f0.addIconst(gpa, b0, .i32, 1);
+        const c0 = try f0.addFconst(gpa, b0, .f32, 0);
+        const t0 = try appendMma(gpa, &f0, b0, .{ a0, a0, a0, a0, a0, a0, c0, c0, c0, c0 });
+        const e0 = try f0.appendInst(gpa, b0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = t0, .lane = 0 } });
+        _ = try f0.addRet(gpa, b0, &.{e0});
+
+        var f1 = Func.init("mma_cache", t64);
+        defer f1.deinit(gpa);
+        try f1.addRetType(gpa, .f32);
+        const b1 = try f1.addBlock(gpa);
+        const a1 = try f1.addIconst(gpa, b1, .i32, 1);
+        const c1 = try f1.addFconst(gpa, b1, .f32, 0);
+        const t1 = try appendMma(gpa, &f1, b1, .{ a1, a1, a1, a1, a1, a1, c1, c1, c1, c1 });
+        const e1 = try f1.appendInst(gpa, b1, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = t1, .lane = 1 } });
+        _ = try f1.addRet(gpa, b1, &.{e1});
+
+        const cfg = defaultTestCacheConfig();
+        var k0 = try func_cache.computeKey(gpa, &f0, cfg);
+        defer k0.deinit(gpa);
+        var k1 = try func_cache.computeKey(gpa, &f1, cfg);
+        defer k1.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k0.digest, &k1.digest));
+    }
+
+    // 4. gpu_uniformity rejects divergent gpu_mma and marks gpu_mma/extract as divergent.
+    {
+        var f = Func.init("mma_div", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c16 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_merge, &.{});
+        const a0 = try f.addIconst(gpa, bb_then, .i32, 0);
+        const z0 = try f.addFconst(gpa, bb_then, .f32, 0);
+        _ = try appendMma(gpa, &f, bb_then, .{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        _ = try f.addJmp(gpa, bb_then, bb_merge, &.{});
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentSubgroupOp, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+    // Workgroup barrier guarded by gpu_mma_extract is rejected because fragments are divergent.
+    {
+        var f = Func.init("mma_frag_bar", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const tok = try appendMma(gpa, &f, bb0, .{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        const d0 = try f.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 0 } });
+        const cond = try f.appendInst(gpa, bb0, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = d0, .b = z0 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_merge, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try f.addJmp(gpa, bb_then, bb_merge, &.{});
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentWorkgroupBarrier, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+
+    // 5. verifyExtraBounds rejects OOB ExtraRange on .gpu_mma (Neon R1 #1).
+    {
+        var f = Func.init("mma_oob_extra", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.appendInst(gpa, bb0, .gpu_mma, .i64, .{
+            .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = .{ .start = 999, .len = 10 } },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.InvalidExtraRange, verify_mod.verify(gpa, &f));
+    }
+
+    // 6. verify rejects escaping .gpu_mma token consumed by non-.gpu_mma_extract ops or edge args (Neon R1 #2).
+    {
+        var f = Func.init("mma_escape_add", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const one64 = try f.addIconst(gpa, bb0, .i64, 1);
+        const tok = try appendMma(gpa, &f, bb0, .{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        _ = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = tok, .b = one64 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("mma_escape_edge", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        _ = try f.addBlockParam(gpa, bb1, .i64);
+        const a0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const tok = try appendMma(gpa, &f, bb0, .{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        _ = try f.addJmp(gpa, bb0, bb1, &.{tok});
+        _ = try f.addRet(gpa, bb1, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+
+    // 7. licm.run preserves loop-resident .gpu_mma without hoisting or corrupting ExtraRange args (Neon R1 #7).
+    {
+        var f = Func.init("mma_licm_loop", t64);
+        defer f.deinit(gpa);
+        const bb_entry = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+        const c4 = try f.addIconst(gpa, bb_entry, .i32, 4);
+        const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+        const z0 = try f.addFconst(gpa, bb_entry, .f32, 0);
+        const a_in = try f.addIconst(gpa, bb_entry, .i32, 0x3C00_3C00);
+        const out_p = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{ c0, z0 });
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .f32);
+        const loop_cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_hdr, loop_cond, bb_body, &.{}, bb_exit, &.{});
+
+        const tok = try appendMma(gpa, &f, bb_body, .{ a_in, a_in, a_in, a_in, a_in, a_in, acc, z0, z0, z0 });
+        const d0 = try f.appendInst(gpa, bb_body, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = tok, .lane = 0 } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ iv_next, d0 });
+
+        _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = out_p, .val = acc, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // .gpu_mma must NEVER be hoisted out of the loop into bb_entry.
+        var mma_in_entry = false;
+        for (f.blockConst(bb_entry).insts.items) |iid| {
+            if (f.instConst(iid).op == .gpu_mma) mma_in_entry = true;
+        }
+        try testing.expect(!mma_in_entry);
+        var mma_total: usize = 0;
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                if (f.instConst(iid).op == .gpu_mma) mma_total += 1;
+            }
+        }
+        try testing.expect(mma_total >= 1);
+    }
+}
+
+test "gpu_cp_async and gpu_ldmatrix IR verify, uniformity, and LICM invariants" {
+    const gpa = testing.allocator;
+    const gpu_target: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Valid cp.async + commit + wait + ldmatrix (x4, x4_trans, x2, x2_trans) passes verify + uniformity.
+    {
+        var f = Func.init("cp_ldm_ok", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 256, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const gl = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const sh = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async, .void, .{ .gpu_cp_async = .{ .dst_shared = sh, .src_global = gl, .mode = .cg_16_l2_128b } });
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async_ctl, .void, .{ .gpu_cp_async_ctl = .{ .op = .commit_group, .count = 0 } });
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async_ctl, .void, .{ .gpu_cp_async_ctl = .{ .op = .wait_group, .count = 0 } });
+        _ = try f.appendInst(gpa, bb0, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        const lm4 = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x4 } });
+        const r3 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = lm4, .lane = 3 } });
+        const lm2 = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x2_trans } });
+        const r1 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = lm2, .lane = 1 } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = r3, .b = r1 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = gl, .val = sum, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try gpu_uniformity.verify(gpa, &f, &cfg);
+    }
+
+    // 2. verify rejects escaping ldmatrix token, OOB lane for x2 (lane=2), and nonzero commit_group count.
+    {
+        var f = Func.init("ldm_escape", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 64, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const sh = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const tok = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x4 } });
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = tok, .b = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("ldm_oob_lane", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 64, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const sh = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const tok = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x2 } });
+        _ = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = tok, .lane = 2 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("cp_commit_bad_count", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async_ctl, .void, .{ .gpu_cp_async_ctl = .{ .op = .commit_group, .count = 1 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f));
+    }
+
+    // 3. Divergent ldmatrix and divergent cp_async_ctl are rejected by gpu_uniformity.
+    {
+        var f = Func.init("ldm_div", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 64, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c16 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_merge, &.{});
+        const sh = try f.appendInst(gpa, bb_then, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb_then, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x4 } });
+        _ = try f.addJmp(gpa, bb_then, bb_merge, &.{});
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentSubgroupOp, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+    {
+        var f = Func.init("cp_ctl_div", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c16 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_merge, &.{});
+        _ = try f.appendInst(gpa, bb_then, .gpu_cp_async_ctl, .void, .{ .gpu_cp_async_ctl = .{ .op = .wait_group, .count = 0 } });
+        _ = try f.addJmp(gpa, bb_then, bb_merge, &.{});
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.DivergentSubgroupOp, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
 }

@@ -412,7 +412,7 @@ const Emitter = struct {
     fn emitOp(self: *Emitter, buf: *std.ArrayListUnmanaged(u32), op: Op, ops: []const u32) Allocator.Error!void {
         const wc: u32 = @intCast(ops.len + 1);
         try buf.ensureUnusedCapacity(self.gpa, wc);
-        buf.appendAssumeCapacity((wc << 16) | @intFromEnum(op));
+        buf.appendAssumeCapacity((wc << 16) | @backingInt(op));
         buf.appendSliceAssumeCapacity(ops);
     }
 
@@ -420,7 +420,7 @@ const Emitter = struct {
         const str_words = (text.len + 4) / 4;
         const wc: u32 = @intCast(1 + prefix.len + str_words + suffix.len);
         try buf.ensureUnusedCapacity(self.gpa, wc);
-        buf.appendAssumeCapacity((wc << 16) | @intFromEnum(op));
+        buf.appendAssumeCapacity((wc << 16) | @backingInt(op));
         buf.appendSliceAssumeCapacity(prefix);
         var w_idx: usize = 0;
         while (w_idx < str_words) : (w_idx += 1) {
@@ -664,7 +664,7 @@ const Emitter = struct {
     }
 
     fn ensureBuiltinVecVar(self: *Emitter, kind: BuiltinVecKind, built_in: u32) EmitError!u32 {
-        const idx = @intFromEnum(kind);
+        const idx = @backingInt(kind);
         if (self.builtin_vec_vars[idx] != 0) return self.builtin_vec_vars[idx];
         const v3_ty = try self.getVec3U32Type();
         const ptr_v3 = try self.getPtrType(StorageClass.input, v3_ty);
@@ -677,7 +677,7 @@ const Emitter = struct {
     }
 
     fn ensureBuiltinScalarVar(self: *Emitter, kind: BuiltinScalarKind, built_in: u32) EmitError!u32 {
-        const idx = @intFromEnum(kind);
+        const idx = @backingInt(kind);
         if (self.builtin_scalar_vars[idx] != 0) return self.builtin_scalar_vars[idx];
         const u32_ty = try self.getIntType(32);
         const ptr_u32 = try self.getPtrType(StorageClass.input, u32_ty);
@@ -1301,7 +1301,7 @@ const Emitter = struct {
                     try self.emitOp(&self.body, .convert_u_to_f, &.{ ty_id, dst_id, src_id });
                 }
             },
-            .f16_to_f32 => return error.Unsupported,
+            .f16_to_f32, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
             .float_to_int_s => {
                 if (inst.ty == .i1) return error.Unsupported;
                 const ty_id = try self.getScalarType(inst.ty);

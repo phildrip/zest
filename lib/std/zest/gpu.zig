@@ -42,8 +42,14 @@ pub const trace = @import("gpu/trace.zest");
 /// Hardware capability descriptors and analytical GEMM schedule ranker (Core Zest).
 pub const schedule = @import("gpu/schedule.zest");
 
+/// Lazy compute-graph op-fusion optimizer and static 256-byte GpuArena lifetime planner (Core Zest).
+pub const graph = @import("gpu/graph.zest");
+
 /// Disk-cached portable GPU kernel auto-tuner with atomic cache writes.
 pub const autotune = @import("gpu/autotune.zig");
+
+/// Multi-threaded portable SIMD CPU compute executor and heterogeneous CPU+GPU split coordinator.
+pub const cpu_exec = @import("gpu/cpu_exec.zig");
 
 /// Backend-neutral allocation metadata returned by raw buffer allocators.
 pub const RawBuffer = struct {

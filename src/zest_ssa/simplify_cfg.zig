@@ -3037,6 +3037,25 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .gpu_subgroup => {
             inst.data.gpu_subgroup.a = replaceId(map, inst.data.gpu_subgroup.a);
         },
+        .gpu_mma => {
+            for (func.extraInstsMut(inst.data.gpu_mma.args)) |*arg| {
+                arg.* = replaceId(map, arg.*);
+            }
+        },
+        .gpu_mma_extract => {
+            inst.data.gpu_mma_extract.mma = replaceId(map, inst.data.gpu_mma_extract.mma);
+        },
+        .gpu_cp_async => {
+            inst.data.gpu_cp_async.dst_shared = replaceId(map, inst.data.gpu_cp_async.dst_shared);
+            inst.data.gpu_cp_async.src_global = replaceId(map, inst.data.gpu_cp_async.src_global);
+        },
+        .gpu_cp_async_ctl => {},
+        .gpu_ldmatrix => {
+            inst.data.gpu_ldmatrix.ptr = replaceId(map, inst.data.gpu_ldmatrix.ptr);
+        },
+        .gpu_ldmatrix_extract => {
+            inst.data.gpu_ldmatrix_extract.tok = replaceId(map, inst.data.gpu_ldmatrix_extract.tok);
+        },
         .gpu_atomic => {
             inst.data.gpu_atomic.ptr = replaceId(map, inst.data.gpu_atomic.ptr);
             inst.data.gpu_atomic.val = replaceId(map, inst.data.gpu_atomic.val);

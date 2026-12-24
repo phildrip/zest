@@ -36,9 +36,16 @@ const ValidatedStats = struct {
     param_size: ?u32 = null,
     shared_size: ?u32 = null,
     shared_align: ?u32 = null,
+    extern_shared_align: ?u32 = null,
     bar_sync_count: u32 = 0,
     bar_warp_count: u32 = 0,
     shfl_count: u32 = 0,
+    mma_count: u32 = 0,
+    cp_async_count: u32 = 0,
+    cp_async_commit_count: u32 = 0,
+    cp_async_wait_count: u32 = 0,
+    ldmatrix_count: u32 = 0,
+    target_sm: u32 = 0,
     ret_count: u32 = 0,
     label_count: u32 = 0,
     branch_count: u32 = 0,
@@ -145,10 +152,22 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
         }
         if (std.mem.startsWith(u8, line, ".target sm_")) {
             saw_target = true;
+            const sm_str = line[".target sm_".len..];
+            stats.target_sm = try std.fmt.parseInt(u32, sm_str, 10);
             continue;
         }
         if (std.mem.eql(u8, line, ".address_size 64")) {
             saw_addr64 = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, ".extern .shared .align ")) {
+            try testing.expect(!in_entry_body);
+            try testing.expect(std.mem.endsWith(u8, line, ".b8 __zest_smem[];"));
+            const after_align = line[".extern .shared .align ".len..];
+            const sp = std.mem.indexOfScalar(u8, after_align, ' ') orelse return error.InvalidPtxShared;
+            const sh_align = try std.fmt.parseInt(u32, after_align[0..sp], 10);
+            try testing.expect(sh_align >= 16 and std.math.isPowerOfTwo(sh_align));
+            stats.extern_shared_align = sh_align;
             continue;
         }
         if (std.mem.startsWith(u8, line, ".visible .entry ")) {
@@ -323,6 +342,46 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
             try testing.expectEqual(.b32, parseVirtReg(tok_list.items[1]).?.class);
             try testing.expectEqualStrings("0x1f", tok_list.items[3]);
             try testing.expectEqualStrings("0xffffffff", tok_list.items[4]);
+        } else if (std.mem.eql(u8, opcode, "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")) {
+            stats.mma_count += 1;
+            try testing.expect(stats.target_sm >= 80);
+            try testing.expectEqual(@as(usize, 14), tok_list.items.len);
+            for (0..4) |di| try testing.expectEqual(.f32, parseVirtReg(tok_list.items[di]).?.class);
+            for (4..8) |ai| try testing.expectEqual(.b32, parseVirtReg(tok_list.items[ai]).?.class);
+            for (8..10) |bi| try testing.expectEqual(.b32, parseVirtReg(tok_list.items[bi]).?.class);
+            for (10..14) |ci| try testing.expectEqual(.f32, parseVirtReg(tok_list.items[ci]).?.class);
+        } else if (std.mem.eql(u8, opcode, "cp.async.cg.shared.global.L2::128B")) {
+            stats.cp_async_count += 1;
+            try testing.expect(stats.target_sm >= 80);
+            try testing.expect(stats.shared_size != null or stats.extern_shared_align != null);
+            try testing.expectEqual(@as(usize, 3), tok_list.items.len);
+            try testing.expectEqual(.b64, parseVirtReg(tok_list.items[0]).?.class);
+            try testing.expectEqual(.b64, parseVirtReg(tok_list.items[1]).?.class);
+            try testing.expectEqualStrings("16", tok_list.items[2]);
+        } else if (std.mem.eql(u8, opcode, "cp.async.commit_group")) {
+            stats.cp_async_commit_count += 1;
+            try testing.expect(stats.target_sm >= 80);
+            try testing.expectEqual(@as(usize, 0), tok_list.items.len);
+        } else if (std.mem.eql(u8, opcode, "cp.async.wait_group")) {
+            stats.cp_async_wait_count += 1;
+            try testing.expect(stats.target_sm >= 80);
+            try testing.expectEqual(@as(usize, 1), tok_list.items.len);
+        } else if (std.mem.eql(u8, opcode, "ldmatrix.sync.aligned.m8n8.x4.shared.b16") or
+            std.mem.eql(u8, opcode, "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"))
+        {
+            stats.ldmatrix_count += 1;
+            try testing.expect(stats.shared_size != null or stats.extern_shared_align != null);
+            try testing.expectEqual(@as(usize, 5), tok_list.items.len);
+            for (0..4) |ri| try testing.expectEqual(.b32, parseVirtReg(tok_list.items[ri]).?.class);
+            try testing.expectEqual(.b64, parseVirtReg(tok_list.items[4]).?.class);
+        } else if (std.mem.eql(u8, opcode, "ldmatrix.sync.aligned.m8n8.x2.shared.b16") or
+            std.mem.eql(u8, opcode, "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16"))
+        {
+            stats.ldmatrix_count += 1;
+            try testing.expect(stats.shared_size != null or stats.extern_shared_align != null);
+            try testing.expectEqual(@as(usize, 3), tok_list.items.len);
+            for (0..2) |ri| try testing.expectEqual(.b32, parseVirtReg(tok_list.items[ri]).?.class);
+            try testing.expectEqual(.b64, parseVirtReg(tok_list.items[2]).?.class);
         } else if (std.mem.eql(u8, opcode, "shfl.sync.idx.b32")) {
             stats.shfl_count += 1;
             try testing.expectEqual(@as(usize, 5), tok_list.items.len);
@@ -365,14 +424,14 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
         } else if (std.mem.startsWith(u8, opcode, "ld.shared.") or std.mem.startsWith(u8, opcode, "st.shared.") or std.mem.startsWith(u8, opcode, "atom.shared.") or
             std.mem.startsWith(u8, opcode, "ld.volatile.shared.") or std.mem.startsWith(u8, opcode, "st.volatile.shared."))
         {
-            try testing.expect(stats.shared_size != null);
+            try testing.expect(stats.shared_size != null or stats.extern_shared_align != null);
         } else if (std.mem.startsWith(u8, opcode, "atom.") and std.mem.indexOf(u8, opcode, ".exch.") != null) {
             try testing.expectEqual(@as(usize, 3), tok_list.items.len);
             const want_class = if (std.mem.endsWith(u8, opcode, ".b64")) @TypeOf(parseVirtReg("%rd0").?.class).b64 else .b32;
             try testing.expectEqual(want_class, parseVirtReg(tok_list.items[0]).?.class);
             try testing.expectEqual(want_class, parseVirtReg(tok_list.items[2]).?.class);
         } else if (std.mem.eql(u8, opcode, "cvta.shared.u64")) {
-            try testing.expect(stats.shared_size != null);
+            try testing.expect(stats.shared_size != null or stats.extern_shared_align != null);
             try testing.expectEqual(.b64, parseVirtReg(tok_list.items[0]).?.class);
         } else if (std.mem.startsWith(u8, opcode, "setp.")) {
             try testing.expectEqual(@as(usize, 3), tok_list.items.len);
@@ -1321,4 +1380,361 @@ test "emit_ptx: f16_to_f32 lowers i16 and i32 IEEE-754 binary16 via cvt.f32.f16"
     try testing.expectEqual(@as(u32, 2), v.b16_decls);
     try testing.expect(std.mem.indexOf(u8, stats.ptx, "cvt.u16.u32") != null);
     try testing.expect(std.mem.indexOf(u8, stats.ptx, "cvt.f32.f16") != null);
+}
+
+test "emit_ptx: gpu_mma + gpu_mma_extract emits sm_80 mma.sync with zero-move aliases" {
+    const gpa = testing.allocator;
+    var func = Func.init("mma_kernel", gpu_target);
+    defer func.deinit(gpa);
+
+    const bb0 = try func.addBlock(gpa);
+    const out_ptr = try func.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const a0 = try func.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const b0 = try func.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 12 });
+    const c0 = try func.addFconst(gpa, bb0, .f32, 0);
+
+    const args1 = try func.addInstList(gpa, &.{ a0, a0, a0, a0, b0, b0, c0, c0, c0, c0 });
+    const m1 = try func.appendInst(gpa, bb0, .gpu_mma, .i64, .{
+        .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args1 },
+    });
+    const d0 = try func.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = m1, .lane = 0 } });
+    const d1 = try func.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = m1, .lane = 1 } });
+    const d2 = try func.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = m1, .lane = 2 } });
+    const d3 = try func.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = m1, .lane = 3 } });
+
+    // Chain a second MMA consuming m1 outputs so we verify fresh output regs (no live clobber).
+    const args2 = try func.addInstList(gpa, &.{ a0, a0, a0, a0, b0, b0, d0, d1, d2, d3 });
+    const m2 = try func.appendInst(gpa, bb0, .gpu_mma, .i64, .{
+        .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args2 },
+    });
+    const e0 = try func.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = m2, .lane = 0 } });
+    const e3 = try func.appendInst(gpa, bb0, .gpu_mma_extract, .f32, .{ .gpu_mma_extract = .{ .mma = m2, .lane = 3 } });
+    const sum = try func.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = e0, .b = e3 } });
+    _ = try func.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = sum, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try func.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = d0, .off = 4, .flags = MemFlags.fromAlign(4) } });
+    _ = try func.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &func);
+
+    // Default sm_75 target must auto-upgrade to sm_80 when gpu_mma is reachable.
+    var stats = try emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 16,
+        .workgroup_size = .{ 128, 1, 1 },
+        .target_sm = "sm_75",
+    });
+    defer stats.deinit(gpa);
+
+    const v = try validatePtx(gpa, stats.ptx, "main");
+    try testing.expectEqual(@as(u32, 80), v.target_sm);
+    try testing.expectEqual(@as(u32, 2), v.mma_count);
+    try testing.expect(stats.has_warp_ops);
+
+    // Explicit sm_89 target is preserved.
+    var stats89 = try emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 16,
+        .workgroup_size = .{ 128, 1, 1 },
+        .target_sm = "sm_89",
+    });
+    defer stats89.deinit(gpa);
+    const v89 = try validatePtx(gpa, stats89.ptx, "main");
+    try testing.expectEqual(@as(u32, 89), v89.target_sm);
+    try testing.expectEqual(@as(u32, 2), v89.mma_count);
+
+    // Workgroup size not divisible by 32 is rejected cleanly.
+    try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 16,
+        .workgroup_size = .{ 16, 1, 1 },
+    }));
+}
+
+test "emit_ptx: divergent gpu_mma is statically rejected with error.DivergentSubgroupOp" {
+    const gpa = testing.allocator;
+    var func = Func.init("mma_div_ptx", gpu_target);
+    defer func.deinit(gpa);
+
+    const bb0 = try func.addBlock(gpa);
+    const bb_then = try func.addBlock(gpa);
+    const bb_merge = try func.addBlock(gpa);
+    const tid = try func.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c16 = try func.addIconst(gpa, bb0, .i32, 16);
+    const cond = try func.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c16 } });
+    _ = try func.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_merge, &.{});
+    const a0 = try func.addIconst(gpa, bb_then, .i32, 0);
+    const z0 = try func.addFconst(gpa, bb_then, .f32, 0);
+    const args = try func.addInstList(gpa, &.{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+    _ = try func.appendInst(gpa, bb_then, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+    _ = try func.addJmp(gpa, bb_then, bb_merge, &.{});
+    _ = try func.addRet(gpa, bb_merge, &.{});
+
+    try testing.expectError(error.DivergentSubgroupOp, emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 0,
+        .workgroup_size = .{ 64, 1, 1 },
+    }));
+}
+
+test "emit_ptx: rejects escaping gpu_mma token and mismatched operand reg classes (Neon R1 #2)" {
+    const gpa = testing.allocator;
+
+    // 1. Escaping token consumed by `add` must return error.Unsupported instead of panicking.
+    {
+        var func = Func.init("mma_escape_ptx", gpu_target);
+        defer func.deinit(gpa);
+        const bb0 = try func.addBlock(gpa);
+        const a0 = try func.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try func.addFconst(gpa, bb0, .f32, 0);
+        const one64 = try func.addIconst(gpa, bb0, .i64, 1);
+        const args = try func.addInstList(gpa, &.{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        const tok = try func.appendInst(gpa, bb0, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+        _ = try func.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = tok, .b = one64 } });
+        _ = try func.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &func, .{
+            .entry_name = "main",
+            .push_const_size = 0,
+            .workgroup_size = .{ 32, 1, 1 },
+        }));
+    }
+
+    // 2. Escaping token passed across block edge must return error.Unsupported instead of panicking.
+    {
+        var func = Func.init("mma_escape_edge_ptx", gpu_target);
+        defer func.deinit(gpa);
+        const bb0 = try func.addBlock(gpa);
+        const bb1 = try func.addBlock(gpa);
+        _ = try func.addBlockParam(gpa, bb1, .i64);
+        const a0 = try func.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try func.addFconst(gpa, bb0, .f32, 0);
+        const args = try func.addInstList(gpa, &.{ a0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        const tok = try func.appendInst(gpa, bb0, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+        _ = try func.addJmp(gpa, bb0, bb1, &.{tok});
+        _ = try func.addRet(gpa, bb1, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &func, .{
+            .entry_name = "main",
+            .push_const_size = 0,
+            .workgroup_size = .{ 32, 1, 1 },
+        }));
+    }
+
+    // 3. Mismatched operand reg class (.f32 in slot 0 instead of .b32) must return error.Unsupported.
+    {
+        var func = Func.init("mma_bad_rc_ptx", gpu_target);
+        defer func.deinit(gpa);
+        const bb0 = try func.addBlock(gpa);
+        const a0 = try func.addIconst(gpa, bb0, .i32, 0);
+        const z0 = try func.addFconst(gpa, bb0, .f32, 0);
+        const args = try func.addInstList(gpa, &.{ z0, a0, a0, a0, a0, a0, z0, z0, z0, z0 });
+        _ = try func.appendInst(gpa, bb0, .gpu_mma, .i64, .{ .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = args } });
+        _ = try func.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &func, .{
+            .entry_name = "main",
+            .push_const_size = 0,
+            .workgroup_size = .{ 32, 1, 1 },
+        }));
+    }
+}
+
+test "emit_ptx: cp.async, ldmatrix (x4/x4.trans/x2/x2.trans), dynamic >48KiB smem, and negative guards" {
+    const gpa = testing.allocator;
+
+    // 1. Positive: cp.async + commit + wait + all 4 ldmatrix kinds + zero-move extract aliases.
+    {
+        var f = Func.init("cp_async_ldm", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 256, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const gl_in = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const gl_out = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+        const sh = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async, .void, .{ .gpu_cp_async = .{ .dst_shared = sh, .src_global = gl_in, .mode = .cg_16_l2_128b } });
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async_ctl, .void, .{ .gpu_cp_async_ctl = .{ .op = .commit_group, .count = 0 } });
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async_ctl, .void, .{ .gpu_cp_async_ctl = .{ .op = .wait_group, .count = 0 } });
+        _ = try f.appendInst(gpa, bb0, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+
+        const t_x4 = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x4 } });
+        const t_x4t = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x4_trans } });
+        const t_x2 = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x2 } });
+        const t_x2t = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x2_trans } });
+
+        const a0 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = t_x4, .lane = 0 } });
+        const a3 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = t_x4, .lane = 3 } });
+        const b2 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = t_x4t, .lane = 2 } });
+        const c1 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = t_x2, .lane = 1 } });
+        const d0 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = t_x2t, .lane = 0 } });
+
+        const s0 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = a0, .b = a3 } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = b2, .b = c1 } });
+        const s2 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s0, .b = s1 } });
+        const s3 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s2, .b = d0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = gl_out, .val = s3, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var stats = try emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 16,
+            .workgroup_size = .{ 128, 1, 1 },
+            .target_sm = "sm_75",
+        });
+        defer stats.deinit(gpa);
+
+        const v = try validatePtx(gpa, stats.ptx, "main");
+        try testing.expectEqual(@as(u32, 80), v.target_sm); // auto-upgraded for cp.async
+        try testing.expectEqual(emit_ptx.SharedMemMode.static, stats.shared_mode);
+        try testing.expectEqual(@as(u32, 1), v.cp_async_count);
+        try testing.expectEqual(@as(u32, 1), v.cp_async_commit_count);
+        try testing.expectEqual(@as(u32, 1), v.cp_async_wait_count);
+        try testing.expectEqual(@as(u32, 4), v.ldmatrix_count);
+    }
+
+    // 2. Positive: ldmatrix alone keeps sm_75 (no unnecessary sm_80 upgrade).
+    {
+        var f = Func.init("ldm_sm75", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 64, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const gl_out = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const sh = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const tok = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x2 } });
+        const r0 = try f.appendInst(gpa, bb0, .gpu_ldmatrix_extract, .i32, .{ .gpu_ldmatrix_extract = .{ .tok = tok, .lane = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = gl_out, .val = r0, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var stats = try emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 8,
+            .workgroup_size = .{ 64, 1, 1 },
+            .target_sm = "sm_75",
+        });
+        defer stats.deinit(gpa);
+        const v = try validatePtx(gpa, stats.ptx, "main");
+        try testing.expectEqual(@as(u32, 75), v.target_sm);
+        try testing.expectEqual(@as(u32, 1), v.ldmatrix_count);
+    }
+
+    // 3. Positive: >48 KiB (64 KiB) emits module-scoped `.extern .shared` and sets shared_mode = .dynamic.
+    {
+        var f = Func.init("dyn_smem_64k", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 16384, .alignment = 16 }); // 65536 B
+        const bb0 = try f.addBlock(gpa);
+        const gl_out = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const sh = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const v0 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = sh, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = gl_out, .val = v0, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var stats = try emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 8,
+            .workgroup_size = .{ 128, 1, 1 },
+            .target_sm = "sm_89",
+        });
+        defer stats.deinit(gpa);
+        const v = try validatePtx(gpa, stats.ptx, "main");
+        try testing.expectEqual(emit_ptx.SharedMemMode.dynamic, stats.shared_mode);
+        try testing.expectEqual(@as(u32, 65536), stats.shared_bytes);
+        try testing.expectEqual(@as(?u32, null), v.shared_size);
+        try testing.expectEqual(@as(?u32, 16), v.extern_shared_align);
+    }
+
+    // 4. Negative: >99 KiB (102 KiB) shared memory rejected cleanly.
+    {
+        var f = Func.init("smem_too_big", gpu_target);
+        defer f.deinit(gpa);
+        _ = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 26112, .alignment = 16 }); // 104448 B > 101376 B
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 0,
+            .workgroup_size = .{ 128, 1, 1 },
+        }));
+    }
+
+    // 5. Negative: non-shared ptr to cp.async dst or ldmatrix rejected cleanly.
+    {
+        var f = Func.init("cp_bad_dst", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const gl = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        _ = try f.appendInst(gpa, bb0, .gpu_cp_async, .void, .{ .gpu_cp_async = .{ .dst_shared = gl, .src_global = gl, .mode = .cg_16_l2_128b } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 8,
+            .workgroup_size = .{ 64, 1, 1 },
+        }));
+    }
+    {
+        var f = Func.init("ldm_bad_ptr", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const gl = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        _ = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = gl, .kind = .m8n8_x4 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 8,
+            .workgroup_size = .{ 64, 1, 1 },
+        }));
+    }
+
+    // 6. Negative: escaping ldmatrix token and divergent ldmatrix rejected cleanly.
+    {
+        var f = Func.init("ldm_escape_ptx", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 64, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const sh = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const tok = try f.appendInst(gpa, bb0, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x4 } });
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = tok, .b = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 0,
+            .workgroup_size = .{ 32, 1, 1 },
+        }));
+    }
+    {
+        var f = Func.init("ldm_div_ptx", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 64, .alignment = 16 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_merge = try f.addBlock(gpa);
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c16 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_then, &.{}, bb_merge, &.{});
+        const sh = try f.appendInst(gpa, bb_then, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb_then, .gpu_ldmatrix, .i64, .{ .gpu_ldmatrix = .{ .ptr = sh, .kind = .m8n8_x4 } });
+        _ = try f.addJmp(gpa, bb_then, bb_merge, &.{});
+        _ = try f.addRet(gpa, bb_merge, &.{});
+        try testing.expectError(error.DivergentSubgroupOp, emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 0,
+            .workgroup_size = .{ 64, 1, 1 },
+        }));
+    }
+
+    // 7. Negative: OOB .gpu_mma ExtraRange fails closed with error.Unsupported before gpu_uniformity walks operands.
+    {
+        var f = Func.init("mma_oob_extra_ptx", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.appendInst(gpa, bb0, .gpu_mma, .i64, .{
+            .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = .{ .start = 999, .len = 10 } },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &f, .{
+            .entry_name = "main",
+            .push_const_size = 0,
+            .workgroup_size = .{ 32, 1, 1 },
+        }));
+    }
 }

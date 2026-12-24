@@ -1,0 +1,818 @@
+//! Unit tests for `lib/std/zest/gpu/graph.zest` (100% Core Zest, `-fzest`-verified).
+//!
+//! Covers validation/error paths, each individual fusion rule (positive and negative
+//! soundness guards), cycle-preserving convexity checks, 256-byte-aligned `GpuArena`
+//! interval-coloring reuse, full Gemma-4 transformer block metrics, and FP32
+//! numerical parity between unfused and fused reference execution.
+
+const std = @import("std");
+const testing = std.testing;
+const graph = std.zest.gpu.graph;
+
+fn countActiveOp(g: *const graph.Graph, op: graph.OpKind) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < g.node_count) : (i += 1) {
+        if (g.nodes[i].state == .active and g.nodes[i].op == op) count += 1;
+    }
+    return count;
+}
+
+fn findActiveOp(g: *const graph.Graph, op: graph.OpKind) ?graph.NodeId {
+    var i: usize = 0;
+    while (i < g.node_count) : (i += 1) {
+        if (g.nodes[i].state == .active and g.nodes[i].op == op) return @intCast(i);
+    }
+    return null;
+}
+
+fn nodeHasOutput(node: *const graph.OpNode, bid: graph.BufId) bool {
+    var i: usize = 0;
+    while (i < node.output_count) : (i += 1) {
+        if (node.outputs[i] == bid) return true;
+    }
+    return false;
+}
+
+test "single op alignment, error paths, SSA enforcement, and cycle detection" {
+    var g = graph.Graph.init();
+    const x = try g.addBuf(100, .input);
+    const s = try g.addBuf(300, .scratch);
+    const out = try g.addBuf(100, .output);
+    _ = try g.addOp(.silu, &[_]graph.BufId{x}, &[_]graph.BufId{s}, 1, 25, 1);
+    _ = try g.addOp(.copy, &[_]graph.BufId{s}, &[_]graph.BufId{out}, 1, 25, 1);
+
+    const plan = try g.planMemory();
+    try testing.expectEqual(@as(u64, 512), plan.naive_scratch_bytes);
+    try testing.expectEqual(@as(u64, 512), plan.planned_arena_bytes);
+    try testing.expectEqual(@as(u16, 1), plan.scratch_buf_count);
+    try testing.expectEqual(@as(u16, 0), plan.reused_buf_count);
+    try testing.expectEqual(@as(u64, 0), g.bufs[s].arena_offset);
+    try g.verifyArenaPlan();
+
+    // BufferSizeOverflow on 256-byte rounding overflow.
+    try testing.expectError(error.BufferSizeOverflow, g.addBuf(std.math.maxInt(u64), .scratch));
+
+    // InvalidBuf on out-of-range ID, write to input/weight, too many inputs, or duplicate SSA producer.
+    const w = try g.addBuf(64, .weight);
+    try testing.expectError(error.InvalidBuf, g.addOp(.copy, &[_]graph.BufId{99}, &[_]graph.BufId{out}, 1, 1, 1));
+    try testing.expectError(error.InvalidBuf, g.addOp(.copy, &[_]graph.BufId{x}, &[_]graph.BufId{x}, 1, 1, 1));
+    try testing.expectError(error.InvalidBuf, g.addOp(.copy, &[_]graph.BufId{x}, &[_]graph.BufId{w}, 1, 1, 1));
+    try testing.expectError(error.InvalidBuf, g.addOp(.copy, &[_]graph.BufId{x}, &[_]graph.BufId{s}, 1, 1, 1));
+    try testing.expectError(error.InvalidBuf, g.addOp(.copy, &[_]graph.BufId{ x, x, x, x, x }, &[_]graph.BufId{out}, 1, 1, 1));
+
+    // TooManyNodes and TooManyBufs capacity limits.
+    var full = graph.Graph.init();
+    const fx = try full.addBuf(16, .input);
+    const fy = try full.addBuf(16, .output);
+    var ni: usize = 0;
+    while (ni < graph.max_nodes) : (ni += 1) {
+        _ = try full.addOp(.copy, &[_]graph.BufId{fx}, &[_]graph.BufId{fy}, 1, 4, 1);
+    }
+    try testing.expectError(error.TooManyNodes, full.addOp(.copy, &[_]graph.BufId{fx}, &[_]graph.BufId{fy}, 1, 4, 1));
+
+    var bfull = graph.Graph.init();
+    var bi: usize = 0;
+    while (bi < graph.max_bufs) : (bi += 1) {
+        _ = try bfull.addBuf(16, .input);
+    }
+    try testing.expectError(error.TooManyBufs, bfull.addBuf(16, .input));
+
+    // Cycle detection (two-node mutual dependency).
+    var cyc = graph.Graph.init();
+    const a = try cyc.addBuf(256, .output);
+    const b = try cyc.addBuf(256, .output);
+    _ = try cyc.addOp(.copy, &[_]graph.BufId{b}, &[_]graph.BufId{a}, 1, 64, 1);
+    _ = try cyc.addOp(.copy, &[_]graph.BufId{a}, &[_]graph.BufId{b}, 1, 64, 1);
+    try testing.expectError(error.CycleDetected, cyc.verifyAcyclic());
+    try testing.expectError(error.CycleDetected, cyc.fuse());
+    try testing.expectError(error.CycleDetected, cyc.planMemory());
+}
+
+test "fuse residual_add -> rmsnorm eliminates dead scratch and preserves live residual" {
+    // Case 1: unshared scratch residual is eliminated completely.
+    var g1 = graph.Graph.init();
+    const a = try g1.addBuf(4096, .input);
+    const b = try g1.addBuf(4096, .input);
+    const r = try g1.addBuf(4096, .scratch);
+    const out = try g1.addBuf(4096, .output);
+    _ = try g1.addOp(.residual_add, &[_]graph.BufId{ a, b }, &[_]graph.BufId{r}, 1, 1024, 1);
+    _ = try g1.addOp(.rmsnorm, &[_]graph.BufId{r}, &[_]graph.BufId{out}, 1, 1024, 1);
+
+    const s1 = try g1.fuse();
+    try testing.expectEqual(@as(u16, 1), s1.residual_rmsnorm_fusions);
+    try testing.expectEqual(@as(u16, 1), s1.dispatches_eliminated);
+    try testing.expectEqual(@as(usize, 1), countActiveOp(&g1, .fused_residual_rmsnorm));
+
+    const p1 = try g1.planMemory();
+    try testing.expectEqual(@as(u64, 4096), p1.naive_scratch_bytes);
+    try testing.expectEqual(@as(u64, 0), p1.planned_arena_bytes);
+    try testing.expectEqual(@as(u16, 1000), p1.savings_pct_x10);
+    try g1.verifyArenaPlan();
+
+    // Case 2: residual read by another downstream op must remain a surviving output.
+    var g2 = graph.Graph.init();
+    const a2 = try g2.addBuf(4096, .input);
+    const b2 = try g2.addBuf(4096, .input);
+    const r2 = try g2.addBuf(4096, .scratch);
+    const rn2 = try g2.addBuf(4096, .output);
+    const later = try g2.addBuf(4096, .output);
+    _ = try g2.addOp(.residual_add, &[_]graph.BufId{ a2, b2 }, &[_]graph.BufId{r2}, 1, 1024, 1);
+    _ = try g2.addOp(.rmsnorm, &[_]graph.BufId{r2}, &[_]graph.BufId{rn2}, 1, 1024, 1);
+    _ = try g2.addOp(.copy, &[_]graph.BufId{r2}, &[_]graph.BufId{later}, 1, 1024, 1);
+
+    const s2 = try g2.fuse();
+    try testing.expectEqual(@as(u16, 1), s2.residual_rmsnorm_fusions);
+    try testing.expectEqual(@as(u16, 1), s2.dispatches_eliminated);
+    const fid = findActiveOp(&g2, .fused_residual_rmsnorm).?;
+    try testing.expectEqual(@as(u8, 2), g2.nodes[fid].output_count);
+    try testing.expect(nodeHasOutput(&g2.nodes[fid], rn2));
+    try testing.expect(nodeHasOutput(&g2.nodes[fid], r2));
+    try testing.expectEqual(fid, g2.bufs[r2].producer);
+
+    const p2 = try g2.planMemory();
+    try testing.expectEqual(@as(u64, 4096), p2.planned_arena_bytes);
+    try g2.verifyArenaPlan();
+}
+
+test "fuse triple_rmsnorm takes priority over single residual_rmsnorm" {
+    var g = graph.Graph.init();
+    const x = try g.addBuf(4096, .input);
+    const y = try g.addBuf(4096, .input);
+    const r = try g.addBuf(4096, .scratch);
+    const n0 = try g.addBuf(4096, .output);
+    const n1 = try g.addBuf(4096, .output);
+    const n2 = try g.addBuf(4096, .output);
+
+    _ = try g.addOp(.residual_add, &[_]graph.BufId{ x, y }, &[_]graph.BufId{r}, 1, 1024, 1);
+    _ = try g.addOp(.rmsnorm, &[_]graph.BufId{r}, &[_]graph.BufId{n0}, 1, 1024, 1);
+    _ = try g.addOp(.rmsnorm, &[_]graph.BufId{r}, &[_]graph.BufId{n1}, 1, 1024, 1);
+    _ = try g.addOp(.rmsnorm, &[_]graph.BufId{r}, &[_]graph.BufId{n2}, 1, 1024, 1);
+
+    const stats = try g.fuse();
+    try testing.expectEqual(@as(u16, 1), stats.triple_rmsnorm_fusions);
+    try testing.expectEqual(@as(u16, 0), stats.residual_rmsnorm_fusions);
+    try testing.expectEqual(@as(u16, 3), stats.dispatches_eliminated);
+    try testing.expectEqual(@as(u16, 1), stats.final_active_nodes);
+
+    const p = try g.planMemory();
+    try testing.expectEqual(@as(u64, 0), p.planned_arena_bytes);
+    try g.verifyArenaPlan();
+}
+
+test "fuse ffn_post collapses add -> rmsnorm -> residual_scale" {
+    var g = graph.Graph.init();
+    const a = try g.addBuf(2048, .input);
+    const b = try g.addBuf(2048, .input);
+    const r = try g.addBuf(2048, .scratch);
+    const rn = try g.addBuf(2048, .scratch);
+    const out = try g.addBuf(2048, .output);
+
+    _ = try g.addOp(.add, &[_]graph.BufId{ a, b }, &[_]graph.BufId{r}, 1, 512, 1);
+    _ = try g.addOp(.rmsnorm, &[_]graph.BufId{r}, &[_]graph.BufId{rn}, 1, 512, 1);
+    _ = try g.addOp(.residual_scale, &[_]graph.BufId{rn}, &[_]graph.BufId{out}, 1, 512, 1);
+
+    const stats = try g.fuse();
+    try testing.expectEqual(@as(u16, 1), stats.ffn_post_fusions);
+    try testing.expectEqual(@as(u16, 2), stats.dispatches_eliminated);
+    try testing.expectEqual(@as(usize, 1), countActiveOp(&g, .fused_ffn_post));
+
+    const p = try g.planMemory();
+    try testing.expectEqual(@as(u64, 4096), p.naive_scratch_bytes);
+    try testing.expectEqual(@as(u64, 0), p.planned_arena_bytes);
+    try g.verifyArenaPlan();
+}
+
+test "fuse qkv_proj fuses independent shared-input projections and rejects dependent ones" {
+    var g = graph.Graph.init();
+    const x = try g.addBuf(1024, .input);
+    const wq = try g.addBuf(4096, .weight);
+    const wk = try g.addBuf(2048, .weight);
+    const wv = try g.addBuf(2048, .weight);
+    const qb = try g.addBuf(1024, .output);
+    const kb = try g.addBuf(512, .output);
+    const vb = try g.addBuf(512, .output);
+
+    _ = try g.addOp(.matmul, &[_]graph.BufId{ x, wq }, &[_]graph.BufId{qb}, 1, 256, 256);
+    _ = try g.addOp(.matmul, &[_]graph.BufId{ x, wk }, &[_]graph.BufId{kb}, 1, 128, 256);
+    _ = try g.addOp(.matmul, &[_]graph.BufId{ x, wv }, &[_]graph.BufId{vb}, 1, 128, 256);
+
+    const s = try g.fuse();
+    try testing.expectEqual(@as(u16, 1), s.qkv_fusions);
+    try testing.expectEqual(@as(u16, 2), s.dispatches_eliminated);
+    const fid = findActiveOp(&g, .fused_qkv_proj).?;
+    try testing.expectEqual(@as(u32, 512), g.nodes[fid].n);
+    try testing.expectEqual(@as(u8, 3), g.nodes[fid].output_count);
+    _ = try g.planMemory();
+    try g.verifyArenaPlan();
+
+    // Negative: V depends on Q's output buffer -> must NOT fuse.
+    var neg = graph.Graph.init();
+    const nx = try neg.addBuf(1024, .input);
+    const nwq = try neg.addBuf(4096, .weight);
+    const nwk = try neg.addBuf(4096, .weight);
+    const nqb = try neg.addBuf(1024, .scratch);
+    const nkb = try neg.addBuf(1024, .output);
+    const nvb = try neg.addBuf(1024, .output);
+    _ = try neg.addOp(.matmul, &[_]graph.BufId{ nx, nwq }, &[_]graph.BufId{nqb}, 1, 256, 256);
+    _ = try neg.addOp(.matmul, &[_]graph.BufId{ nx, nwk }, &[_]graph.BufId{nkb}, 1, 256, 256);
+    _ = try neg.addOp(.matmul, &[_]graph.BufId{ nx, nqb }, &[_]graph.BufId{nvb}, 1, 256, 256);
+
+    const ns = try neg.fuse();
+    try testing.expectEqual(@as(u16, 0), ns.qkv_fusions);
+    try testing.expectEqual(@as(u16, 3), ns.final_active_nodes);
+}
+
+test "fuse gate_up_geglu fuses unshared intermediates and rejects multi-consumer gate" {
+    var g = graph.Graph.init();
+    const x = try g.addBuf(1024, .input);
+    const wg = try g.addBuf(4096, .weight);
+    const wu = try g.addBuf(4096, .weight);
+    const gb = try g.addBuf(2048, .scratch);
+    const ub = try g.addBuf(2048, .scratch);
+    const y = try g.addBuf(2048, .output);
+
+    _ = try g.addOp(.matmul, &[_]graph.BufId{ x, wg }, &[_]graph.BufId{gb}, 1, 512, 256);
+    _ = try g.addOp(.matmul, &[_]graph.BufId{ x, wu }, &[_]graph.BufId{ub}, 1, 512, 256);
+    _ = try g.addOp(.geglu, &[_]graph.BufId{ gb, ub }, &[_]graph.BufId{y}, 1, 512, 1);
+
+    const s = try g.fuse();
+    try testing.expectEqual(@as(u16, 1), s.gate_up_geglu_fusions);
+    try testing.expectEqual(@as(u16, 2), s.dispatches_eliminated);
+    const p = try g.planMemory();
+    try testing.expectEqual(@as(u64, 4096), p.naive_scratch_bytes);
+    try testing.expectEqual(@as(u64, 0), p.planned_arena_bytes);
+    try g.verifyArenaPlan();
+
+    // Negative: `gate` buffer has a second consumer -> must NOT fuse away `gate`.
+    var neg = graph.Graph.init();
+    const nx = try neg.addBuf(1024, .input);
+    const nwg = try neg.addBuf(4096, .weight);
+    const nwu = try neg.addBuf(4096, .weight);
+    const ngb = try neg.addBuf(2048, .scratch);
+    const nub = try neg.addBuf(2048, .scratch);
+    const ny = try neg.addBuf(2048, .output);
+    const ntap = try neg.addBuf(2048, .output);
+
+    _ = try neg.addOp(.matmul, &[_]graph.BufId{ nx, nwg }, &[_]graph.BufId{ngb}, 1, 512, 256);
+    _ = try neg.addOp(.matmul, &[_]graph.BufId{ nx, nwu }, &[_]graph.BufId{nub}, 1, 512, 256);
+    _ = try neg.addOp(.geglu, &[_]graph.BufId{ ngb, nub }, &[_]graph.BufId{ny}, 1, 512, 1);
+    _ = try neg.addOp(.copy, &[_]graph.BufId{ngb}, &[_]graph.BufId{ntap}, 1, 512, 1);
+
+    const ns = try neg.fuse();
+    try testing.expectEqual(@as(u16, 0), ns.gate_up_geglu_fusions);
+    try testing.expectEqual(@as(u16, 4), ns.final_active_nodes);
+}
+
+test "fuse elemwise_chain fuses single-consumer scratch and preserves external outputs" {
+    var g = graph.Graph.init();
+    const x = try g.addBuf(1024, .input);
+    const m = try g.addBuf(1024, .input);
+    const t = try g.addBuf(1024, .scratch);
+    const out = try g.addBuf(1024, .output);
+
+    _ = try g.addOp(.silu, &[_]graph.BufId{x}, &[_]graph.BufId{t}, 1, 256, 1);
+    _ = try g.addOp(.mul, &[_]graph.BufId{ t, m }, &[_]graph.BufId{out}, 1, 256, 1);
+
+    const s = try g.fuse();
+    try testing.expectEqual(@as(u16, 1), s.elemwise_fusions);
+    try testing.expectEqual(@as(u16, 1), s.dispatches_eliminated);
+    const p = try g.planMemory();
+    try testing.expectEqual(@as(u64, 0), p.planned_arena_bytes);
+    try g.verifyArenaPlan();
+
+    // Negative: intermediate is an external `.output` buffer -> must NOT fuse away.
+    var neg = graph.Graph.init();
+    const nx = try neg.addBuf(1024, .input);
+    const nm = try neg.addBuf(1024, .input);
+    const nmid = try neg.addBuf(1024, .output);
+    const nout = try neg.addBuf(1024, .output);
+
+    _ = try neg.addOp(.silu, &[_]graph.BufId{nx}, &[_]graph.BufId{nmid}, 1, 256, 1);
+    _ = try neg.addOp(.mul, &[_]graph.BufId{ nmid, nm }, &[_]graph.BufId{nout}, 1, 256, 1);
+
+    const ns = try neg.fuse();
+    try testing.expectEqual(@as(u16, 0), ns.elemwise_fusions);
+    try testing.expectEqual(@as(u16, 2), ns.final_active_nodes);
+
+    // Negative: incompatible explicit ExecHint (gpu_only vs cpu_only) must NOT fuse.
+    var hneg = graph.Graph.init();
+    const hx = try hneg.addBuf(1024, .input);
+    const hm = try hneg.addBuf(1024, .input);
+    const ht = try hneg.addBuf(1024, .scratch);
+    const hout = try hneg.addBuf(1024, .output);
+    const p_id = try hneg.addOp(.silu, &[_]graph.BufId{hx}, &[_]graph.BufId{ht}, 1, 256, 1);
+    const c_id = try hneg.addOp(.mul, &[_]graph.BufId{ ht, hm }, &[_]graph.BufId{hout}, 1, 256, 1);
+    try hneg.setNodeHint(p_id, .gpu_only);
+    try hneg.setNodeHint(c_id, .cpu_only);
+
+    const hs = try hneg.fuse();
+    try testing.expectEqual(@as(u16, 0), hs.elemwise_fusions);
+}
+
+test "fuse convexity guard prevents indirect cycle creation" {
+    var g = graph.Graph.init();
+    const x = try g.addBuf(512, .input);
+    const y = try g.addBuf(512, .input);
+    const r = try g.addBuf(512, .scratch);
+    const mid = try g.addBuf(512, .scratch);
+    const out = try g.addBuf(512, .output);
+
+    // p -> r, w(r) -> mid, c(r, mid) -> out. Merging p into c would create c -> w -> c.
+    _ = try g.addOp(.residual_add, &[_]graph.BufId{ x, y }, &[_]graph.BufId{r}, 1, 128, 1);
+    _ = try g.addOp(.copy, &[_]graph.BufId{r}, &[_]graph.BufId{mid}, 1, 128, 1);
+    _ = try g.addOp(.rmsnorm, &[_]graph.BufId{ r, mid }, &[_]graph.BufId{out}, 1, 128, 1);
+
+    const stats = try g.fuse();
+    try testing.expectEqual(@as(u16, 0), stats.residual_rmsnorm_fusions);
+    try g.verifyAcyclic();
+}
+
+test "planMemory interval coloring ping-pongs sequential chain and protects skip connection" {
+    // 6-buffer sequential chain A -> B -> C -> D -> E -> F collapses to 2 ping-pong slots.
+    var chain = graph.Graph.init();
+    const inp = try chain.addBuf(1024, .input);
+    var bufs: [6]graph.BufId = @splat(0);
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        bufs[i] = try chain.addBuf(1024, .scratch);
+    }
+    const out = try chain.addBuf(1024, .output);
+    _ = try chain.addOp(.copy, &[_]graph.BufId{inp}, &[_]graph.BufId{bufs[0]}, 1, 256, 1);
+    i = 1;
+    while (i < 6) : (i += 1) {
+        _ = try chain.addOp(.copy, &[_]graph.BufId{bufs[i - 1]}, &[_]graph.BufId{bufs[i]}, 1, 256, 1);
+    }
+    _ = try chain.addOp(.copy, &[_]graph.BufId{bufs[5]}, &[_]graph.BufId{out}, 1, 256, 1);
+
+    const cp = try chain.planMemory();
+    try testing.expectEqual(@as(u64, 6144), cp.naive_scratch_bytes);
+    try testing.expectEqual(@as(u64, 2048), cp.planned_arena_bytes);
+    try testing.expectEqual(@as(u16, 6), cp.scratch_buf_count);
+    try testing.expectEqual(@as(u16, 4), cp.reused_buf_count);
+    try testing.expect(cp.savings_pct_x10 >= 600);
+    try chain.verifyArenaPlan();
+
+    // Diamond/skip graph: A lives across B -> C -> D; A must never alias B, C, D,
+    // while B and D reuse the same slot.
+    var skip = graph.Graph.init();
+    const sx = try skip.addBuf(1024, .input);
+    const a = try skip.addBuf(1024, .scratch);
+    const b = try skip.addBuf(1024, .scratch);
+    const c = try skip.addBuf(1024, .scratch);
+    const d = try skip.addBuf(1024, .scratch);
+    const sy = try skip.addBuf(1024, .output);
+
+    _ = try skip.addOp(.copy, &[_]graph.BufId{sx}, &[_]graph.BufId{a}, 1, 256, 1);
+    _ = try skip.addOp(.copy, &[_]graph.BufId{a}, &[_]graph.BufId{b}, 1, 256, 1);
+    _ = try skip.addOp(.copy, &[_]graph.BufId{b}, &[_]graph.BufId{c}, 1, 256, 1);
+    _ = try skip.addOp(.copy, &[_]graph.BufId{c}, &[_]graph.BufId{d}, 1, 256, 1);
+    _ = try skip.addOp(.add, &[_]graph.BufId{ a, d }, &[_]graph.BufId{sy}, 1, 256, 1);
+
+    const sp = try skip.planMemory();
+    try testing.expectEqual(@as(u64, 4096), sp.naive_scratch_bytes);
+    try testing.expectEqual(@as(u64, 3072), sp.planned_arena_bytes);
+    try skip.verifyArenaPlan();
+
+    // A cannot share offset with B, C, or D; B and D must reuse the same non-A slot.
+    try testing.expect(skip.bufs[a].arena_offset != skip.bufs[b].arena_offset);
+    try testing.expect(skip.bufs[a].arena_offset != skip.bufs[c].arena_offset);
+    try testing.expect(skip.bufs[a].arena_offset != skip.bufs[d].arena_offset);
+    try testing.expectEqual(skip.bufs[b].arena_offset, skip.bufs[d].arena_offset);
+}
+
+fn checkedSizeBytes(elems_a: u32, elems_b: u32, elem_bytes: u64) graph.Error!u64 {
+    if (elems_a == 0 or elems_b == 0) return error.BufferSizeOverflow;
+    const p1 = @mulWithOverflow(@as(u64, elems_a), @as(u64, elems_b));
+    if (p1[1] != 0) return error.BufferSizeOverflow;
+    const p2 = @mulWithOverflow(p1[0], elem_bytes);
+    if (p2[1] != 0) return error.BufferSizeOverflow;
+    return graph.alignUp256(p2[0]);
+}
+
+/// Test fixture constructing a 24-op transformer+MoE layer graph exercising all six fusion rules.
+fn buildGemma4BlockGraph(hidden: u32, q_dim: u32, kv_dim: u32, ffn_dim: u32) graph.Error!graph.Graph {
+    const BufId = graph.BufId;
+    const h_bytes = try checkedSizeBytes(1, hidden, 4);
+    const q_bytes = try checkedSizeBytes(1, q_dim, 4);
+    const kv_bytes = try checkedSizeBytes(1, kv_dim, 4);
+    const ffn_bytes = try checkedSizeBytes(1, ffn_dim, 4);
+    const router_bytes = try checkedSizeBytes(1, 128, 4);
+
+    const wq_bytes = try checkedSizeBytes(q_dim, hidden, 4);
+    const wk_bytes = try checkedSizeBytes(kv_dim, hidden, 4);
+    const wv_bytes = try checkedSizeBytes(kv_dim, hidden, 4);
+    const wo_bytes = try checkedSizeBytes(hidden, q_dim, 4);
+    const wg_bytes = try checkedSizeBytes(ffn_dim, hidden, 4);
+    const wu_bytes = try checkedSizeBytes(ffn_dim, hidden, 4);
+    const wd_bytes = try checkedSizeBytes(hidden, ffn_dim, 4);
+    const wr_bytes = try checkedSizeBytes(128, hidden, 4);
+    const we_bytes = try checkedSizeBytes(hidden, ffn_dim, 4);
+
+    var g = graph.Graph.init();
+
+    const x_in = try g.addBuf(h_bytes, .input);
+    const attn_prev = try g.addBuf(h_bytes, .input);
+    const wq = try g.addBuf(wq_bytes, .weight);
+    const wk = try g.addBuf(wk_bytes, .weight);
+    const wv = try g.addBuf(wv_bytes, .weight);
+    const wo = try g.addBuf(wo_bytes, .weight);
+    const w_gate = try g.addBuf(wg_bytes, .weight);
+    const w_up = try g.addBuf(wu_bytes, .weight);
+    const w_down = try g.addBuf(wd_bytes, .weight);
+    const w_router = try g.addBuf(wr_bytes, .weight);
+    const w_expert = try g.addBuf(we_bytes, .weight);
+    const y_out = try g.addBuf(h_bytes, .output);
+
+    const h_pre = try g.addBuf(h_bytes, .scratch);
+    const h_norm = try g.addBuf(h_bytes, .scratch);
+    const q_buf = try g.addBuf(q_bytes, .scratch);
+    const k_buf = try g.addBuf(kv_bytes, .scratch);
+    const v_buf = try g.addBuf(kv_bytes, .scratch);
+    const q_rope = try g.addBuf(q_bytes, .scratch);
+    const attn_ctx = try g.addBuf(q_bytes, .scratch);
+    const o_proj = try g.addBuf(h_bytes, .scratch);
+    const h_mid = try g.addBuf(h_bytes, .scratch);
+    const norm_mlp = try g.addBuf(h_bytes, .scratch);
+    const norm_moe = try g.addBuf(h_bytes, .scratch);
+    const norm_aux = try g.addBuf(h_bytes, .scratch);
+    const gate_buf = try g.addBuf(ffn_bytes, .scratch);
+    const up_buf = try g.addBuf(ffn_bytes, .scratch);
+    const ffn_act = try g.addBuf(ffn_bytes, .scratch);
+    const ffn_out = try g.addBuf(h_bytes, .scratch);
+    const moe_idx = try g.addBuf(router_bytes, .scratch);
+    const moe_out = try g.addBuf(h_bytes, .scratch);
+    const aux_silu = try g.addBuf(h_bytes, .scratch);
+    const moe_gated = try g.addBuf(h_bytes, .scratch);
+    const post_sum = try g.addBuf(h_bytes, .scratch);
+    const post_norm = try g.addBuf(h_bytes, .scratch);
+    const post_scaled = try g.addBuf(h_bytes, .scratch);
+
+    _ = try g.addOp(.residual_add, &[_]BufId{ x_in, attn_prev }, &[_]BufId{h_pre}, 1, hidden, 1);
+    _ = try g.addOp(.rmsnorm, &[_]BufId{h_pre}, &[_]BufId{h_norm}, 1, hidden, 1);
+
+    _ = try g.addOp(.matmul, &[_]BufId{ h_norm, wq }, &[_]BufId{q_buf}, 1, q_dim, hidden);
+    _ = try g.addOp(.matmul, &[_]BufId{ h_norm, wk }, &[_]BufId{k_buf}, 1, kv_dim, hidden);
+    _ = try g.addOp(.matmul, &[_]BufId{ h_norm, wv }, &[_]BufId{v_buf}, 1, kv_dim, hidden);
+
+    _ = try g.addOp(.rope, &[_]BufId{ q_buf, k_buf }, &[_]BufId{q_rope}, 1, q_dim, 1);
+    _ = try g.addOp(.attention, &[_]BufId{ q_rope, k_buf, v_buf }, &[_]BufId{attn_ctx}, 1, q_dim, kv_dim);
+    _ = try g.addOp(.matmul, &[_]BufId{ attn_ctx, wo }, &[_]BufId{o_proj}, 1, hidden, q_dim);
+
+    _ = try g.addOp(.residual_add, &[_]BufId{ h_pre, o_proj }, &[_]BufId{h_mid}, 1, hidden, 1);
+    _ = try g.addOp(.rmsnorm, &[_]BufId{h_mid}, &[_]BufId{norm_mlp}, 1, hidden, 1);
+    _ = try g.addOp(.rmsnorm, &[_]BufId{h_mid}, &[_]BufId{norm_moe}, 1, hidden, 1);
+    _ = try g.addOp(.rmsnorm, &[_]BufId{h_mid}, &[_]BufId{norm_aux}, 1, hidden, 1);
+
+    _ = try g.addOp(.matmul, &[_]BufId{ norm_mlp, w_gate }, &[_]BufId{gate_buf}, 1, ffn_dim, hidden);
+    _ = try g.addOp(.matmul, &[_]BufId{ norm_mlp, w_up }, &[_]BufId{up_buf}, 1, ffn_dim, hidden);
+    _ = try g.addOp(.geglu, &[_]BufId{ gate_buf, up_buf }, &[_]BufId{ffn_act}, 1, ffn_dim, 1);
+    _ = try g.addOp(.matmul, &[_]BufId{ ffn_act, w_down }, &[_]BufId{ffn_out}, 1, hidden, ffn_dim);
+
+    _ = try g.addOp(.moe_router, &[_]BufId{ norm_moe, w_router }, &[_]BufId{moe_idx}, 1, 128, hidden);
+    _ = try g.addOp(.moe_expert_gemv, &[_]BufId{ norm_moe, w_expert, moe_idx }, &[_]BufId{moe_out}, 1, hidden, ffn_dim);
+    _ = try g.addOp(.silu, &[_]BufId{norm_aux}, &[_]BufId{aux_silu}, 1, hidden, 1);
+    _ = try g.addOp(.mul, &[_]BufId{ aux_silu, moe_out }, &[_]BufId{moe_gated}, 1, hidden, 1);
+
+    _ = try g.addOp(.add, &[_]BufId{ ffn_out, moe_gated }, &[_]BufId{post_sum}, 1, hidden, 1);
+    _ = try g.addOp(.rmsnorm, &[_]BufId{post_sum}, &[_]BufId{post_norm}, 1, hidden, 1);
+    _ = try g.addOp(.residual_scale, &[_]BufId{post_norm}, &[_]BufId{post_scaled}, 1, hidden, 1);
+
+    _ = try g.addOp(.residual_add, &[_]BufId{ h_mid, post_scaled }, &[_]BufId{y_out}, 1, hidden, 1);
+
+    return g;
+}
+
+test "buildGemma4BlockGraph achieves major dispatch fusion and >=50% arena savings" {
+    var g = try buildGemma4BlockGraph(2816, 4096, 512, 7680);
+    const stats = try g.fuse();
+
+    try testing.expectEqual(@as(u16, 1), stats.residual_rmsnorm_fusions);
+    try testing.expectEqual(@as(u16, 1), stats.qkv_fusions);
+    try testing.expectEqual(@as(u16, 1), stats.triple_rmsnorm_fusions);
+    try testing.expectEqual(@as(u16, 1), stats.gate_up_geglu_fusions);
+    try testing.expectEqual(@as(u16, 1), stats.elemwise_fusions);
+    try testing.expectEqual(@as(u16, 1), stats.ffn_post_fusions);
+    try testing.expect(stats.dispatches_eliminated >= 5);
+    try testing.expectEqual(@as(u16, 11), stats.dispatches_eliminated);
+
+    const plan = try g.planMemory();
+    try testing.expect(plan.planned_arena_bytes < plan.naive_scratch_bytes);
+    try testing.expect(plan.savings_pct_x10 >= 500);
+    try g.verifyArenaPlan();
+}
+
+// --- CPU reference numerical parity helpers (unfused vs fused) ---
+
+fn rmsnormRef(in: []const f32, out: []f32) void {
+    var ss: f32 = 0.0;
+    for (in) |v| ss += v * v;
+    const inv: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(in.len)) + 1e-6);
+    var i: usize = 0;
+    while (i < in.len) : (i += 1) out[i] = in[i] * inv;
+}
+
+fn geluTanhRef(x: f32) f32 {
+    const c: f32 = 0.7978845608;
+    const inner = c * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + std.math.tanh(inner));
+}
+
+fn dotRowRef(x: []const f32, w_row: []const f32) f32 {
+    var acc: f32 = 0.0;
+    var k: usize = 0;
+    while (k < x.len) : (k += 1) acc += x[k] * w_row[k];
+    return acc;
+}
+
+test "FP32 numerical parity between unfused and fused reference execution" {
+    const n: usize = 8;
+    const x = [n]f32{ 0.5, -1.2, 0.75, 2.0, -0.3, 1.1, -0.8, 0.4 };
+    const r = [n]f32{ -0.25, 0.9, 0.1, -0.5, 1.3, -0.4, 0.6, -0.2 };
+    const scale: f32 = 0.125;
+
+    // 1. residual_add -> rmsnorm -> residual_scale (fused_ffn_post).
+    var g_post = graph.Graph.init();
+    const ba = try g_post.addBuf(n * 4, .input);
+    const bb = try g_post.addBuf(n * 4, .input);
+    const br = try g_post.addBuf(n * 4, .scratch);
+    const brn = try g_post.addBuf(n * 4, .scratch);
+    const bout = try g_post.addBuf(n * 4, .output);
+    _ = try g_post.addOp(.add, &[_]graph.BufId{ ba, bb }, &[_]graph.BufId{br}, 1, n, 1);
+    _ = try g_post.addOp(.rmsnorm, &[_]graph.BufId{br}, &[_]graph.BufId{brn}, 1, n, 1);
+    _ = try g_post.addOp(.residual_scale, &[_]graph.BufId{brn}, &[_]graph.BufId{bout}, 1, n, 1);
+    const sp = try g_post.fuse();
+    try testing.expectEqual(@as(u16, 1), sp.ffn_post_fusions);
+
+    // Unfused reference execution.
+    var sum_tmp: [n]f32 = @splat(0);
+    var norm_tmp: [n]f32 = @splat(0);
+    var unfused_post: [n]f32 = @splat(0);
+    var i: usize = 0;
+    while (i < n) : (i += 1) sum_tmp[i] = x[i] + r[i];
+    rmsnormRef(&sum_tmp, &norm_tmp);
+    i = 0;
+    while (i < n) : (i += 1) unfused_post[i] = norm_tmp[i] * scale;
+
+    // Fused reference execution (single pass without materializing sum_tmp/norm_tmp).
+    var fused_post: [n]f32 = @splat(0);
+    var ss: f32 = 0.0;
+    i = 0;
+    while (i < n) : (i += 1) {
+        const s_val = x[i] + r[i];
+        ss += s_val * s_val;
+    }
+    const inv: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(n)) + 1e-6);
+    i = 0;
+    while (i < n) : (i += 1) fused_post[i] = (x[i] + r[i]) * inv * scale;
+
+    i = 0;
+    while (i < n) : (i += 1) {
+        try testing.expect(@abs(unfused_post[i] - fused_post[i]) <= 1e-5);
+    }
+
+    // 2. gate_proj + up_proj -> geglu (fused_gate_up_geglu).
+    const k_dim: usize = 4;
+    const out_dim: usize = 4;
+    const xv = [k_dim]f32{ 0.3, -0.7, 1.2, 0.5 };
+    const wg = [out_dim][k_dim]f32{
+        .{ 0.2, 0.4, -0.1, 0.3 },
+        .{ -0.5, 0.2, 0.6, -0.2 },
+        .{ 0.1, -0.3, 0.2, 0.8 },
+        .{ 0.4, 0.1, -0.4, 0.2 },
+    };
+    const wu = [out_dim][k_dim]f32{
+        .{ 0.5, -0.2, 0.3, 0.1 },
+        .{ -0.1, 0.6, -0.3, 0.4 },
+        .{ 0.3, 0.2, 0.1, -0.5 },
+        .{ -0.4, 0.3, 0.2, 0.6 },
+    };
+
+    var g_gg = graph.Graph.init();
+    const gx = try g_gg.addBuf(k_dim * 4, .input);
+    const gwg = try g_gg.addBuf(out_dim * k_dim * 4, .weight);
+    const gwu = try g_gg.addBuf(out_dim * k_dim * 4, .weight);
+    const gg_buf = try g_gg.addBuf(out_dim * 4, .scratch);
+    const gu_buf = try g_gg.addBuf(out_dim * 4, .scratch);
+    const gy_buf = try g_gg.addBuf(out_dim * 4, .output);
+    _ = try g_gg.addOp(.matmul, &[_]graph.BufId{ gx, gwg }, &[_]graph.BufId{gg_buf}, 1, out_dim, k_dim);
+    _ = try g_gg.addOp(.matmul, &[_]graph.BufId{ gx, gwu }, &[_]graph.BufId{gu_buf}, 1, out_dim, k_dim);
+    _ = try g_gg.addOp(.geglu, &[_]graph.BufId{ gg_buf, gu_buf }, &[_]graph.BufId{gy_buf}, 1, out_dim, 1);
+    const sg = try g_gg.fuse();
+    try testing.expectEqual(@as(u16, 1), sg.gate_up_geglu_fusions);
+
+    var gate_tmp: [out_dim]f32 = @splat(0);
+    var up_tmp: [out_dim]f32 = @splat(0);
+    var unfused_gg: [out_dim]f32 = @splat(0);
+    var fused_gg: [out_dim]f32 = @splat(0);
+
+    i = 0;
+    while (i < out_dim) : (i += 1) {
+        gate_tmp[i] = dotRowRef(&xv, &wg[i]);
+        up_tmp[i] = dotRowRef(&xv, &wu[i]);
+    }
+    i = 0;
+    while (i < out_dim) : (i += 1) {
+        unfused_gg[i] = geluTanhRef(gate_tmp[i]) * up_tmp[i];
+    }
+    // Fused dual-accumulator single pass.
+    i = 0;
+    while (i < out_dim) : (i += 1) {
+        var acc_g: f32 = 0.0;
+        var acc_u: f32 = 0.0;
+        var k: usize = 0;
+        while (k < k_dim) : (k += 1) {
+            const xk = xv[k];
+            acc_g += xk * wg[i][k];
+            acc_u += xk * wu[i][k];
+        }
+        fused_gg[i] = geluTanhRef(acc_g) * acc_u;
+    }
+    i = 0;
+    while (i < out_dim) : (i += 1) {
+        try testing.expect(@abs(unfused_gg[i] - fused_gg[i]) <= 1e-5);
+    }
+}
+
+test "fuse rejects mismatched shapes in gate_up_geglu and elementwise fusion rules" {
+    // 1. gate_up_geglu: mismatched gate vs up output widths (`n`).
+    var g_wu = graph.Graph.init();
+    const x0 = try g_wu.addBuf(1024, .input);
+    const wg0 = try g_wu.addBuf(4096, .weight);
+    const wu0 = try g_wu.addBuf(2048, .weight);
+    const gb0 = try g_wu.addBuf(2048, .scratch);
+    const ub0 = try g_wu.addBuf(1024, .scratch);
+    const y0 = try g_wu.addBuf(2048, .output);
+    _ = try g_wu.addOp(.matmul, &[_]graph.BufId{ x0, wg0 }, &[_]graph.BufId{gb0}, 1, 512, 256);
+    _ = try g_wu.addOp(.matmul, &[_]graph.BufId{ x0, wu0 }, &[_]graph.BufId{ub0}, 1, 256, 256);
+    _ = try g_wu.addOp(.geglu, &[_]graph.BufId{ gb0, ub0 }, &[_]graph.BufId{y0}, 1, 512, 1);
+    const s_wu = try g_wu.fuse();
+    try testing.expectEqual(@as(u16, 0), s_wu.gate_up_geglu_fusions);
+
+    // 2. gate_up_geglu: matching gate/up, but geglu has mismatched shape.
+    var g_ge = graph.Graph.init();
+    const x1 = try g_ge.addBuf(1024, .input);
+    const wg1 = try g_ge.addBuf(4096, .weight);
+    const wu1 = try g_ge.addBuf(4096, .weight);
+    const gb1 = try g_ge.addBuf(2048, .scratch);
+    const ub1 = try g_ge.addBuf(2048, .scratch);
+    const y1 = try g_ge.addBuf(1024, .output);
+    _ = try g_ge.addOp(.matmul, &[_]graph.BufId{ x1, wg1 }, &[_]graph.BufId{gb1}, 1, 512, 256);
+    _ = try g_ge.addOp(.matmul, &[_]graph.BufId{ x1, wu1 }, &[_]graph.BufId{ub1}, 1, 512, 256);
+    _ = try g_ge.addOp(.geglu, &[_]graph.BufId{ gb1, ub1 }, &[_]graph.BufId{y1}, 1, 256, 1);
+    const s_ge = try g_ge.fuse();
+    try testing.expectEqual(@as(u16, 0), s_ge.gate_up_geglu_fusions);
+
+    // 3. triple_rmsnorm: one rmsnorm has mismatched (m, n).
+    var g_tr = graph.Graph.init();
+    const tx = try g_tr.addBuf(1024, .input);
+    const ty = try g_tr.addBuf(1024, .input);
+    const tr = try g_tr.addBuf(1024, .scratch);
+    const tn0 = try g_tr.addBuf(1024, .output);
+    const tn1 = try g_tr.addBuf(1024, .output);
+    const tn2 = try g_tr.addBuf(512, .output);
+    _ = try g_tr.addOp(.residual_add, &[_]graph.BufId{ tx, ty }, &[_]graph.BufId{tr}, 1, 256, 1);
+    _ = try g_tr.addOp(.rmsnorm, &[_]graph.BufId{tr}, &[_]graph.BufId{tn0}, 1, 256, 1);
+    _ = try g_tr.addOp(.rmsnorm, &[_]graph.BufId{tr}, &[_]graph.BufId{tn1}, 1, 256, 1);
+    _ = try g_tr.addOp(.rmsnorm, &[_]graph.BufId{tr}, &[_]graph.BufId{tn2}, 1, 128, 1);
+    const s_tr = try g_tr.fuse();
+    try testing.expectEqual(@as(u16, 0), s_tr.triple_rmsnorm_fusions);
+
+    // 4. ffn_post: residual_scale has mismatched (m, n).
+    var g_fp = graph.Graph.init();
+    const fa = try g_fp.addBuf(1024, .input);
+    const fb = try g_fp.addBuf(1024, .input);
+    const fr = try g_fp.addBuf(1024, .scratch);
+    const frn = try g_fp.addBuf(1024, .scratch);
+    const fout = try g_fp.addBuf(512, .output);
+    _ = try g_fp.addOp(.add, &[_]graph.BufId{ fa, fb }, &[_]graph.BufId{fr}, 1, 256, 1);
+    _ = try g_fp.addOp(.rmsnorm, &[_]graph.BufId{fr}, &[_]graph.BufId{frn}, 1, 256, 1);
+    _ = try g_fp.addOp(.residual_scale, &[_]graph.BufId{frn}, &[_]graph.BufId{fout}, 1, 128, 1);
+    const s_fp = try g_fp.fuse();
+    try testing.expectEqual(@as(u16, 0), s_fp.ffn_post_fusions);
+
+    // 5. residual_rmsnorm: mismatched (m, n).
+    var g_rr = graph.Graph.init();
+    const ra = try g_rr.addBuf(1024, .input);
+    const rb = try g_rr.addBuf(1024, .input);
+    const rr = try g_rr.addBuf(1024, .scratch);
+    const rout = try g_rr.addBuf(512, .output);
+    _ = try g_rr.addOp(.residual_add, &[_]graph.BufId{ ra, rb }, &[_]graph.BufId{rr}, 1, 256, 1);
+    _ = try g_rr.addOp(.rmsnorm, &[_]graph.BufId{rr}, &[_]graph.BufId{rout}, 2, 256, 1);
+    const s_rr = try g_rr.fuse();
+    try testing.expectEqual(@as(u16, 0), s_rr.residual_rmsnorm_fusions);
+
+    // 6. elemwise_chain: mismatched (m, n).
+    var g_el = graph.Graph.init();
+    const ex = try g_el.addBuf(1024, .input);
+    const em = try g_el.addBuf(1024, .input);
+    const et = try g_el.addBuf(1024, .scratch);
+    const eout = try g_el.addBuf(512, .output);
+    _ = try g_el.addOp(.silu, &[_]graph.BufId{ex}, &[_]graph.BufId{et}, 1, 256, 1);
+    _ = try g_el.addOp(.mul, &[_]graph.BufId{ et, em }, &[_]graph.BufId{eout}, 1, 128, 1);
+    const s_el = try g_el.fuse();
+    try testing.expectEqual(@as(u16, 0), s_el.elemwise_fusions);
+}
+
+test "fuse refuses to hijack a multi-writer .output buffer" {
+    // 1. residual_rmsnorm: p0 writes `r_out`, p1 overwrites `r_out` (so r_out.producer == p1).
+    //    Fusing p0 with rmsnorm(r_out) would hijack p1's observable producer.
+    var g_rr = graph.Graph.init();
+    const a = try g_rr.addBuf(1024, .input);
+    const b = try g_rr.addBuf(1024, .input);
+    const c = try g_rr.addBuf(1024, .input);
+    const r_out = try g_rr.addBuf(1024, .output);
+    const n_out = try g_rr.addBuf(1024, .output);
+    const p0 = try g_rr.addOp(.residual_add, &[_]graph.BufId{ a, b }, &[_]graph.BufId{r_out}, 1, 256, 1);
+    const p1 = try g_rr.addOp(.copy, &[_]graph.BufId{c}, &[_]graph.BufId{r_out}, 1, 256, 1);
+    _ = try g_rr.addOp(.rmsnorm, &[_]graph.BufId{r_out}, &[_]graph.BufId{n_out}, 1, 256, 1);
+    const s_rr = try g_rr.fuse();
+    try testing.expectEqual(@as(u16, 0), s_rr.residual_rmsnorm_fusions);
+    try testing.expectEqual(p1, g_rr.bufs[r_out].producer);
+    try testing.expectEqual(graph.NodeState.active, g_rr.nodes[p0].state);
+
+    // 2. ffn_post: same hijacked multi-writer .output case.
+    var g_fp = graph.Graph.init();
+    const fa = try g_fp.addBuf(1024, .input);
+    const fb = try g_fp.addBuf(1024, .input);
+    const fc = try g_fp.addBuf(1024, .input);
+    const fr_out = try g_fp.addBuf(1024, .output);
+    const frn = try g_fp.addBuf(1024, .scratch);
+    const fy = try g_fp.addBuf(1024, .output);
+    _ = try g_fp.addOp(.add, &[_]graph.BufId{ fa, fb }, &[_]graph.BufId{fr_out}, 1, 256, 1);
+    const fp1 = try g_fp.addOp(.copy, &[_]graph.BufId{fc}, &[_]graph.BufId{fr_out}, 1, 256, 1);
+    _ = try g_fp.addOp(.rmsnorm, &[_]graph.BufId{fr_out}, &[_]graph.BufId{frn}, 1, 256, 1);
+    _ = try g_fp.addOp(.residual_scale, &[_]graph.BufId{frn}, &[_]graph.BufId{fy}, 1, 256, 1);
+    const s_fp = try g_fp.fuse();
+    try testing.expectEqual(@as(u16, 0), s_fp.ffn_post_fusions);
+    try testing.expectEqual(fp1, g_fp.bufs[fr_out].producer);
+
+    // 3. triple_rmsnorm: same hijacked multi-writer .output case.
+    var g_tr = graph.Graph.init();
+    const ta = try g_tr.addBuf(1024, .input);
+    const tb = try g_tr.addBuf(1024, .input);
+    const tc = try g_tr.addBuf(1024, .input);
+    const tr_out = try g_tr.addBuf(1024, .output);
+    const tn0 = try g_tr.addBuf(1024, .output);
+    const tn1 = try g_tr.addBuf(1024, .output);
+    const tn2 = try g_tr.addBuf(1024, .output);
+    _ = try g_tr.addOp(.residual_add, &[_]graph.BufId{ ta, tb }, &[_]graph.BufId{tr_out}, 1, 256, 1);
+    const tp1 = try g_tr.addOp(.copy, &[_]graph.BufId{tc}, &[_]graph.BufId{tr_out}, 1, 256, 1);
+    _ = try g_tr.addOp(.rmsnorm, &[_]graph.BufId{tr_out}, &[_]graph.BufId{tn0}, 1, 256, 1);
+    _ = try g_tr.addOp(.rmsnorm, &[_]graph.BufId{tr_out}, &[_]graph.BufId{tn1}, 1, 256, 1);
+    _ = try g_tr.addOp(.rmsnorm, &[_]graph.BufId{tr_out}, &[_]graph.BufId{tn2}, 1, 256, 1);
+    const s_tr = try g_tr.fuse();
+    try testing.expectEqual(@as(u16, 0), s_tr.triple_rmsnorm_fusions);
+    try testing.expectEqual(tp1, g_tr.bufs[tr_out].producer);
+}
+
+test "verifyArenaPlan rejects stale, duplicate, fused-away, and non-topological exec_order" {
+    // 1. Mutating graph with addOp after planMemory invalidates plan.
+    var g1 = graph.Graph.init();
+    const x1 = try g1.addBuf(512, .input);
+    const s1 = try g1.addBuf(512, .scratch);
+    const y1 = try g1.addBuf(512, .output);
+    _ = try g1.addOp(.silu, &[_]graph.BufId{x1}, &[_]graph.BufId{s1}, 1, 128, 1);
+    _ = try g1.addOp(.copy, &[_]graph.BufId{s1}, &[_]graph.BufId{y1}, 1, 128, 1);
+    _ = try g1.planMemory();
+    try g1.verifyArenaPlan();
+    _ = try g1.addOp(.copy, &[_]graph.BufId{x1}, &[_]graph.BufId{y1}, 1, 128, 1);
+    try testing.expectError(error.InvalidNode, g1.verifyArenaPlan());
+
+    // 2. Running fuse() after planMemory() leaves stale exec_order.
+    var g2 = graph.Graph.init();
+    const x2 = try g2.addBuf(512, .input);
+    const b2 = try g2.addBuf(512, .input);
+    const r2 = try g2.addBuf(512, .scratch);
+    const y2 = try g2.addBuf(512, .output);
+    _ = try g2.addOp(.residual_add, &[_]graph.BufId{ x2, b2 }, &[_]graph.BufId{r2}, 1, 128, 1);
+    _ = try g2.addOp(.rmsnorm, &[_]graph.BufId{r2}, &[_]graph.BufId{y2}, 1, 128, 1);
+    _ = try g2.planMemory();
+    try g2.verifyArenaPlan();
+    _ = try g2.fuse();
+    try testing.expectError(error.InvalidNode, g2.verifyArenaPlan());
+
+    // 3. Swapped (non-topological) exec_order where consumer precedes producer.
+    var g3 = graph.Graph.init();
+    const x3 = try g3.addBuf(512, .input);
+    const s3 = try g3.addBuf(512, .scratch);
+    const y3 = try g3.addBuf(512, .output);
+    const n0 = try g3.addOp(.silu, &[_]graph.BufId{x3}, &[_]graph.BufId{s3}, 1, 128, 1);
+    const n1 = try g3.addOp(.copy, &[_]graph.BufId{s3}, &[_]graph.BufId{y3}, 1, 128, 1);
+    _ = try g3.planMemory();
+    try g3.verifyArenaPlan();
+    g3.exec_order[0] = n1;
+    g3.exec_order[1] = n0;
+    try testing.expectError(error.CycleDetected, g3.verifyArenaPlan());
+
+    // 4. Duplicate active node in exec_order (omitting n1).
+    g3.exec_order[0] = n0;
+    g3.exec_order[1] = n0;
+    try testing.expectError(error.InvalidNode, g3.verifyArenaPlan());
+
+    // 5. Fused-away node referenced in exec_order.
+    g3.nodes[n1].state = .fused_away;
+    g3.exec_len = 1;
+    g3.exec_order[0] = n1;
+    try testing.expectError(error.InvalidNode, g3.verifyArenaPlan());
+}

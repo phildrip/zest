@@ -1288,7 +1288,7 @@ pub fn tryGenerateSpirv(
         };
 
         if (print_stats or trace_matched) {
-            logLine(zcu, "ZEST_SSA compiled (ptx): {s} (blocks={d}, insts={d}, loops={d}, bytes={d}, p={d}, r={d}, rd={d}, f={d}, fd={d}, smem={d}B, push={d}, wg={d}x{d}x{d})\n", .{
+            logLine(zcu, "ZEST_SSA compiled (ptx): {s} (blocks={d}, insts={d}, loops={d}, bytes={d}, p={d}, r={d}, rd={d}, f={d}, fd={d}, smem={d}B({s}), push={d}, wg={d}x{d}x{d})\n", .{
                 fqn,
                 res.blocks,
                 ssa_func.insts.items.len,
@@ -1300,6 +1300,7 @@ pub fn tryGenerateSpirv(
                 res.f32_regs,
                 res.f64_regs,
                 res.shared_bytes,
+                @tagName(res.shared_mode),
                 push_const_size,
                 wg.x,
                 wg.y,

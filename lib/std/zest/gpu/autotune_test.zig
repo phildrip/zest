@@ -90,11 +90,11 @@ test "tune misses, selects lowest latency, persists atomically, and hits cache o
             .k = 512,
         },
         .max_trials = 4,
-        .force_retune = false,
+        .policy = .cached,
     };
 
     const r1 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(!r1.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, r1.source);
     try testing.expectEqual(@as(usize, 2), r1.best_idx);
     try testing.expectApproxEqAbs(@as(f64, 180.5), r1.best_us, 1e-6);
     try testing.expectEqual(@as(usize, 4), r1.trials_run);
@@ -103,18 +103,18 @@ test "tune misses, selects lowest latency, persists atomically, and hits cache o
     // Second call must hit cache without calling bench_fn.
     ctx.calls = 0;
     const r2 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(r2.from_cache);
+    try testing.expectEqual(autotune.TuneSource.cache_hit, r2.source);
     try testing.expectEqual(@as(usize, 2), r2.best_idx);
     try testing.expectApproxEqAbs(@as(f64, 180.5), r2.best_us, 1e-6);
     try testing.expectEqual(@as(usize, 0), r2.trials_run);
     try testing.expectEqual(@as(usize, 0), ctx.calls);
 
-    // force_retune ignores cache and re-measures.
+    // policy = .force_retune ignores cache and re-measures.
     var forced_opts = opts;
-    forced_opts.force_retune = true;
+    forced_opts.policy = .force_retune;
     ctx.calls = 0;
     const r3 = try autotune.tune(*MockCtx, forced_opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(!r3.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, r3.source);
     try testing.expectEqual(@as(usize, 2), r3.best_idx);
     try testing.expectEqual(@as(usize, 4), ctx.calls);
 }
@@ -137,7 +137,7 @@ test "tune skips failing candidates and honors max_trials" {
     };
 
     const res = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(!res.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, res.source);
     // Candidates tried: 0 (500us), 1 (skipped error.Unsupported), 2 (120us). Stops before 3.
     try testing.expectEqual(@as(usize, 2), res.best_idx);
     try testing.expectApproxEqAbs(@as(f64, 120.0), res.best_us, 1e-6);
@@ -181,14 +181,14 @@ test "tune recovers cleanly from corrupted or truncated cache files" {
         .max_trials = 2,
     };
     const r1 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(!r1.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, r1.source);
     try testing.expectEqual(@as(usize, 1), r1.best_idx);
     try testing.expectApproxEqAbs(@as(f64, 99.25), r1.best_us, 1e-6);
 
     // Rewritten cache must now be valid and hit.
     ctx.calls = 0;
     const r2 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(r2.from_cache);
+    try testing.expectEqual(autotune.TuneSource.cache_hit, r2.source);
     try testing.expectEqual(@as(usize, 1), r2.best_idx);
     try testing.expectEqual(@as(usize, 0), ctx.calls);
 }
@@ -266,12 +266,12 @@ test "tune preserves sub-microsecond latency (1e-8 us) through disk cache round-
         .max_trials = 2,
     };
     const r1 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(!r1.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, r1.source);
     try testing.expectApproxEqRel(@as(f64, 1.0e-8), r1.best_us, 1e-6);
 
     ctx.calls = 0;
     const r2 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
-    try testing.expect(r2.from_cache);
+    try testing.expectEqual(autotune.TuneSource.cache_hit, r2.source);
     try testing.expectEqual(@as(usize, 0), r2.best_idx);
     try testing.expectApproxEqRel(@as(f64, 1.0e-8), r2.best_us, 1e-6);
     try testing.expectEqual(@as(usize, 0), ctx.calls);
@@ -314,7 +314,7 @@ test "tune falls back to re-tuning when cached schedule_idx is no longer in cand
         .key = key,
         .max_trials = 2,
     }, &.{ 0, 1 }, &ctx, MockCtx.bench);
-    try testing.expect(!r2.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, r2.source);
     try testing.expectEqual(@as(usize, 1), r2.best_idx);
     try testing.expectEqual(@as(usize, 2), ctx.calls);
 }
@@ -376,7 +376,7 @@ test "tune sanitizes path-traversal kernel_name inside cache_dir" {
         .key = key,
         .max_trials = 2,
     }, &.{ 0, 1 }, &ctx, MockCtx.bench);
-    try testing.expect(!r1.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, r1.source);
     try testing.expectEqual(@as(usize, 1), r1.best_idx);
 
     ctx.calls = 0;
@@ -386,7 +386,7 @@ test "tune sanitizes path-traversal kernel_name inside cache_dir" {
         .key = key,
         .max_trials = 2,
     }, &.{ 0, 1 }, &ctx, MockCtx.bench);
-    try testing.expect(r2.from_cache);
+    try testing.expectEqual(autotune.TuneSource.cache_hit, r2.source);
     try testing.expectEqual(@as(usize, 1), r2.best_idx);
 }
 
@@ -426,7 +426,7 @@ test "tune rejects oversized cache files exceeding max record length" {
         .key = key,
         .max_trials = 2,
     }, &.{ 0, 1 }, &ctx, MockCtx.bench);
-    try testing.expect(!r1.from_cache);
+    try testing.expectEqual(autotune.TuneSource.tuned, r1.source);
     try testing.expectEqual(@as(usize, 1), r1.best_idx);
 }
 
@@ -456,6 +456,24 @@ test "cache file paths distinguish subgroup_size, shared mem, threads, and regs_
     try testing.expect(!std.mem.eql(u8, p0, p2));
     try testing.expect(!std.mem.eql(u8, p0, p3));
     try testing.expect(!std.mem.eql(u8, p0, p4));
+
+    var diff_mma = base_caps;
+    diff_mma.matrix_unit = .none;
+    var diff_topo = base_caps;
+    diff_topo.memory_topology = .unified_shared_bus;
+    var diff_dom = base_caps;
+    diff_dom.memory_domain_id = 0;
+
+    const p5 = try autotune.cacheFilePath(testing.allocator, "/cache", .{ .caps = diff_mma, .kernel_name = "g", .m = 512, .n = 512, .k = 512 });
+    defer testing.allocator.free(p5);
+    const p6 = try autotune.cacheFilePath(testing.allocator, "/cache", .{ .caps = diff_topo, .kernel_name = "g", .m = 512, .n = 512, .k = 512 });
+    defer testing.allocator.free(p6);
+    const p7 = try autotune.cacheFilePath(testing.allocator, "/cache", .{ .caps = diff_dom, .kernel_name = "g", .m = 512, .n = 512, .k = 512 });
+    defer testing.allocator.free(p7);
+
+    try testing.expect(!std.mem.eql(u8, p0, p5));
+    try testing.expect(!std.mem.eql(u8, p0, p6));
+    try testing.expect(!std.mem.eql(u8, p0, p7));
 }
 
 test "tune handles max_trials == 0 cleanly with error.NoViableCandidate" {
@@ -467,5 +485,75 @@ test "tune handles max_trials == 0 cleanly with error.NoViableCandidate" {
         .key = .{ .caps = schedule.DeviceCaps.simDefault(), .kernel_name = "zero_trials", .m = 64, .n = 64, .k = 64 },
         .max_trials = 0,
     }, &.{0}, &ctx, MockCtx.bench));
+    try testing.expectEqual(@as(usize, 0), ctx.calls);
+}
+
+test "autotune cache keys support Backend.cpu and hetero split tuning round-trip" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [512]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{
+        testing.TmpDir.parent_dir_path,
+        tmp.sub_path,
+    });
+
+    var cpu_caps = schedule.DeviceCaps.amdGfx90c();
+    cpu_caps.backend = .cpu;
+    const gpu_caps = schedule.DeviceCaps.amdGfx90c();
+
+    var key_buf: [128]u8 = undefined;
+    const cpu_key_str = try autotune.formatCacheKey(&key_buf, .{
+        .caps = cpu_caps,
+        .kernel_name = "hetero_gemm_f32",
+        .m = 1024,
+        .n = 1024,
+        .k = 1024,
+    });
+    try testing.expect(std.mem.startsWith(u8, cpu_key_str, "cpu_"));
+
+    const p_cpu = try autotune.cacheFilePath(testing.allocator, cache_dir, .{
+        .caps = cpu_caps,
+        .kernel_name = "hetero_gemm_f32",
+        .m = 1024,
+        .n = 1024,
+        .k = 1024,
+    });
+    defer testing.allocator.free(p_cpu);
+    const p_gpu = try autotune.cacheFilePath(testing.allocator, cache_dir, .{
+        .caps = gpu_caps,
+        .kernel_name = "hetero_gemm_f32",
+        .m = 1024,
+        .n = 1024,
+        .k = 1024,
+    });
+    defer testing.allocator.free(p_gpu);
+    try testing.expect(!std.mem.eql(u8, p_cpu, p_gpu));
+
+    // Disk-cached hetero plan selection across default_hetero_gpu_shares indices.
+    const latencies = [_]f64{ 7200.0, 5100.0, 3950.0, 3820.0, 4200.0, 4900.0, 6450.0 };
+    const candidates = [_]usize{ 2, 3, 4, 1, 5, 6, 0 };
+    var ctx: MockCtx = .{ .latencies = &latencies };
+    const opts: autotune.TuneOptions = .{
+        .cache_dir = cache_dir,
+        .io = testing.io,
+        .key = .{
+            .caps = gpu_caps,
+            .kernel_name = "hetero_gemm_f32",
+            .m = 1024,
+            .n = 1024,
+            .k = 1024,
+        },
+        .max_trials = 7,
+    };
+
+    const r1 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
+    try testing.expectEqual(autotune.TuneSource.tuned, r1.source);
+    try testing.expectEqual(@as(usize, 3), r1.best_idx); // 65% GPU share wins
+
+    ctx.calls = 0;
+    const r2 = try autotune.tune(*MockCtx, opts, &candidates, &ctx, MockCtx.bench);
+    try testing.expectEqual(autotune.TuneSource.cache_hit, r2.source);
+    try testing.expectEqual(@as(usize, 3), r2.best_idx);
     try testing.expectEqual(@as(usize, 0), ctx.calls);
 }

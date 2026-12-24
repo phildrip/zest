@@ -2464,7 +2464,7 @@ fn autotuneGemma4Kernels(
 
     for (q4_buckets) |b| {
         var ranked: [schedule.default_q4_gemv_schedules.len]usize = @splat(0);
-        const n_r = schedule.rankGemvSchedules(&schedule.default_q4_gemv_schedules, caps, b.push.rows, b.push.cols, false, &ranked);
+        const n_r = schedule.rankGemvSchedules(&schedule.default_q4_gemv_schedules, caps, b.push.rows, b.push.cols, .single, &ranked);
         var loaded_cands: [schedule.default_q4_gemv_schedules.len]usize = @splat(0);
         const n_loaded = filterLoadedCandidates(ranked[0..n_r], &k.q4_kerns, &loaded_cands);
         if (n_loaded == 0) continue;
@@ -2488,13 +2488,13 @@ fn autotuneGemma4Kernels(
                 .k = b.push.cols,
             },
             .max_trials = n_loaded,
-            .force_retune = force_retune,
+            .policy = if (force_retune) .force_retune else .cached,
         }, loaded_cands[0..n_loaded], &ctx, Q4TuneCtx.bench);
 
         const ws = schedule.default_q4_gemv_schedules[res.best_idx];
         const wk = k.q4_kerns[res.best_idx].?;
         b.target.* = .{ .kernel = wk, .rows_per_wg = ws.rows_per_wg, .wg_x = ws.wg_x };
-        if (res.from_cache) {
+        if (res.source == .cache_hit) {
             std.debug.print("  {s:<28} -> s{d} ({d}r,{d}t) {d:8.1} us | cache_hit=true (trials=0, 0 GPU dispatches)\n", .{
                 b.label, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us,
             });
@@ -2521,7 +2521,7 @@ fn autotuneGemma4Kernels(
             .num_experts = MoEConfig.num_experts,
         };
         var ranked: [schedule.default_moe_gate_up_schedules.len]usize = @splat(0);
-        const n_r = schedule.rankGemvSchedules(&schedule.default_moe_gate_up_schedules, caps, MoEConfig.expert_mlp_dim, MoEConfig.embed_dim, true, &ranked);
+        const n_r = schedule.rankGemvSchedules(&schedule.default_moe_gate_up_schedules, caps, MoEConfig.expert_mlp_dim, MoEConfig.embed_dim, .dual_gate_up, &ranked);
         var loaded_cands: [schedule.default_moe_gate_up_schedules.len]usize = @splat(0);
         const n_loaded = filterLoadedCandidates(ranked[0..n_r], &k.mgu_kerns, &loaded_cands);
         if (n_loaded > 0) {
@@ -2544,13 +2544,13 @@ fn autotuneGemma4Kernels(
                     .k = MoEConfig.embed_dim,
                 },
                 .max_trials = n_loaded,
-                .force_retune = force_retune,
+                .policy = if (force_retune) .force_retune else .cached,
             }, loaded_cands[0..n_loaded], &ctx, MguTuneCtx.bench);
 
             const ws = schedule.default_moe_gate_up_schedules[res.best_idx];
             const wk = k.mgu_kerns[res.best_idx].?;
             k.moe_gate_up_choice = .{ .kernel = wk, .rows_per_wg = ws.rows_per_wg, .wg_x = ws.wg_x };
-            if (res.from_cache) {
+            if (res.source == .cache_hit) {
                 std.debug.print("  {s:<28} -> s{d} ({d}r,{d}t) {d:8.1} us | cache_hit=true (trials=0, 0 GPU dispatches)\n", .{
                     mgu_lbl, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us,
                 });
@@ -2580,7 +2580,7 @@ fn autotuneGemma4Kernels(
             .num_experts = MoEConfig.num_experts,
         };
         var ranked: [schedule.default_moe_down_schedules.len]usize = @splat(0);
-        const n_r = schedule.rankGemvSchedules(&schedule.default_moe_down_schedules, caps, MoEConfig.embed_dim, MoEConfig.expert_mlp_dim, false, &ranked);
+        const n_r = schedule.rankGemvSchedules(&schedule.default_moe_down_schedules, caps, MoEConfig.embed_dim, MoEConfig.expert_mlp_dim, .single, &ranked);
         var loaded_cands: [schedule.default_moe_down_schedules.len]usize = @splat(0);
         const n_loaded = filterLoadedCandidates(ranked[0..n_r], &k.mdown_kerns, &loaded_cands);
         if (n_loaded > 0) {
@@ -2603,13 +2603,13 @@ fn autotuneGemma4Kernels(
                     .k = MoEConfig.expert_mlp_dim,
                 },
                 .max_trials = n_loaded,
-                .force_retune = force_retune,
+                .policy = if (force_retune) .force_retune else .cached,
             }, loaded_cands[0..n_loaded], &ctx, MdownTuneCtx.bench);
 
             const ws = schedule.default_moe_down_schedules[res.best_idx];
             const wk = k.mdown_kerns[res.best_idx].?;
             k.moe_down_choice = .{ .kernel = wk, .rows_per_wg = ws.rows_per_wg, .wg_x = ws.wg_x };
-            if (res.from_cache) {
+            if (res.source == .cache_hit) {
                 std.debug.print("  {s:<28} -> s{d} ({d}r,{d}t) {d:8.1} us | cache_hit=true (trials=0, 0 GPU dispatches)\n", .{
                     md_lbl, res.best_idx, ws.rows_per_wg, ws.wg_x, res.best_us,
                 });
