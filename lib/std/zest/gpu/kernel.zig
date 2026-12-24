@@ -15,9 +15,9 @@
 //!   push-constant root structs satisfy `std.zest.pod.isPod` with zero implicit padding.
 //!   Inside `.zest` / `-fzest`, Core Zest (`zest_core.zig` / `zest_check.zig`) treats
 //!   them as opaque capabilities: `.init`, struct-literal construction, direct field
-//!   access/mutation (`.addr`/`.len`/`._pad`), `@bitCast`, and `std.mem.bytesToValue`
+//!   access/mutation (`.addr`/`.elem_count`/`._pad`), `@bitCast`, and `std.mem.bytesToValue`
 //!   are all rejected so user code can only obtain slices from `PushRoot.field` and
-//!   read their length via `.length()`.
+//!   read their length via `.len()`.
 //! - Checked builds (`Debug` / `ReleaseSafe`) use predicated, overflow-free structured
 //!   bounds/null/alignment guards instead of `@trap()` (`OpUnreachable` UB). Invalid loads
 //!   deterministically yield zero and invalid stores are dropped, keeping control flow
@@ -103,7 +103,7 @@ inline fn isValidGlobalAccess(comptime T: type, addr: u64, len: u32, idx: u32) b
 
 /// Mutable, length-tagged 64-bit `PhysicalStorageBuffer64` slice safe for Core `.zest` kernels.
 ///
-/// Layout is `extern struct { addr: u64, len: u32, _pad: u32 = 0 }` (16 bytes, 8-byte aligned):
+/// Layout is `extern struct { addr: u64, elem_count: u32, _pad: u32 = 0 }` (16 bytes, 8-byte aligned):
 /// explicit `_pad` removes 4 bytes of implicit trailing padding so host structs containing
 /// `GlobalSlice(T)` satisfy `std.zest.pod.isPod` for `CmdBuf.dispatch`.
 ///
@@ -124,7 +124,7 @@ pub fn GlobalSlice(comptime T: type) type {
         /// 64-bit GPU virtual address (`PhysicalStorageBuffer64`) of element `0`.
         addr: u64,
         /// Number of accessible elements of type `T` starting at `addr`.
-        len: u32,
+        elem_count: u32,
         /// Explicit zero padding keeping `@sizeOf == 16` free of implicit padding bytes.
         _pad: u32 = 0,
 
@@ -132,34 +132,50 @@ pub fn GlobalSlice(comptime T: type) type {
             assert(@sizeOf(Self) == 16);
             assert(@alignOf(Self) == 8);
             assert(@offsetOf(Self, "addr") == 0);
-            assert(@offsetOf(Self, "len") == 8);
+            assert(@offsetOf(Self, "elem_count") == 8);
             assert(@offsetOf(Self, "_pad") == 12);
         }
 
         /// Constructs a mutable global slice for host-side push-constant initialization.
         /// Forbidden in `.zest` / `-fzest` code by Core Zest (`zest.core.untrusted_call`).
-        pub inline fn init(addr: u64, len: u32) Self {
-            return .{ .addr = addr, .len = len, ._pad = 0 };
+        pub inline fn init(addr: u64, count: u32) Self {
+            return .{ .addr = addr, .elem_count = count, ._pad = 0 };
         }
 
         /// Returns the number of elements covered by this slice.
+        pub inline fn len(self: Self) u32 {
+            return self.elem_count;
+        }
+
+        /// Compatibility alias for `len()`; preserved for existing kernels.
         pub inline fn length(self: Self) u32 {
-            return self.len;
+            return self.len();
+        }
+
+        /// Returns `true` iff this slice's device base address is aligned to `alignment` bytes
+        /// (compile-time power of two), without exposing raw 64-bit GPU address bits to Core `.zest`.
+        pub inline fn isAligned(self: Self, comptime alignment: u32) bool {
+            comptime {
+                if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) {
+                    @compileError("GlobalSlice.isAligned requires a non-zero power-of-two alignment");
+                }
+            }
+            return (self.addr & (@as(u64, alignment) - 1)) == 0;
         }
 
         /// Returns a read-only view over the same GPU address and element count.
         pub inline fn asConst(self: Self) ConstGlobalSlice(T) {
-            return ConstGlobalSlice(T).init(self.addr, self.len);
+            return ConstGlobalSlice(T).init(self.addr, self.elem_count);
         }
 
         /// Loads element `idx` from global device memory (`PhysicalStorageBuffer64`).
         ///
         /// In `Debug`/`ReleaseSafe`, returns `0` without touching memory when `addr` is null,
-        /// misaligned for `T`, `idx >= len`, or byte offset calculation would overflow `u64`.
+        /// misaligned for `T`, `idx >= elem_count`, or byte offset calculation would overflow `u64`.
         /// In `ReleaseFast`, compiles directly to an unguarded device load.
         pub inline fn load(self: Self, idx: u32) T {
             if (runtime_safety) {
-                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                if (isValidGlobalAccess(T, self.addr, self.elem_count, idx)) {
                     // Explicit predicated guard above already proved non-null, aligned,
                     // in-bounds, and overflow-free; disable Zig's implicit `@ptrFromInt`
                     // `@trap()` (`OpUnreachable`) so checked GPU builds stay structured
@@ -177,11 +193,11 @@ pub fn GlobalSlice(comptime T: type) type {
         /// Stores `val` into element `idx` of global device memory (`PhysicalStorageBuffer64`).
         ///
         /// In `Debug`/`ReleaseSafe`, drops the write when `addr` is null, misaligned for `T`,
-        /// `idx >= len`, or byte offset calculation would overflow `u64`.
+        /// `idx >= elem_count`, or byte offset calculation would overflow `u64`.
         /// In `ReleaseFast`, compiles directly to an unguarded device store.
         pub inline fn store(self: Self, idx: u32, val: T) void {
             if (runtime_safety) {
-                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                if (isValidGlobalAccess(T, self.addr, self.elem_count, idx)) {
                     @setRuntimeSafety(false);
                     const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
                     base[idx] = val;
@@ -197,7 +213,7 @@ pub fn GlobalSlice(comptime T: type) type {
         pub inline fn atomicAdd(self: Self, idx: u32, val: T) T {
             comptime assertUnsignedAtomicElem(T);
             if (runtime_safety) {
-                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                if (isValidGlobalAccess(T, self.addr, self.elem_count, idx)) {
                     @setRuntimeSafety(false);
                     const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
                     return @atomicRmw(T, &base[idx], .Add, val, .monotonic);
@@ -213,7 +229,7 @@ pub fn GlobalSlice(comptime T: type) type {
         pub inline fn atomicMax(self: Self, idx: u32, val: T) T {
             comptime assertUnsignedAtomicElem(T);
             if (runtime_safety) {
-                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                if (isValidGlobalAccess(T, self.addr, self.elem_count, idx)) {
                     @setRuntimeSafety(false);
                     const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
                     return @atomicRmw(T, &base[idx], .Max, val, .monotonic);
@@ -229,7 +245,7 @@ pub fn GlobalSlice(comptime T: type) type {
         pub inline fn atomicMin(self: Self, idx: u32, val: T) T {
             comptime assertUnsignedAtomicElem(T);
             if (runtime_safety) {
-                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                if (isValidGlobalAccess(T, self.addr, self.elem_count, idx)) {
                     @setRuntimeSafety(false);
                     const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
                     return @atomicRmw(T, &base[idx], .Min, val, .monotonic);
@@ -248,7 +264,7 @@ pub fn GlobalSlice(comptime T: type) type {
 /// push-constant structs can pass `ConstGlobalSlice(T)` directly to `CmdBuf.dispatch`.
 ///
 /// In `.zest` / `-fzest`, Core Zest blocks `.init`, literal construction, field access
-/// (`.addr`/`.len`/`._pad`), `@bitCast`, and `std.mem.bytesToValue` so callers cannot strip
+/// (`.addr`/`.elem_count`/`._pad`), `@bitCast`, and `std.mem.bytesToValue` so callers cannot strip
 /// constness or forge writable aliases over input buffers.
 pub fn ConstGlobalSlice(comptime T: type) type {
     assertValidGlobalElem(T);
@@ -259,13 +275,13 @@ pub fn ConstGlobalSlice(comptime T: type) type {
         pub const _zest_gpu_global_slice = true;
         /// Element type addressed by this slice.
         pub const Element = T;
-        /// Read-only slices expose `load` and `length` only.
+        /// Read-only slices expose `load`, `len`, and `length` only.
         pub const is_const: bool = true;
 
         /// 64-bit GPU virtual address (`PhysicalStorageBuffer64`) of element `0`.
         addr: u64,
         /// Number of accessible elements of type `T` starting at `addr`.
-        len: u32,
+        elem_count: u32,
         /// Explicit zero padding keeping `@sizeOf == 16` free of implicit padding bytes.
         _pad: u32 = 0,
 
@@ -273,29 +289,45 @@ pub fn ConstGlobalSlice(comptime T: type) type {
             assert(@sizeOf(Self) == 16);
             assert(@alignOf(Self) == 8);
             assert(@offsetOf(Self, "addr") == 0);
-            assert(@offsetOf(Self, "len") == 8);
+            assert(@offsetOf(Self, "elem_count") == 8);
             assert(@offsetOf(Self, "_pad") == 12);
         }
 
         /// Constructs a read-only global slice for host-side push-constant initialization.
         /// Forbidden in `.zest` / `-fzest` code by Core Zest (`zest.core.untrusted_call`).
-        pub inline fn init(addr: u64, len: u32) Self {
-            return .{ .addr = addr, .len = len, ._pad = 0 };
+        pub inline fn init(addr: u64, count: u32) Self {
+            return .{ .addr = addr, .elem_count = count, ._pad = 0 };
         }
 
         /// Returns the number of elements covered by this slice.
+        pub inline fn len(self: Self) u32 {
+            return self.elem_count;
+        }
+
+        /// Compatibility alias for `len()`; preserved for existing kernels.
         pub inline fn length(self: Self) u32 {
-            return self.len;
+            return self.len();
+        }
+
+        /// Returns `true` iff this slice's device base address is aligned to `alignment` bytes
+        /// (compile-time power of two), without exposing raw 64-bit GPU address bits to Core `.zest`.
+        pub inline fn isAligned(self: Self, comptime alignment: u32) bool {
+            comptime {
+                if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) {
+                    @compileError("GlobalSlice.isAligned requires a non-zero power-of-two alignment");
+                }
+            }
+            return (self.addr & (@as(u64, alignment) - 1)) == 0;
         }
 
         /// Loads element `idx` from read-only global device memory (`PhysicalStorageBuffer64`).
         ///
         /// In `Debug`/`ReleaseSafe`, returns `0` without touching memory when `addr` is null,
-        /// misaligned for `T`, `idx >= len`, or byte offset calculation would overflow `u64`.
+        /// misaligned for `T`, `idx >= elem_count`, or byte offset calculation would overflow `u64`.
         /// In `ReleaseFast`, compiles directly to an unguarded device load.
         pub inline fn load(self: Self, idx: u32) T {
             if (runtime_safety) {
-                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                if (isValidGlobalAccess(T, self.addr, self.elem_count, idx)) {
                     @setRuntimeSafety(false);
                     const base: [*]addrspace(.physical_storage_buffer) const T = @ptrFromInt(self.addr);
                     return base[idx];
@@ -366,6 +398,103 @@ pub fn SharedBuf(comptime T: type, comptime N: u32, comptime name: []const u8) t
             }
             buf[idx] = val;
         }
+
+        /// Copies 16 bytes (8 `u16`s = 4 `u32`s) asynchronously from `src[src_u16_idx..]`
+        /// into `buf[dst_u32_idx..]` via hardware `cp.async.cg.shared.global.L2::128B` (`sm_80+`).
+        ///
+        /// Caller preconditions (verified in `Debug`/`ReleaseSafe`): `T == u32`,
+        /// `(dst_u32_idx & 3) == 0`, `dst_u32_idx + 4 <= N`, `(src.addr & 15) == 0`,
+        /// `(src_u16_idx & 7) == 0`, and `src_u16_idx + 8 <= src.len()`.
+        pub inline fn cpAsync16FromGlobal(
+            dst_u32_idx: u32,
+            src: ConstGlobalSlice(u16),
+            src_u16_idx: u32,
+        ) void {
+            comptime {
+                if (T != u32) @compileError("SharedBuf.cpAsync16FromGlobal requires SharedBuf(u32, ...)");
+                if (N < 4) @compileError("SharedBuf.cpAsync16FromGlobal requires N >= 4 u32s (16 bytes)");
+            }
+            if (runtime_safety) {
+                const dst_ok = (@intFromBool((dst_u32_idx & 3) == 0) &
+                    @intFromBool(dst_u32_idx <= N - 4)) != 0;
+                const src_ok = (@intFromBool((src.addr & 15) == 0) &
+                    @intFromBool((src_u16_idx & 7) == 0) &
+                    @intFromBool(src_u16_idx <= std.math.maxInt(u32) - 7) &
+                    @intFromBool(isValidGlobalAccess(u16, src.addr, src.elem_count, src_u16_idx +% 7))) != 0;
+                if (dst_ok and src_ok) {
+                    @setRuntimeSafety(false);
+                    const base: [*]addrspace(.physical_storage_buffer) const u16 = @ptrFromInt(src.addr);
+                    intrinsics.cpAsync16L2_128B(&buf[dst_u32_idx], &base[src_u16_idx]);
+                }
+                return;
+            }
+            const base: [*]addrspace(.physical_storage_buffer) const u16 = @ptrFromInt(src.addr);
+            intrinsics.cpAsync16L2_128B(&buf[dst_u32_idx], &base[src_u16_idx]);
+        }
+
+        /// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x4.shared.b16` from
+        /// 16-byte-aligned shared offset `u32_idx` (4 `u32`s per row), returning 4 packed `f16x2` regs.
+        pub inline fn ldMatrixX4(u32_idx: u32) LdMatrix4 {
+            comptime {
+                if (T != u32 or N < 4) @compileError("SharedBuf.ldMatrixX4 requires SharedBuf(u32, N >= 4, ...)");
+            }
+            const safe_idx = if (runtime_safety and (u32_idx > N - 4 or (u32_idx & 3) != 0)) 0 else u32_idx;
+            if (runtime_safety) @setRuntimeSafety(false);
+            const tok = intrinsics.ldmatrixM8N8X4(&buf[safe_idx]);
+            return .{
+                .r0 = intrinsics.ldmatrixExtractU32(tok, 0),
+                .r1 = intrinsics.ldmatrixExtractU32(tok, 1),
+                .r2 = intrinsics.ldmatrixExtractU32(tok, 2),
+                .r3 = intrinsics.ldmatrixExtractU32(tok, 3),
+            };
+        }
+
+        /// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16` from
+        /// 16-byte-aligned shared offset `u32_idx`, transposing four `8x8` FP16 tiles in hardware.
+        pub inline fn ldMatrixX4Trans(u32_idx: u32) LdMatrix4 {
+            comptime {
+                if (T != u32 or N < 4) @compileError("SharedBuf.ldMatrixX4Trans requires SharedBuf(u32, N >= 4, ...)");
+            }
+            const safe_idx = if (runtime_safety and (u32_idx > N - 4 or (u32_idx & 3) != 0)) 0 else u32_idx;
+            if (runtime_safety) @setRuntimeSafety(false);
+            const tok = intrinsics.ldmatrixM8N8X4Trans(&buf[safe_idx]);
+            return .{
+                .r0 = intrinsics.ldmatrixExtractU32(tok, 0),
+                .r1 = intrinsics.ldmatrixExtractU32(tok, 1),
+                .r2 = intrinsics.ldmatrixExtractU32(tok, 2),
+                .r3 = intrinsics.ldmatrixExtractU32(tok, 3),
+            };
+        }
+
+        /// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x2.shared.b16` from
+        /// 16-byte-aligned shared offset `u32_idx`, returning 2 packed `f16x2` regs.
+        pub inline fn ldMatrixX2(u32_idx: u32) LdMatrix2 {
+            comptime {
+                if (T != u32 or N < 4) @compileError("SharedBuf.ldMatrixX2 requires SharedBuf(u32, N >= 4, ...)");
+            }
+            const safe_idx = if (runtime_safety and (u32_idx > N - 4 or (u32_idx & 3) != 0)) 0 else u32_idx;
+            if (runtime_safety) @setRuntimeSafety(false);
+            const tok = intrinsics.ldmatrixM8N8X2(&buf[safe_idx]);
+            return .{
+                .r0 = intrinsics.ldmatrixExtractU32(tok, 0),
+                .r1 = intrinsics.ldmatrixExtractU32(tok, 1),
+            };
+        }
+
+        /// Executes warp-collective `ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16` from
+        /// 16-byte-aligned shared offset `u32_idx`, transposing two `8x8` FP16 tiles in hardware.
+        pub inline fn ldMatrixX2Trans(u32_idx: u32) LdMatrix2 {
+            comptime {
+                if (T != u32 or N < 4) @compileError("SharedBuf.ldMatrixX2Trans requires SharedBuf(u32, N >= 4, ...)");
+            }
+            const safe_idx = if (runtime_safety and (u32_idx > N - 4 or (u32_idx & 3) != 0)) 0 else u32_idx;
+            if (runtime_safety) @setRuntimeSafety(false);
+            const tok = intrinsics.ldmatrixM8N8X2Trans(&buf[safe_idx]);
+            return .{
+                .r0 = intrinsics.ldmatrixExtractU32(tok, 0),
+                .r1 = intrinsics.ldmatrixExtractU32(tok, 1),
+            };
+        }
     };
 }
 
@@ -414,7 +543,7 @@ fn assertValidPushRoot(comptime T: type) void {
 ///
 /// Isolates `@extern(*align(4) addrspace(.push_constant) const T, ...)` inside this `.zig`
 /// substrate module without exposing raw `push_constant` pointers. Calling `field("name")`
-/// splits `GlobalSlice`/`ConstGlobalSlice` reads into scalar `.addr` (`u64`) and `.len` (`u32`)
+/// splits `GlobalSlice`/`ConstGlobalSlice` reads into scalar `.addr` (`u64`) and `.elem_count` (`u32`)
 /// loads so ZestSSA lowers every push-constant access directly to `.gpu_push_const`.
 pub fn PushRoot(comptime T: type, comptime name: []const u8) type {
     assertValidPushRoot(T);
@@ -426,17 +555,58 @@ pub fn PushRoot(comptime T: type, comptime name: []const u8) type {
 
         /// Reads a single field from the push-constant root without exposing `addrspace(.push_constant)`
         /// pointers to callers. Splits `GlobalSlice`/`ConstGlobalSlice` reads into scalar
-        /// `.addr` and `.len` loads so ZestSSA lowers every read to `.gpu_push_const`.
+        /// `.addr` and `.elem_count` loads so ZestSSA lowers every read to `.gpu_push_const`.
         pub inline fn field(comptime field_name: []const u8) @FieldType(T, field_name) {
             const FieldTy = @FieldType(T, field_name);
             if (comptime isGlobalSliceType(FieldTy)) {
                 const fp = &@field(root.*, field_name);
-                return FieldTy.init(fp.addr, fp.len);
+                return FieldTy.init(fp.addr, fp.elem_count);
             }
             return @field(root.*, field_name);
         }
     };
 }
+
+/// Four packed `f16x2` (`u32`) registers produced per lane by `SharedBuf.ldMatrixX4*`.
+pub const LdMatrix4 = struct {
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+};
+
+/// Two packed `f16x2` (`u32`) registers produced per lane by `SharedBuf.ldMatrixX2*`.
+pub const LdMatrix2 = struct {
+    r0: u32,
+    r1: u32,
+};
+
+/// Per-lane packed FP16 fragment for `A` in `mma.sync.aligned.m16n8k16` (`4 x f16x2`).
+pub const MmaFragA = struct {
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+};
+
+/// Per-lane packed FP16 fragment for `B` in `mma.sync.aligned.m16n8k16` (`2 x f16x2`).
+pub const MmaFragB = struct {
+    b0: u32,
+    b1: u32,
+};
+
+/// Per-lane FP32 accumulator/output fragment for `C`/`D` in `mma.sync.aligned.m16n8k16`.
+pub const MmaAcc4 = struct {
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    c3: f32,
+
+    /// Returns a zero-initialized accumulator fragment.
+    pub inline fn zero() MmaAcc4 {
+        return .{ .c0 = 0.0, .c1 = 0.0, .c2 = 0.0, .c3 = 0.0 };
+    }
+};
 
 /// Compute-dispatch built-ins, barriers, and subgroup collectives safe for Core `.zest` kernels.
 ///
@@ -460,6 +630,11 @@ pub const Dispatch = struct {
     /// Returns the Y workgroup index within the dispatch grid.
     pub inline fn groupIdY() u32 {
         return @workGroupId(1);
+    }
+
+    /// Returns the Z workgroup index within the dispatch grid (used for Split-K slices).
+    pub inline fn groupIdZ() u32 {
+        return @workGroupId(2);
     }
 
     /// Returns the X local invocation index within the current workgroup.
@@ -491,6 +666,18 @@ pub const Dispatch = struct {
     /// Synchronizes execution and subgroup memory across all invocations in the subgroup.
     pub inline fn barrierSubgroup() void {
         intrinsics.barrierSubgroup();
+    }
+
+    /// Commits all prior uncommitted `cp.async` copies into one group (`cp.async.commit_group`).
+    /// Must be called in warp-uniform control flow (enforced statically by `gpu_uniformity`).
+    pub inline fn cpAsyncCommit() void {
+        intrinsics.cpAsyncCommitGroup();
+    }
+
+    /// Waits until at most `n` committed `cp.async` groups remain in flight (`cp.async.wait_group n`).
+    /// Must be called in warp-uniform control flow (enforced statically by `gpu_uniformity`).
+    pub inline fn cpAsyncWaitGroup(comptime n: u8) void {
+        intrinsics.cpAsyncWaitGroup(n);
     }
 
     /// Reduces `x` via floating-point sum across all active lanes in the current subgroup.
@@ -533,5 +720,63 @@ pub const Dispatch = struct {
     /// `v_cvt_f32_f16` without emitting a redundant `u16 -> u32` zero-extension.
     pub inline fn f16ToF32U16(bits: u16) f32 {
         return intrinsics.f16ToF32U16(bits);
+    }
+
+    /// Executes one warp-synchronous Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
+    /// step (`D = A * B + C`), returning the updated 4-lane FP32 accumulator fragment.
+    ///
+    /// Must be called in warp-uniform control flow (statically enforced by `gpu_uniformity`).
+    /// Safe for Core `.zest` kernels: zero raw pointers, zero `@extern`.
+    pub inline fn mmaM16N8K16F16(a: MmaFragA, b: MmaFragB, c: MmaAcc4) MmaAcc4 {
+        const tok = intrinsics.mmaM16N8K16F16F32(
+            a.a0,
+            a.a1,
+            a.a2,
+            a.a3,
+            b.b0,
+            b.b1,
+            c.c0,
+            c.c1,
+            c.c2,
+            c.c3,
+        );
+        return .{
+            .c0 = intrinsics.mmaExtractF32(tok, 0),
+            .c1 = intrinsics.mmaExtractF32(tok, 1),
+            .c2 = intrinsics.mmaExtractF32(tok, 2),
+            .c3 = intrinsics.mmaExtractF32(tok, 3),
+        };
+    }
+
+    /// Scalar-register variant of `mmaM16N8K16F16` updating `c0..c3` in place so
+    /// ZestSSA `mem2reg` SROAs every accumulator cleanly into `%f` registers.
+    pub inline fn mmaM16N8K16F16InPlace(
+        a0: u32,
+        a1: u32,
+        a2: u32,
+        a3: u32,
+        b0: u32,
+        b1: u32,
+        c0: *f32,
+        c1: *f32,
+        c2: *f32,
+        c3: *f32,
+    ) void {
+        const tok = intrinsics.mmaM16N8K16F16F32(
+            a0,
+            a1,
+            a2,
+            a3,
+            b0,
+            b1,
+            c0.*,
+            c1.*,
+            c2.*,
+            c3.*,
+        );
+        c0.* = intrinsics.mmaExtractF32(tok, 0);
+        c1.* = intrinsics.mmaExtractF32(tok, 1);
+        c2.* = intrinsics.mmaExtractF32(tok, 2);
+        c3.* = intrinsics.mmaExtractF32(tok, 3);
     }
 };

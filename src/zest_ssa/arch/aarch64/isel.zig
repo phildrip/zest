@@ -1820,6 +1820,12 @@ const Ctx = struct {
             .gpu_shared_ptr,
             .gpu_barrier,
             .gpu_subgroup,
+            .gpu_mma,
+            .gpu_mma_extract,
+            .gpu_cp_async,
+            .gpu_cp_async_ctl,
+            .gpu_ldmatrix,
+            .gpu_ldmatrix_extract,
             .gpu_atomic,
             .fexp,
             .f16_to_f32,
@@ -1853,8 +1859,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
             counts[inst.data.mem_op.src_or_byte.index()] += 1;
             counts[inst.data.mem_op.len.index()] += 1;
         },
-        .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12,
-        .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .ptr_add, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
+        .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12, .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .ptr_add, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
             counts[inst.data.bin.a.index()] += 1;
             counts[inst.data.bin.b.index()] += 1;
         },
@@ -1938,6 +1943,17 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
         },
         .vshift_imm => counts[inst.data.vshift_imm.a.index()] += 1,
         .gpu_subgroup => counts[inst.data.gpu_subgroup.a.index()] += 1,
+        .gpu_mma => {
+            for (func.extraInsts(inst.data.gpu_mma.args)) |aid| counts[aid.index()] += 1;
+        },
+        .gpu_mma_extract => counts[inst.data.gpu_mma_extract.mma.index()] += 1,
+        .gpu_cp_async => {
+            counts[inst.data.gpu_cp_async.dst_shared.index()] += 1;
+            counts[inst.data.gpu_cp_async.src_global.index()] += 1;
+        },
+        .gpu_cp_async_ctl => {},
+        .gpu_ldmatrix => counts[inst.data.gpu_ldmatrix.ptr.index()] += 1,
+        .gpu_ldmatrix_extract => counts[inst.data.gpu_ldmatrix_extract.tok.index()] += 1,
         .gpu_atomic => {
             counts[inst.data.gpu_atomic.ptr.index()] += 1;
             counts[inst.data.gpu_atomic.val.index()] += 1;

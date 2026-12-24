@@ -4,11 +4,11 @@
 //! compiled zero-LLVM to AMD `/dev/kfd` (`.hsaco`), Vulkan (`SPIR-V 1.6`), and NVIDIA
 //! CUDA (`PTX 7.8`), running on any available live GPU through a single portable binary:
 //! 1. Queries live `DeviceCaps` from the GPU runtime.
-//! 2. Ranks `schedule.default_gemm_schedules` analytically via `scoreGemm`.
+//! 2. Ranks `schedule.default_gemm_schedules` analytically via `GemmSchedule.score`.
 //! 3. Verifies exact numerical parity (`max_abs_err < 1e-4`) on EVERY tested candidate.
 //! 4. Measures Baseline (`16x16 1x1`), Analytical Top-1 (zero tuning), and Auto-Tuned
 //!    Winner (disk-cached via `std.zest.gpu.autotune`).
-//! 5. Proves sub-millisecond disk cache hits on repeat calls (`from_cache=true`).
+//! 5. Proves sub-millisecond disk cache hits on repeat calls (`source == .cache_hit`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -57,7 +57,7 @@ const BackendSelect = enum {
 const Options = struct {
     backend: BackendSelect = .all,
     cache_dir: ?[]const u8 = null,
-    force_retune: bool = false,
+    policy: autotune.TunePolicy = .cached,
 };
 
 const parity_tol: f64 = 1e-4;
@@ -244,7 +244,7 @@ fn printSummary(
         win_gf,
         win_sp,
         tune_res.trials_run,
-        cache_hit.from_cache,
+        cache_hit.source == .cache_hit,
         cache_lookup_us,
     });
 }
@@ -298,13 +298,13 @@ fn runShapeOnBackend(
             .k = shape.k,
         },
         .max_trials = max_trials,
-        .force_retune = opts.force_retune,
+        .policy = opts.policy,
     };
     const tune_res = try autotune.tune(Ctx, tune_opts, ranked[0..n_ranked], ctx, bench_fn);
 
     // Verify immediate disk-cache hit on a second call (zero bench invocations).
     var hit_opts = tune_opts;
-    hit_opts.force_retune = false;
+    hit_opts.policy = .cached;
     const t0 = nowNs(io);
     const cache_hit = try autotune.tune(Ctx, hit_opts, ranked[0..n_ranked], ctx, bench_fn);
     const t1 = nowNs(io);
@@ -655,7 +655,7 @@ fn runVulkan(allocator: std.mem.Allocator, io: std.Io, opts: Options) void {
 /// execution of ZestSSA-emitted PTX 7.8 kernels.
 const CudaCtx = struct {
     io: std.Io,
-    dev: *gpu.cuda.CudaDevice,
+    dev: *gpu.cuda.Device,
     funcs: *[gen.count]?gpu.cuda.Function,
     a_buf: gpu.cuda.Buffer(f32),
     b_buf: gpu.cuda.Buffer(f32),
@@ -714,7 +714,7 @@ const CudaCtx = struct {
 /// JIT-loads all embedded PTX 7.8 schedules via `libcuda.so.1` and benchmarks
 /// odd + power-of-two shapes (degrading cleanly when no NVIDIA driver is installed).
 fn runCuda(allocator: std.mem.Allocator, io: std.Io, opts: Options) void {
-    var dev = gpu.cuda.CudaDevice.init(0) catch |err| {
+    var dev = gpu.cuda.Device.init(0) catch |err| {
         std.debug.print("[cuda] skipped ({s})\n", .{@errorName(err)});
         return;
     };
@@ -827,7 +827,7 @@ fn parseArgs(init_args: std.process.Args, allocator: std.mem.Allocator, default_
             const val = arg["--cache-dir=".len..];
             opts.cache_dir = if (val.len == 0) null else val;
         } else if (std.mem.eql(u8, arg, "--force-retune")) {
-            opts.force_retune = true;
+            opts.policy = .force_retune;
         }
     }
     return opts;
@@ -839,9 +839,9 @@ pub fn main(init: std.process.Init) !void {
     const default_cache = autotune.resolveDefaultCacheDir(&default_cache_buf);
     const opts = try parseArgs(init.minimal.args, allocator, default_cache);
 
-    std.debug.print("Zest Portable GPU Auto-Scheduler Benchmark (cache_dir={s}, force_retune={any})\n", .{
+    std.debug.print("Zest Portable GPU Auto-Scheduler Benchmark (cache_dir={s}, policy={s})\n", .{
         opts.cache_dir orelse "<disabled>",
-        opts.force_retune,
+        @tagName(opts.policy),
     });
 
     if (opts.backend == .all or opts.backend == .kfd) {

@@ -402,7 +402,7 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const h: f16 = @bitCast(h_bits);
                     vals[iid.index()] = @as(u32, @bitCast(@as(f32, @floatCast(h))));
                 },
-                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
+                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
                 else => unreachable,
             }
         }

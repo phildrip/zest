@@ -821,3 +821,59 @@ test "kfd: TopologyInfo.deviceCaps models Vega Wave64 and RDNA Wave32 register f
     try testing.expectEqual(@as(u32, 65536), empty_caps.max_shared_mem_per_wg);
     try testing.expectEqual(@as(u32, 65536), empty_caps.regs_per_cu);
 }
+
+test "TopologyInfo.deviceCaps classifies matrix_unit, memory_topology, and domain_id" {
+    const vega_apu: kfd.TopologyInfo = .{
+        .gfx_target_version = 90012, // gfx90c
+        .simd_count = 32,
+        .simd_per_cu = 4,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 64,
+    };
+    const vega_caps = vega_apu.deviceCaps();
+    try testing.expectEqual(gpu.schedule.MatrixUnitKind.none, vega_caps.matrix_unit);
+    try testing.expectEqual(gpu.schedule.MemoryTopology.unified_shared_bus, vega_caps.memory_topology);
+    try testing.expectEqual(@as(u16, 0), vega_caps.memory_domain_id);
+
+    const mi250x: kfd.TopologyInfo = .{
+        .gfx_target_version = 90010, // gfx90a
+        .simd_count = 440,
+        .simd_per_cu = 4,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 64,
+    };
+    const mi250x_caps = mi250x.deviceCaps();
+    try testing.expectEqual(gpu.schedule.MatrixUnitKind.amd_mfma_m16n16k16_f16, mi250x_caps.matrix_unit);
+    try testing.expectEqual(gpu.schedule.MemoryTopology.discrete_pcie, mi250x_caps.memory_topology);
+    try testing.expectEqual(@as(u16, 1), mi250x_caps.memory_domain_id);
+
+    const mi300x: kfd.TopologyInfo = .{
+        .gfx_target_version = 90402, // gfx942
+        .simd_count = 1216,
+        .simd_per_cu = 4,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 64,
+    };
+    try testing.expectEqual(gpu.schedule.MatrixUnitKind.amd_mfma_m16n16k16_f16, mi300x.deviceCaps().matrix_unit);
+
+    const rx7900: kfd.TopologyInfo = .{
+        .gfx_target_version = 110000, // gfx1100
+        .simd_count = 192,
+        .simd_per_cu = 2,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 32,
+    };
+    const rx7900_caps = rx7900.deviceCaps();
+    try testing.expectEqual(gpu.schedule.MatrixUnitKind.amd_wmma_m16n16k16_f16, rx7900_caps.matrix_unit);
+    try testing.expectEqual(gpu.schedule.MemoryTopology.discrete_pcie, rx7900_caps.memory_topology);
+    try testing.expectEqual(@as(u16, 1), rx7900_caps.memory_domain_id);
+
+    const rdna4: kfd.TopologyInfo = .{
+        .gfx_target_version = 120001, // gfx1201
+        .simd_count = 128,
+        .simd_per_cu = 2,
+        .lds_size_in_kb = 64,
+        .wave_front_size = 32,
+    };
+    try testing.expectEqual(gpu.schedule.MatrixUnitKind.amd_wmma_m16n16k16_f16, rdna4.deviceCaps().matrix_unit);
+}

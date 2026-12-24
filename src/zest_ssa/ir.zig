@@ -298,6 +298,46 @@ pub const GpuAtomicOp = enum(u8) {
     xchg,
 };
 
+/// Hardware warp/subgroup matrix-multiply-accumulate shape and precision for `gpu_mma`.
+pub const GpuMmaKind = enum(u8) {
+    /// NVIDIA `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (`6 i32 + 4 f32 -> 4 f32`).
+    m16n8k16_f16_f32,
+};
+
+/// Hardware global->shared async DMA copy mode for `gpu_cp_async` (`sm_80+`).
+pub const GpuCpAsyncMode = enum(u8) {
+    /// NVIDIA `cp.async.cg.shared.global.L2::128B [sh], [gl], 16;` (16-byte bypass L1, 128B L2 prefetch).
+    cg_16_l2_128b,
+};
+
+/// Hardware async copy group synchronization operation for `gpu_cp_async_ctl` (`sm_80+`).
+pub const GpuCpAsyncCtl = enum(u8) {
+    /// `cp.async.commit_group;` — seals prior uncommitted `cp.async` ops into one group.
+    commit_group,
+    /// `cp.async.wait_group N;` — waits until at most `N` committed groups remain in flight.
+    wait_group,
+};
+
+/// Hardware warp-collective shared->register matrix load layout for `gpu_ldmatrix` (`sm_75+`).
+pub const GpuLdMatrixKind = enum(u8) {
+    /// `ldmatrix.sync.aligned.m8n8.x4.shared.b16` (4 x `.b32` output registers per lane).
+    m8n8_x4,
+    /// `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16` (4 x `.b32` transposed output registers).
+    m8n8_x4_trans,
+    /// `ldmatrix.sync.aligned.m8n8.x2.shared.b16` (2 x `.b32` output registers per lane).
+    m8n8_x2,
+    /// `ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16` (2 x `.b32` transposed output registers).
+    m8n8_x2_trans,
+
+    /// Number of `.b32` output registers produced per warp lane (`4` for x4, `2` for x2).
+    pub inline fn numRegs(self: GpuLdMatrixKind) u8 {
+        return switch (self) {
+            .m8n8_x4, .m8n8_x4_trans => 4,
+            .m8n8_x2, .m8n8_x2_trans => 2,
+        };
+    }
+};
+
 /// Read-modify-write atomic operation for CPU `atomic_rmw` (returning previous value).
 ///
 /// Signed vs unsigned `min`/`max` are split explicitly so machine ISel and emitters
@@ -576,6 +616,12 @@ pub const Opcode = enum(u8) {
     gpu_shared_ptr, // returns `.ptr` to workgroup-shared array slot `slot` + byte offset `off`
     gpu_barrier, // workgroup or subgroup execution+memory barrier
     gpu_subgroup, // subgroup reduction / broadcast_first collective
+    gpu_mma, // warp-collective matrix multiply-accumulate returning opaque `.i64` token
+    gpu_mma_extract, // pure extract of scalar `.f32` lane `0..3` from a `.gpu_mma` result
+    gpu_cp_async, // async global->shared DMA copy (`sm_80+`, side-effecting `.void`)
+    gpu_cp_async_ctl, // async copy group commit/wait barrier (`sm_80+`, side-effecting `.void`)
+    gpu_ldmatrix, // warp-collective shared->register matrix load returning opaque `.i64` token (`sm_75+`)
+    gpu_ldmatrix_extract, // pure extract of scalar `.i32` lane `0..1`/`0..3` from a `.gpu_ldmatrix` token
     gpu_atomic, // global or workgroup-shared atomic RMW returning previous value
     atomic_rmw, // CPU atomic RMW returning previous value (lowered via LL/SC on AArch64)
     atomic_cmpxchg, // CPU atomic compare-and-exchange returning observed value (strong LL/SC on AArch64)
@@ -617,6 +663,10 @@ pub const Opcode = enum(u8) {
             .call_ret2,
             .gpu_barrier,
             .gpu_subgroup,
+            .gpu_mma,
+            .gpu_cp_async,
+            .gpu_cp_async_ctl,
+            .gpu_ldmatrix,
             .gpu_atomic,
             .atomic_rmw,
             .atomic_cmpxchg,
@@ -700,6 +750,12 @@ pub const InstData = union {
     gpu_push_const: u32,
     gpu_barrier: GpuBarrierKind,
     gpu_subgroup: struct { op: GpuSubgroupOp, a: InstId },
+    gpu_mma: struct { kind: GpuMmaKind, args: ExtraRange },
+    gpu_mma_extract: struct { mma: InstId, lane: u8 },
+    gpu_cp_async: struct { dst_shared: InstId, src_global: InstId, mode: GpuCpAsyncMode },
+    gpu_cp_async_ctl: struct { op: GpuCpAsyncCtl, count: u8 },
+    gpu_ldmatrix: struct { ptr: InstId, kind: GpuLdMatrixKind },
+    gpu_ldmatrix_extract: struct { tok: InstId, lane: u8 },
     gpu_atomic: struct { op: GpuAtomicOp, flags: MemFlags, ptr: InstId, val: InstId },
     atomic_rmw: struct { op: AtomicRmwOp, flags: MemFlags, ptr: InstId, val: InstId },
     atomic_cmpxchg: struct { is_weak: bool, flags: MemFlags, ptr: InstId, expected: InstId, new_val: InstId },
@@ -1499,10 +1555,23 @@ pub const Func = struct {
             .gpu_push_const,
             .gpu_shared_ptr,
             .gpu_barrier,
+            .gpu_cp_async_ctl,
             .trap,
             .unreach,
             => {},
             .gpu_subgroup => try cb(ctx, inst.data.gpu_subgroup.a),
+            .gpu_mma => {
+                for (self.extraInsts(inst.data.gpu_mma.args)) |arg| {
+                    try cb(ctx, arg);
+                }
+            },
+            .gpu_mma_extract => try cb(ctx, inst.data.gpu_mma_extract.mma),
+            .gpu_cp_async => {
+                try cb(ctx, inst.data.gpu_cp_async.dst_shared);
+                try cb(ctx, inst.data.gpu_cp_async.src_global);
+            },
+            .gpu_ldmatrix => try cb(ctx, inst.data.gpu_ldmatrix.ptr),
+            .gpu_ldmatrix_extract => try cb(ctx, inst.data.gpu_ldmatrix_extract.tok),
             .gpu_atomic => {
                 try cb(ctx, inst.data.gpu_atomic.ptr);
                 try cb(ctx, inst.data.gpu_atomic.val);

@@ -11502,9 +11502,9 @@ const LowerCtx = struct {
                     if (inst.data.sym.kind != .uav) return null;
                     if (inst.data.sym.id >= self.func.uavs.items.len) return null;
                     const uav = self.func.uavs.items[inst.data.sym.id];
-                    const orig_ty: Type = .fromInterned(@enumFromInt(uav.orig_ty));
+                    const orig_ty: Type = .fromInterned(@fromBackingInt(@intCast(uav.orig_ty)));
                     if (!orig_ty.isConstPtr(zcu)) return null;
-                    const key = ip.indexToKey(@enumFromInt(uav.val));
+                    const key = ip.indexToKey(@fromBackingInt(@intCast(uav.val)));
                     if (key != .aggregate) return null;
                     const agg = key.aggregate;
                     if (agg.storage != .bytes) return null;
@@ -12238,6 +12238,12 @@ const LowerCtx = struct {
             subgroup: ir.GpuSubgroupOp,
             builtin: ir.GpuBuiltin,
             f16_to_f32,
+            mma_m16n8k16_f16_f32,
+            mma_extract_f32,
+            cp_async: ir.GpuCpAsyncMode,
+            cp_async_ctl: ir.GpuCpAsyncCtl,
+            ldmatrix: ir.GpuLdMatrixKind,
+            ldmatrix_extract_u32,
         };
         const kind: Kind = if (std.mem.eql(u8, name, "__zest_gpu_barrier_wg"))
             .{ .barrier = .workgroup }
@@ -12257,6 +12263,26 @@ const LowerCtx = struct {
             .{ .builtin = .subgroup_size }
         else if (std.mem.eql(u8, name, "__zest_gpu_f16_to_f32") or std.mem.eql(u8, name, "__zest_gpu_f16_to_f32_u16"))
             .f16_to_f32
+        else if (std.mem.eql(u8, name, "__zest_gpu_mma_m16n8k16_f16_f32"))
+            .mma_m16n8k16_f16_f32
+        else if (std.mem.eql(u8, name, "__zest_gpu_mma_extract_f32"))
+            .mma_extract_f32
+        else if (std.mem.eql(u8, name, "__zest_gpu_cp_async_16_l2_128b"))
+            .{ .cp_async = .cg_16_l2_128b }
+        else if (std.mem.eql(u8, name, "__zest_gpu_cp_async_commit_group"))
+            .{ .cp_async_ctl = .commit_group }
+        else if (std.mem.eql(u8, name, "__zest_gpu_cp_async_wait_group"))
+            .{ .cp_async_ctl = .wait_group }
+        else if (std.mem.eql(u8, name, "__zest_gpu_ldmatrix_m8n8_x4"))
+            .{ .ldmatrix = .m8n8_x4 }
+        else if (std.mem.eql(u8, name, "__zest_gpu_ldmatrix_m8n8_x4_trans"))
+            .{ .ldmatrix = .m8n8_x4_trans }
+        else if (std.mem.eql(u8, name, "__zest_gpu_ldmatrix_m8n8_x2"))
+            .{ .ldmatrix = .m8n8_x2 }
+        else if (std.mem.eql(u8, name, "__zest_gpu_ldmatrix_m8n8_x2_trans"))
+            .{ .ldmatrix = .m8n8_x2_trans }
+        else if (std.mem.eql(u8, name, "__zest_gpu_ldmatrix_extract_u32"))
+            .ldmatrix_extract_u32
         else
             return false;
 
@@ -12322,6 +12348,190 @@ const LowerCtx = struct {
                 const a = try self.lowerScalarRef(args[0]);
                 const id = try self.func.appendInst(self.gpa, self.cur_bb, .f16_to_f32, .f32, .{
                     .un = .{ .a = a },
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+            .mma_m16n8k16_f16_f32 => {
+                if (args.len != 10 or fn_info.param_types.len != 10) return self.fail("gpu_intrinsic_sig");
+                if (ret_ty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                const ret_info = ret_ty.intInfo(zcu);
+                if (ret_info.signedness != .unsigned or ret_info.bits != 64) return self.fail("gpu_intrinsic_sig");
+
+                const ptypes = fn_info.param_types.get(ip);
+                var mma_args: [10]InstId = undefined;
+                for (0..6) |idx| {
+                    const pty: Type = .fromInterned(ptypes[idx]);
+                    const aty = self.air.typeOf(args[idx], ip);
+                    if (pty.zigTypeTag(zcu) != .int or aty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                    const pinfo = pty.intInfo(zcu);
+                    const ainfo = aty.intInfo(zcu);
+                    if (pinfo.signedness != .unsigned or pinfo.bits != 32) return self.fail("gpu_intrinsic_sig");
+                    if (ainfo.signedness != .unsigned or ainfo.bits != 32) return self.fail("gpu_intrinsic_sig");
+                    mma_args[idx] = try self.lowerScalarRef(args[idx]);
+                }
+                for (6..10) |idx| {
+                    const pty: Type = .fromInterned(ptypes[idx]);
+                    const aty = self.air.typeOf(args[idx], ip);
+                    if (pty.toIntern() != .f32_type or aty.toIntern() != .f32_type) return self.fail("gpu_intrinsic_sig");
+                    mma_args[idx] = try self.lowerScalarRef(args[idx]);
+                }
+                const range = try self.func.addInstList(self.gpa, &mma_args);
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_mma, .i64, .{
+                    .gpu_mma = .{ .kind = .m16n8k16_f16_f32, .args = range },
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+            .mma_extract_f32 => {
+                if (args.len != 2 or fn_info.param_types.len != 2) return self.fail("gpu_intrinsic_sig");
+                if (ret_ty.toIntern() != .f32_type) return self.fail("gpu_intrinsic_sig");
+                const ptypes = fn_info.param_types.get(ip);
+                const tok_pty: Type = .fromInterned(ptypes[0]);
+                const lane_pty: Type = .fromInterned(ptypes[1]);
+                if (tok_pty.zigTypeTag(zcu) != .int or lane_pty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                if (tok_pty.intInfo(zcu).signedness != .unsigned or tok_pty.intInfo(zcu).bits != 64) return self.fail("gpu_intrinsic_sig");
+                if (lane_pty.intInfo(zcu).signedness != .unsigned or lane_pty.intInfo(zcu).bits != 32) return self.fail("gpu_intrinsic_sig");
+
+                const lane_u8: u8 = blk: {
+                    if (args[1].toInterned()) |rip| {
+                        const val = Value.fromInterned(rip);
+                        if (val.isUndef(zcu)) return self.fail("gpu_intrinsic_sig");
+                        const lane_u64 = val.toUnsignedInt(zcu);
+                        if (lane_u64 >= 4) return self.fail("gpu_intrinsic_sig");
+                        break :blk @intCast(lane_u64);
+                    }
+                    const lane_id = try self.lowerScalarRef(args[1]);
+                    const lane_inst = self.func.instConst(lane_id);
+                    if (lane_inst.op != .iconst or lane_inst.data.imm64 >= 4) return self.fail("gpu_intrinsic_sig");
+                    break :blk @intCast(lane_inst.data.imm64);
+                };
+
+                const tok = try self.lowerScalarRef(args[0]);
+                if (self.func.instConst(tok).op != .gpu_mma) return self.fail("gpu_intrinsic_sig");
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_mma_extract, .f32, .{
+                    .gpu_mma_extract = .{ .mma = tok, .lane = lane_u8 },
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+            .cp_async => |mode| {
+                if (args.len != 2 or fn_info.param_types.len != 2 or ret_ty.toIntern() != .void_type) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                const ptypes = fn_info.param_types.get(ip);
+                const dst_pty: Type = .fromInterned(ptypes[0]);
+                const src_pty: Type = .fromInterned(ptypes[1]);
+                if (!self.isSharedPtr(dst_pty) or !self.isGlobalGpuPtr(src_pty)) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                const dst_val = try self.lowerRef(args[0]);
+                const dst_sh = switch (dst_val) {
+                    .shared_ptr => |sp| sp.ptr,
+                    else => return self.fail("gpu_intrinsic_sig"),
+                };
+                const src_ty = self.air.typeOf(args[1], ip);
+                if (!self.isGlobalGpuPtr(src_ty)) return self.fail("gpu_intrinsic_sig");
+                const src_gl = try self.lowerScalarRef(args[1]);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_cp_async, .void, .{
+                    .gpu_cp_async = .{
+                        .dst_shared = dst_sh,
+                        .src_global = src_gl,
+                        .mode = mode,
+                    },
+                });
+                self.vals[bi] = .void;
+                return true;
+            },
+            .cp_async_ctl => |ctl_op| {
+                if (ret_ty.toIntern() != .void_type) return self.fail("gpu_intrinsic_sig");
+                switch (ctl_op) {
+                    .commit_group => {
+                        if (args.len != 0 or fn_info.param_types.len != 0) return self.fail("gpu_intrinsic_sig");
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_cp_async_ctl, .void, .{
+                            .gpu_cp_async_ctl = .{ .op = .commit_group, .count = 0 },
+                        });
+                    },
+                    .wait_group => {
+                        if (args.len != 1 or fn_info.param_types.len != 1) return self.fail("gpu_intrinsic_sig");
+                        const cnt_pty: Type = .fromInterned(fn_info.param_types.get(ip)[0]);
+                        if (cnt_pty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                        const cinfo = cnt_pty.intInfo(zcu);
+                        if (cinfo.signedness != .unsigned or cinfo.bits != 32) return self.fail("gpu_intrinsic_sig");
+                        const count_u8: u8 = blk: {
+                            if (args[0].toInterned()) |rip| {
+                                const val = Value.fromInterned(rip);
+                                if (val.isUndef(zcu)) return self.fail("gpu_intrinsic_sig");
+                                const n_u64 = val.toUnsignedInt(zcu);
+                                if (n_u64 > std.math.maxInt(u8)) return self.fail("gpu_intrinsic_sig");
+                                break :blk @intCast(n_u64);
+                            }
+                            const cnt_id = try self.lowerScalarRef(args[0]);
+                            const cnt_inst = self.func.instConst(cnt_id);
+                            if (cnt_inst.op != .iconst or cnt_inst.data.imm64 > std.math.maxInt(u8)) {
+                                return self.fail("gpu_intrinsic_sig");
+                            }
+                            break :blk @intCast(cnt_inst.data.imm64);
+                        };
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_cp_async_ctl, .void, .{
+                            .gpu_cp_async_ctl = .{ .op = .wait_group, .count = count_u8 },
+                        });
+                    },
+                }
+                self.vals[bi] = .void;
+                return true;
+            },
+            .ldmatrix => |lm_kind| {
+                if (args.len != 1 or fn_info.param_types.len != 1) return self.fail("gpu_intrinsic_sig");
+                if (ret_ty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                const ret_info = ret_ty.intInfo(zcu);
+                if (ret_info.signedness != .unsigned or ret_info.bits != 64) return self.fail("gpu_intrinsic_sig");
+                const ptr_pty: Type = .fromInterned(fn_info.param_types.get(ip)[0]);
+                if (!self.isSharedPtr(ptr_pty)) return self.fail("gpu_intrinsic_sig");
+                const ptr_val = try self.lowerRef(args[0]);
+                const sh_ptr = switch (ptr_val) {
+                    .shared_ptr => |sp| sp.ptr,
+                    else => return self.fail("gpu_intrinsic_sig"),
+                };
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_ldmatrix, .i64, .{
+                    .gpu_ldmatrix = .{ .ptr = sh_ptr, .kind = lm_kind },
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+            .ldmatrix_extract_u32 => {
+                if (args.len != 2 or fn_info.param_types.len != 2) return self.fail("gpu_intrinsic_sig");
+                if (ret_ty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                const rinfo = ret_ty.intInfo(zcu);
+                if (rinfo.signedness != .unsigned or rinfo.bits != 32) return self.fail("gpu_intrinsic_sig");
+                const ptypes = fn_info.param_types.get(ip);
+                const tok_pty: Type = .fromInterned(ptypes[0]);
+                const lane_pty: Type = .fromInterned(ptypes[1]);
+                if (tok_pty.zigTypeTag(zcu) != .int or lane_pty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                if (tok_pty.intInfo(zcu).signedness != .unsigned or tok_pty.intInfo(zcu).bits != 64) return self.fail("gpu_intrinsic_sig");
+                if (lane_pty.intInfo(zcu).signedness != .unsigned or lane_pty.intInfo(zcu).bits != 32) return self.fail("gpu_intrinsic_sig");
+
+                const tok = try self.lowerScalarRef(args[0]);
+                const tok_inst = self.func.instConst(tok);
+                if (tok_inst.op != .gpu_ldmatrix) return self.fail("gpu_intrinsic_sig");
+                const max_lanes = tok_inst.data.gpu_ldmatrix.kind.numRegs();
+
+                const lane_u8: u8 = blk: {
+                    if (args[1].toInterned()) |rip| {
+                        const val = Value.fromInterned(rip);
+                        if (val.isUndef(zcu)) return self.fail("gpu_intrinsic_sig");
+                        const lane_u64 = val.toUnsignedInt(zcu);
+                        if (lane_u64 >= max_lanes) return self.fail("gpu_intrinsic_sig");
+                        break :blk @intCast(lane_u64);
+                    }
+                    const lane_id = try self.lowerScalarRef(args[1]);
+                    const lane_inst = self.func.instConst(lane_id);
+                    if (lane_inst.op != .iconst or lane_inst.data.imm64 >= max_lanes) return self.fail("gpu_intrinsic_sig");
+                    break :blk @intCast(lane_inst.data.imm64);
+                };
+
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_ldmatrix_extract, .i32, .{
+                    .gpu_ldmatrix_extract = .{ .tok = tok, .lane = lane_u8 },
                 });
                 self.vals[bi] = .{ .scalar = id };
                 return true;

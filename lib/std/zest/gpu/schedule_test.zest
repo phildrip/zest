@@ -53,85 +53,85 @@ test "GemmSchedule geometry helpers compute exact dimensions, strides, and share
     try testing.expectEqual(@as(u32, 64), t128.estRegsPerThread());
 }
 
-test "isFeasible enforces divisibility, subgroup alignment, shared mem, regs, and overflow safety" {
+test "GemmSchedule.isFeasible enforces divisibility, subgroup alignment, shared mem, regs, and overflow safety" {
     const caps = sched.DeviceCaps.nvidiaSm89(58);
 
     // All 8 default schedules should be feasible on sm_89.
     for (sched.default_gemm_schedules) |s| {
-        try testing.expect(sched.isFeasible(s, caps));
+        try testing.expect(s.isFeasible(caps));
     }
 
     // Zero tile fields rejected.
-    try testing.expect(!sched.isFeasible(.{ .bm = 0, .bn = 16, .bk = 16, .tm = 1, .tn = 1, .smem_pad = 0 }, caps));
-    try testing.expect(!sched.isFeasible(.{ .bm = 16, .bn = 16, .bk = 0, .tm = 1, .tn = 1, .smem_pad = 0 }, caps));
-    try testing.expect(!sched.isFeasible(.{ .bm = 16, .bn = 16, .bk = 16, .tm = 0, .tn = 1, .smem_pad = 0 }, caps));
+    try testing.expect(!(sched.GemmSchedule{ .bm = 0, .bn = 16, .bk = 16, .tm = 1, .tn = 1, .smem_pad = 0 }).isFeasible(caps));
+    try testing.expect(!(sched.GemmSchedule{ .bm = 16, .bn = 16, .bk = 0, .tm = 1, .tn = 1, .smem_pad = 0 }).isFeasible(caps));
+    try testing.expect(!(sched.GemmSchedule{ .bm = 16, .bn = 16, .bk = 16, .tm = 0, .tn = 1, .smem_pad = 0 }).isFeasible(caps));
 
     // Non-divisible tile/thread factor rejected.
-    try testing.expect(!sched.isFeasible(.{ .bm = 30, .bn = 32, .bk = 16, .tm = 4, .tn = 2, .smem_pad = 1 }, caps));
-    try testing.expect(!sched.isFeasible(.{ .bm = 32, .bn = 30, .bk = 16, .tm = 2, .tn = 4, .smem_pad = 1 }, caps));
+    try testing.expect(!(sched.GemmSchedule{ .bm = 30, .bn = 32, .bk = 16, .tm = 4, .tn = 2, .smem_pad = 1 }).isFeasible(caps));
+    try testing.expect(!(sched.GemmSchedule{ .bm = 32, .bn = 30, .bk = 16, .tm = 2, .tn = 4, .smem_pad = 1 }).isFeasible(caps));
 
     // Fewer threads than subgroup_size rejected (AMD wave64 needs >= 64).
     const amd = sched.DeviceCaps.amdGfx90c();
-    try testing.expect(!sched.isFeasible(.{ .bm = 16, .bn = 16, .bk = 16, .tm = 4, .tn = 2, .smem_pad = 0 }, amd)); // 32 threads < 64
+    try testing.expect(!(sched.GemmSchedule{ .bm = 16, .bn = 16, .bk = 16, .tm = 4, .tn = 2, .smem_pad = 0 }).isFeasible(amd)); // 32 threads < 64
     // Non-multiple of subgroup_size rejected.
-    try testing.expect(!sched.isFeasible(.{ .bm = 24, .bn = 24, .bk = 8, .tm = 3, .tn = 2, .smem_pad = 0 }, amd)); // 96 % 64 != 0
+    try testing.expect(!(sched.GemmSchedule{ .bm = 24, .bn = 24, .bk = 8, .tm = 3, .tn = 2, .smem_pad = 0 }).isFeasible(amd)); // 96 % 64 != 0
 
     // Exceeds max_threads_per_wg rejected.
     var tight_thr = caps;
     tight_thr.max_threads_per_wg = 128;
-    try testing.expect(!sched.isFeasible(sched.default_gemm_schedules[0], tight_thr)); // 256 > 128
+    try testing.expect(!sched.default_gemm_schedules[0].isFeasible(tight_thr)); // 256 > 128
 
     // Exceeds shared memory limit rejected.
     var tight_smem = caps;
     tight_smem.max_shared_mem_per_wg = 4096;
-    try testing.expect(sched.isFeasible(sched.default_gemm_schedules[0], tight_smem)); // 2048 <= 4096
-    try testing.expect(!sched.isFeasible(sched.default_gemm_schedules[3], tight_smem)); // 8512 > 4096
+    try testing.expect(sched.default_gemm_schedules[0].isFeasible(tight_smem)); // 2048 <= 4096
+    try testing.expect(!sched.default_gemm_schedules[3].isFeasible(tight_smem)); // 8512 > 4096
 
     // Exceeds register budget per CU rejected.
     var tight_regs = caps;
     tight_regs.regs_per_cu = 8192;
-    try testing.expect(sched.isFeasible(sched.default_gemm_schedules[0], tight_regs)); // 23*256=5888 <= 8192
-    try testing.expect(!sched.isFeasible(sched.default_gemm_schedules[3], tight_regs)); // 44*256=11264 > 8192
+    try testing.expect(sched.default_gemm_schedules[0].isFeasible(tight_regs)); // 23*256=5888 <= 8192
+    try testing.expect(!sched.default_gemm_schedules[3].isFeasible(tight_regs)); // 44*256=11264 > 8192
 
     // AMDGCN VGPR cap (>96 est regs/thread rejected even if regs_per_cu is huge).
-    try testing.expect(!sched.isFeasible(.{ .bm = 256, .bn = 128, .bk = 8, .tm = 16, .tn = 8, .smem_pad = 1 }, amd));
+    try testing.expect(!(sched.GemmSchedule{ .bm = 256, .bn = 128, .bk = 8, .tm = 16, .tn = 8, .smem_pad = 1 }).isFeasible(amd));
 
     // Overflowing dimensions rejected cleanly instead of wrapping past shared mem check.
-    try testing.expect(!sched.isFeasible(.{
+    try testing.expect(!(sched.GemmSchedule{
         .bm = 0x8000_0000,
         .bn = 16,
         .bk = 4,
         .tm = 0x0800_0000,
         .tn = 1,
         .smem_pad = 0,
-    }, caps));
-    try testing.expect(!sched.isFeasible(.{
+    }).isFeasible(caps));
+    try testing.expect(!(sched.GemmSchedule{
         .bm = 16,
         .bn = 0xFFFF_FFFF,
         .bk = 1,
         .tm = 1,
         .tn = 0xFFFF_FFFF,
         .smem_pad = 1,
-    }, caps));
+    }).isFeasible(caps));
 }
 
-test "scoreGemm prefers bank-conflict padding over unpadded identical tiles" {
+test "GemmSchedule.score prefers bank-conflict padding over unpadded identical tiles" {
     const caps = sched.DeviceCaps.nvidiaSm89(58);
     const unpadded = sched.GemmSchedule{ .bm = 64, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .smem_pad = 0 };
     const padded = sched.GemmSchedule{ .bm = 64, .bn = 64, .bk = 16, .tm = 4, .tn = 4, .smem_pad = 1 };
 
-    const s_unpadded = sched.scoreGemm(unpadded, caps, 1024, 1024, 1024);
-    const s_padded = sched.scoreGemm(padded, caps, 1024, 1024, 1024);
+    const s_unpadded = unpadded.score(caps, 1024, 1024, 1024);
+    const s_padded = padded.score(caps, 1024, 1024, 1024);
     try testing.expect(s_padded > s_unpadded);
 }
 
-test "scoreGemm and rankGemmSchedules favor smaller tiles on tiny shapes and larger tiles on big shapes" {
+test "GemmSchedule.score and rankGemmSchedules favor smaller tiles on tiny shapes and larger tiles on big shapes" {
     const nvidia = sched.DeviceCaps.nvidiaSm89(58);
 
     // Small 128x128x128 on 58 SMs: 128x64 only launches 2 WGs (~3.4% SM occupancy)
     // whereas 16x16 launches 64 WGs (>100% SM occupancy).
-    const s_tiny_big_tile = sched.scoreGemm(sched.default_gemm_schedules[5], nvidia, 128, 128, 128);
-    const s_tiny_mid_tile = sched.scoreGemm(sched.default_gemm_schedules[1], nvidia, 128, 128, 128);
+    const s_tiny_big_tile = sched.default_gemm_schedules[5].score(nvidia, 128, 128, 128);
+    const s_tiny_mid_tile = sched.default_gemm_schedules[1].score(nvidia, 128, 128, 128);
     try testing.expect(s_tiny_mid_tile > s_tiny_big_tile);
 
     // Large 2048x2048x2048 on 58 SMs: register-blocked 64x64/128x64 dominates naive 16x16.
@@ -142,9 +142,9 @@ test "scoreGemm and rankGemmSchedules favor smaller tiles on tiny shapes and lar
     try testing.expectEqual(@as(usize, 0), order_large[n_large - 1]); // Naive 16x16 should rank last.
 
     // Verify strictly non-increasing scores across ranked output.
-    var prev_score = sched.scoreGemm(sched.default_gemm_schedules[order_large[0]], nvidia, 2048, 2048, 2048);
+    var prev_score = sched.default_gemm_schedules[order_large[0]].score(nvidia, 2048, 2048, 2048);
     for (order_large[1..n_large]) |idx| {
-        const cur = sched.scoreGemm(sched.default_gemm_schedules[idx], nvidia, 2048, 2048, 2048);
+        const cur = sched.default_gemm_schedules[idx].score(nvidia, 2048, 2048, 2048);
         try testing.expect(prev_score >= cur);
         prev_score = cur;
     }
@@ -183,7 +183,7 @@ test "AMD gfx90c and NVIDIA sm_89 produce distinct hardware-aware rankings" {
     const n_small = sched.rankGemmSchedules(&sched.default_gemm_schedules, tiny, 512, 512, 512, &small_out);
     try testing.expectEqual(@as(usize, 3), n_small);
     for (small_out[0..n_small]) |idx| {
-        try testing.expect(sched.isFeasible(sched.default_gemm_schedules[idx], tiny));
+        try testing.expect(sched.default_gemm_schedules[idx].isFeasible(tiny));
     }
 }
 
@@ -194,12 +194,12 @@ test "default_gemm_schedules contains all 8 curated tiles and DeviceCaps presets
     const nv = sched.DeviceCaps.nvidiaSm89(58);
     const m3 = sched.DeviceCaps.appleM3();
 
-    try testing.expectEqual(sched.BackendTag.sim, sim.backend);
-    try testing.expectEqual(sched.BackendTag.kfd, amd.backend);
+    try testing.expectEqual(sched.Backend.sim, sim.backend);
+    try testing.expectEqual(sched.Backend.kfd, amd.backend);
     try testing.expectEqual(@as(u32, 64), amd.subgroup_size);
-    try testing.expectEqual(sched.BackendTag.cuda, nv.backend);
+    try testing.expectEqual(sched.Backend.cuda, nv.backend);
     try testing.expectEqual(@as(u32, 32), nv.subgroup_size);
-    try testing.expectEqual(sched.BackendTag.metal, m3.backend);
+    try testing.expectEqual(sched.Backend.metal, m3.backend);
     try testing.expectEqual(@as(u32, 32), m3.subgroup_size);
 }
 
@@ -210,34 +210,34 @@ test "GemvSchedule geometry helpers and bank sizes are exact" {
     try testing.expectEqual(@as(u32, 16), q4_base.gridX(128));
     try testing.expectEqual(@as(u32, 17), q4_base.gridX(129));
     try testing.expectEqual(@as(u32, 0), q4_base.gridX(0));
-    try testing.expectEqual(@as(u32, 128), q4_base.smemElems(16, false));
-    try testing.expectEqual(@as(u32, 256), q4_base.smemElems(16, true));
+    try testing.expectEqual(@as(u32, 128), q4_base.smemElems(16, .single));
+    try testing.expectEqual(@as(u32, 256), q4_base.smemElems(16, .dual_gate_up));
     try testing.expectEqual(@as(u32, 64), sched.default_moe_gate_up_schedules[0].gridX(256));
-    try testing.expectEqual(@as(u32, 128), sched.default_moe_gate_up_schedules[0].smemElems(16, true));
+    try testing.expectEqual(@as(u32, 128), sched.default_moe_gate_up_schedules[0].smemElems(16, .dual_gate_up));
     try testing.expectEqual(@as(usize, 13), sched.default_q4_gemv_schedules.len);
     try testing.expectEqual(@as(usize, 6), sched.default_moe_gate_up_schedules.len);
     try testing.expectEqual(@as(usize, 9), sched.default_moe_down_schedules.len);
 }
 
-test "isGemvFeasible rejects Wave32 on AMD gfx90c and accepts it on NVIDIA sm_89" {
+test "GemvSchedule.isFeasible rejects Wave32 on AMD gfx90c and accepts it on NVIDIA sm_89" {
     const amd = sched.DeviceCaps.amdGfx90c();
     const nv = sched.DeviceCaps.nvidiaSm89(58);
     const wave32_4 = sched.default_q4_gemv_schedules[8]; // (4, 32)
     const wave32_8 = sched.default_q4_gemv_schedules[9]; // (8, 32)
 
-    try testing.expect(!sched.isGemvFeasible(wave32_4, amd, false));
-    try testing.expect(!sched.isGemvFeasible(wave32_8, amd, false));
-    try testing.expect(sched.isGemvFeasible(wave32_4, nv, false));
-    try testing.expect(sched.isGemvFeasible(wave32_8, nv, false));
+    try testing.expect(!wave32_4.isFeasible(amd, .single));
+    try testing.expect(!wave32_8.isFeasible(amd, .single));
+    try testing.expect(wave32_4.isFeasible(nv, .single));
+    try testing.expect(wave32_8.isFeasible(nv, .single));
 
     // Wave64 schedules feasible on both AMD Wave64 and NVIDIA Wave32.
-    try testing.expect(sched.isGemvFeasible(sched.default_q4_gemv_schedules[0], amd, false));
-    try testing.expect(sched.isGemvFeasible(sched.default_q4_gemv_schedules[0], nv, false));
+    try testing.expect(sched.default_q4_gemv_schedules[0].isFeasible(amd, .single));
+    try testing.expect(sched.default_q4_gemv_schedules[0].isFeasible(nv, .single));
 
     // Invalid zero / oversized subgroup count rejected cleanly.
-    try testing.expect(!sched.isGemvFeasible(.{ .rows_per_wg = 0, .wg_x = 64 }, amd, false));
-    try testing.expect(!sched.isGemvFeasible(.{ .rows_per_wg = 4, .wg_x = 0 }, amd, false));
-    try testing.expect(!sched.isGemvFeasible(.{ .rows_per_wg = 4, .wg_x = 2048 }, nv, false)); // 64 > 16 subgroups
+    try testing.expect(!(sched.GemvSchedule{ .rows_per_wg = 0, .wg_x = 64 }).isFeasible(amd, .single));
+    try testing.expect(!(sched.GemvSchedule{ .rows_per_wg = 4, .wg_x = 0 }).isFeasible(amd, .single));
+    try testing.expect(!(sched.GemvSchedule{ .rows_per_wg = 4, .wg_x = 2048 }).isFeasible(nv, .single)); // 64 > 16 subgroups
 }
 
 test "rankGemvSchedules prefers higher grid parallelism on small router vs LM head" {
@@ -245,8 +245,8 @@ test "rankGemvSchedules prefers higher grid parallelism on small router vs LM he
     var router_order: [sched.default_q4_gemv_schedules.len]usize = @splat(0);
     var lm_order: [sched.default_q4_gemv_schedules.len]usize = @splat(0);
 
-    const nr = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 128, 2816, false, &router_order);
-    const nl = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 262144, 2816, false, &lm_order);
+    const nr = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 128, 2816, .single, &router_order);
+    const nl = sched.rankGemvSchedules(&sched.default_q4_gemv_schedules, amd, 262144, 2816, .single, &lm_order);
     try testing.expectEqual(@as(usize, 11), nr); // 13 minus 2 Wave32 schedules
     try testing.expectEqual(@as(usize, 11), nl);
 
@@ -256,17 +256,649 @@ test "rankGemvSchedules prefers higher grid parallelism on small router vs LM he
     try testing.expect(l_top.rows_per_wg >= r_top.rows_per_wg);
 
     // Zero shapes return 0 cleanly without NaN or division by zero.
-    try testing.expectEqual(@as(f64, 0.0), sched.scoreGemv(r_top, amd, 0, 2816, false));
-    try testing.expectEqual(@as(f64, 0.0), sched.scoreGemv(r_top, amd, 128, 0, false));
+    try testing.expectEqual(@as(f64, 0.0), r_top.score(amd, 0, 2816, .single));
+    try testing.expectEqual(@as(f64, 0.0), r_top.score(amd, 128, 0, .single));
 }
 
-test "scoreGemv caps resident workgroups by shared memory capacity" {
+test "GemvSchedule.score caps resident workgroups by shared memory capacity" {
     var caps = sched.DeviceCaps.amdGfx90c();
     // Dual Gate+Up (8 rows, wg=64): smem = 8*16*2*4 = 1024 B (fits comfortably).
     // Constraining smem to 1024 B forces resident_wgs == 1 vs generous 64 KiB.
     const s = sched.GemvSchedule{ .rows_per_wg = 8, .wg_x = 64 };
-    const generous_score = sched.scoreGemv(s, caps, 2048, 2816, true);
+    const generous_score = s.score(caps, 2048, 2816, .dual_gate_up);
     caps.max_shared_mem_per_wg = 1024;
-    const tight_score = sched.scoreGemv(s, caps, 2048, 2816, true);
+    const tight_score = s.score(caps, 2048, 2816, .dual_gate_up);
     try testing.expect(generous_score > tight_score);
+}
+
+test "DeviceCaps exposes composable MatrixUnitKind, MemoryTopology, and memory_domain_id" {
+    const sim = sched.DeviceCaps.simDefault();
+    const amd = sched.DeviceCaps.amdGfx90c();
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    const m3 = sched.DeviceCaps.appleM3();
+
+    try testing.expectEqual(sched.MatrixUnitKind.none, sim.matrix_unit);
+    try testing.expectEqual(sched.MemoryTopology.unified_shared_bus, sim.memory_topology);
+    try testing.expectEqual(@as(u16, 0), sim.memory_domain_id);
+
+    try testing.expectEqual(sched.MatrixUnitKind.none, amd.matrix_unit);
+    try testing.expectEqual(sched.MemoryTopology.unified_shared_bus, amd.memory_topology);
+    try testing.expectEqual(@as(u16, 0), amd.memory_domain_id);
+
+    try testing.expectEqual(sched.MatrixUnitKind.nvidia_mma_m16n8k16_f16, nv.matrix_unit);
+    try testing.expectEqual(sched.MemoryTopology.discrete_pcie, nv.memory_topology);
+    try testing.expectEqual(@as(u16, 1), nv.memory_domain_id);
+
+    try testing.expectEqual(sched.MatrixUnitKind.apple_simdgroup_8x8_f16, m3.matrix_unit);
+    try testing.expectEqual(sched.MemoryTopology.unified_high_bw, m3.memory_topology);
+    try testing.expectEqual(@as(u16, 0), m3.memory_domain_id);
+}
+
+test "MmaGemmSchedule geometry helpers and curated 32-schedule bank are exact" {
+    try testing.expectEqual(@as(usize, 32), sched.default_mma_gemm_schedules.len);
+
+    // 0: 64x64x16, warps 2x2, pad=4 u32
+    const s0 = sched.default_mma_gemm_schedules[0];
+    try testing.expectEqual(@as(u32, 4), s0.warpCount());
+    try testing.expectEqual(@as(u32, 128), s0.threadsPerWg());
+    try testing.expectEqual(@as(u32, 32), s0.warpTileM());
+    try testing.expectEqual(@as(u32, 32), s0.warpTileN());
+    try testing.expectEqual(@as(u32, 2), s0.mmaM());
+    try testing.expectEqual(@as(u32, 4), s0.mmaN());
+    try testing.expectEqual(@as(u32, 1), s0.mmaK());
+    try testing.expectEqual(@as(u32, 12), s0.strideAWords());
+    try testing.expectEqual(@as(u32, 12), s0.strideBWords());
+    try testing.expectEqual(@as(?u32, 6144), s0.sharedBytesChecked());
+    try testing.expectEqual([3]u32{ 8, 8, 1 }, s0.gridDims(512, 512));
+    try testing.expectEqual([3]u32{ 2, 3, 1 }, s0.gridDims(131, 127));
+    // S21 (128x128x32 split_k=2) sets grid_z = 2.
+    try testing.expectEqual([3]u32{ 16, 16, 2 }, sched.default_mma_gemm_schedules[21].gridDims(2048, 2048));
+    // S20 (64x64x32 stages=3 cp_async) = exact 24 KiB static SMEM (4 CTAs/SM!).
+    try testing.expectEqual(@as(?u32, 24576), sched.default_mma_gemm_schedules[20].sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 0), sched.default_mma_gemm_schedules[20].dynamicSharedBytes());
+
+    // 7: 128x64x64, warps 4x2, pad=4 u32
+    const s7 = sched.default_mma_gemm_schedules[7];
+    try testing.expectEqual(@as(u32, 8), s7.warpCount());
+    try testing.expectEqual(@as(u32, 256), s7.threadsPerWg());
+    try testing.expectEqual(@as(u32, 32), s7.warpTileM());
+    try testing.expectEqual(@as(u32, 32), s7.warpTileN());
+    try testing.expectEqual(@as(u32, 2), s7.mmaM());
+    try testing.expectEqual(@as(u32, 4), s7.mmaN());
+    try testing.expectEqual(@as(u32, 4), s7.mmaK());
+    try testing.expectEqual(@as(u32, 36), s7.strideAWords());
+    try testing.expectEqual(@as(u32, 36), s7.strideBWords());
+    try testing.expectEqual(@as(?u32, 27648), s7.sharedBytesChecked());
+
+    // Every curated schedule obeys exact m16n8k16 divisibility, pipeline invariants, and smem limits.
+    for (sched.default_mma_gemm_schedules) |s| {
+        try testing.expectEqual(@as(u32, 0), s.bm % (s.warps_m * 16));
+        try testing.expectEqual(@as(u32, 0), s.bn % (s.warps_n * 8));
+        try testing.expectEqual(@as(u32, 0), s.bk % 16);
+        switch (s.pipeline) {
+            .sync_scalar => {
+                try testing.expectEqual(@as(u32, 1), s.stages);
+                try testing.expect(s.strideAWords() % 8 != 0);
+                try testing.expect(s.sharedBytesChecked().? <= 48 * 1024);
+            },
+            .staged2_reg_prefetch => {
+                try testing.expectEqual(@as(u32, 2), s.stages);
+                try testing.expect(s.strideAWords() % 8 != 0);
+                try testing.expect(s.sharedBytesChecked().? <= 48 * 1024);
+            },
+            .cp_async_ldmatrix => {
+                try testing.expect(s.stages >= 3);
+                try testing.expectEqual(@as(u32, 0), s.smem_pad_u32);
+                try testing.expect(s.sharedBytesChecked().? <= 99 * 1024);
+            },
+        }
+    }
+
+    // S11 (128x128x32 stages=3 cp_async) = exact 48.0 KiB static (0 dynamic bytes).
+    const s11 = sched.default_mma_gemm_schedules[11];
+    try testing.expectEqual(@as(?u32, 49152), s11.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 0), s11.dynamicSharedBytes());
+    // S12 (128x128x32 stages=4 cp_async) = exact 64.0 KiB dynamic.
+    const s12 = sched.default_mma_gemm_schedules[12];
+    try testing.expectEqual(@as(?u32, 65536), s12.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 65536), s12.dynamicSharedBytes());
+    // S15 (128x128x64 stages=3 cp_async) = exact 96.0 KiB dynamic.
+    const s15 = sched.default_mma_gemm_schedules[15];
+    try testing.expectEqual(@as(?u32, 98304), s15.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 98304), s15.dynamicSharedBytes());
+
+    // Double-buffered S8 (128x64x32, 4x2 warps, stages=2) doubles smem from 15 KiB to 30 KiB.
+    const s2 = sched.default_mma_gemm_schedules[2];
+    const s8 = sched.default_mma_gemm_schedules[8];
+    try testing.expectEqual(@as(u32, 1), s2.stages);
+    try testing.expectEqual(@as(u32, 2), s8.stages);
+    try testing.expectEqual(s2.sharedBytesChecked().? * 2, s8.sharedBytesChecked().?);
+    try testing.expectEqual(@as(?u32, 30720), s8.sharedBytesChecked());
+    // Zero stages rejected cleanly.
+    try testing.expectEqual(@as(?u32, null), (sched.MmaGemmSchedule{
+        .bm = 64,
+        .bn = 64,
+        .bk = 16,
+        .warps_m = 2,
+        .warps_n = 2,
+        .smem_pad_u32 = 4,
+        .stages = 0,
+    }).sharedBytesChecked());
+}
+
+test "MmaGemmSchedule.isFeasible rejects .none matrix units, accepts Apple simdgroup within 32 KiB incl. staging, and checks invalid/overflowing tiles" {
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    const amd = sched.DeviceCaps.amdGfx90c();
+    const m3 = sched.DeviceCaps.appleM3();
+
+    // All schedules feasible on sm_89 Tensor Cores.
+    for (sched.default_mma_gemm_schedules) |s| {
+        try testing.expect(s.isFeasible(nv));
+        // AMD gfx90c (.none) rejects ALL MMA schedules so callers fall back to scalar GEMM.
+        try testing.expect(!s.isFeasible(amd));
+    }
+    // Apple M3 accepts S0 (6144 + 4*1280 = 11264 <= 32768), rejects S8 (exceeds 32 KiB),
+    // and rejects ALL `.cp_async_ldmatrix` schedules (NVIDIA PTX-only).
+    try testing.expect(sched.default_mma_gemm_schedules[0].isFeasible(m3));
+    try testing.expect(!sched.default_mma_gemm_schedules[8].isFeasible(m3));
+    for (sched.default_mma_gemm_schedules[11..]) |s| {
+        try testing.expectEqual(sched.MmaPipelineMode.cp_async_ldmatrix, s.pipeline);
+        try testing.expect(!s.isFeasible(m3));
+    }
+    // Unsupported stages value (3) rejected cleanly.
+    try testing.expect(!(sched.MmaGemmSchedule{
+        .bm = 64,
+        .bn = 64,
+        .bk = 16,
+        .warps_m = 2,
+        .warps_n = 2,
+        .smem_pad_u32 = 4,
+        .stages = 3,
+    }).isFeasible(nv));
+    // Odd mmaN (bn=32, warps_n=4 -> mmaN=1; bn=96, warps_n=4 -> mmaN=3) rejected for cp_async_ldmatrix
+    // because paired `ldmatrix.x4.trans` reads two adjacent N-tiles (16 cols/warp) per call.
+    try testing.expect(!(sched.MmaGemmSchedule{
+        .bm = 64,
+        .bn = 32,
+        .bk = 32,
+        .warps_m = 2,
+        .warps_n = 4,
+        .smem_pad_u32 = 0,
+        .stages = 3,
+        .pipeline = .cp_async_ldmatrix,
+    }).isFeasible(nv));
+    try testing.expect(!(sched.MmaGemmSchedule{
+        .bm = 64,
+        .bn = 96,
+        .bk = 32,
+        .warps_m = 2,
+        .warps_n = 4,
+        .smem_pad_u32 = 0,
+        .stages = 3,
+        .pipeline = .cp_async_ldmatrix,
+    }).isFeasible(nv));
+
+    // Odd bk rejected.
+    try testing.expect(!(sched.MmaGemmSchedule{ .bm = 64, .bn = 64, .bk = 18, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 4 }).isFeasible(nv));
+    // Non-divisible warps_m/warps_n rejected.
+    try testing.expect(!(sched.MmaGemmSchedule{ .bm = 64, .bn = 64, .bk = 16, .warps_m = 3, .warps_n = 2, .smem_pad_u32 = 4 }).isFeasible(nv));
+    // Zero fields rejected.
+    try testing.expect(!(sched.MmaGemmSchedule{ .bm = 0, .bn = 64, .bk = 16, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 4 }).isFeasible(nv));
+    try testing.expect(!(sched.MmaGemmSchedule{ .bm = 64, .bn = 64, .bk = 16, .warps_m = 0, .warps_n = 2, .smem_pad_u32 = 4 }).isFeasible(nv));
+    // Overflowing shared memory rejected without trapping.
+    try testing.expect(!(sched.MmaGemmSchedule{ .bm = 0x8000_0000, .bn = 64, .bk = 16, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 4 }).isFeasible(nv));
+    // Tight shared memory rejects deep-K 128x64x64 (27 KiB) while keeping 64x64x16 (6 KiB).
+    var tight = nv;
+    tight.max_shared_mem_per_wg = 16 * 1024;
+    try testing.expect(sched.default_mma_gemm_schedules[0].isFeasible(tight));
+    try testing.expect(!sched.default_mma_gemm_schedules[7].isFeasible(tight));
+}
+
+test "rankMmaGemmSchedules returns empty on gfx90c and ranks large tiles ahead on sm_89 4096^3" {
+    const amd = sched.DeviceCaps.amdGfx90c();
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    var out: [sched.default_mma_gemm_schedules.len]usize = @splat(0);
+
+    try testing.expectEqual(@as(usize, 0), sched.rankMmaGemmSchedules(&sched.default_mma_gemm_schedules, amd, 4096, 4096, 4096, &out));
+
+    const n = sched.rankMmaGemmSchedules(&sched.default_mma_gemm_schedules, nv, 4096, 4096, 4096, &out);
+    try testing.expectEqual(sched.default_mma_gemm_schedules.len, n);
+
+    var prev = sched.default_mma_gemm_schedules[out[0]].score(nv, 4096, 4096, 4096);
+    for (out[1..n]) |idx| {
+        const cur = sched.default_mma_gemm_schedules[idx].score(nv, 4096, 4096, 4096);
+        try testing.expect(prev >= cur);
+        prev = cur;
+    }
+
+    // Large 4096^3 favors larger tiles (128x128 or 128x64) over smallest 64x64x16.
+    const top = sched.default_mma_gemm_schedules[out[0]];
+    try testing.expect(top.bm * top.bn > 64 * 64);
+
+    // Small 128x128x128 on 58 SMs prefers smaller tile (64x64 = 4 WGs) over 128x128 (1 WG).
+    const s_small_64 = sched.default_mma_gemm_schedules[0].score(nv, 128, 128, 128);
+    const s_small_128 = sched.default_mma_gemm_schedules[4].score(nv, 128, 128, 128);
+    try testing.expect(s_small_64 > s_small_128);
+
+    // Unpadded power-of-2 stride penalized vs bank-conflict-padded stride.
+    const unpadded = sched.MmaGemmSchedule{ .bm = 64, .bn = 64, .bk = 32, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 0 };
+    const padded = sched.MmaGemmSchedule{ .bm = 64, .bn = 64, .bk = 32, .warps_m = 2, .warps_n = 2, .smem_pad_u32 = 4 };
+    try testing.expect(padded.score(nv, 1024, 1024, 1024) > unpadded.score(nv, 1024, 1024, 1024));
+}
+
+test "MmaGemmSchedule.effectiveSharedBytes includes Apple MSL staging and drives occupancy score" {
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    const m3 = sched.DeviceCaps.appleM3();
+    const s0 = sched.default_mma_gemm_schedules[0]; // 64x64x16, 4 warps, 6144 B base
+
+    try testing.expectEqual(@as(?u32, 6144), s0.effectiveSharedBytes(nv));
+    try testing.expectEqual(@as(?u32, 6144 + 4 * 1280), s0.effectiveSharedBytes(m3));
+
+    // With max_shared_mem_per_wg = 22528 B on Apple M3:
+    // - Without staging (6144 B): floor(22528 / 6144) = 3 resident WGs.
+    // - With staging (11264 B): floor(22528 / 11264) = 2 resident WGs (lower occupancy score).
+    var m3_generous = m3;
+    m3_generous.max_shared_mem_per_wg = 45056; // 4 resident WGs even with staging
+    var m3_tight = m3;
+    m3_tight.max_shared_mem_per_wg = 22528; // 2 resident WGs with staging
+    try testing.expect(s0.score(m3_generous, 1024, 1024, 1024) > s0.score(m3_tight, 1024, 1024, 1024));
+}
+
+test "Auto-Scheduled Split-K ranks split_k>1 top on 512^3/1024^3/2048^3 and preserves split_k==1 on 4096^3" {
+    const rtx4090 = sched.DeviceCaps.nvidiaSm89(128);
+    const m3 = sched.DeviceCaps.appleM3();
+    var out: [sched.default_mma_gemm_schedules.len]usize = @splat(0);
+
+    // 1. Apple Metal rejects all split_k > 1 schedules; invalid split_k (0, 17, or sync_scalar) rejected on NVIDIA.
+    for (sched.default_mma_gemm_schedules) |s| {
+        if (s.split_k > 1) try testing.expect(!s.isFeasible(m3));
+    }
+    try testing.expect(!(sched.MmaGemmSchedule{
+        .bm = 128,
+        .bn = 128,
+        .bk = 32,
+        .warps_m = 4,
+        .warps_n = 2,
+        .smem_pad_u32 = 0,
+        .stages = 3,
+        .pipeline = .cp_async_ldmatrix,
+        .split_k = 0,
+    }).isFeasible(rtx4090));
+    try testing.expect(!(sched.MmaGemmSchedule{
+        .bm = 128,
+        .bn = 128,
+        .bk = 32,
+        .warps_m = 4,
+        .warps_n = 2,
+        .smem_pad_u32 = 0,
+        .stages = 3,
+        .pipeline = .cp_async_ldmatrix,
+        .split_k = 17,
+    }).isFeasible(rtx4090));
+    try testing.expect(!(sched.MmaGemmSchedule{
+        .bm = 64,
+        .bn = 64,
+        .bk = 32,
+        .warps_m = 2,
+        .warps_n = 2,
+        .smem_pad_u32 = 4,
+        .stages = 1,
+        .pipeline = .sync_scalar,
+        .split_k = 2,
+    }).isFeasible(rtx4090));
+
+    // 2. Small K (k=195 < bk*split_k=256 for S26 split_k=8) scores 0.0 and is excluded cleanly.
+    const s26 = sched.default_mma_gemm_schedules[26];
+    try testing.expectEqual(@as(f64, 0.0), s26.score(rtx4090, 131, 127, 195));
+    const n_odd = sched.rankMmaGemmSchedules(&sched.default_mma_gemm_schedules, rtx4090, 131, 127, 195, &out);
+    for (out[0..n_odd]) |idx| {
+        const s = sched.default_mma_gemm_schedules[idx];
+        if (s.split_k > 1) try testing.expect(195 >= s.bk * s.split_k);
+    }
+
+    // 3. 4096^3 on 128 SMs: split_k == 1 (128x128) stays ranked #1 (zero regression on 4096^3).
+    const n4096 = sched.rankMmaGemmSchedules(&sched.default_mma_gemm_schedules, rtx4090, 4096, 4096, 4096, &out);
+    try testing.expect(n4096 == sched.default_mma_gemm_schedules.len);
+    const top4096 = sched.default_mma_gemm_schedules[out[0]];
+    try testing.expectEqual(@as(u32, 1), top4096.split_k);
+    try testing.expectEqual(sched.MmaPipelineMode.cp_async_ldmatrix, top4096.pipeline);
+
+    // 4. 2048^3 on 128 SMs: split_k > 1 (or 64x64) ranks #1 ahead of 128x128 split_k=1.
+    const n2048 = sched.rankMmaGemmSchedules(&sched.default_mma_gemm_schedules, rtx4090, 2048, 2048, 2048, &out);
+    try testing.expect(n2048 > 0);
+    const top2048 = sched.default_mma_gemm_schedules[out[0]];
+    try testing.expect(top2048.split_k > 1 or (top2048.bm == 64 and top2048.bn == 64));
+
+    // 5. 1024^3 and 512^3 on 128 SMs: Split-K (split_k >= 4) ranks #1 to saturate all 128 SMs.
+    const n1024 = sched.rankMmaGemmSchedules(&sched.default_mma_gemm_schedules, rtx4090, 1024, 1024, 1024, &out);
+    try testing.expect(n1024 > 0);
+    try testing.expect(sched.default_mma_gemm_schedules[out[0]].split_k >= 4);
+
+    const n512 = sched.rankMmaGemmSchedules(&sched.default_mma_gemm_schedules, rtx4090, 512, 512, 512, &out);
+    try testing.expect(n512 > 0);
+    try testing.expect(sched.default_mma_gemm_schedules[out[0]].split_k >= 4);
+}
+
+test "2-wave 128x64 and 64x128 4-stage schedules (S27..S31) validate geometry, SMEM, and 2048^3 ranking" {
+    const rtx4090 = sched.DeviceCaps.nvidiaSm89(128);
+    const m3 = sched.DeviceCaps.appleM3();
+    try testing.expectEqual(@as(usize, 32), sched.default_mma_gemm_schedules.len);
+
+    // Exact shared-memory footprints (static <= 48 KiB vs opt-in dynamic 72 KiB for S30).
+    const s27 = sched.default_mma_gemm_schedules[27]; // 128x64x32 w=4x2 st=3 -> 36 KiB static
+    const s28 = sched.default_mma_gemm_schedules[28]; // 128x64x32 w=4x2 st=4 -> 48 KiB static
+    const s29 = sched.default_mma_gemm_schedules[29]; // 64x128x32 w=2x4 st=4 -> 48 KiB static
+    const s30 = sched.default_mma_gemm_schedules[30]; // 128x64x64 w=4x2 st=3 -> 72 KiB dynamic
+    const s31 = sched.default_mma_gemm_schedules[31]; // 128x64x32 w=2x2 st=4 -> 48 KiB static
+
+    try testing.expectEqual(@as(?u32, 36 * 1024), s27.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 0), s27.dynamicSharedBytes());
+    try testing.expectEqual(@as(?u32, 48 * 1024), s28.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 0), s28.dynamicSharedBytes());
+    try testing.expectEqual(@as(?u32, 48 * 1024), s29.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 0), s29.dynamicSharedBytes());
+    try testing.expectEqual(@as(?u32, 72 * 1024), s30.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 72 * 1024), s30.dynamicSharedBytes());
+    try testing.expectEqual(@as(?u32, 48 * 1024), s31.sharedBytesChecked());
+    try testing.expectEqual(@as(u32, 0), s31.dynamicSharedBytes());
+    try testing.expectEqual(@as(u32, 128), s31.threadsPerWg());
+    try testing.expectEqual(@as(u32, 16), s31.mmaM() * s31.mmaN());
+
+    // 512 CTAs on 2048^3 (2 full waves on 128 SMs at 2 CTAs/SM) with zero Split-K overhead.
+    try testing.expectEqual([3]u32{ 32, 16, 1 }, s28.gridDims(2048, 2048));
+    try testing.expectEqual([3]u32{ 16, 32, 1 }, s29.gridDims(2048, 2048));
+
+    // All S27..S31 feasible on sm_89 and rejected on Apple Metal.
+    for (sched.default_mma_gemm_schedules[27..32]) |s| {
+        try testing.expect(s.isFeasible(rtx4090));
+        try testing.expect(!s.isFeasible(m3));
+    }
+
+    // 4-stage S28/S29 outscore 3-stage S27/S16 at identical 2 CTAs/SM occupancy on 2048^3.
+    try testing.expect(s28.score(rtx4090, 2048, 2048, 2048) > s27.score(rtx4090, 2048, 2048, 2048));
+    try testing.expect(s29.score(rtx4090, 2048, 2048, 2048) > sched.default_mma_gemm_schedules[16].score(rtx4090, 2048, 2048, 2048));
+    // And on 4096^3, 2-CTA/SM S11/S17 still outscore 1-CTA/SM 4-stage S12.
+    try testing.expect(sched.default_mma_gemm_schedules[11].score(rtx4090, 4096, 4096, 4096) > sched.default_mma_gemm_schedules[12].score(rtx4090, 4096, 4096, 4096));
+}
+
+test "swizzleChunk16 is bijective on every row and 0-way bank-conflict-free for cp.async and ldmatrix" {
+    inline for ([_]u32{ 2, 4, 8, 16, 32 }) |C| {
+        // 1. Bijectivity on every row r in 0..31.
+        for (0..32) |r_u| {
+            const r: u32 = @intCast(r_u);
+            var seen: u64 = 0;
+            for (0..C) |c_u| {
+                const c: u32 = @intCast(c_u);
+                const sw = sched.swizzleChunk16(C, r, c);
+                try testing.expect(sw < C);
+                const bit = @as(u64, 1) << @intCast(sw);
+                try testing.expectEqual(@as(u64, 0), seen & bit);
+                seen |= bit;
+            }
+            try testing.expectEqual((@as(u64, 1) << @intCast(C)) - 1, seen);
+        }
+
+        // 2. ldmatrix bank-conflict freedom: for every base row multiple of 8 and every fixed
+        //    16-byte chunk column `c`, the 8 rows r = base + 0..7 hit all 8 distinct 16-byte
+        //    bank groups `0..7` (0-way bank conflicts across all 32 banks!).
+        for (0..4) |blk| {
+            const r_base: u32 = @intCast(blk * 8);
+            for (0..C) |c_u| {
+                const c: u32 = @intCast(c_u);
+                var bg_mask: u8 = 0;
+                for (0..8) |dr| {
+                    const r = r_base + @as(u32, @intCast(dr));
+                    const flat_c16 = r * C + sched.swizzleChunk16(C, r, c);
+                    const bg: u3 = @truncate(flat_c16 & 7);
+                    const bit = @as(u8, 1) << bg;
+                    try testing.expectEqual(@as(u8, 0), bg_mask & bit);
+                    bg_mask |= bit;
+                }
+                try testing.expectEqual(@as(u8, 0xff), bg_mask);
+            }
+        }
+
+        // 3. cp.async 16-byte store bank-conflict freedom: any group of 8 consecutive threads
+        //    (covering 128 bytes) hits all 8 distinct 16-byte bank groups `0..7`.
+        for (0..4) |g| {
+            var bg_mask: u8 = 0;
+            for (0..8) |t| {
+                const linear_c16: u32 = @intCast(g * 8 + t);
+                const r = linear_c16 / C;
+                const c = linear_c16 % C;
+                const flat_c16 = r * C + sched.swizzleChunk16(C, r, c);
+                const bg: u3 = @truncate(flat_c16 & 7);
+                const bit = @as(u8, 1) << bg;
+                try testing.expectEqual(@as(u8, 0), bg_mask & bit);
+                bg_mask |= bit;
+            }
+            try testing.expectEqual(@as(u8, 0xff), bg_mask);
+        }
+    }
+}
+
+test "Backend.cpu and CpuDeviceCaps presets expose valid heterogeneous capabilities" {
+    try testing.expectEqual(sched.Backend.cpu, @as(sched.Backend, .cpu));
+
+    const ryzen = sched.CpuDeviceCaps.ryzen5700g();
+    try testing.expectEqual(@as(u32, 8), ryzen.physical_cores);
+    try testing.expectEqual(@as(u32, 16), ryzen.logical_threads);
+    try testing.expectEqual(@as(u32, 256), ryzen.simd_width_bits);
+    try testing.expectEqual(@as(u32, 512 * 1024), ryzen.l2_cache_bytes);
+    try testing.expectEqual(@as(u32, 16 * 1024 * 1024), ryzen.l3_cache_bytes);
+    try testing.expectEqual(sched.MemoryTopology.unified_shared_bus, ryzen.memory_topology);
+    try testing.expectEqual(@as(u16, 0), ryzen.memory_domain_id);
+    try testing.expect(ryzen.effectivePeakGflopsF32() > 100.0);
+    try testing.expect(ryzen.effectiveMemBwGbps() >= 30.0);
+
+    const host = sched.CpuDeviceCaps.hostDiscrete(12, 512);
+    try testing.expectEqual(@as(u32, 12), host.physical_cores);
+    try testing.expectEqual(@as(u32, 512), host.simd_width_bits);
+    try testing.expectEqual(sched.MemoryTopology.discrete_pcie, host.memory_topology);
+    try testing.expectEqual(@as(u16, 0), host.memory_domain_id);
+    try testing.expect(host.effectivePeakGflopsF32() > ryzen.effectivePeakGflopsF32());
+}
+
+test "CpuDeviceCaps.domainRelation distinguishes unified shared bus/Apple Silicon from discrete PCIe VRAM" {
+    const ryzen = sched.CpuDeviceCaps.ryzen5700g();
+    const vega = sched.DeviceCaps.amdGfx90c();
+    try testing.expectEqual(sched.DomainRelation.same_memory_domain, ryzen.domainRelation(vega));
+
+    var apple_cpu = sched.CpuDeviceCaps.ryzen5700g();
+    apple_cpu.simd_width_bits = 128;
+    apple_cpu.memory_topology = .unified_high_bw;
+    apple_cpu.memory_domain_id = 0;
+    const m3 = sched.DeviceCaps.appleM3();
+    try testing.expectEqual(sched.DomainRelation.same_memory_domain, apple_cpu.domainRelation(m3));
+
+    const host = sched.CpuDeviceCaps.hostDiscrete(8, 256);
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    try testing.expectEqual(sched.DomainRelation.independent_memory_domains, host.domainRelation(nv));
+
+    // Even if a discrete GPU leaves memory_domain_id=0, discrete_pcie topology separates domains.
+    var nv_dom0 = nv;
+    nv_dom0.memory_domain_id = 0;
+    try testing.expectEqual(sched.DomainRelation.independent_memory_domains, host.domainRelation(nv_dom0));
+}
+
+test "OpProfile.workloadClass separates launch-bound, compute-bound, and bandwidth-bound ops" {
+    // 64^3 GEMM = 524,288 FLOPs <= 1M threshold -> launch_bound (CPU avoids ~50us GPU dispatch).
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, sched.OpProfile.gemm_f32.workloadClass(64, 64, 64));
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, sched.OpProfile.gemm_f16.workloadClass(32, 32, 32));
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, sched.OpProfile.gemm_f32.workloadClass(0, 1024, 1024));
+
+    // High arithmetic-intensity GEMM -> compute_bound.
+    try testing.expectEqual(sched.WorkloadClass.compute_bound, sched.OpProfile.gemm_f32.workloadClass(128, 128, 128));
+    try testing.expectEqual(sched.WorkloadClass.compute_bound, sched.OpProfile.gemm_f32.workloadClass(1024, 1024, 1024));
+    try testing.expectEqual(sched.WorkloadClass.compute_bound, sched.OpProfile.gemm_f16.workloadClass(2048, 2048, 2048));
+
+    // Skinny decode GEMM (m <= 16) -> bandwidth_bound despite large total FLOPs.
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.OpProfile.gemm_f32.workloadClass(8, 4096, 4096));
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.OpProfile.gemm_f16.workloadClass(16, 4096, 4096));
+
+    // Q4 GEMV / MoE experts / RMSNorm / elemwise.
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, sched.OpProfile.gemv_q4.workloadClass(128, 1, 2816));
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.OpProfile.gemv_q4.workloadClass(2816, 1, 2816));
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.OpProfile.moe_experts_q4.workloadClass(8, 704, 2816));
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, sched.OpProfile.rmsnorm.workloadClass(2816, 1, 1));
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.OpProfile.elemwise.workloadClass(2_000_000, 1, 1));
+}
+
+test "HeteroPlan.splitRows is aligned, exact-sum, and overflow-safe" {
+    const cpu_plan = sched.HeteroPlan{
+        .target = .cpu_only,
+        .gpu_share_pct = 0,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .launch_bound,
+        .cpu_threads = 1,
+    };
+    const s_cpu = cpu_plan.splitRows(1024, 64);
+    try testing.expectEqual(@as(u32, 0), s_cpu.gpu_rows);
+    try testing.expectEqual(@as(u32, 1024), s_cpu.cpu_rows);
+
+    const gpu_plan = sched.HeteroPlan{
+        .target = .gpu_only,
+        .gpu_share_pct = 100,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .bandwidth_bound,
+        .cpu_threads = 0,
+    };
+    const s_gpu = gpu_plan.splitRows(1024, 64);
+    try testing.expectEqual(@as(u32, 1024), s_gpu.gpu_rows);
+    try testing.expectEqual(@as(u32, 0), s_gpu.cpu_rows);
+
+    const split50 = sched.HeteroPlan{
+        .target = .hetero_split,
+        .gpu_share_pct = 50,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .compute_bound,
+        .cpu_threads = 16,
+    };
+    const s50 = split50.splitRows(1024, 64);
+    try testing.expectEqual(@as(u32, 512), s50.gpu_rows);
+    try testing.expectEqual(@as(u32, 512), s50.cpu_rows);
+
+    const split65 = sched.HeteroPlan{
+        .target = .hetero_split,
+        .gpu_share_pct = 65,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .compute_bound,
+        .cpu_threads = 16,
+    };
+    const s65 = split65.splitRows(1024, 64);
+    try testing.expectEqual(@as(u32, 0), s65.gpu_rows % 64);
+    try testing.expectEqual(@as(u32, 1024), s65.gpu_rows + s65.cpu_rows);
+    try testing.expect(s65.gpu_rows > 512 and s65.gpu_rows < 1024);
+
+    // MoE expert split with align_rows = 1.
+    const split75 = sched.HeteroPlan{
+        .target = .hetero_split,
+        .gpu_share_pct = 75,
+        .domain_relation = .independent_memory_domains,
+        .workload_class = .bandwidth_bound,
+        .cpu_threads = 8,
+    };
+    const s_moe = split75.splitRows(8, 1);
+    try testing.expectEqual(@as(u32, 6), s_moe.gpu_rows);
+    try testing.expectEqual(@as(u32, 2), s_moe.cpu_rows);
+
+    // Non-multiple total_rows still aligns gpu_rows to align_rows.
+    const split85 = sched.HeteroPlan{
+        .target = .hetero_split,
+        .gpu_share_pct = 85,
+        .domain_relation = .independent_memory_domains,
+        .workload_class = .compute_bound,
+        .cpu_threads = 8,
+    };
+    const s_odd = split85.splitRows(120, 64);
+    try testing.expectEqual(@as(u32, 0), s_odd.gpu_rows % 64);
+    try testing.expectEqual(@as(u32, 120), s_odd.gpu_rows + s_odd.cpu_rows);
+
+    // Zero total_rows and maxInt(u32) overflow safety.
+    const s_zero = split50.splitRows(0, 64);
+    try testing.expectEqual(@as(u32, 0), s_zero.gpu_rows);
+    try testing.expectEqual(@as(u32, 0), s_zero.cpu_rows);
+
+    const max_rows: u32 = 0xFFFF_FFFF;
+    const s_max = split65.splitRows(max_rows, 64);
+    try testing.expectEqual(@as(u32, 0), s_max.gpu_rows % 64);
+    try testing.expectEqual(max_rows, s_max.gpu_rows + s_max.cpu_rows);
+}
+
+test "rankHeteroPlans enforces roofline physics for launch-bound, shared-bus BW, independent BW, and compute-bound workloads" {
+    try testing.expectEqual(@as(usize, 7), sched.default_hetero_gpu_shares.len);
+
+    const ryzen = sched.CpuDeviceCaps.ryzen5700g();
+    const vega = sched.DeviceCaps.amdGfx90c();
+    const host = sched.CpuDeviceCaps.hostDiscrete(8, 256);
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+    const default_plan = sched.HeteroPlan{
+        .target = .cpu_only,
+        .gpu_share_pct = 0,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .launch_bound,
+        .cpu_threads = 1,
+    };
+    var plans: [8]sched.HeteroPlan = @splat(default_plan);
+
+    // 1. Launch-bound 64^3 GEMM -> cpu_only #1 (single-threaded to avoid spawn overhead), gpu_only #2.
+    const n_launch = sched.rankHeteroPlans(ryzen, vega, .gemm_f32, 64, 64, 64, .auto, &plans);
+    try testing.expectEqual(@as(usize, 2), n_launch);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[0].target);
+    try testing.expectEqual(@as(u8, 0), plans[0].gpu_share_pct);
+    try testing.expectEqual(@as(u16, 1), plans[0].cpu_threads);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[1].target);
+    try testing.expectEqual(@as(u8, 100), plans[1].gpu_share_pct);
+    try testing.expectEqual(@as(u16, 0), plans[1].cpu_threads);
+
+    // 2. Bandwidth-bound + same memory domain (5700G APU MoE Q4 decode) -> gpu_only #1, cpu_only #2, ZERO hetero_split!
+    const n_shared_bw = sched.rankHeteroPlans(ryzen, vega, .moe_experts_q4, 8, 704, 2816, .auto, &plans);
+    try testing.expectEqual(@as(usize, 2), n_shared_bw);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[0].target);
+    try testing.expectEqual(@as(u8, 100), plans[0].gpu_share_pct);
+    try testing.expectEqual(sched.DomainRelation.same_memory_domain, plans[0].domain_relation);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[1].target);
+    try testing.expectEqual(@as(u8, 0), plans[1].gpu_share_pct);
+
+    // 3. Bandwidth-bound + independent memory domains (host RAM + discrete VRAM MoE Q4) -> hetero_split #1!
+    const n_indep_bw = sched.rankHeteroPlans(host, nv, .moe_experts_q4, 8, 704, 2816, .auto, &plans);
+    try testing.expectEqual(@as(usize, 7), n_indep_bw);
+    try testing.expectEqual(sched.ExecTarget.hetero_split, plans[0].target);
+    try testing.expectEqual(sched.DomainRelation.independent_memory_domains, plans[0].domain_relation);
+    try testing.expect(plans[0].gpu_share_pct >= 65 and plans[0].gpu_share_pct <= 85);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[5].target);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[6].target);
+
+    // 4. Compute-bound 1024^3 FP32 GEMM on 5700G APU -> hetero_split #1 ahead of gpu_only and cpu_only!
+    const n_apu_gemm = sched.rankHeteroPlans(ryzen, vega, .gemm_f32, 1024, 1024, 1024, .auto, &plans);
+    try testing.expectEqual(@as(usize, 7), n_apu_gemm);
+    try testing.expectEqual(sched.ExecTarget.hetero_split, plans[0].target);
+    try testing.expect(plans[0].gpu_share_pct == 50 or plans[0].gpu_share_pct == 65);
+    try testing.expectEqual(@as(u16, 16), plans[0].cpu_threads);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[5].target);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[6].target);
+
+    // 5. Explicit override policies honor caller intent unconditionally.
+    const n_ov_gpu = sched.rankHeteroPlans(ryzen, vega, .gemm_f32, 64, 64, 64, .gpu_only, &plans);
+    try testing.expectEqual(@as(usize, 1), n_ov_gpu);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[0].target);
+    try testing.expectEqual(@as(u8, 100), plans[0].gpu_share_pct);
+
+    const n_ov_cpu = sched.rankHeteroPlans(ryzen, vega, .gemm_f32, 2048, 2048, 2048, .cpu_only, &plans);
+    try testing.expectEqual(@as(usize, 1), n_ov_cpu);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[0].target);
+    try testing.expectEqual(@as(u8, 0), plans[0].gpu_share_pct);
+
+    const n_ov_split = sched.rankHeteroPlans(ryzen, vega, .moe_experts_q4, 8, 704, 2816, .hetero_split, &plans);
+    try testing.expectEqual(@as(usize, 5), n_ov_split);
+    for (plans[0..n_ov_split]) |p| {
+        try testing.expectEqual(sched.ExecTarget.hetero_split, p.target);
+        try testing.expect(p.gpu_share_pct > 0 and p.gpu_share_pct < 100);
+    }
+
+    // 6. Truncated output buffer returns top-K cleanly without overflow.
+    var top2: [2]sched.HeteroPlan = @splat(default_plan);
+    const n_top2 = sched.rankHeteroPlans(ryzen, vega, .gemm_f32, 1024, 1024, 1024, .auto, &top2);
+    try testing.expectEqual(@as(usize, 2), n_top2);
+    try testing.expectEqual(plans[0].gpu_share_pct, top2[0].gpu_share_pct);
 }

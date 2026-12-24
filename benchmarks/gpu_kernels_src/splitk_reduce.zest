@@ -1,0 +1,51 @@
+//! Core Zest (`.zest`, `-fzest`-verified) deterministic Split-K FP32 reduction kernel.
+//!
+//! Why: Sums `split_k` partial GEMM output slices `[split_k, M * N]` produced by Split-K
+//! Tensor Core schedules into the final row-major `[M * N]` output buffer `out` in a fixed
+//! `s = 0..split_k-1` order with 100% coalesced 128-byte reads/writes and zero atomics.
+//!
+//! How:
+//! - Compiles zero-LLVM through `-fzest -> AIR -> ZestSSA -> PTX 7.8` with zero raw pointers.
+//! - Uses a 40-byte padding-free `SplitKReducePush` matching `std.zest.pod.isPod`.
+//! - Overflow-free `u64` bounds check (`mn * split_k <= workspace.len()`) guards all loads.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant layout shared by host and Split-K reduction kernel (40 B).
+pub const SplitKReducePush = extern struct {
+    workspace: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    mn: u32,
+    split_k: u32,
+};
+
+pub const workgroup_x: u32 = 256;
+
+const pc = gk.PushRoot(SplitKReducePush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = workgroup_x, .y = 1, .z = 1 } }) void {
+    const ws = pc.field("workspace");
+    const out = pc.field("out");
+    const mn = pc.field("mn");
+    const split_k = pc.field("split_k");
+
+    const total_ws: u64 = @as(u64, mn) *% @as(u64, split_k);
+    const bad = (@intFromBool(mn == 0) |
+        @intFromBool(split_k == 0) |
+        @intFromBool(total_ws > @as(u64, ws.len())) |
+        @intFromBool(mn > out.len())) != 0;
+    if (bad) return;
+
+    const idx = gk.Dispatch.globalIdX();
+    if (idx >= mn) return;
+
+    var acc: f32 = 0.0;
+    var s: u32 = 0;
+    var off: u32 = idx;
+    while (s < split_k) : (s +%= 1) {
+        acc += ws.load(off);
+        off +%= mn;
+    }
+    out.store(idx, acc);
+}

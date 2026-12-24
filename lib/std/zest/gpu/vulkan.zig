@@ -2014,6 +2014,14 @@ fn deriveVulkanCaps(props: VkPhysicalDeviceProperties, dev_type: DeviceType) sch
         .integrated_gpu => 1024 * 1024,
         else => 256 * 1024,
     };
+    const memory_topology: schedule.MemoryTopology = switch (dev_type) {
+        .discrete_gpu => .discrete_pcie,
+        .integrated_gpu, .virtual_gpu, .cpu, .other => .unified_shared_bus,
+    };
+    const memory_domain_id: u16 = switch (dev_type) {
+        .discrete_gpu => 1,
+        .integrated_gpu, .virtual_gpu, .cpu, .other => 0,
+    };
     return .{
         .backend = .vulkan,
         .arch_id = props.deviceID,
@@ -2023,6 +2031,9 @@ fn deriveVulkanCaps(props: VkPhysicalDeviceProperties, dev_type: DeviceType) sch
         .max_threads_per_wg = @min(props.limits.maxComputeWorkGroupInvocations, props.limits.maxComputeWorkGroupSize[0]),
         .regs_per_cu = 65536,
         .l2_cache_bytes = l2_est,
+        .matrix_unit = .none,
+        .memory_topology = memory_topology,
+        .memory_domain_id = memory_domain_id,
     };
 }
 

@@ -904,7 +904,7 @@ pub fn select(
                         for (insts[pos + 1 .. cur_pos]) |mid_id| {
                             const mid = func.instConst(mid_id);
                             switch (mid.op) {
-                                .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => {
+                                .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => {
                                     safe = false;
                                     break;
                                 },
@@ -993,7 +993,7 @@ pub fn select(
                 for (insts[ld_pos + 1 .. st_pos]) |mid_id| {
                     const mid = func.instConst(mid_id);
                     switch (mid.op) {
-                        .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => {
+                        .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => {
                             safe = false;
                             break;
                         },
@@ -1071,7 +1071,7 @@ pub fn select(
                     for (insts[pos + 1 .. cur_pos]) |mid_id| {
                         const mid = func.instConst(mid_id);
                         switch (mid.op) {
-                            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => {
+                            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => {
                                 safe = false;
                                 break;
                             },
@@ -1170,6 +1170,10 @@ pub fn select(
                     .rem_s,
                     .gpu_barrier,
                     .gpu_subgroup,
+                    .gpu_mma,
+                    .gpu_cp_async,
+                    .gpu_cp_async_ctl,
+                    .gpu_ldmatrix,
                     .gpu_atomic,
                     .atomic_rmw,
                     .atomic_cmpxchg,
@@ -1198,9 +1202,19 @@ pub fn select(
             const iid = work.pop().?;
             const inst = func.instConst(iid);
             switch (inst.op) {
-                .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+                .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_cp_async_ctl, .trap, .unreach => {},
                 .asm_barrier, .a64_xpaclri, .a64_capture_context => try dh.mark(inst.data.un.a),
                 .gpu_subgroup => try dh.mark(inst.data.gpu_subgroup.a),
+                .gpu_mma => {
+                    for (func.extraInsts(inst.data.gpu_mma.args)) |aid| try dh.mark(aid);
+                },
+                .gpu_mma_extract => try dh.mark(inst.data.gpu_mma_extract.mma),
+                .gpu_cp_async => {
+                    try dh.mark(inst.data.gpu_cp_async.dst_shared);
+                    try dh.mark(inst.data.gpu_cp_async.src_global);
+                },
+                .gpu_ldmatrix => try dh.mark(inst.data.gpu_ldmatrix.ptr),
+                .gpu_ldmatrix_extract => try dh.mark(inst.data.gpu_ldmatrix_extract.tok),
                 .gpu_atomic => {
                     try dh.mark(inst.data.gpu_atomic.ptr);
                     try dh.mark(inst.data.gpu_atomic.val);
@@ -1866,7 +1880,7 @@ fn isBarrierFreeBetween(func: *const Func, blk_insts: []const InstId, cand_id: I
     for (blk_insts[pos + 1 .. end_idx]) |mid_id| {
         const mid = func.instConst(mid_id);
         switch (mid.op) {
-            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .tls_addr, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => return false,
+            .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .tls_addr, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .gpu_barrier, .gpu_subgroup, .gpu_mma, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .asm_barrier, .a64_isb, .a64_capture_context, .trap, .unreach => return false,
             .load => if (mid.data.load.flags.is_volatile or mid.data.load.flags.is_atomic) return false,
             .vload_ext => if (mid.data.vload_ext.flags.is_volatile or mid.data.vload_ext.flags.is_atomic) return false,
             else => {},
@@ -2267,7 +2281,7 @@ fn forEachEffectiveOperand(
 ) void {
     const inst = func.instConst(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_cp_async_ctl, .trap, .unreach => {},
         .load => {
             const allow_uav = fusion.opts.allow_abs_sym_sib and !inst.ty.isFloat() and !inst.ty.isVector();
             visitReadMemAddr(func, inst.data.load.ptr, inst.data.load.off, fusion.use_counts, allow_uav, ctx, visitFn);
@@ -4773,7 +4787,7 @@ const Ctx = struct {
                     .{ .vreg = c_v, .kind = .use },
                 }, .{});
             },
-            .fexp, .f16_to_f32 => return error.Unsupported,
+            .fexp, .f16_to_f32, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
             .fneg, .fabs, .fsqrt => {
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.un.a);

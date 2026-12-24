@@ -27,12 +27,24 @@ const builtin = @import("builtin");
 const schedule = @import("schedule.zest");
 
 /// Errors returned directly by `autotune` helpers.
-pub const AutotuneError = error{
+pub const Error = error{
     NoViableCandidate,
     InvalidCacheDir,
     PathTooLong,
     BufferTooSmall,
     OutOfMemory,
+};
+
+/// Cache lookup policy controlling whether `tune` reuses or bypasses persisted disk entries.
+pub const TunePolicy = enum(u8) {
+    cached,
+    force_retune,
+};
+
+/// Provenance of the schedule returned by `tune` (composable enum replacing `bool`).
+pub const TuneSource = enum(u8) {
+    tuned,
+    cache_hit,
 };
 
 /// Identifying tuple forming a deterministic disk-cache key for one kernel shape.
@@ -53,8 +65,8 @@ pub const TuneOptions = struct {
     key: CacheKey,
     /// Maximum number of ranked candidates to invoke `bench_fn` on during a miss.
     max_trials: usize = 8,
-    /// When `true`, ignores any existing disk cache entry and re-measures from scratch.
-    force_retune: bool = false,
+    /// `.cached` reuses valid disk entries; `.force_retune` ignores disk cache and re-measures.
+    policy: TunePolicy = .cached,
 };
 
 /// Winning schedule summary returned by `tune`.
@@ -63,8 +75,8 @@ pub const TuneResult = struct {
     best_idx: usize,
     /// Measured (or cached) median/best kernel latency in microseconds.
     best_us: f64,
-    /// `true` when loaded from disk cache without invoking `bench_fn`.
-    from_cache: bool,
+    /// Whether this result came from a disk cache hit (`.cache_hit`) or live benchmarking (`.tuned`).
+    source: TuneSource,
     /// Number of candidates that completed `bench_fn` cleanly during this call.
     trials_run: usize,
 };
@@ -106,11 +118,22 @@ fn fnv1aUpdateU32(h: *u64, v: u32) void {
     fnv1aUpdate(h, &buf);
 }
 
+/// Feeds a `u16` in fixed little-endian byte order into an FNV-1a hash state.
+fn fnv1aUpdateU16(h: *u64, v: u16) void {
+    var buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &buf, v, .little);
+    fnv1aUpdate(h, &buf);
+}
+
 /// Computes a deterministic 64-bit FNV-1a hash covering the full `CacheKey`,
-/// including every scheduling-relevant `DeviceCaps` field and exact kernel name.
+/// including every scheduling-relevant `DeviceCaps` field (backend, matrix unit,
+/// memory topology/domain, limits) and exact kernel name.
 fn hashCacheKey(key: CacheKey) u64 {
     var h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1aUpdate(&h, &.{@backingInt(key.caps.backend)});
+    fnv1aUpdate(&h, &.{@backingInt(key.caps.matrix_unit)});
+    fnv1aUpdate(&h, &.{@backingInt(key.caps.memory_topology)});
+    fnv1aUpdateU16(&h, key.caps.memory_domain_id);
     fnv1aUpdateU32(&h, key.caps.arch_id);
     fnv1aUpdateU32(&h, key.caps.subgroup_size);
     fnv1aUpdateU32(&h, key.caps.cu_count);
@@ -126,7 +149,7 @@ fn hashCacheKey(key: CacheKey) u64 {
 }
 
 /// Trims trailing path separators and rejects empty or NUL-containing `cache_dir` values.
-fn validateCacheDir(cache_dir: []const u8) AutotuneError![]const u8 {
+fn validateCacheDir(cache_dir: []const u8) Error![]const u8 {
     if (std.mem.indexOfScalar(u8, cache_dir, 0) != null) return error.InvalidCacheDir;
     const trimmed_ws = std.mem.trim(u8, cache_dir, " \t\r\n");
     const trimmed = std.mem.trimEnd(u8, trimmed_ws, "/\\");
@@ -139,7 +162,7 @@ fn validateCacheDir(cache_dir: []const u8) AutotuneError![]const u8 {
 /// Format: `<backend>_<arch_id>_<cu_count>_<sanitized_kernel>_<m>x<n>x<k>`.
 /// All non-alphanumeric characters (other than `_`/`-`) are replaced with `_` so
 /// path traversal tokens like `../../` can never escape `cache_dir`.
-pub fn formatCacheKey(out: []u8, key: CacheKey) AutotuneError![]const u8 {
+pub fn formatCacheKey(out: []u8, key: CacheKey) Error![]const u8 {
     var name_buf: [64]u8 = undefined;
     const raw_len = @min(key.kernel_name.len, name_buf.len);
     for (0..raw_len) |i| {
@@ -158,7 +181,7 @@ pub fn formatCacheKey(out: []u8, key: CacheKey) AutotuneError![]const u8 {
 }
 
 /// Formats just the sanitized `.sched` basename (`<key>_<hash16>.sched`) into `out`.
-fn formatCacheFileName(out: []u8, key: CacheKey) AutotuneError![]const u8 {
+fn formatCacheFileName(out: []u8, key: CacheKey) Error![]const u8 {
     var key_buf: [192]u8 = undefined;
     const key_str = try formatCacheKey(&key_buf, key);
     const hash = hashCacheKey(key);
@@ -172,7 +195,7 @@ pub fn cacheFilePath(
     allocator: std.mem.Allocator,
     cache_dir: []const u8,
     key: CacheKey,
-) AutotuneError![]u8 {
+) Error![]u8 {
     const trimmed_dir = try validateCacheDir(cache_dir);
     var name_buf: [256]u8 = undefined;
     const file_name = try formatCacheFileName(&name_buf, key);
@@ -314,7 +337,7 @@ fn storeCached(io: std.Io, cache_dir: []const u8, key: CacheKey, best_idx: usize
 
 /// Runs disk-cached auto-tuning over `candidates` using `bench_fn(ctx, candidate_idx)`.
 ///
-/// On a cache hit (when `cache_dir != null` and `!force_retune`), returns immediately
+/// On a cache hit (when `cache_dir != null` and `opts.policy == .cached`), returns immediately
 /// without invoking `bench_fn`. On a miss, benchmarks up to `opts.max_trials` candidates,
 /// skipping any candidate whose `bench_fn` returns an error or non-finite/non-positive
 /// latency, atomically caches the fastest winner, and returns `TuneResult`.
@@ -324,7 +347,7 @@ pub fn tune(
     candidates: []const usize,
     ctx: Ctx,
     bench_fn: *const fn (Ctx, usize) anyerror!f64,
-) AutotuneError!TuneResult {
+) Error!TuneResult {
     if (candidates.len == 0) return error.NoViableCandidate;
 
     const valid_cache_dir: ?[]const u8 = if (opts.cache_dir) |raw_dir|
@@ -333,13 +356,13 @@ pub fn tune(
         null;
     const io = resolveIo(opts.io);
 
-    if (!opts.force_retune) {
+    if (opts.policy == .cached) {
         if (valid_cache_dir) |dir| {
             if (loadCached(io, dir, opts.key, candidates)) |hit| {
                 return .{
                     .best_idx = hit.schedule_idx,
                     .best_us = hit.measured_us,
-                    .from_cache = true,
+                    .source = .cache_hit,
                     .trials_run = 0,
                 };
             }
@@ -372,7 +395,7 @@ pub fn tune(
     return .{
         .best_idx = best_idx,
         .best_us = best_us,
-        .from_cache = false,
+        .source = .tuned,
         .trials_run = trials_run,
     };
 }
