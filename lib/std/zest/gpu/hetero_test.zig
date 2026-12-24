@@ -563,3 +563,630 @@ test "q4GemvRows decodes negative, zero, and subnormal FP16 scales identically t
         }
     }
 }
+
+fn fillDeterministicF16(buf: []u16, seed: u32) void {
+    var s: u32 = seed;
+    for (buf) |*dst| {
+        s = s *% 1664525 +% 1013904223;
+        const v: i32 = @as(i32, @intCast((s >> 16) & 0x1f)) - 16;
+        const f: f32 = @as(f32, @floatFromInt(v)) * 0.0625;
+        dst.* = @bitCast(@as(f16, @floatCast(f)));
+    }
+}
+
+fn refGemmF16NtRect(
+    a: []const f32,
+    w_f16: []const u16,
+    c: []f32,
+    m_start: u32,
+    m_count: u32,
+    n_start: u32,
+    n_count: u32,
+    n_total: u32,
+    k: u32,
+    accum: cpu_exec.AccumMode,
+) void {
+    const nu: usize = n_total;
+    const ku: usize = k;
+    var row: usize = m_start;
+    const row_end: usize = @as(usize, m_start) + @as(usize, m_count);
+    const col_end: usize = @as(usize, n_start) + @as(usize, n_count);
+    while (row < row_end) : (row += 1) {
+        var col: usize = n_start;
+        while (col < col_end) : (col += 1) {
+            var acc: f64 = switch (accum) {
+                .overwrite => 0.0,
+                .add_residual => @as(f64, c[row * nu + col]),
+            };
+            var kk: usize = 0;
+            while (kk < ku) : (kk += 1) {
+                const w_val: f32 = @floatCast(@as(f16, @bitCast(w_f16[col * ku + kk])));
+                acc += @as(f64, a[row * ku + kk]) * @as(f64, w_val);
+            }
+            c[row * nu + col] = @floatCast(acc);
+        }
+    }
+}
+
+test "gemmF16WeightNtRows matches FP64 reference across odd, multi-threaded, and N-parallel shapes" {
+    const shapes = [_]struct { m: u32, n: u32, k: u32, threads: u32 }{
+        .{ .m = 17, .n = 19, .k = 23, .threads = 1 },
+        .{ .m = 64, .n = 64, .k = 64, .threads = 4 },
+        .{ .m = 257, .n = 131, .k = 97, .threads = 8 },
+        // N-parallel paths (m_count < num_threads * 4) for LLM prefill shapes
+        .{ .m = 24, .n = 640, .k = 192, .threads = 8 },
+        .{ .m = 19, .n = 533, .k = 101, .threads = 8 },
+        .{ .m = 32, .n = 1024, .k = 128, .threads = 16 },
+    };
+
+    for (shapes, 0..) |sh, idx| {
+        const a = try testing.allocator.alloc(f32, @as(usize, sh.m) * @as(usize, sh.k));
+        defer testing.allocator.free(a);
+        const w = try testing.allocator.alloc(u16, @as(usize, sh.n) * @as(usize, sh.k));
+        defer testing.allocator.free(w);
+        const c_got = try testing.allocator.alloc(f32, @as(usize, sh.m) * @as(usize, sh.n));
+        defer testing.allocator.free(c_got);
+        const c_ref = try testing.allocator.alloc(f32, @as(usize, sh.m) * @as(usize, sh.n));
+        defer testing.allocator.free(c_ref);
+
+        fillDeterministicMatrix(a, @intCast(300 + idx * 17));
+        fillDeterministicF16(w, @intCast(400 + idx * 31));
+
+        // 1. Overwrite mode (poisoned with NaN to ensure zero uninitialized reads)
+        @memset(c_got, std.math.nan(f32));
+        @memset(c_ref, 0.0);
+        cpu_exec.gemmF16WeightNtRows(a, w, c_got, 0, sh.m, sh.n, sh.k, sh.threads, .overwrite);
+        refGemmF16NtRect(a, w, c_ref, 0, sh.m, 0, sh.n, sh.n, sh.k, .overwrite);
+
+        var max_abs: f32 = 0.0;
+        for (c_got, c_ref) |got, ref| {
+            try testing.expect(std.math.isFinite(got));
+            max_abs = @max(max_abs, @abs(got - ref));
+        }
+        try testing.expect(max_abs <= 1e-4);
+
+        // 2. Add-residual mode (accumulates directly onto non-zero existing C)
+        fillDeterministicMatrix(c_got, @intCast(500 + idx * 13));
+        @memcpy(c_ref, c_got);
+        cpu_exec.gemmF16WeightNtRows(a, w, c_got, 0, sh.m, sh.n, sh.k, sh.threads, .add_residual);
+        refGemmF16NtRect(a, w, c_ref, 0, sh.m, 0, sh.n, sh.n, sh.k, .add_residual);
+
+        max_abs = 0.0;
+        for (c_got, c_ref) |got, ref| {
+            try testing.expect(std.math.isFinite(got));
+            max_abs = @max(max_abs, @abs(got - ref));
+        }
+        try testing.expect(max_abs <= 1e-4);
+    }
+}
+
+test "gemmF16WeightNtRows partial row slice leaves neighboring rows untouched and handles k=0" {
+    const m: u32 = 72;
+    const n: u32 = 521;
+    const k: u32 = 89;
+    const m_start: u32 = 17;
+    const m_count: u32 = 23; // exercises N-parallel path with 8 threads + partial m_start
+    const sentinel: f32 = 9876.5;
+
+    const a = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, k));
+    defer testing.allocator.free(a);
+    const w = try testing.allocator.alloc(u16, @as(usize, n) * @as(usize, k));
+    defer testing.allocator.free(w);
+    const c_got = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n));
+    defer testing.allocator.free(c_got);
+    const c_ref = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n));
+    defer testing.allocator.free(c_ref);
+
+    fillDeterministicMatrix(a, 101);
+    fillDeterministicF16(w, 202);
+
+    // Overwrite partial slice
+    @memset(c_got, sentinel);
+    @memset(c_ref, sentinel);
+    cpu_exec.gemmF16WeightNtRows(a, w, c_got, m_start, m_count, n, k, 8, .overwrite);
+    refGemmF16NtRect(a, w, c_ref, m_start, m_count, 0, n, n, k, .overwrite);
+    for (0..m) |r| {
+        for (0..n) |col| {
+            const idx = r * n + col;
+            if (r < m_start or r >= m_start + m_count) {
+                try testing.expectEqual(sentinel, c_got[idx]);
+            } else {
+                try testing.expect(@abs(c_got[idx] - c_ref[idx]) <= 1e-4);
+            }
+        }
+    }
+
+    // Add-residual partial slice
+    fillDeterministicMatrix(c_got, 303);
+    for (0..m) |r| {
+        if (r < m_start or r >= m_start + m_count) {
+            @memset(c_got[r * n ..][0..n], sentinel);
+        }
+    }
+    @memcpy(c_ref, c_got);
+    cpu_exec.gemmF16WeightNtRows(a, w, c_got, m_start, m_count, n, k, 8, .add_residual);
+    refGemmF16NtRect(a, w, c_ref, m_start, m_count, 0, n, n, k, .add_residual);
+    for (0..m) |r| {
+        for (0..n) |col| {
+            const idx = r * n + col;
+            if (r < m_start or r >= m_start + m_count) {
+                try testing.expectEqual(sentinel, c_got[idx]);
+            } else {
+                try testing.expect(@abs(c_got[idx] - c_ref[idx]) <= 1e-4);
+            }
+        }
+    }
+
+    // k == 0: overwrite zeroes target rows only; add_residual leaves target rows intact.
+    @memset(c_got, sentinel);
+    cpu_exec.gemmF16WeightNtRows(a, w, c_got, m_start, m_count, n, 0, 4, .overwrite);
+    for (0..m) |r| {
+        for (0..n) |col| {
+            const expected: f32 = if (r < m_start or r >= m_start + m_count) sentinel else 0.0;
+            try testing.expectEqual(expected, c_got[r * n + col]);
+        }
+    }
+    @memset(c_got, sentinel);
+    cpu_exec.gemmF16WeightNtRows(a, w, c_got, m_start, m_count, n, 0, 4, .add_residual);
+    for (c_got) |v| try testing.expectEqual(sentinel, v);
+}
+
+test "gemmF16WeightNtCols partial column slice matches FP64 reference and preserves outside cols" {
+    const m: u32 = 45;
+    const n_total: u32 = 311;
+    const n_start: u32 = 64;
+    const n_count: u32 = 173;
+    const k: u32 = 95;
+    const sentinel: f32 = -4321.75;
+
+    const a = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, k));
+    defer testing.allocator.free(a);
+    const w = try testing.allocator.alloc(u16, @as(usize, n_total) * @as(usize, k));
+    defer testing.allocator.free(w);
+    const c_got = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n_total));
+    defer testing.allocator.free(c_got);
+    const c_ref = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n_total));
+    defer testing.allocator.free(c_ref);
+
+    fillDeterministicMatrix(a, 601);
+    fillDeterministicF16(w, 702);
+
+    // Overwrite column slice
+    @memset(c_got, sentinel);
+    @memset(c_ref, sentinel);
+    cpu_exec.gemmF16WeightNtCols(a, w, c_got, m, n_start, n_count, n_total, k, 4, .overwrite);
+    refGemmF16NtRect(a, w, c_ref, 0, m, n_start, n_count, n_total, k, .overwrite);
+    for (0..m) |r| {
+        for (0..n_total) |col| {
+            const idx = r * n_total + col;
+            if (col < n_start or col >= n_start + n_count) {
+                try testing.expectEqual(sentinel, c_got[idx]);
+            } else {
+                try testing.expect(@abs(c_got[idx] - c_ref[idx]) <= 1e-4);
+            }
+        }
+    }
+
+    // Add-residual column slice
+    fillDeterministicMatrix(c_got, 803);
+    for (0..m) |r| {
+        for (0..n_total) |col| {
+            if (col < n_start or col >= n_start + n_count) {
+                c_got[r * n_total + col] = sentinel;
+            }
+        }
+    }
+    @memcpy(c_ref, c_got);
+    cpu_exec.gemmF16WeightNtCols(a, w, c_got, m, n_start, n_count, n_total, k, 4, .add_residual);
+    refGemmF16NtRect(a, w, c_ref, 0, m, n_start, n_count, n_total, k, .add_residual);
+    for (0..m) |r| {
+        for (0..n_total) |col| {
+            const idx = r * n_total + col;
+            if (col < n_start or col >= n_start + n_count) {
+                try testing.expectEqual(sentinel, c_got[idx]);
+            } else {
+                try testing.expect(@abs(c_got[idx] - c_ref[idx]) <= 1e-4);
+            }
+        }
+    }
+}
+
+test "gemmF16WeightNtRows decodes subnormal/zero/negative FP16 weights and runs via runHeteroSplit" {
+    const m: u32 = 96;
+    const n: u32 = 128;
+    const k: u32 = 64;
+
+    const a = try testing.allocator.alloc(f32, m * k);
+    defer testing.allocator.free(a);
+    const w = try testing.allocator.alloc(u16, n * k);
+    defer testing.allocator.free(w);
+    const c_got = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_got);
+    const c_ref = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_ref);
+
+    fillDeterministicMatrix(a, 911);
+    fillDeterministicF16(w, 922);
+    // Inject special FP16 encodings (+0, -0, min positive subnormal, max negative subnormal)
+    const specials = [_]u16{ 0x0000, 0x8000, 0x0001, 0x83ff, @bitCast(@as(f16, -2.5)), @bitCast(@as(f16, 3.25)) };
+    for (0..n) |ni| {
+        w[ni * k + (ni % k)] = specials[ni % specials.len];
+    }
+
+    const MockGpuCtx = struct {
+        a: []const f32,
+        w: []const u16,
+        c: []f32,
+        n: u32,
+        k: u32,
+        accum: cpu_exec.AccumMode,
+    };
+    const CpuCtx = struct {
+        a: []const f32,
+        w: []const u16,
+        c: []f32,
+        n: u32,
+        k: u32,
+        threads: u32,
+        accum: cpu_exec.AccumMode,
+    };
+    const gpuFn = struct {
+        fn run(ctx: *MockGpuCtx, row_start: u32, row_count: u32) anyerror!void {
+            refGemmF16NtRect(ctx.a, ctx.w, ctx.c, row_start, row_count, 0, ctx.n, ctx.n, ctx.k, ctx.accum);
+        }
+    }.run;
+    const cpuFn = struct {
+        fn run(ctx: *CpuCtx, row_start: u32, row_count: u32) void {
+            cpu_exec.gemmF16WeightNtRows(ctx.a, ctx.w, ctx.c, row_start, row_count, ctx.n, ctx.k, ctx.threads, ctx.accum);
+        }
+    }.run;
+
+    for ([_]cpu_exec.AccumMode{ .overwrite, .add_residual }) |accum| {
+        if (accum == .overwrite) {
+            @memset(c_got, std.math.nan(f32));
+            @memset(c_ref, 0.0);
+        } else {
+            fillDeterministicMatrix(c_got, 933);
+            @memcpy(c_ref, c_got);
+        }
+        refGemmF16NtRect(a, w, c_ref, 0, m, 0, n, n, k, accum);
+
+        const plan = schedule.HeteroPlan{
+            .target = .hetero_split,
+            .gpu_share_pct = 65,
+            .domain_relation = .same_memory_domain,
+            .workload_class = .compute_bound,
+            .cpu_threads = 8,
+        };
+        var g_ctx: MockGpuCtx = .{ .a = a, .w = w, .c = c_got, .n = n, .k = k, .accum = accum };
+        var c_ctx: CpuCtx = .{ .a = a, .w = w, .c = c_got, .n = n, .k = k, .threads = 8, .accum = accum };
+        try cpu_exec.runHeteroSplit(*MockGpuCtx, plan, m, 32, &g_ctx, gpuFn, &c_ctx, cpuFn);
+
+        for (c_got, c_ref) |got, ref| {
+            try testing.expect(std.math.isFinite(got));
+            try testing.expect(@abs(got - ref) <= 1e-4);
+        }
+    }
+}
+
+test "persistent thread pool handles rapid alternating thread counts and clean shutdown/restart" {
+    const m: u32 = 32;
+    const n: u32 = 256;
+    const k: u32 = 64;
+    const a = try testing.allocator.alloc(f32, m * k);
+    defer testing.allocator.free(a);
+    const w = try testing.allocator.alloc(u16, n * k);
+    defer testing.allocator.free(w);
+    const c_got = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_got);
+    const c_ref = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_ref);
+
+    fillDeterministicMatrix(a, 1234);
+    fillDeterministicF16(w, 5678);
+    refGemmF16NtRect(a, w, c_ref, 0, m, 0, n, n, k, .overwrite);
+
+    cpu_exec.warmThreadPool(16);
+    defer cpu_exec.shutdownThreadPool();
+
+    const seq = [_]u32{ 16, 2, 12, 4, 16, 8, 1, 16, 3, 12 };
+    for (0..10) |_| {
+        for (seq) |thr| {
+            @memset(c_got, std.math.nan(f32));
+            cpu_exec.gemmF16WeightNtRows(a, w, c_got, 0, m, n, k, thr, .overwrite);
+            for (c_got, c_ref) |got, ref| {
+                try testing.expect(std.math.isFinite(got));
+                try testing.expect(@abs(got - ref) <= 1e-4);
+            }
+        }
+    }
+
+    // Verify clean shutdown and subsequent restart work identically.
+    cpu_exec.shutdownThreadPool();
+    @memset(c_got, std.math.nan(f32));
+    cpu_exec.gemmF16WeightNtRows(a, w, c_got, 0, m, n, k, 6, .overwrite);
+    for (c_got, c_ref) |got, ref| {
+        try testing.expect(@abs(got - ref) <= 1e-4);
+    }
+}
+
+test "kfd.flushCacheRange handles empty, unaligned, multi-line, and single-byte ranges safely" {
+    var buf: [256]u8 align(64) = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+    const base = @intFromPtr(&buf);
+
+    // Empty range (no-op)
+    gpu.kfd.flushCacheRange(base, 0);
+    // Single-byte aligned and unaligned
+    gpu.kfd.flushCacheRange(base, 1);
+    gpu.kfd.flushCacheRange(base + 13, 1);
+    // Exact cache line and unaligned multi-line spanning 4 lines
+    gpu.kfd.flushCacheRange(base, 64);
+    gpu.kfd.flushCacheRange(base + 13, 200);
+    // Full buffer
+    gpu.kfd.flushCacheRange(base, buf.len);
+
+    // Data remains intact after full mfence+clflush+mfence writeback/invalidate.
+    for (buf, 0..) |b, i| {
+        try testing.expectEqual(@as(u8, @truncate(i *% 37 +% 11)), b);
+    }
+}
+
+test "gemmF16WeightNtCols unaligned n_start and tiny-M N-parallel paths match FP64 reference" {
+    // 1. Unaligned n_start = 7, n_count = 73 in n_total = 128
+    {
+        const m: u32 = 29;
+        const n_total: u32 = 128;
+        const n_start: u32 = 7;
+        const n_count: u32 = 73;
+        const k: u32 = 53;
+        const sentinel: f32 = -3141.5;
+
+        const a = try testing.allocator.alloc(f32, m * k);
+        defer testing.allocator.free(a);
+        const w = try testing.allocator.alloc(u16, n_total * k);
+        defer testing.allocator.free(w);
+        const c_got = try testing.allocator.alloc(f32, m * n_total);
+        defer testing.allocator.free(c_got);
+        const c_ref = try testing.allocator.alloc(f32, m * n_total);
+        defer testing.allocator.free(c_ref);
+
+        fillDeterministicMatrix(a, 1701);
+        fillDeterministicF16(w, 1702);
+
+        for ([_]cpu_exec.AccumMode{ .overwrite, .add_residual }) |accum| {
+            if (accum == .overwrite) {
+                @memset(c_got, sentinel);
+                @memset(c_ref, sentinel);
+            } else {
+                fillDeterministicMatrix(c_got, 1703);
+                for (0..m) |r| {
+                    for (0..n_total) |col| {
+                        if (col < n_start or col >= n_start + n_count) c_got[r * n_total + col] = sentinel;
+                    }
+                }
+                @memcpy(c_ref, c_got);
+            }
+            cpu_exec.gemmF16WeightNtCols(a, w, c_got, m, n_start, n_count, n_total, k, 4, accum);
+            refGemmF16NtRect(a, w, c_ref, 0, m, n_start, n_count, n_total, k, accum);
+            for (0..m) |r| {
+                for (0..n_total) |col| {
+                    const idx = r * n_total + col;
+                    if (col < n_start or col >= n_start + n_count) {
+                        try testing.expectEqual(sentinel, c_got[idx]);
+                    } else {
+                        try testing.expect(@abs(c_got[idx] - c_ref[idx]) <= 1e-4);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Tiny m_count in {1, 2, 3, 4} with wide n >= 64 exercising N-parallel path
+    for ([_]u32{ 1, 2, 3, 4 }) |m_tiny| {
+        const n: u32 = 192;
+        const k: u32 = 71;
+        const a = try testing.allocator.alloc(f32, m_tiny * k);
+        defer testing.allocator.free(a);
+        const w = try testing.allocator.alloc(u16, n * k);
+        defer testing.allocator.free(w);
+        const c_got = try testing.allocator.alloc(f32, m_tiny * n);
+        defer testing.allocator.free(c_got);
+        const c_ref = try testing.allocator.alloc(f32, m_tiny * n);
+        defer testing.allocator.free(c_ref);
+
+        fillDeterministicMatrix(a, 1800 + m_tiny);
+        fillDeterministicF16(w, 1900 + m_tiny);
+
+        for ([_]cpu_exec.AccumMode{ .overwrite, .add_residual }) |accum| {
+            if (accum == .overwrite) {
+                @memset(c_got, std.math.nan(f32));
+                @memset(c_ref, 0.0);
+            } else {
+                fillDeterministicMatrix(c_got, 2000 + m_tiny);
+                @memcpy(c_ref, c_got);
+            }
+            cpu_exec.gemmF16WeightNtRows(a, w, c_got, 0, m_tiny, n, k, 8, accum);
+            refGemmF16NtRect(a, w, c_ref, 0, m_tiny, 0, n, n, k, accum);
+            for (c_got, c_ref) |got, ref| {
+                try testing.expect(std.math.isFinite(got));
+                try testing.expect(@abs(got - ref) <= 1e-4);
+            }
+        }
+    }
+}
+
+test "warmThreadPool under contention guarantees worker spawn and clean shutdown" {
+    const m: u32 = 32;
+    const n: u32 = 256;
+    const k: u32 = 64;
+    const a = try testing.allocator.alloc(f32, m * k);
+    defer testing.allocator.free(a);
+    const w = try testing.allocator.alloc(u16, n * k);
+    defer testing.allocator.free(w);
+    const c_got = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_got);
+    const c_ref = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_ref);
+
+    fillDeterministicMatrix(a, 2101);
+    fillDeterministicF16(w, 2102);
+    refGemmF16NtRect(a, w, c_ref, 0, m, 0, n, n, k, .overwrite);
+
+    cpu_exec.shutdownThreadPool();
+    defer cpu_exec.shutdownThreadPool();
+
+    const Spinner = struct {
+        a: []const f32,
+        w: []const u16,
+        c: []f32,
+        stop: std.atomic.Value(u32) = .init(0),
+        iters: std.atomic.Value(u32) = .init(0),
+
+        fn run(self: *@This()) void {
+            while (self.stop.load(.acquire) == 0) {
+                cpu_exec.gemmF16WeightNtRows(self.a, self.w, self.c, 0, m, n, k, 2, .overwrite);
+                _ = self.iters.fetchAdd(1, .release);
+            }
+        }
+    };
+    var spinner: Spinner = .{ .a = a, .w = w, .c = c_got };
+    const t = try std.Thread.spawn(.{}, Spinner.run, .{&spinner});
+    {
+        defer {
+            spinner.stop.store(1, .release);
+            t.join();
+        }
+        // Spin until background worker is actively contending on g_pool.lock.
+        while (spinner.iters.load(.acquire) < 2) {
+            std.atomic.spinLoopHint();
+        }
+        // Must acquire locks cleanly under contention and warm to 8 threads.
+        cpu_exec.warmThreadPool(8);
+    }
+
+    @memset(c_got, std.math.nan(f32));
+    cpu_exec.gemmF16WeightNtRows(a, w, c_got, 0, m, n, k, 8, .overwrite);
+    for (c_got, c_ref) |got, ref| {
+        try testing.expect(@abs(got - ref) <= 1e-4);
+    }
+}
+
+test "runHeteroSplit nested and concurrent invocations execute inline under lock contention with exact parity and error propagation" {
+    const m: u32 = 64;
+    const n: u32 = 64;
+    const k: u32 = 64;
+    const a = try testing.allocator.alloc(f32, m * k);
+    defer testing.allocator.free(a);
+    const w = try testing.allocator.alloc(u16, n * k);
+    defer testing.allocator.free(w);
+    const c_ref = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_ref);
+    const c_outer = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_outer);
+    const c_inner = try testing.allocator.alloc(f32, m * n);
+    defer testing.allocator.free(c_inner);
+
+    fillDeterministicMatrix(a, 2201);
+    fillDeterministicF16(w, 2202);
+    refGemmF16NtRect(a, w, c_ref, 0, m, 0, n, n, k, .overwrite);
+
+    const plan = schedule.HeteroPlan{
+        .target = .hetero_split,
+        .gpu_share_pct = 50,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .compute_bound,
+        .cpu_threads = 2,
+    };
+
+    // 1. Nested runHeteroSplit inside cpu_fn (deterministic g_coord.lock contention!)
+    const InnerCtx = struct {
+        a: []const f32,
+        w: []const u16,
+        c: []f32,
+        fail_gpu: bool = false,
+        fail_cpu: bool = false,
+
+        fn gpuFn(self: *@This(), start: u32, count: u32) anyerror!void {
+            if (self.fail_gpu) return error.InnerGpuFailed;
+            refGemmF16NtRect(self.a, self.w, self.c, start, count, 0, n, n, k, .overwrite);
+        }
+        fn cpuFn(self: *@This(), start: u32, count: u32) anyerror!void {
+            if (self.fail_cpu) return error.InnerCpuFailed;
+            cpu_exec.gemmF16WeightNtRows(self.a, self.w, self.c, start, count, n, k, 2, .overwrite);
+        }
+    };
+    const OuterCtx = struct {
+        a: []const f32,
+        w: []const u16,
+        c_outer: []f32,
+        inner: *InnerCtx,
+        plan: schedule.HeteroPlan,
+
+        fn gpuFn(self: *@This(), start: u32, count: u32) anyerror!void {
+            refGemmF16NtRect(self.a, self.w, self.c_outer, start, count, 0, n, n, k, .overwrite);
+        }
+        fn cpuFn(self: *@This(), start: u32, count: u32) anyerror!void {
+            // Nested call while outer holds g_coord.lock -> exercises contended inline fallback!
+            try cpu_exec.runHeteroSplit(*InnerCtx, self.plan, m, 16, self.inner, InnerCtx.gpuFn, self.inner, InnerCtx.cpuFn);
+            cpu_exec.gemmF16WeightNtRows(self.a, self.w, self.c_outer, start, count, n, k, 2, .overwrite);
+        }
+    };
+
+    @memset(c_outer, std.math.nan(f32));
+    @memset(c_inner, std.math.nan(f32));
+    var inner_ok: InnerCtx = .{ .a = a, .w = w, .c = c_inner };
+    var outer_ok: OuterCtx = .{ .a = a, .w = w, .c_outer = c_outer, .inner = &inner_ok, .plan = plan };
+    try cpu_exec.runHeteroSplit(*OuterCtx, plan, m, 16, &outer_ok, OuterCtx.gpuFn, &outer_ok, OuterCtx.cpuFn);
+    for (0..m * n) |i| {
+        try testing.expect(@abs(c_outer[i] - c_ref[i]) <= 1e-4);
+        try testing.expect(@abs(c_inner[i] - c_ref[i]) <= 1e-4);
+    }
+
+    // Error propagation through contended nested path (both GPU and CPU errors)
+    var inner_gpu_err: InnerCtx = .{ .a = a, .w = w, .c = c_inner, .fail_gpu = true };
+    var outer_gpu_err: OuterCtx = .{ .a = a, .w = w, .c_outer = c_outer, .inner = &inner_gpu_err, .plan = plan };
+    try testing.expectError(
+        error.InnerGpuFailed,
+        cpu_exec.runHeteroSplit(*OuterCtx, plan, m, 16, &outer_gpu_err, OuterCtx.gpuFn, &outer_gpu_err, OuterCtx.cpuFn),
+    );
+
+    var inner_cpu_err: InnerCtx = .{ .a = a, .w = w, .c = c_inner, .fail_cpu = true };
+    var outer_cpu_err: OuterCtx = .{ .a = a, .w = w, .c_outer = c_outer, .inner = &inner_cpu_err, .plan = plan };
+    try testing.expectError(
+        error.InnerCpuFailed,
+        cpu_exec.runHeteroSplit(*OuterCtx, plan, m, 16, &outer_cpu_err, OuterCtx.gpuFn, &outer_cpu_err, OuterCtx.cpuFn),
+    );
+
+    // 2. Two host threads concurrently invoking runHeteroSplit
+    const ConcurrentWorker = struct {
+        a: []const f32,
+        w: []const u16,
+        c: []f32,
+        plan: schedule.HeteroPlan,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var ic: InnerCtx = .{ .a = self.a, .w = self.w, .c = self.c };
+            for (0..12) |_| {
+                cpu_exec.runHeteroSplit(*InnerCtx, self.plan, m, 16, &ic, InnerCtx.gpuFn, &ic, InnerCtx.cpuFn) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        }
+    };
+    @memset(c_outer, std.math.nan(f32));
+    @memset(c_inner, std.math.nan(f32));
+    var w1: ConcurrentWorker = .{ .a = a, .w = w, .c = c_outer, .plan = plan };
+    var w2: ConcurrentWorker = .{ .a = a, .w = w, .c = c_inner, .plan = plan };
+    const th = try std.Thread.spawn(.{}, ConcurrentWorker.run, .{&w2});
+    w1.run();
+    th.join();
+    try testing.expectEqual(@as(?anyerror, null), w1.err);
+    try testing.expectEqual(@as(?anyerror, null), w2.err);
+    for (0..m * n) |i| {
+        try testing.expect(@abs(c_outer[i] - c_ref[i]) <= 1e-4);
+        try testing.expect(@abs(c_inner[i] - c_ref[i]) <= 1e-4);
+    }
+}

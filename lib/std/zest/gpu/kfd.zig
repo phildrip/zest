@@ -1820,6 +1820,17 @@ inline fn sfence() void {
     }
 }
 
+inline fn mfence() void {
+    if (builtin.target.cpu.arch == .x86_64) {
+        asm volatile ("mfence" ::: .{ .memory = true });
+    } else {
+        // Portable full memory barrier (`dmb ish` / seq_cst atomic RMW) supported by
+        // both LLVM and Zest's self-hosted AArch64/RISC-V backends without inline asm.
+        var dummy: u32 = 0;
+        _ = @atomicRmw(u32, &dummy, .Add, 0, .seq_cst);
+    }
+}
+
 inline fn clflush(addr: usize) void {
     if (builtin.target.cpu.arch == .x86_64) {
         const ptr: *const u8 = @ptrFromInt(addr);
@@ -1832,14 +1843,18 @@ inline fn clflush(addr: usize) void {
     }
 }
 
-/// Flushes/invalidates CPU cache lines spanning `[addr, addr + size_bytes)` and issues `sfence`.
+/// Flushes and invalidates CPU cache lines spanning `[addr, addr + size_bytes)`
+/// bracketed by full memory barriers (`mfence` on x86_64, `dmb ish` on aarch64).
 ///
-/// Full cache-line clean/invalidate (`clflush` + `sfence`) is implemented for
-/// x86_64 (matching Linux AMD KFD APU hosts); non-x86_64 targets issue a store
-/// barrier only.
+/// Why `mfence` before AND after `clflush`: On x86_64, `clflush` is only ordered
+/// by `mfence` (not `sfence` against subsequent CPU loads). The leading `mfence`
+/// ensures prior host stores are globally visible before eviction; the trailing
+/// `mfence` guarantees all `clflush` invalidations complete before any subsequent
+/// host load reads GPU-written UMA pages or any GPU doorbell notifies MEC.
 pub fn flushCacheRange(addr: u64, size_bytes: usize) void {
     if (size_bytes == 0) return;
     if (builtin.target.cpu.arch == .x86_64) {
+        mfence();
         const start: usize = @as(usize, @intCast(addr)) & ~@as(usize, 63);
         const end: usize = @as(usize, @intCast(addr)) +| size_bytes;
         var cur: usize = start;
@@ -1849,8 +1864,8 @@ pub fn flushCacheRange(addr: u64, size_bytes: usize) void {
             if (end - cur <= 64) break;
             cur += 64;
         }
-        sfence();
+        mfence();
     } else {
-        sfence();
+        mfence();
     }
 }
