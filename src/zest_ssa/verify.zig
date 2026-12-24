@@ -522,6 +522,11 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             const aty = func.instConst(inst.data.un.a).ty;
             if (aty != .i16 and aty != .i32) return error.TypeMismatch;
         },
+        .gpu_pack_f16x2 => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != .f32) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.b).ty != .f32) return error.TypeMismatch;
+        },
         .icmp => {
             if (inst.ty != .i1) return error.TypeMismatch;
             const aty = func.instConst(inst.data.icmp.a).ty;
@@ -620,6 +625,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (src_ty != inst.ty) return error.TypeMismatch;
             switch (sg.op) {
                 .fadd, .fmax, .fmin => if (!inst.ty.isFloat()) return error.TypeMismatch,
+                .quad_add, .quad_max => if (inst.ty != .f32) return error.TypeMismatch,
                 .iadd, .smax, .umax => if (!inst.ty.isInt() or inst.ty == .i1 or inst.ty == .i128) return error.TypeMismatch,
                 .broadcast_first => if (inst.ty == .void or inst.ty.isVector() or inst.ty == .ptr) return error.TypeMismatch,
             }

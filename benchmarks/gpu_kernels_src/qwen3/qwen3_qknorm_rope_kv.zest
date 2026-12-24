@@ -1,0 +1,185 @@
+//! Pure Core Zest (`-fzest`-verified) fused QK-Norm + NeoX half-split RoPE + KV-cache
+//! store kernel for Qwen3 (`Qwen3ForCausalLM`), supporting both `T = 1` decode and
+//! `T > 1` batched prefill.
+//!
+//! Why: Collapses per-head Q RMSNorm, per-head K RMSNorm, RoPE rotation for Q and K,
+//! and KV-cache scatter for both K (rotated) and V (raw) into a single launch reading
+//! directly from the concatenated `qkv[T, q_dim + 2 * kv_dim]` projection output.
+//!
+//! How:
+//! - Grid: `(n_heads + n_kv_heads, T, 1)`, Workgroup: `(64, 1, 1)`.
+//! - `groupIdX() < n_heads` handles Q head `h = groupIdX()` at token `t = groupIdY()`
+//!   and writes normalized + rotated Q in-place back to `qkv`.
+//! - `groupIdX() >= n_heads` handles KV head `h = groupIdX() - n_heads` at token `t`:
+//!   normalizes + rotates K into `k_cache[pos_start + t, h, :]`, then copies raw V from
+//!   `qkv` directly into `v_cache[pos_start + t, h, :]`.
+//! - Uses host-precomputed `f32` `cos_table`/`sin_table` `[max_seq, head_dim / 2]` for
+//!   bit-accurate RoPE parity with zero on-GPU transcendental trig calls.
+//! - Both Q and K head classes follow identical barrier structure so every
+//!   `barrierWorkgroup()` stays strictly group-uniform across PTX and AMDGCN.
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Descriptor-free push-constant root for `qwen3_qknorm_rope_kv` (128 bytes exact).
+///
+/// `dims_packed` packs three runtime dimensions without exceeding the 128-byte limit:
+/// - bits `[0..8]`:   `n_heads`    (1..255)
+/// - bits `[8..16]`:  `n_kv_heads` (1..255)
+/// - bits `[16..26]`: `head_dim`   (even, 2..512)
+pub const Qwen3QkNormRopeKvPush = extern struct {
+    qkv: gk.GlobalSlice(f32),
+    q_norm: gk.ConstGlobalSlice(f32),
+    k_norm: gk.ConstGlobalSlice(f32),
+    cos_table: gk.ConstGlobalSlice(f32),
+    sin_table: gk.ConstGlobalSlice(f32),
+    k_cache: gk.GlobalSlice(f32),
+    v_cache: gk.GlobalSlice(f32),
+    dims_packed: u32,
+    pos_start: u32,
+    seq_len: u32,
+    eps: f32,
+};
+
+comptime {
+    if (@sizeOf(Qwen3QkNormRopeKvPush) != 128) @compileError("Qwen3QkNormRopeKvPush must be 128 bytes");
+}
+
+const pc = gk.PushRoot(Qwen3QkNormRopeKvPush, "pc");
+const smem_head = gk.SharedBuf(f32, 512, "smem_head");
+const smem_red = gk.SharedBuf(f32, 16, "smem_red");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const head_wg = gk.Dispatch.groupIdX();
+    const t_idx = gk.Dispatch.groupIdY();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n_sg = gk.Dispatch.numSubgroups();
+
+    const qkv = pc.field("qkv");
+    const q_norm = pc.field("q_norm");
+    const k_norm = pc.field("k_norm");
+    const cos_table = pc.field("cos_table");
+    const sin_table = pc.field("sin_table");
+    const k_cache = pc.field("k_cache");
+    const v_cache = pc.field("v_cache");
+    const dims_packed = pc.field("dims_packed");
+    const pos_start = pc.field("pos_start");
+    const seq_len = pc.field("seq_len");
+    const eps = pc.field("eps");
+
+    const n_heads: u32 = dims_packed & 0xff;
+    const n_kv_heads: u32 = (dims_packed >> 8) & 0xff;
+    const head_dim: u32 = (dims_packed >> 16) & 0x3ff;
+    const half_dim: u32 = head_dim >> 1;
+    const total_wgs: u32 = n_heads +% n_kv_heads;
+
+    const q_dim_64: u64 = @as(u64, n_heads) *% @as(u64, head_dim);
+    const kv_dim_64: u64 = @as(u64, n_kv_heads) *% @as(u64, head_dim);
+    const qkv_stride_64: u64 = q_dim_64 +% (kv_dim_64 << 1);
+    const qkv_needed: u64 = @as(u64, seq_len) *% qkv_stride_64;
+    const pos_end_64: u64 = @as(u64, pos_start) +% @as(u64, seq_len);
+    const kv_cache_needed: u64 = pos_end_64 *% kv_dim_64;
+    const rope_needed: u64 = pos_end_64 *% @as(u64, half_dim);
+
+    const bad = (@intFromBool(head_wg >= total_wgs) |
+        @intFromBool(t_idx >= seq_len) |
+        @intFromBool(n_heads == 0) |
+        @intFromBool(n_kv_heads == 0) |
+        @intFromBool(head_dim == 0) |
+        @intFromBool(head_dim > 512) |
+        @intFromBool((head_dim & 1) != 0) |
+        @intFromBool(!(eps >= 0.0)) |
+        @intFromBool(n_sg == 0) |
+        @intFromBool(n_sg > 16) |
+        @intFromBool(head_dim > q_norm.len()) |
+        @intFromBool(head_dim > k_norm.len()) |
+        @intFromBool(qkv_needed > @as(u64, qkv.len())) |
+        @intFromBool(qkv_needed > 0x3fff_ffff) |
+        @intFromBool(kv_cache_needed > @as(u64, k_cache.len())) |
+        @intFromBool(kv_cache_needed > @as(u64, v_cache.len())) |
+        @intFromBool(kv_cache_needed > 0x3fff_ffff) |
+        @intFromBool(rope_needed > @as(u64, cos_table.len())) |
+        @intFromBool(rope_needed > @as(u64, sin_table.len())) |
+        @intFromBool(rope_needed > 0x3fff_ffff)) != 0;
+    if (bad) return;
+
+    const q_dim: u32 = n_heads *% head_dim;
+    const kv_dim: u32 = n_kv_heads *% head_dim;
+    const qkv_stride: u32 = q_dim +% (kv_dim << 1);
+    const tok_qkv_base: u32 = t_idx *% qkv_stride;
+    const is_q = head_wg < n_heads;
+    const h_idx: u32 = if (is_q) head_wg else (head_wg -% n_heads);
+    const src_off: u32 = if (is_q)
+        tok_qkv_base +% h_idx *% head_dim
+    else
+        tok_qkv_base +% q_dim +% h_idx *% head_dim;
+
+    var ss: f32 = 0.0;
+    var i: u32 = tid;
+    while (i < head_dim) : (i +%= wg_size) {
+        const v = qkv.load((src_off +% i) & 0x3fff_ffff);
+        smem_head.store(i, v);
+        ss += v * v;
+    }
+
+    const sg_sum = gk.Dispatch.subgroupAdd(ss);
+    var total: f32 = 0.0;
+    if (n_sg == 1) {
+        total = sg_sum;
+    } else {
+        if (gk.Dispatch.laneId() == 0) {
+            smem_red.store(gk.Dispatch.subgroupId(), sg_sum);
+        }
+        gk.Dispatch.barrierWorkgroup();
+        var s: u32 = 0;
+        while (s < n_sg) : (s +%= 1) {
+            total += smem_red.load(s);
+        }
+    }
+
+    const denom: f32 = total / @as(f32, @floatFromInt(head_dim)) + eps;
+    const inv_rms: f32 = if (denom > 0.0) 1.0 / @sqrt(denom) else 0.0;
+
+    if (is_q) {
+        var j: u32 = tid;
+        while (j < head_dim) : (j +%= wg_size) {
+            smem_head.store(j, smem_head.load(j) * inv_rms * q_norm.load(j));
+        }
+    } else {
+        var j: u32 = tid;
+        while (j < head_dim) : (j +%= wg_size) {
+            smem_head.store(j, smem_head.load(j) * inv_rms * k_norm.load(j));
+        }
+    }
+    gk.Dispatch.barrierWorkgroup();
+
+    const pos: u32 = pos_start +% t_idx;
+    const rope_base: u32 = pos *% half_dim;
+    const kv_dst_base: u32 = pos *% kv_dim +% h_idx *% head_dim;
+
+    var p: u32 = tid;
+    while (p < half_dim) : (p +%= wg_size) {
+        const x0 = smem_head.load(p);
+        const x1 = smem_head.load(p +% half_dim);
+        const c = cos_table.load((rope_base +% p) & 0x3fff_ffff);
+        const s = sin_table.load((rope_base +% p) & 0x3fff_ffff);
+        const y0 = x0 * c - x1 * s;
+        const y1 = x1 * c + x0 * s;
+        if (is_q) {
+            qkv.store((src_off +% p) & 0x3fff_ffff, y0);
+            qkv.store((src_off +% p +% half_dim) & 0x3fff_ffff, y1);
+        } else {
+            k_cache.store((kv_dst_base +% p) & 0x3fff_ffff, y0);
+            k_cache.store((kv_dst_base +% p +% half_dim) & 0x3fff_ffff, y1);
+        }
+    }
+
+    if (!is_q) {
+        const v_src_base: u32 = tok_qkv_base +% q_dim +% kv_dim +% h_idx *% head_dim;
+        var vi: u32 = tid;
+        while (vi < head_dim) : (vi +%= wg_size) {
+            const vv = qkv.load((v_src_base +% vi) & 0x3fff_ffff);
+            v_cache.store((kv_dst_base +% vi) & 0x3fff_ffff, vv);
+        }
+    }
+}

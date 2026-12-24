@@ -1,0 +1,212 @@
+//! Pure Core Zest (`-fzest`-verified) portable register-blocked tiled NT-GEMM prefill
+//! kernel (`C[M x N] = A_f32[M x K] * W_f16[N x K]^T`, with optional residual add `+= C`).
+//!
+//! Why: Powers batched prompt prefill (`T > 1`) on AMD `/dev/kfd` (`gfx90c` Vega 8) and
+//! any non-Tensor-Core GPU without requiring a separate FP32->FP16 activation conversion pass.
+//! Reads FP32 `A[M, K]` and converts FP16 `W[N, K]` via hardware `f16ToF32U16` during the
+//! coalesced cooperative load into padded shared memory (`tile_b[BK x stride_b]`).
+//!
+//! How:
+//! - Uses `64 x 64 x 16`, `4 x 4` register micro-tile (`256` threads = 4 Wave64s/WG,
+//!   8.3 KiB LDS with `+1` padding for zero LDS bank conflicts).
+//! - Comptime parameterized by `AccumMode = enum(u8) { overwrite, add_residual }` so
+//!   `o_proj` and `down_proj` fuse `+ x` directly into the writeback.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+const schedule = std.zest.gpu.schedule;
+
+/// Selects whether epilogue writeback overwrites `C` or fuses residual addition (`C += acc`).
+pub const AccumMode = enum(u8) {
+    overwrite,
+    add_residual,
+};
+
+/// Descriptor-free push-constant root for `qwen3_f16_gemm_nt_portable` (64 bytes exact).
+pub const Qwen3GemmNtPortablePush = extern struct {
+    a: gk.ConstGlobalSlice(f32),
+    w: gk.ConstGlobalSlice(u16),
+    c: gk.GlobalSlice(f32),
+    m: u32,
+    n: u32,
+    k: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3GemmNtPortablePush) != 64) @compileError("Qwen3GemmNtPortablePush must be 64 bytes");
+}
+
+/// Default portable prefill schedule (`64x64x16`, `4x4` micro-tile, 256 threads, 8.3 KiB LDS).
+pub const default_sched: schedule.GemmSchedule = .{
+    .bm = 64,
+    .bn = 64,
+    .bk = 16,
+    .tm = 4,
+    .tn = 4,
+    .smem_pad = 1,
+};
+
+/// Instantiates the portable register-blocked FP32xFP16->FP32 NT-GEMM kernel for `(S, accum_mode)`.
+pub fn Kernel(comptime S: schedule.GemmSchedule, comptime accum_mode: AccumMode) type {
+    comptime {
+        if (S.tm != 4 or S.tn != 4) {
+            @compileError("qwen3_f16_gemm_nt_portable expects a 4x4 register micro-tile");
+        }
+        if (S.bm % S.tm != 0 or S.bn % S.tn != 0) {
+            @compileError("GemmSchedule block dims must divide cleanly by micro-tile dims");
+        }
+    }
+
+    const wg_x: u32 = S.wgX();
+    const wg_y: u32 = S.wgY();
+    const threads: u32 = S.threadsPerWg();
+    const stride_a: u32 = S.strideA();
+    const stride_b: u32 = S.strideB();
+    const elems_a: u32 = S.sharedElemsA();
+    const elems_b: u32 = S.sharedElemsB();
+    const raw_a: u32 = S.bm * S.bk;
+    const raw_b: u32 = S.bn * S.bk;
+    comptime {
+        if ((raw_a % threads) != 0 or (raw_b % threads) != 0) {
+            @compileError("qwen3_f16_gemm_nt_portable requires tile loads divisible by threads");
+        }
+    }
+
+    return struct {
+        /// 1D workgroup dimensions (`threads x 1 x 1`).
+        pub const workgroup_x: u32 = threads;
+        pub const workgroup_y: u32 = 1;
+        pub const workgroup_z: u32 = 1;
+
+        const pc = gk.PushRoot(Qwen3GemmNtPortablePush, "pc");
+        const tile_a = gk.SharedBuf(f32, elems_a, "tile_a");
+        const tile_b = gk.SharedBuf(f32, elems_b, "tile_b");
+
+        inline fn executeWithAcc(acc: anytype) void {
+            const tid = gk.Dispatch.localIdX();
+            const ty = tid / wg_x;
+            const tx = tid % wg_x;
+            const base_row = gk.Dispatch.groupIdY() *% S.bm;
+            const base_col = gk.Dispatch.groupIdX() *% S.bn;
+
+            const a = pc.field("a");
+            const w = pc.field("w");
+            const c = pc.field("c");
+            const m = pc.field("m");
+            const n = pc.field("n");
+            const k = pc.field("k");
+
+            const mk: u64 = @as(u64, m) *% @as(u64, k);
+            const nk: u64 = @as(u64, n) *% @as(u64, k);
+            const mn: u64 = @as(u64, m) *% @as(u64, n);
+            const bad = (@intFromBool(m == 0) |
+                @intFromBool(n == 0) |
+                @intFromBool(k == 0) |
+                @intFromBool(m > std.math.maxInt(u32) - S.bm) |
+                @intFromBool(n > std.math.maxInt(u32) - S.bn) |
+                @intFromBool(k > std.math.maxInt(u32) - S.bk) |
+                @intFromBool(mk > @as(u64, a.len())) |
+                @intFromBool(nk > @as(u64, w.len())) |
+                @intFromBool(mn > @as(u64, c.len()))) != 0;
+            if (bad) return;
+
+            const grid_x: u32 = (n +% (S.bn - 1)) / S.bn;
+            const grid_y: u32 = (m +% (S.bm - 1)) / S.bm;
+            if (gk.Dispatch.groupIdX() >= grid_x or gk.Dispatch.groupIdY() >= grid_y) return;
+
+            var tk: u32 = 0;
+            while (tk < k) : (tk +%= S.bk) {
+                const loads_a: u32 = raw_a / threads;
+                inline for (0..loads_a) |la| {
+                    const idx = tid +% @as(u32, la) *% threads;
+                    const ar = idx / S.bk;
+                    const ac = idx % S.bk;
+                    const gr = base_row +% ar;
+                    const gc = tk +% ac;
+                    const val: f32 = if (gr < m and gc < k) a.load(gr *% k +% gc) else 0.0;
+                    tile_a.store(ar *% stride_a +% ac, val);
+                }
+
+                // Coalesced load of W[BN x BK] along contiguous K, transposing into tile_b[BK x stride_b].
+                const loads_b: u32 = raw_b / threads;
+                inline for (0..loads_b) |lb| {
+                    const idx = tid +% @as(u32, lb) *% threads;
+                    const bn_l = idx / S.bk;
+                    const bk_l = idx % S.bk;
+                    const gn = base_col +% bn_l;
+                    const gk_col = tk +% bk_l;
+                    const val: f32 = if (gn < n and gk_col < k)
+                        gk.Dispatch.f16ToF32U16(w.load(gn *% k +% gk_col))
+                    else
+                        0.0;
+                    tile_b.store(bk_l *% stride_b +% bn_l, val);
+                }
+
+                gk.Dispatch.barrierWorkgroup();
+
+                var kk: u32 = 0;
+                while (kk < S.bk) : (kk +%= 1) {
+                    const b_row = kk *% stride_b +% tx;
+                    const b0 = tile_b.load(b_row);
+                    const b1 = tile_b.load(b_row +% wg_x);
+                    const b2 = tile_b.load(b_row +% wg_x *% 2);
+                    const b3 = tile_b.load(b_row +% wg_x *% 3);
+                    inline for (0..4) |mi| {
+                        const av = tile_a.load((ty +% @as(u32, mi) *% wg_y) *% stride_a +% kk);
+                        acc[mi * 4 + 0].* += av * b0;
+                        acc[mi * 4 + 1].* += av * b1;
+                        acc[mi * 4 + 2].* += av * b2;
+                        acc[mi * 4 + 3].* += av * b3;
+                    }
+                }
+
+                gk.Dispatch.barrierWorkgroup();
+                if (k -% tk <= S.bk) break;
+            }
+
+            inline for (0..4) |mi| {
+                const gr = base_row +% ty +% @as(u32, mi) *% wg_y;
+                if (gr < m) {
+                    inline for (0..4) |ni| {
+                        const gc = base_col +% tx +% @as(u32, ni) *% wg_x;
+                        if (gc < n) {
+                            const out_idx = gr *% n +% gc;
+                            const val = acc[mi * 4 + ni].*;
+                            switch (comptime accum_mode) {
+                                .overwrite => c.store(out_idx, val),
+                                .add_residual => c.store(out_idx, c.load(out_idx) + val),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Entry point allocating 16 scalar FP32 accumulators for `4x4` register blocking.
+        pub inline fn run() void {
+            var c0: f32 = 0.0;
+            var c1: f32 = 0.0;
+            var c2: f32 = 0.0;
+            var c3: f32 = 0.0;
+            var c4: f32 = 0.0;
+            var c5: f32 = 0.0;
+            var c6: f32 = 0.0;
+            var c7: f32 = 0.0;
+            var c8: f32 = 0.0;
+            var c9: f32 = 0.0;
+            var c10: f32 = 0.0;
+            var c11: f32 = 0.0;
+            var c12: f32 = 0.0;
+            var c13: f32 = 0.0;
+            var c14: f32 = 0.0;
+            var c15: f32 = 0.0;
+            executeWithAcc(.{
+                &c0,  &c1,  &c2,  &c3,
+                &c4,  &c5,  &c6,  &c7,
+                &c8,  &c9,  &c10, &c11,
+                &c12, &c13, &c14, &c15,
+            });
+        }
+    };
+}

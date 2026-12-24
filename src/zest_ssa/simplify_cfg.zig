@@ -2977,6 +2977,7 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .fdiv,
         .fmin,
         .fmax,
+        .gpu_pack_f16x2,
         .ptr_add,
         => {
             inst.data.bin.a = replaceId(map, inst.data.bin.a);

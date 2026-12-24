@@ -1738,3 +1738,77 @@ test "emit_ptx: cp.async, ldmatrix (x4/x4.trans/x2/x2.trans), dynamic >48KiB sme
         }));
     }
 }
+
+test "emit_ptx: quad_add, quad_max (deltas 2,1) and gpu_pack_f16x2 (cvt.rn.f16x2.f32 hi, lo)" {
+    const gpa = testing.allocator;
+    var func = Func.init("quad_and_pack_ptx", gpu_target);
+    defer func.deinit(gpa);
+
+    const bb0 = try func.addBlock(gpa);
+    const out_ptr = try func.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const lo_val = try func.appendInst(gpa, bb0, .gpu_push_const, .f32, .{ .gpu_push_const = 8 });
+    const hi_val = try func.appendInst(gpa, bb0, .gpu_push_const, .f32, .{ .gpu_push_const = 12 });
+
+    const q_max = try func.appendInst(gpa, bb0, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .quad_max, .a = lo_val } });
+    const q_sum = try func.appendInst(gpa, bb0, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .quad_add, .a = hi_val } });
+    const packed_h = try func.appendInst(gpa, bb0, .gpu_pack_f16x2, .i32, .{ .bin = .{ .a = q_max, .b = q_sum } });
+    _ = try func.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = packed_h, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try func.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &func);
+
+    // Explicitly request sm_75 to confirm gpu_pack_f16x2 auto-promotes target to sm_80.
+    var stats = try emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 16,
+        .workgroup_size = .{ 32, 1, 1 },
+        .target_sm = "sm_75",
+    });
+    defer stats.deinit(gpa);
+
+    _ = try validatePtx(gpa, stats.ptx, "main");
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ".target sm_80") != null);
+    // Quad reductions emit ONLY deltas 2 and 1 (never 16, 8, or 4).
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "shfl.sync.bfly.b32") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ", 2, 0x1f, 0xffffffff;") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ", 1, 0x1f, 0xffffffff;") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ", 4, 0x1f, 0xffffffff;") == null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ", 8, 0x1f, 0xffffffff;") == null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ", 16, 0x1f, 0xffffffff;") == null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "max.f32") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "add.f32") != null);
+
+    // Verify `cvt.rn.f16x2.f32 dst, hi, lo` operand order: q_sum (%f_hi) is 1st source, q_max (%f_lo) is 2nd.
+    const cvt_pos = std.mem.indexOf(u8, stats.ptx, "cvt.rn.f16x2.f32 ") orelse return error.MissingCvt;
+    const line_end = std.mem.indexOfScalarPos(u8, stats.ptx, cvt_pos, '\n') orelse stats.ptx.len;
+    const cvt_line = stats.ptx[cvt_pos..line_end];
+    // Extract the two %f source register numbers and verify 1st > 2nd (q_sum was allocated after q_max).
+    const first_f = std.mem.indexOf(u8, cvt_line, "%f") orelse return error.MissingReg;
+    const first_comma = std.mem.indexOfScalarPos(u8, cvt_line, first_f, ',') orelse return error.MissingReg;
+    const second_f = std.mem.indexOfPos(u8, cvt_line, first_comma, "%f") orelse return error.MissingReg;
+    const second_semi = std.mem.indexOfScalarPos(u8, cvt_line, second_f, ';') orelse return error.MissingReg;
+    const hi_reg = try std.fmt.parseInt(u32, cvt_line[first_f + 2 .. first_comma], 10);
+    const lo_reg = try std.fmt.parseInt(u32, cvt_line[second_f + 2 .. second_semi], 10);
+    try testing.expect(hi_reg > lo_reg);
+
+    // Negative: branching on `quad_max` (divergent across quads!) before a barrier must be rejected by gpu_uniformity.
+    {
+        var fdiv = Func.init("quad_divergent_barrier", gpu_target);
+        defer fdiv.deinit(gpa);
+        const b0 = try fdiv.addBlock(gpa);
+        const bt = try fdiv.addBlock(gpa);
+        const bm = try fdiv.addBlock(gpa);
+        const x = try fdiv.appendInst(gpa, b0, .gpu_push_const, .f32, .{ .gpu_push_const = 0 });
+        const qm = try fdiv.appendInst(gpa, b0, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .quad_max, .a = x } });
+        const z = try fdiv.addFconst(gpa, b0, .f32, 0);
+        const c = try fdiv.appendInst(gpa, b0, .fcmp, .i1, .{ .fcmp = .{ .cond = .ogt, .a = qm, .b = z } });
+        _ = try fdiv.addBrIf(gpa, b0, c, bt, &.{}, bm, &.{});
+        _ = try fdiv.appendInst(gpa, bt, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+        _ = try fdiv.addJmp(gpa, bt, bm, &.{});
+        _ = try fdiv.addRet(gpa, bm, &.{});
+        try testing.expectError(error.DivergentWorkgroupBarrier, emit_ptx.emitPtxWithStats(gpa, &fdiv, .{
+            .entry_name = "main",
+            .push_const_size = 4,
+            .workgroup_size = .{ 32, 1, 1 },
+        }));
+    }
+}

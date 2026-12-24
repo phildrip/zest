@@ -27804,7 +27804,7 @@ test "f16_to_f32: verify type rejections, eval edge cases, licm header rotation,
     const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
 
     // 1. func_cache version bump & distinct opcode key vs float_cast/ptr_to_int.
-    try testing.expectEqual(@as(u32, 22), func_cache.CACHE_FORMAT_VERSION);
+    try testing.expectEqual(@as(u32, 23), func_cache.CACHE_FORMAT_VERSION);
     {
         var f_h = Func.init("fc_f16_to_f32", t64);
         defer f_h.deinit(gpa);
@@ -27966,7 +27966,7 @@ test "gpu_mma & gpu_mma_extract: verify, uniformity, func_cache, eval, and licm 
     const gpa = testing.allocator;
     const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
 
-    try testing.expectEqual(@as(u32, 22), func_cache.CACHE_FORMAT_VERSION);
+    try testing.expectEqual(@as(u32, 23), func_cache.CACHE_FORMAT_VERSION);
 
     const appendMma = struct {
         fn go(
@@ -28308,5 +28308,114 @@ test "gpu_cp_async and gpu_ldmatrix IR verify, uniformity, and LICM invariants" 
         var cfg = try Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
         try testing.expectError(error.DivergentSubgroupOp, gpu_uniformity.verify(gpa, &f, &cfg));
+    }
+}
+
+test "gpu_pack_f16x2: verify, non-commutative GVN, func_cache v23, eval trap, and LICM loop-header rotation" {
+    const gpa = testing.allocator;
+    const gpu_target: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Verify + GVN non-commutativity (`pack(a, b) == pack(a, b)` but `pack(a, b) != pack(b, a)`).
+    {
+        var f = Func.init("pack_f16x2_gvn", gpu_target);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .f32);
+        const b = try f.addBlockParam(gpa, bb0, .f32);
+        const p_ab1 = try f.appendInst(gpa, bb0, .gpu_pack_f16x2, .i32, .{ .bin = .{ .a = a, .b = b } });
+        const p_ab2 = try f.appendInst(gpa, bb0, .gpu_pack_f16x2, .i32, .{ .bin = .{ .a = a, .b = b } });
+        const p_ba = try f.appendInst(gpa, bb0, .gpu_pack_f16x2, .i32, .{ .bin = .{ .a = b, .b = a } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = p_ab1, .b = p_ab2 } });
+        const s2 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s1, .b = p_ba } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+        try verify_mod.verify(gpa, &f);
+
+        // Eval must trap cleanly on GPU-only opcode.
+        const ev = eval_mod.evalSsaFunc(&f, &.{ 0x3f80_0000, 0x4000_0000 });
+        try testing.expect(ev == .trapped);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // Exactly 2 gpu_pack_f16x2 ops must remain (`pack(a, b)` deduped, `pack(b, a)` preserved!).
+        var pack_count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .gpu_pack_f16x2) pack_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), pack_count);
+    }
+
+    // 2. func_cache v23 hash sensitivity to operand order of `.gpu_pack_f16x2`.
+    {
+        try testing.expectEqual(@as(u32, 23), func_cache.CACHE_FORMAT_VERSION);
+        const cache_cfg = defaultTestCacheConfig();
+        var f1 = Func.init("pack_hash", gpu_target);
+        defer f1.deinit(gpa);
+        try f1.ret_types.append(gpa, .i32);
+        const b1 = try f1.addBlock(gpa);
+        const a1 = try f1.addBlockParam(gpa, b1, .f32);
+        const c1 = try f1.addBlockParam(gpa, b1, .f32);
+        const p1 = try f1.appendInst(gpa, b1, .gpu_pack_f16x2, .i32, .{ .bin = .{ .a = a1, .b = c1 } });
+        _ = try f1.addRet(gpa, b1, &.{p1});
+
+        var f2 = Func.init("pack_hash", gpu_target);
+        defer f2.deinit(gpa);
+        try f2.ret_types.append(gpa, .i32);
+        const b2 = try f2.addBlock(gpa);
+        const a2 = try f2.addBlockParam(gpa, b2, .f32);
+        const c2 = try f2.addBlockParam(gpa, b2, .f32);
+        const p2 = try f2.appendInst(gpa, b2, .gpu_pack_f16x2, .i32, .{ .bin = .{ .a = c2, .b = a2 } });
+        _ = try f2.addRet(gpa, b2, &.{p2});
+
+        var k1 = try func_cache.computeKey(gpa, &f1, cache_cfg);
+        defer k1.deinit(gpa);
+        var k2 = try func_cache.computeKey(gpa, &f2, cache_cfg);
+        defer k2.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k1.digest, &k2.digest));
+    }
+
+    // 3. LICM loop-header rotation with `.gpu_pack_f16x2` inside the header (regression for
+    //    `licm.zig` header-duplication switch missing `.gpu_pack_f16x2`).
+    {
+        var f = Func.init("pack_f16x2_licm_rotate", gpu_target);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb_entry = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb_entry, .i32);
+        const a = try f.addBlockParam(gpa, bb_entry, .f32);
+        const b = try f.addBlockParam(gpa, bb_entry, .f32);
+        const z = try f.addIconst(gpa, bb_entry, .i32, 0);
+        const one = try f.addIconst(gpa, bb_entry, .i32, 1);
+        _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{ z, z });
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const iv_f = try f.appendInst(gpa, bb_hdr, .int_to_float_s, .f32, .{ .un = .{ .a = iv } });
+        const lo = try f.appendInst(gpa, bb_hdr, .fadd, .f32, .{ .bin = .{ .a = a, .b = iv_f } });
+        const packed_v = try f.appendInst(gpa, bb_hdr, .gpu_pack_f16x2, .i32, .{ .bin = .{ .a = lo, .b = b } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc});
+
+        const next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = acc, .b = packed_v } });
+        const next_iv = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = iv, .b = one } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_iv, next_acc });
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i32);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const rotated = try licm.rotateLoops(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 1), rotated);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
     }
 }

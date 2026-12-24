@@ -1078,6 +1078,7 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .int_to_float_u,
         .float_cast,
         .f16_to_f32,
+        .gpu_pack_f16x2,
         .ptr_to_int,
         .int_to_ptr,
         .vsplat,
@@ -3383,6 +3384,7 @@ fn remapClonedInst(
         .fdiv,
         .fmin,
         .fmax,
+        .gpu_pack_f16x2,
         => {
             const p = func.instPtr(new_iid);
             p.data.bin.a = mapInst(inst_map, p.data.bin.a);
@@ -3683,6 +3685,7 @@ fn isSinkablePureOp(op: Opcode) bool {
         .int_to_float_u,
         .float_cast,
         .f16_to_f32,
+        .gpu_pack_f16x2,
         .select,
         => true,
         else => false,
@@ -3871,6 +3874,7 @@ fn isLocalLoadSinkBarrier(inst: *const Inst) bool {
         .int_to_float_u,
         .float_cast,
         .f16_to_f32,
+        .gpu_pack_f16x2,
         .ptr_add,
         .ptr_to_int,
         .int_to_ptr,
@@ -4100,6 +4104,7 @@ fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
         .float_to_int_u,
         .float_cast,
         .f16_to_f32,
+        .gpu_pack_f16x2,
         .ptr_to_int,
         .int_to_ptr,
         .a64_sha256su0,
@@ -4257,6 +4262,7 @@ fn cloneHeaderTestInto(
             .fdiv,
             .fmin,
             .fmax,
+            .gpu_pack_f16x2,
             => {
                 data.bin.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.bin.a);
                 data.bin.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.bin.b);
@@ -4931,6 +4937,7 @@ fn cloneInstForUnroll(
         .fdiv,
         .fmin,
         .fmax,
+        .gpu_pack_f16x2,
         => {
             data.bin.a = remapUnrollVal(data.bin.a, val_map);
             data.bin.b = remapUnrollVal(data.bin.b, val_map);

@@ -690,6 +690,16 @@ pub const Dispatch = struct {
         return intrinsics.subgroupMax(x);
     }
 
+    /// Reduces `x` via floating-point sum across the caller's 4-lane MMA quad (`lanes 4*g..4*g+3`, PTX only).
+    pub inline fn quadAdd(x: f32) f32 {
+        return intrinsics.quadAdd(x);
+    }
+
+    /// Reduces `x` via floating-point maximum across the caller's 4-lane MMA quad (`lanes 4*g..4*g+3`, PTX only).
+    pub inline fn quadMax(x: f32) f32 {
+        return intrinsics.quadMax(x);
+    }
+
     /// Returns the caller's lane index (`0..subgroupSize()-1`) within the current subgroup.
     pub inline fn laneId() u32 {
         return intrinsics.laneId();
@@ -720,6 +730,12 @@ pub const Dispatch = struct {
     /// `v_cvt_f32_f16` without emitting a redundant `u16 -> u32` zero-extension.
     pub inline fn f16ToF32U16(bits: u16) f32 {
         return intrinsics.f16ToF32U16(bits);
+    }
+
+    /// Packs two `f32` scalars `(lo, hi)` into one IEEE-754 `f16x2` (`u32`, `lo` in bits `[15:0]`,
+    /// `hi` in bits `[31:16]`) via hardware `cvt.rn.f16x2.f32` (`sm_80+` PTX only).
+    pub inline fn packF16x2(lo: f32, hi: f32) u32 {
+        return intrinsics.packF16x2(lo, hi);
     }
 
     /// Executes one warp-synchronous Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`

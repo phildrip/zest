@@ -286,6 +286,10 @@ pub const GpuSubgroupOp = enum(u8) {
     smax,
     umax,
     broadcast_first,
+    /// 4-lane quad butterfly FP32 sum (`shfl.sync.bfly.b32` deltas `{2, 1}`, PTX only).
+    quad_add,
+    /// 4-lane quad butterfly FP32 max (`shfl.sync.bfly.b32` deltas `{2, 1}`, PTX only).
+    quad_max,
 };
 
 /// Read-modify-write atomic operation for `gpu_atomic`.
@@ -607,6 +611,7 @@ pub const Opcode = enum(u8) {
     float_to_int_u,
     float_cast,
     f16_to_f32, // converts IEEE-754 binary16 in low 16 bits of i16/i32 to f32
+    gpu_pack_f16x2, // packs (lo: f32, hi: f32) -> packed IEEE-754 f16x2 i32 (`cvt.rn.f16x2.f32`, PTX sm_80+)
     ptr_to_int,
     int_to_ptr,
 
@@ -1652,6 +1657,7 @@ pub const Func = struct {
             .fdiv,
             .fmin,
             .fmax,
+            .gpu_pack_f16x2,
             => {
                 try cb(ctx, inst.data.bin.a);
                 try cb(ctx, inst.data.bin.b);

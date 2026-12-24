@@ -1,0 +1,170 @@
+//! Pure Core Zest (`-fzest`-verified) two-stage parallel GPU greedy argmax over `f32`
+//! logits (`vocab_size = 151,936`), portable across NVIDIA PTX 7.8 and AMD AMDGCN `gfx90c`.
+//!
+//! Why: Eliminates downloading `151,936 * 4 = 608 KiB` of logits to the host on every
+//! decode step; only a single 4-byte `u32` winning token ID is read back per token.
+//!
+//! How:
+//! - Stage 0 (`stage == 0`, grid `256 x 1 x 1`, wg `256`): grid-strided 4-wide burst scan
+//!   emitting one `(best_val, best_idx)` per workgroup with lowest-index tie-breaking.
+//! - Stage 1 (`stage == 1`, grid `1 x 1 x 1`, wg `256`): reduces the 256 partial winners
+//!   to slot `0` using the exact lexicographic comparator `(v > cur) or (v == cur and i < cur_i)`.
+
+const gk = @import("std").zest.gpu.kernel;
+const math = @import("std").math;
+
+/// Descriptor-free push-constant root for `qwen3_argmax` (80 bytes exact).
+pub const Qwen3ArgmaxPush = extern struct {
+    in_vals: gk.ConstGlobalSlice(f32),
+    in_idx: gk.ConstGlobalSlice(u32),
+    out_vals: gk.GlobalSlice(f32),
+    out_idx: gk.GlobalSlice(u32),
+    n: u32,
+    num_wgs: u32,
+    stage: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3ArgmaxPush) != 80) @compileError("Qwen3ArgmaxPush must be 80 bytes");
+}
+
+const pc = gk.PushRoot(Qwen3ArgmaxPush, "pc");
+const smem_val = gk.SharedBuf(f32, 256, "smem_val");
+const smem_idx = gk.SharedBuf(u32, 256, "smem_idx");
+
+inline fn isBetter(cand_v: f32, cand_i: u32, cur_v: f32, cur_i: u32) bool {
+    return (@intFromBool(cand_v > cur_v) |
+        (@intFromBool(cand_v == cur_v) & @intFromBool(cand_i < cur_i))) != 0;
+}
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const wg_id = gk.Dispatch.groupIdX();
+    const tid = gk.Dispatch.localIdX();
+    const wg_size = gk.Dispatch.workgroupSizeX();
+    const n = pc.field("n");
+    const num_wgs = pc.field("num_wgs");
+    const stage = pc.field("stage");
+    const in_vals = pc.field("in_vals");
+    const in_idx = pc.field("in_idx");
+    const out_vals = pc.field("out_vals");
+    const out_idx = pc.field("out_idx");
+
+    const grid_stride_64: u64 = @as(u64, num_wgs) *% @as(u64, wg_size);
+    const bad = (@intFromBool(n == 0) |
+        @intFromBool(n == 0xffff_ffff) |
+        @intFromBool(num_wgs == 0) |
+        @intFromBool(wg_id >= num_wgs) |
+        @intFromBool(wg_size == 0) |
+        @intFromBool(wg_size > 256) |
+        @intFromBool((wg_size & (wg_size -% 1)) != 0) |
+        @intFromBool(stage > 1) |
+        (@intFromBool(stage == 1) & @intFromBool(num_wgs != 1)) |
+        @intFromBool(grid_stride_64 == 0) |
+        @intFromBool(grid_stride_64 > 0xffff_ffff) |
+        @intFromBool(n > in_vals.len()) |
+        (@intFromBool(stage != 0) & @intFromBool(n > in_idx.len())) |
+        @intFromBool(num_wgs > out_vals.len()) |
+        @intFromBool(num_wgs > out_idx.len())) != 0;
+    if (bad) return;
+
+    const neg_inf: f32 = -math.inf(f32);
+    const sentinel_idx: u32 = 0xffff_ffff;
+    var best_val: f32 = neg_inf;
+    var best_idx: u32 = sentinel_idx;
+
+    if (stage == 0) {
+        const stride: u32 = num_wgs *% wg_size;
+        var i: u32 = wg_id *% wg_size +% tid;
+        const s3_64: u64 = @as(u64, stride) *% 3;
+        const s4_64: u64 = @as(u64, stride) *% 4;
+        const can_unroll4 = (@intFromBool(s4_64 <= 0xffff_ffff) & @intFromBool(@as(u64, n) > s3_64)) != 0;
+        if (can_unroll4) {
+            const s1 = stride;
+            const s2 = stride << 1;
+            const s3: u32 = @truncate(s3_64);
+            const s4: u32 = @truncate(s4_64);
+            const limit4: u32 = n -% s3;
+            while (i < limit4) {
+                const idx1 = i +% s1;
+                const idx2 = i +% s2;
+                const idx3 = i +% s3;
+                const v0 = in_vals.load(i);
+                const v1 = in_vals.load(idx1);
+                const v2 = in_vals.load(idx2);
+                const v3 = in_vals.load(idx3);
+                if (isBetter(v0, i, best_val, best_idx)) {
+                    best_val = v0;
+                    best_idx = i;
+                }
+                if (isBetter(v1, idx1, best_val, best_idx)) {
+                    best_val = v1;
+                    best_idx = idx1;
+                }
+                if (isBetter(v2, idx2, best_val, best_idx)) {
+                    best_val = v2;
+                    best_idx = idx2;
+                }
+                if (isBetter(v3, idx3, best_val, best_idx)) {
+                    best_val = v3;
+                    best_idx = idx3;
+                }
+                if (n -% i <= s4) {
+                    i = n;
+                    break;
+                }
+                i +%= s4;
+            }
+        }
+        while (i < n) {
+            const v = in_vals.load(i);
+            if (isBetter(v, i, best_val, best_idx)) {
+                best_val = v;
+                best_idx = i;
+            }
+            if (n -% i <= stride) break;
+            i +%= stride;
+        }
+    } else {
+        var i: u32 = tid;
+        while (i < n) {
+            const v = in_vals.load(i);
+            const idx = in_idx.load(i);
+            if (isBetter(v, idx, best_val, best_idx)) {
+                best_val = v;
+                best_idx = idx;
+            }
+            if (n -% i <= wg_size) break;
+            i +%= wg_size;
+        }
+    }
+
+    smem_val.store(tid, best_val);
+    smem_idx.store(tid, best_idx);
+    gk.Dispatch.barrierWorkgroup();
+
+    var red: u32 = wg_size >> 1;
+    while (red > 0) : (red >>= 1) {
+        if (tid < red) {
+            const ov = smem_val.load(tid +% red);
+            const oi = smem_idx.load(tid +% red);
+            const cv = smem_val.load(tid);
+            const ci = smem_idx.load(tid);
+            if (isBetter(ov, oi, cv, ci)) {
+                smem_val.store(tid, ov);
+                smem_idx.store(tid, oi);
+            }
+        }
+        gk.Dispatch.barrierWorkgroup();
+    }
+
+    if (tid == 0) {
+        const final_val = smem_val.load(0);
+        const raw_idx = smem_idx.load(0);
+        // Preserve `sentinel_idx` across Stage 0 -> Stage 1 so an all-NaN workgroup never
+        // beats a valid `-Inf` from another workgroup; clamp all-NaN to index 0 at Stage 1.
+        const out_i = if (stage == 1 and raw_idx == sentinel_idx) 0 else raw_idx;
+        out_vals.store(wg_id, final_val);
+        out_idx.store(wg_id, out_i);
+    }
+}

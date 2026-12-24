@@ -484,7 +484,7 @@ fn computeUsedValues(gpa: Allocator, func: *const Func, cfg: *const Cfg) Allocat
                 .neg, .bit_not, .clz, .ctz, .popcnt, .bswap, .bit_reverse, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
                     used[inst.data.un.a.index()] = true;
                 },
-                .ptr_add, .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
+                .ptr_add, .add, .sub, .mul, .mul_hi_u, .mul_hi_s, .div_u, .div_s, .rem_u, .rem_s, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotl, .rotr, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .gpu_pack_f16x2 => {
                     used[inst.data.bin.a.index()] = true;
                     used[inst.data.bin.b.index()] = true;
                 },
@@ -890,6 +890,7 @@ const Emitter = struct {
     fn validateSubgroupType(self: *const Emitter, op: GpuSubgroupOp, ty: ScalarType) EmitError!void {
         const ok = switch (op) {
             .fadd, .fmin, .fmax => ty == .f32,
+            .quad_add, .quad_max => false,
             .iadd, .smax, .umax => ty == .i8 or ty == .i16 or ty == .i32,
             .broadcast_first => ty == .i8 or ty == .i16 or ty == .i32 or ty == .f32,
         };
@@ -1713,6 +1714,7 @@ const Emitter = struct {
                 if (ty == .i8 or ty == .i16) try writeMaskSuffix(w, ty);
             },
             .broadcast_first => try w.print("simd_broadcast_first(v{d})", .{src_id.index()}),
+            .quad_add, .quad_max => return failWhy(self.opts, error.Unsupported, "quad_add/quad_max are PTX-only"),
         }
         if (!self.is_used[iid.index()]) try w.writeAll(")");
         try w.writeAll(";\n");

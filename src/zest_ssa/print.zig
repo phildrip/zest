@@ -359,6 +359,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .fdiv,
         .fmin,
         .fmax,
+        .gpu_pack_f16x2,
         => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.bin.a);

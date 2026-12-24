@@ -1,0 +1,148 @@
+//! Pure Core Zest (`-fzest`-verified) high-bandwidth FP16 GEMV kernel (`y = W * x` or
+//! `y += W * x`) for Qwen3 autoregressive decode (`T = 1`) and 151,936-vocab LM head.
+//!
+//! Why: Decode is 100% memory-bandwidth-bound on both RTX 4090 (1008 GB/s GDDR6X) and
+//! Ryzen 7 5700G Vega 8. Assigning one hardware subgroup (Warp32 on NVIDIA, Wave64 on
+//! AMD) per output row eliminates all shared memory and all workgroup barriers, while a
+//! 4-wide hoisted `u32` (`2 x f16`) burst loop streams 8 FP16 weights (16 bytes) per
+//! thread per iteration with 100% coalesced 128-byte cache-line reads and `<= 32` regs.
+//!
+//! How:
+//! - Comptime parameterized by `AccumMode = enum(u8) { overwrite, add_residual }`,
+//!   `wg_x`, and `subgroup_size` (`32` for PTX -> 8 rows/CTA; `64` for AMDGCN -> 4 rows/WG).
+//! - Weight matrix `w` is stored row-major as packed `u32` (`f16x2`, `[rows, cols / 2]`).
+//! - Hardware `f16ToF32` converts low/high halves into FP32 accumulators; `subgroupAdd`
+//!   reduces across lanes with zero LDS traffic; lane 0 stores or accumulates `out[row]`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+/// Selects whether output writeback overwrites `out[row]` or fuses residual addition
+/// (`out[row] += dot`), eliminating standalone residual-add dispatches on `o_proj` and `down_proj`.
+pub const AccumMode = enum(u8) {
+    overwrite,
+    add_residual,
+};
+
+/// Descriptor-free push-constant root for `qwen3_f16_gemv` (64 bytes exact).
+pub const Qwen3F16GemvPush = extern struct {
+    w: gk.ConstGlobalSlice(u32),
+    x: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    rows: u32,
+    cols: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Qwen3F16GemvPush) != 64) @compileError("Qwen3F16GemvPush must be 64 bytes");
+}
+
+/// Instantiates a subgroup-per-row FP16 GEMV kernel specialized for `(accum_mode, wg_x, subgroup_size)`.
+pub fn Kernel(comptime accum_mode: AccumMode, comptime wg_x: u32, comptime subgroup_size: u32) type {
+    comptime {
+        if (subgroup_size != 32 and subgroup_size != 64) {
+            @compileError("qwen3_f16_gemv subgroup_size must be 32 (PTX) or 64 (AMDGCN)");
+        }
+        if (wg_x == 0 or wg_x > 1024 or (wg_x % subgroup_size) != 0) {
+            @compileError("qwen3_f16_gemv wg_x must be a positive multiple of subgroup_size");
+        }
+    }
+
+    const rows_per_wg: u32 = wg_x / subgroup_size;
+    const s1: u32 = subgroup_size;
+    const s2: u32 = subgroup_size * 2;
+    const s3: u32 = subgroup_size * 3;
+    const s4: u32 = subgroup_size * 4;
+
+    return struct {
+        /// Workgroup X dimension matching the `spirv_kernel` launch attribute.
+        pub const workgroup_x: u32 = wg_x;
+        /// Output rows computed per workgroup (`wg_x / subgroup_size`).
+        pub const rows_per_group: u32 = rows_per_wg;
+
+        const pc = gk.PushRoot(Qwen3F16GemvPush, "pc");
+
+        /// Executes one `rows_per_wg`-row strip of FP16 GEMV with zero barriers and zero LDS.
+        pub inline fn run() void {
+            const wg_id = gk.Dispatch.groupIdX();
+            const sg_id = gk.Dispatch.subgroupId();
+            const lane = gk.Dispatch.laneId();
+            const hw_sg = gk.Dispatch.subgroupSize();
+
+            const w = pc.field("w");
+            const x = pc.field("x");
+            const out = pc.field("out");
+            const rows = pc.field("rows");
+            const cols = pc.field("cols");
+
+            const cols_u32: u32 = cols >> 1;
+            const w_needed: u64 = @as(u64, rows) *% @as(u64, cols_u32);
+            const row_base_64: u64 = @as(u64, wg_id) *% rows_per_wg;
+            const bad = (@intFromBool(rows == 0) |
+                @intFromBool(cols == 0) |
+                @intFromBool((cols & 1) != 0) |
+                @intFromBool(hw_sg != subgroup_size) |
+                @intFromBool(row_base_64 >= @as(u64, rows)) |
+                @intFromBool(w_needed > @as(u64, w.len())) |
+                @intFromBool(w_needed > 0x3fff_ffff) |
+                @intFromBool(cols > x.len()) |
+                @intFromBool(cols > 0x3fff_ffff) |
+                @intFromBool(rows > out.len())) != 0;
+            if (bad) return;
+
+            const row: u32 = wg_id *% rows_per_wg +% sg_id;
+            const active_row = row < rows;
+            // Clamp out-of-range tail subgroups to row 0 so `subgroupAdd` executes uniformly.
+            const eff_row: u32 = if (active_row) row else 0;
+            const row_off: u32 = eff_row *% cols_u32;
+
+            var acc: f32 = 0.0;
+            var c: u32 = lane;
+
+            // 4-wide hoisted burst loop (8 FP16s = 16B per thread per iter, 100% coalesced).
+            if (cols_u32 > s3) {
+                const limit4: u32 = cols_u32 -% s3;
+                while (c < limit4) {
+                    const pw0 = w.load((row_off +% c) & 0x3fff_ffff);
+                    const pw1 = w.load((row_off +% c +% s1) & 0x3fff_ffff);
+                    const pw2 = w.load((row_off +% c +% s2) & 0x3fff_ffff);
+                    const pw3 = w.load((row_off +% c +% s3) & 0x3fff_ffff);
+
+                    const x0 = c << 1;
+                    acc += gk.Dispatch.f16ToF32(pw0) * x.load(x0 & 0x3fff_ffff);
+                    acc += gk.Dispatch.f16ToF32(pw0 >> 16) * x.load((x0 +% 1) & 0x3fff_ffff);
+
+                    const x1 = (c +% s1) << 1;
+                    acc += gk.Dispatch.f16ToF32(pw1) * x.load(x1 & 0x3fff_ffff);
+                    acc += gk.Dispatch.f16ToF32(pw1 >> 16) * x.load((x1 +% 1) & 0x3fff_ffff);
+
+                    const x2 = (c +% s2) << 1;
+                    acc += gk.Dispatch.f16ToF32(pw2) * x.load(x2 & 0x3fff_ffff);
+                    acc += gk.Dispatch.f16ToF32(pw2 >> 16) * x.load((x2 +% 1) & 0x3fff_ffff);
+
+                    const x3 = (c +% s3) << 1;
+                    acc += gk.Dispatch.f16ToF32(pw3) * x.load(x3 & 0x3fff_ffff);
+                    acc += gk.Dispatch.f16ToF32(pw3 >> 16) * x.load((x3 +% 1) & 0x3fff_ffff);
+
+                    c +%= s4;
+                }
+            }
+
+            while (c < cols_u32) : (c +%= s1) {
+                const pw = w.load((row_off +% c) & 0x3fff_ffff);
+                const xi = c << 1;
+                acc += gk.Dispatch.f16ToF32(pw) * x.load(xi & 0x3fff_ffff);
+                acc += gk.Dispatch.f16ToF32(pw >> 16) * x.load((xi +% 1) & 0x3fff_ffff);
+            }
+
+            const sum = gk.Dispatch.subgroupAdd(acc);
+            if (lane == 0 and active_row) {
+                switch (comptime accum_mode) {
+                    .overwrite => out.store(row, sum),
+                    .add_residual => out.store(row, out.load(row) + sum),
+                }
+            }
+        }
+    };
+}
