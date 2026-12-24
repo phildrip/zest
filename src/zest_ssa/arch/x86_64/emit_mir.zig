@@ -66,18 +66,38 @@ pub const EmitResult = struct {
     transient_push_bytes: u32,
 };
 
+/// Optional codegen and mitigation controls for `emitMir`.
+///
+/// Why: Grouping trailing booleans in a struct with explicit defaults eliminates
+/// fragile positional-boolean lists across call sites and unit tests.
+pub const EmitOptions = struct {
+    has_avx: bool = false,
+    strip: bool = false,
+    needs_stack_probe: bool = false,
+    allow_jump_table: bool = false,
+    use_rethunk: bool = false,
+    use_ibt: bool = false,
+    /// Lower `call_indirect` through Linux's `__x86_indirect_thunk_<reg>`.
+    use_retpoline_calls: bool = false,
+    /// Lower indirect jump-table branches through `__x86_indirect_thunk_r10`.
+    use_retpoline_branches: bool = false,
+};
+
 pub fn emitMir(
     gpa: Allocator,
     ssa_func: *const ir.Func,
     isel_res: *const isel.IselResult,
     alloc: *const regalloc.AllocResult,
-    has_avx: bool,
-    strip: bool,
-    needs_stack_probe: bool,
-    allow_jump_table: bool,
-    use_rethunk: bool,
-    use_ibt: bool,
+    opts: EmitOptions,
 ) EmitError!EmitResult {
+    const has_avx = opts.has_avx;
+    const strip = opts.strip;
+    const needs_stack_probe = opts.needs_stack_probe;
+    const allow_jump_table = opts.allow_jump_table;
+    const use_rethunk = opts.use_rethunk;
+    const use_ibt = opts.use_ibt;
+    const use_retpoline_calls = opts.use_retpoline_calls;
+    const use_retpoline_branches = opts.use_retpoline_branches;
     const vfunc = &isel_res.vfunc;
     const num_blocks = vfunc.blocks.items.len;
 
@@ -456,6 +476,8 @@ pub fn emitMir(
         .needs_dynamic_align = needs_dynamic_align,
         .allow_jump_table = allow_jump_table,
         .use_rethunk = use_rethunk,
+        .use_retpoline_calls = use_retpoline_calls,
+        .use_retpoline_branches = use_retpoline_branches,
         .stack_align = stack_align,
         .hoisted_pool = hoisted_pool.items,
         .hoist_starts = hoist_ranges,
@@ -684,6 +706,8 @@ const Emitter = struct {
     needs_dynamic_align: bool,
     allow_jump_table: bool,
     use_rethunk: bool,
+    use_retpoline_calls: bool,
+    use_retpoline_branches: bool,
     stack_align: u32,
     hoisted_pool: []const Edit,
     hoist_starts: []const HoistRange,
@@ -693,6 +717,9 @@ const Emitter = struct {
     block_emit_pos: []const u32,
     max_transient_push_bytes: u32 = 0,
     rethunk_str: ?Mir.NullTerminatedString = null,
+    /// Per-register interned `__x86_indirect_thunk_<reg>` symbol offsets for the
+    /// 15 non-`rsp` 64-bit GPRs, avoiding duplicate strings across indirect calls/jumps.
+    indirect_thunk_strs: [15]?Mir.NullTerminatedString = @splat(null),
 
     insts: std.MultiArrayList(Mir.Inst) = .empty,
     extra: std.ArrayListUnmanaged(u32) = .empty,
@@ -3413,7 +3440,12 @@ const Emitter = struct {
                 for (ops) |op| {
                     if (op.kind == .def or op.kind == .early_def) def_count += 1;
                 }
-                try self.asmR(.{ ._, .call }, xtarget.gpReg64(regs[def_count]));
+                const callee_reg = xtarget.gpReg64(regs[def_count]);
+                if (self.use_retpoline_calls) {
+                    try self.emitIndirectThunk(.call, callee_reg);
+                } else {
+                    try self.asmR(.{ ._, .call }, callee_reg);
+                }
             },
             .jmp => {
                 const tgt = self.resolveBypass(vfunc.blockConst(bid).succs.items[0].target);
@@ -3662,7 +3694,11 @@ const Emitter = struct {
                         } },
                     });
                     try self.asmRR(.{ ._, .add }, .r10, base_reg);
-                    try self.asmR(.{ ._mp, .j }, .r10);
+                    if (self.use_retpoline_branches) {
+                        try self.emitIndirectThunk(.j, .r10);
+                    } else {
+                        try self.asmR(.{ ._mp, .j }, .r10);
+                    }
                     return;
                 }
 
@@ -4321,6 +4357,66 @@ const Emitter = struct {
             try self.asmNone(.{ ._, .ret });
         }
     }
+
+    /// Maps each non-`rsp` 64-bit GPR to a dense index `0..14` for `indirect_thunk_strs`.
+    fn indirectThunkSlot(reg: Register) ?usize {
+        return switch (reg) {
+            .rax => 0,
+            .rbx => 1,
+            .rcx => 2,
+            .rdx => 3,
+            .rsi => 4,
+            .rdi => 5,
+            .rbp => 6,
+            .r8 => 7,
+            .r9 => 8,
+            .r10 => 9,
+            .r11 => 10,
+            .r12 => 11,
+            .r13 => 12,
+            .r14 => 13,
+            .r15 => 14,
+            else => null,
+        };
+    }
+
+    /// Interns `__x86_indirect_thunk_<reg>\x00` once per register inside this function's MIR.
+    fn internIndirectThunk(self: *Emitter, reg: Register) Allocator.Error!Mir.NullTerminatedString {
+        const slot = indirectThunkSlot(reg).?;
+        if (self.indirect_thunk_strs[slot]) |existing| return existing;
+        const name = bits.indirectThunkName(reg).?;
+        const start: u32 = @intCast(self.string_bytes.items.len);
+        try self.string_bytes.ensureUnusedCapacity(self.gpa, name.len + 1);
+        self.string_bytes.appendSliceAssumeCapacity(name);
+        self.string_bytes.appendAssumeCapacity(0);
+        const s: Mir.NullTerminatedString = @fromBackingInt(start);
+        self.indirect_thunk_strs[slot] = s;
+        return s;
+    }
+
+    /// Emits `call` or `jmp` to Linux's external retpoline thunk `__x86_indirect_thunk_<reg>`.
+    ///
+    /// How: Uses `target_reg`'s dedicated thunk directly when it is a non-`rsp` 64-bit GPR,
+    /// avoiding extra moves and preserving every argument register (including `rax` for variadics).
+    /// If `target_reg` has no thunk symbol (e.g. `%rsp`), reloads it into ZestSSA's dedicated
+    /// unallocated scratch register `.r10` (never `.r11`, which is callee-saved under `.auto`
+    /// and integer parameter #3 under kernel `.auto`).
+    fn emitIndirectThunk(self: *Emitter, op_tag: Mir.Inst.Tag, target_reg: Register) Allocator.Error!void {
+        assert(op_tag == .call or op_tag == .j);
+        assert(target_reg.isClass(.general_purpose) and target_reg.size() == .qword);
+        const thunk_reg: Register = if (indirectThunkSlot(target_reg) != null)
+            target_reg
+        else blk: {
+            try self.asmRR(.{ ._, .mov }, .r10, target_reg);
+            break :blk .r10;
+        };
+        const sym = try self.internIndirectThunk(thunk_reg);
+        _ = try self.addInst(.{
+            .tag = op_tag,
+            .ops = .extern_func,
+            .data = .{ .extern_func = sym },
+        });
+    }
 };
 
 /// Returns `true` iff `edits[idx]` (a `move_reg` from `src` to `dst` in `class`) can safely
@@ -4960,7 +5056,7 @@ test "emit_mir: EmitResult.total_stack_bytes on frameless leaf vs framed functio
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         try testing.expect(!emit_res.has_frame);
@@ -5018,7 +5114,7 @@ test "emit_mir: EmitResult.total_stack_bytes on frameless leaf vs framed functio
         try testing.expect(alloc.used_callee_saved_gp != 0);
         try testing.expect(alloc.spill_slots.len > 0);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         try testing.expect(emit_res.has_frame);
@@ -5088,7 +5184,7 @@ test "zest-ahp: emitMir encodes BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/blsmsk,
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = true, .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_shlx = false;
@@ -5148,7 +5244,7 @@ test "zest-ahp: emitMir encodes BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/blsmsk,
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_bsr = false;
@@ -5188,7 +5284,7 @@ test "emit_mir: conditional vzeroupper skips scalar-only functions and scalar fa
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = true, .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var vzu_count: usize = 0;
@@ -5228,7 +5324,7 @@ test "emit_mir: conditional vzeroupper skips scalar-only functions and scalar fa
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = true, .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var vzu_count: usize = 0;
@@ -5281,7 +5377,7 @@ test "emit_mir: br_table jump-table heuristic rejects few-target ranges and keep
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 0), emit_res.mir.table.len);
     }
@@ -5318,7 +5414,7 @@ test "emit_mir: br_table jump-table heuristic rejects few-target ranges and keep
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 6), emit_res.mir.table.len);
         try testing.expect(emit_res.mir.table_rel32);
@@ -5428,7 +5524,7 @@ test "emit_mir: P4 loop-aware hot-path layout and common edge-edit hoisting" {
     var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
     defer alloc.deinit(gpa);
 
-    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false, false);
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
     defer emit_res.mir.deinit(gpa);
 
     // Find the `cmp imm('\\')` instruction and verify:
@@ -5503,7 +5599,7 @@ test "emit_mir: P4 br_table ASCII case-pair folding and movzx deduplication" {
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -5553,7 +5649,7 @@ test "emit_mir: P4 br_table ASCII case-pair folding and movzx deduplication" {
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -5621,7 +5717,7 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
 
         var alloc = try regalloc.allocate(gpa, vf);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         // The injected `mov $0x12345, %r11d` MUST still be present in the emitted MIR!
@@ -5672,7 +5768,7 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
         try testing.expect(emit_res.mir.instructions.len > 0);
     }
@@ -5694,7 +5790,7 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, true, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .use_rethunk = true });
         defer emit_res.mir.deinit(gpa);
         try testing.expectEqualStrings("__x86_return_thunk\x00", emit_res.mir.string_bytes);
         const tags = emit_res.mir.instructions.items(.tag);
@@ -5725,12 +5821,12 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_off = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false, false);
+        var emit_off = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_off.mir.deinit(gpa);
         try testing.expect(emit_off.mir.instructions.len > 0);
         try testing.expect(emit_off.mir.instructions.items(.tag)[0] != .endbr);
 
-        var emit_on = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false, true);
+        var emit_on = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .use_ibt = true });
         defer emit_on.mir.deinit(gpa);
         try testing.expect(emit_on.mir.instructions.len > 0);
         try testing.expectEqual(@as(@TypeOf(emit_on.mir.instructions.items(.tag)[0]), .endbr), emit_on.mir.instructions.items(.tag)[0]);
@@ -5854,12 +5950,150 @@ test "emit_mir: P4 Neon R1 findings (non-empty trampoline not bypassed, >64 case
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_no_jt = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false, false, true);
+        var emit_no_jt = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .use_ibt = true });
         defer emit_no_jt.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 0), emit_no_jt.mir.table.len);
         for (emit_no_jt.mir.instructions.items(.tag), emit_no_jt.mir.instructions.items(.ops)) |tag, op| {
             try testing.expect(!(tag == .j and op == .r));
         }
+    }
+
+    // Retpoline external thunks (`use_retpoline_calls` and `use_retpoline_branches`):
+    // - `call_indirect` emits `call __x86_indirect_thunk_<reg>` instead of `call *%reg`,
+    //   and deduplicates repeated thunk symbol strings per register.
+    // - `br_table` with `allow_jump_table = true` and `use_retpoline_branches = true`
+    //   emits `jmp __x86_indirect_thunk_r10` instead of `jmp *%r10`.
+    {
+        try testing.expect(bits.indirectThunkName(.rsp) == null);
+        try testing.expect(bits.indirectThunkName(.eax) == null);
+        try testing.expect(bits.indirectThunkName(.r10d) == null);
+        try testing.expect(bits.indirectThunkName(.ax) == null);
+        try testing.expect(bits.indirectThunkName(.al) == null);
+        inline for (.{
+            .{ .rax, "__x86_indirect_thunk_rax" },
+            .{ .rbx, "__x86_indirect_thunk_rbx" },
+            .{ .rcx, "__x86_indirect_thunk_rcx" },
+            .{ .rdx, "__x86_indirect_thunk_rdx" },
+            .{ .rsi, "__x86_indirect_thunk_rsi" },
+            .{ .rdi, "__x86_indirect_thunk_rdi" },
+            .{ .rbp, "__x86_indirect_thunk_rbp" },
+            .{ .r8, "__x86_indirect_thunk_r8" },
+            .{ .r9, "__x86_indirect_thunk_r9" },
+            .{ .r10, "__x86_indirect_thunk_r10" },
+            .{ .r11, "__x86_indirect_thunk_r11" },
+            .{ .r12, "__x86_indirect_thunk_r12" },
+            .{ .r13, "__x86_indirect_thunk_r13" },
+            .{ .r14, "__x86_indirect_thunk_r14" },
+            .{ .r15, "__x86_indirect_thunk_r15" },
+        }) |entry| {
+            try testing.expectEqualStrings(entry[1], bits.indirectThunkName(entry[0]).?);
+        }
+
+        var f = ir.Func.init("retpoline_indirect_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const callee = try f.addBlockParam(gpa, bb0, .ptr);
+        const arg0 = try f.addBlockParam(gpa, bb0, .i64);
+        const r1 = try f.appendInst(gpa, bb0, .call_indirect, .i64, .{
+            .call = .{ .sym_kind = .nav, .sym_id = 0, .cc = 0, .args = try f.addInstList(gpa, &.{ callee, arg0 }) },
+        });
+        const r2 = try f.appendInst(gpa, bb0, .call_indirect, .i64, .{
+            .call = .{ .sym_kind = .nav, .sym_id = 0, .cc = 0, .args = try f.addInstList(gpa, &.{ callee, r1 }) },
+        });
+        _ = try f.addRet(gpa, bb0, &.{r2});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .use_sysv_auto_regs = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_plain = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_plain.mir.deinit(gpa);
+        var plain_reg_calls: usize = 0;
+        for (emit_plain.mir.instructions.items(.tag), emit_plain.mir.instructions.items(.ops)) |t, o| {
+            if (t == .call and o == .r) plain_reg_calls += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), plain_reg_calls);
+
+        var emit_tp = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .use_retpoline_calls = true });
+        defer emit_tp.mir.deinit(gpa);
+        var thunk_calls: usize = 0;
+        var seen_sym: ?[]const u8 = null;
+        for (
+            emit_tp.mir.instructions.items(.tag),
+            emit_tp.mir.instructions.items(.ops),
+            emit_tp.mir.instructions.items(.data),
+        ) |t, o, d| {
+            try testing.expect(!(t == .call and o == .r));
+            if (t == .call and o == .extern_func) {
+                thunk_calls += 1;
+                const sym = d.extern_func.toSlice(&emit_tp.mir).?;
+                try testing.expect(std.mem.startsWith(u8, sym, "__x86_indirect_thunk_"));
+                try testing.expect(!std.mem.eql(u8, sym, "__x86_indirect_thunk_rsp"));
+                if (seen_sym) |prev| {
+                    try testing.expectEqualStrings(prev, sym);
+                } else {
+                    seen_sym = sym;
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), thunk_calls);
+        // Repeated indirect call via the same register must not duplicate its thunk symbol bytes.
+        try testing.expectEqual(seen_sym.?.len + 1, emit_tp.mir.string_bytes.len);
+    }
+    {
+        var f = ir.Func.init("retpoline_jump_table", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const b_def = try f.addBlock(gpa);
+        const ch = try f.addBlockParam(gpa, bb0, .i64);
+        var arms: [6]ir.BlockId = undefined;
+        var cases: [6]ir.Func.SwitchCaseInput = undefined;
+        for (0..6) |i| {
+            arms[i] = try f.addBlock(gpa);
+            cases[i] = .{ .lo = i, .hi = i, .target = arms[i], .args = &.{} };
+        }
+        _ = try f.addBrTable(gpa, bb0, ch, b_def, &.{}, &cases);
+        const r0 = try f.addIconst(gpa, b_def, .i64, 0);
+        _ = try f.addRet(gpa, b_def, &.{r0});
+        for (arms, 1..) |arm_bb, val| {
+            const rv = try f.addIconst(gpa, arm_bb, .i64, @intCast(val));
+            _ = try f.addRet(gpa, arm_bb, &.{rv});
+        }
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_jt = try emitMir(gpa, &f, &isel_res, &alloc, .{
+            .strip = true,
+            .allow_jump_table = true,
+            .use_retpoline_branches = true,
+        });
+        defer emit_jt.mir.deinit(gpa);
+        try testing.expect(emit_jt.mir.table.len > 0);
+        var saw_thunk_jmp = false;
+        for (
+            emit_jt.mir.instructions.items(.tag),
+            emit_jt.mir.instructions.items(.ops),
+            emit_jt.mir.instructions.items(.data),
+        ) |t, o, d| {
+            try testing.expect(!(t == .j and o == .r));
+            if (t == .j and o == .extern_func) {
+                try testing.expectEqualStrings("__x86_indirect_thunk_r10", d.extern_func.toSlice(&emit_jt.mir).?);
+                saw_thunk_jmp = true;
+            }
+        }
+        try testing.expect(saw_thunk_jmp);
     }
 }
 
@@ -5910,7 +6144,7 @@ test "perf-hillclimb Rank 4: pre-cmp hoisted-move placement preserves macro-fusi
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         // Every `cmp` feeding a conditional jump in this function must be IMMEDIATELY adjacent
@@ -6008,7 +6242,7 @@ test "perf-hillclimb Rank 4: pre-cmp hoisted-move placement preserves macro-fusi
         try testing.expect(e_bt.len == 1 and e_bt[0] == .move_reg and e_bt[0].move_reg.dst == xtarget.gp.rax);
         try testing.expect(e_bf.len == 1 and e_bf[0] == .move_reg and e_bf[0].move_reg.dst == xtarget.gp.rax);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -6067,7 +6301,7 @@ test "perf-hillclimb Rank 4: br_table uses leal for load-zext u8 and preserves m
             _ = try mach.splitCriticalEdges(alloc, &isel_res.vfunc);
             var alloc_res = try regalloc.allocate(alloc, &isel_res.vfunc);
             defer alloc_res.deinit(alloc);
-            const emit_res = try emitMir(alloc, &f, &isel_res, &alloc_res, false, true, false, true);
+            const emit_res = try emitMir(alloc, &f, &isel_res, &alloc_res, .{ .strip = true, .allow_jump_table = true });
             return emit_res.mir;
         }
     }.run;
@@ -6194,6 +6428,53 @@ test "phase2 rank7: Emit.isReachableWithinTail distinguishes real loops and br_t
         var visited: [4]u32 = @splat(0);
         try testing.expect(try Emit.isReachableWithinTail(mir, 0, 3, &visited, 1, &work, gpa));
     }
+
+    // 3. Retpoline jump table (`jmp __x86_indirect_thunk_r10`) MUST follow `mir.table`.
+    {
+        const sym_bytes = "__x86_indirect_thunk_r10\x00";
+        var insts: std.MultiArrayList(Mir.Inst) = .empty;
+        defer insts.deinit(gpa);
+        for ([_]Mir.Inst{
+            nop_inst, // 0: dispatch header
+            .{ .tag = .j, .ops = .extern_func, .data = .{ .extern_func = @fromBackingInt(0) } }, // 1: retpoline table jmp
+            ret_inst, // 2: exit arm
+            mkJmp(0), // 3: backedge arm
+        }) |mi| try insts.append(gpa, mi);
+        const tbl = [_]Mir.Inst.Index{ 2, 3 };
+        const mir: Mir = .{
+            .instructions = insts.slice(),
+            .extra = &.{},
+            .string_bytes = sym_bytes,
+            .locals = &.{},
+            .table = &tbl,
+            .frame_locs = .empty,
+        };
+        var visited: [4]u32 = @splat(0);
+        try testing.expect(try Emit.isReachableWithinTail(mir, 0, 3, &visited, 1, &work, gpa));
+    }
+
+    // 4. `jmp __x86_return_thunk` MUST stop fallthrough and MUST NOT follow `mir.table`.
+    {
+        const sym_bytes = "__x86_return_thunk\x00";
+        var insts: std.MultiArrayList(Mir.Inst) = .empty;
+        defer insts.deinit(gpa);
+        for ([_]Mir.Inst{
+            nop_inst, // 0: header
+            .{ .tag = .j, .ops = .extern_func, .data = .{ .extern_func = @fromBackingInt(0) } }, // 1: return thunk
+            mkJmp(0), // 2: unreachable cold backedge
+        }) |mi| try insts.append(gpa, mi);
+        const tbl = [_]Mir.Inst.Index{2};
+        const mir: Mir = .{
+            .instructions = insts.slice(),
+            .extra = &.{},
+            .string_bytes = sym_bytes,
+            .locals = &.{},
+            .table = &tbl,
+            .frame_locs = .empty,
+        };
+        var visited: [3]u32 = @splat(0);
+        try testing.expect(!try Emit.isReachableWithinTail(mir, 0, 2, &visited, 1, &work, gpa));
+    }
 }
 
 test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion, zext32 elision, and or-guard layout" {
@@ -6228,7 +6509,7 @@ test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion,
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_rorx_mem = false;
@@ -6287,7 +6568,7 @@ test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion,
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         // Verify `bb_loop`'s `uge` exit branch (possibly operand-swapped to `ule` by SIB compare
@@ -6349,7 +6630,7 @@ test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion,
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_z_and_np = false;
@@ -6379,7 +6660,7 @@ test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion,
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -6406,7 +6687,7 @@ test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion,
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_mov32 = false;
@@ -6434,7 +6715,7 @@ test "Phase 3B Ranks 1C, 2, 4, 5: rorx spill folding, backedge branch inversion,
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
         defer emit_res.mir.deinit(gpa);
 
         var mov32_count: usize = 0;
@@ -6720,7 +7001,7 @@ test "Phase 3C Ranks 6B/6C and 8: spill-slot RMW, post-fold no-op save+restore c
         };
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -6817,7 +7098,7 @@ test "Phase 3C Ranks 6B/6C and 8: spill-slot RMW, post-fold no-op save+restore c
         };
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -6881,7 +7162,7 @@ test "Phase 3C Ranks 6B/6C and 8: spill-slot RMW, post-fold no-op save+restore c
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -7053,7 +7334,7 @@ test "Phase 3C R1 Defect 1: planBlockSpillFolds Pass 2 preserves store_spill rea
         };
         defer alloc.deinit(gpa);
 
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         const tags = emit_res.mir.instructions.items(.tag);
@@ -7126,7 +7407,7 @@ test "Phase 3C R1 Defect 2: tryMatchFoldRmw does not panic on 0-operand call_nav
     };
     defer alloc.deinit(gpa);
 
-    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
     defer emit_res.mir.deinit(gpa);
 
     var saw_call = false;
@@ -7172,7 +7453,7 @@ test "Phase 4B Rank 1: emitMir lowers stack-base SIB to [rbp + idx*scale + disp]
     defer isel_res.deinit(gpa);
     var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
     defer alloc.deinit(gpa);
-    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
     defer emit_res.mir.deinit(gpa);
 
     const tags = emit_res.mir.instructions.items(.tag);
@@ -7232,7 +7513,7 @@ test "Phase 4C Ranks 4A, 5, 6, 7: emitMir lowers nav SIB disp, cmp mem imm, (v)m
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_nav_sib = false;
@@ -7274,7 +7555,7 @@ test "Phase 4C Ranks 4A, 5, 6, 7: emitMir lowers nav SIB disp, cmp mem imm, (v)m
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_cmp_mi = false;
@@ -7311,7 +7592,7 @@ test "Phase 4C Ranks 4A, 5, 6, 7: emitMir lowers nav SIB disp, cmp mem imm, (v)m
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, has_avx, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = has_avx, .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_max = false;
@@ -7350,7 +7631,7 @@ test "Phase 4C Ranks 4A, 5, 6, 7: emitMir lowers nav SIB disp, cmp mem imm, (v)m
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_test_rr = false;
@@ -7398,7 +7679,7 @@ test "Phase 4C Ranks 4A, 5, 6, 7: emitMir lowers nav SIB disp, cmp mem imm, (v)m
         defer isel_res.deinit(gpa);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = true, .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_bextr = false;
@@ -7522,7 +7803,7 @@ test "Phase 4C R1 Defect 1: shared trampoline move_reg hoisting & bypass for br_
         defer alloc.deinit(gpa);
 
         _ = cfg_mod;
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         // Count `mov %r9, %r8` instructions: MUST be hoisted to exactly 1 (before cmp/test),
@@ -7568,7 +7849,7 @@ test "vshift_imm: emitMir encodes SSE2 psll/psrl/psra and AVX/AVX2 vpsll/vpsrl/v
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_psllw = false;
@@ -7606,7 +7887,7 @@ test "vshift_imm: emitMir encodes SSE2 psll/psrl/psra and AVX/AVX2 vpsll/vpsrl/v
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = true, .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_vpsrld = false;
@@ -7642,7 +7923,7 @@ test "vshift_imm: emitMir encodes SSE2 psll/psrl/psra and AVX/AVX2 vpsll/vpsrl/v
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var psrld_reg: ?Register = null;
@@ -7677,7 +7958,7 @@ test "vshift_imm: emitMir encodes SSE2 psll/psrl/psra and AVX/AVX2 vpsll/vpsrl/v
         _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
         var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
         defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = true, .strip = true });
         defer emit_res.mir.deinit(gpa);
 
         var saw_vpsrld_xmm = false;

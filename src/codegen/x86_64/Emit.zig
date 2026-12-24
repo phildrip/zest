@@ -287,10 +287,11 @@ fn isMirUncondJmp(mi: Mir.Inst) bool {
 }
 
 /// Returns true iff `mi` unconditionally terminates linear fallthrough to `cur + 1`
-/// (unconditional jump, `ret`, `ud2`, or `int3` trap).
+/// (unconditional jump, external-thunk tail jump, `ret`, `ud2`, or `int3` trap).
 fn isMirNoFallthrough(mi: Mir.Inst) bool {
     if (isMirUncondJmp(mi)) return true;
     return switch (mi.tag) {
+        .j => mi.ops == .extern_func,
         .ret, .ud => true,
         .int => mi.ops == .none,
         else => false,
@@ -346,7 +347,15 @@ pub fn isReachableWithinTail(
                     if (isMirUncondJmp(mi)) break;
                 },
                 else => {
-                    if (isMirUncondJmp(mi) and mir.table.len > 0) {
+                    // Only treat `jmp *reg`/`jmp *mem` or retpoline `jmp __x86_indirect_thunk_*`
+                    // as jump-table dispatches; `jmp __x86_return_thunk` must stop fallthrough
+                    // without falsely looping back through `mir.table`.
+                    const is_retpoline_table_jmp = mi.tag == .j and mi.ops == .extern_func and
+                        if (mi.data.extern_func.toSlice(&mir)) |sym|
+                            std.mem.startsWith(u8, sym, "__x86_indirect_thunk_")
+                        else
+                            false;
+                    if ((isMirUncondJmp(mi) or is_retpoline_table_jmp) and mir.table.len > 0) {
                         for (mir.table) |entry| {
                             const t = resolveJumpTarget(mir, entry);
                             if (entry == target_i or t == target_i or t == start_r) return true;

@@ -885,6 +885,33 @@ pub const Memory = struct {
     };
 };
 
+/// Returns the Linux kernel external retpoline thunk symbol name
+/// (`__x86_indirect_thunk_<reg>`) for a 64-bit non-`rsp` GPR, or `null`
+/// for registers without a matching kernel thunk symbol.
+///
+/// Why: Shared by both `ZestSSA` and fallback `x86_64/CodeGen.zig` so indirect
+/// calls and branches under `+retpoline_external_thunk` emit identical symbol names.
+pub fn indirectThunkName(reg: Register) ?[:0]const u8 {
+    return switch (reg) {
+        .rax => "__x86_indirect_thunk_rax",
+        .rbx => "__x86_indirect_thunk_rbx",
+        .rcx => "__x86_indirect_thunk_rcx",
+        .rdx => "__x86_indirect_thunk_rdx",
+        .rsi => "__x86_indirect_thunk_rsi",
+        .rdi => "__x86_indirect_thunk_rdi",
+        .rbp => "__x86_indirect_thunk_rbp",
+        .r8 => "__x86_indirect_thunk_r8",
+        .r9 => "__x86_indirect_thunk_r9",
+        .r10 => "__x86_indirect_thunk_r10",
+        .r11 => "__x86_indirect_thunk_r11",
+        .r12 => "__x86_indirect_thunk_r12",
+        .r13 => "__x86_indirect_thunk_r13",
+        .r14 => "__x86_indirect_thunk_r14",
+        .r15 => "__x86_indirect_thunk_r15",
+        else => null,
+    };
+}
+
 pub const Immediate = union(enum) {
     signed: i32,
     unsigned: u64,

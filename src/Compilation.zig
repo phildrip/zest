@@ -94,8 +94,8 @@ windows_libs_num_done: u32,
 version: ?std.SemanticVersion,
 libc_installation: ?*const LibCInstallation,
 skip_linker_dependencies: bool,
-function_sections: bool,
-data_sections: bool,
+function_sections: ?bool,
+data_sections: ?bool,
 link_eh_frame_hdr: bool,
 native_system_include_paths: []const []const u8,
 /// List of symbols forced as undefined in the symbol table
@@ -1509,8 +1509,11 @@ pub const CreateOptions = struct {
     /// executable this field is ignored.
     want_compiler_rt: ?bool = null,
     want_ubsan_rt: ?bool = null,
-    function_sections: bool = false,
-    data_sections: bool = false,
+    /// `null` lets the native ELF relocatable backend split sections per nav by default,
+    /// while `-ffunction-sections`/`-fno-function-sections` and `-fdata-sections`/`-fno-data-sections`
+    /// override explicitly across all backends.
+    function_sections: ?bool = null,
+    data_sections: ?bool = null,
     time_report: bool = false,
     stack_report: bool = false,
     link_eh_frame_hdr: bool = false,
@@ -2011,8 +2014,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         cache.hash.add(options.config.any_sanitize_thread);
         cache.hash.add(options.config.any_sanitize_c);
         cache.hash.add(options.config.any_fuzz);
-        cache.hash.add(options.function_sections);
-        cache.hash.add(options.data_sections);
+        cache.hash.add(if (options.function_sections) |v| @as(u8, @intFromBool(v)) + 1 else @as(u8, 0));
+        cache.hash.add(if (options.data_sections) |v| @as(u8, @intFromBool(v)) + 1 else @as(u8, 0));
         cache.hash.add(link_libc);
         cache.hash.add(options.config.link_libcpp);
         cache.hash.add(options.config.link_libunwind);
@@ -6779,8 +6782,8 @@ pub fn addCCArgs(
 
         try argv.append(if (mod.no_builtin) "-fno-builtin" else "-fbuiltin");
 
-        try argv.append(if (comp.function_sections) "-ffunction-sections" else "-fno-function-sections");
-        try argv.append(if (comp.data_sections) "-fdata-sections" else "-fno-data-sections");
+        try argv.append(if (comp.function_sections orelse false) "-ffunction-sections" else "-fno-function-sections");
+        try argv.append(if (comp.data_sections orelse false) "-fdata-sections" else "-fno-data-sections");
 
         switch (mod.unwind_tables) {
             .none => {

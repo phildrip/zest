@@ -224,8 +224,15 @@ pub fn flush(
         std.mem.eql(u8, v, "1")
     else
         false;
-    if (use_amdgcn and use_spirv) {
-        return diags.fail("ZEST_SSA_AMDGCN=1 and ZEST_SSA_SPIRV=1 cannot both be enabled", .{});
+    const use_ptx = if (comp.environ_map.get("ZEST_SSA_PTX")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+    const gpu_mode_count: u8 = @as(u8, @intFromBool(use_amdgcn)) +
+        @as(u8, @intFromBool(use_spirv)) +
+        @as(u8, @intFromBool(use_ptx));
+    if (gpu_mode_count > 1) {
+        return diags.fail("ZEST_SSA_AMDGCN=1, ZEST_SSA_SPIRV=1, and ZEST_SSA_PTX=1 are mutually exclusive", .{});
     }
 
     if (linker.exports.count() == 1 and linker.objects.items.len == 0) {
@@ -233,7 +240,10 @@ pub fn flush(
         const exp_name = linker.exports.values()[0];
         if (linker.mirs.getPtr(only_nav)) |kernel_mir| {
             if (kernel_mir.raw_spv != null or kernel_mir.raw_bytes != null) {
-                const mode_label = if (kernel_mir.raw_bytes != null) "ZEST_SSA_AMDGCN=1" else "ZEST_SSA_SPIRV=1";
+                const mode_label = if (kernel_mir.raw_bytes != null)
+                    (if (use_ptx) "ZEST_SSA_PTX=1" else "ZEST_SSA_AMDGCN=1")
+                else
+                    "ZEST_SSA_SPIRV=1";
                 const zcu = comp.zcu.?;
                 const ip = &zcu.intern_pool;
                 const nav = ip.getNav(only_nav);
@@ -286,17 +296,26 @@ pub fn flush(
     }
     for (linker.mirs.values()) |*m| {
         if (m.raw_spv != null or m.raw_bytes != null) {
-            const mode_label = if (m.raw_bytes != null) "ZEST_SSA_AMDGCN=1" else "ZEST_SSA_SPIRV=1";
+            const mode_label = if (m.raw_bytes != null)
+                (if (use_ptx) "ZEST_SSA_PTX=1" else "ZEST_SSA_AMDGCN=1")
+            else
+                "ZEST_SSA_SPIRV=1";
             return diags.fail(
                 "{s} only supports single-entry compute modules without extra object inputs",
                 .{mode_label},
             );
         }
     }
-    // Never silently emit SPIR-V bytes into a `.hsaco` target when native AMDGCN was requested.
+    // Never silently emit SPIR-V bytes when native AMDGCN or PTX was explicitly requested.
     if (use_amdgcn) {
         return diags.fail(
             "ZEST_SSA_AMDGCN=1 failed to emit native AMDGCN .hsaco (refusing to fall back to SPIR-V); re-run with ZEST_SSA_STATS=1 for details",
+            .{},
+        );
+    }
+    if (use_ptx) {
+        return diags.fail(
+            "ZEST_SSA_PTX=1 failed to emit NVIDIA PTX text (refusing to fall back to SPIR-V); re-run with ZEST_SSA_STATS=1 for details",
             .{},
         );
     }

@@ -41,6 +41,17 @@ fn isValidGlobalElem(comptime T: type) bool {
     };
 }
 
+/// Validates `T` is unsigned `u32` or `u64` for safe global atomic RMW operations.
+fn assertUnsignedAtomicElem(comptime T: type) void {
+    comptime {
+        const ok = switch (@typeInfo(T)) {
+            .int => |info| info.signedness == .unsigned and (info.bits == 32 or info.bits == 64),
+            else => false,
+        };
+        if (!ok) @compileError("GlobalSlice atomic ops require unsigned u32 or u64 elements");
+    }
+}
+
 /// Validates `isValidGlobalElem(T)` at comptime with a clear diagnostic.
 fn assertValidGlobalElem(comptime T: type) void {
     comptime {
@@ -179,6 +190,54 @@ pub fn GlobalSlice(comptime T: type) type {
             }
             const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
             base[idx] = val;
+        }
+
+        /// Atomically computes `slot += val` on global memory and returns the previous value.
+        /// Restricted to unsigned `u32`/`u64` matching ZestSSA `.gpu_atomic` semantics.
+        pub inline fn atomicAdd(self: Self, idx: u32, val: T) T {
+            comptime assertUnsignedAtomicElem(T);
+            if (runtime_safety) {
+                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                    @setRuntimeSafety(false);
+                    const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+                    return @atomicRmw(T, &base[idx], .Add, val, .monotonic);
+                }
+                return 0;
+            }
+            const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+            return @atomicRmw(T, &base[idx], .Add, val, .monotonic);
+        }
+
+        /// Atomically computes `slot = @max(slot, val)` on global memory and returns the previous value.
+        /// Restricted to unsigned `u32`/`u64` matching ZestSSA `.gpu_atomic` unsigned max semantics.
+        pub inline fn atomicMax(self: Self, idx: u32, val: T) T {
+            comptime assertUnsignedAtomicElem(T);
+            if (runtime_safety) {
+                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                    @setRuntimeSafety(false);
+                    const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+                    return @atomicRmw(T, &base[idx], .Max, val, .monotonic);
+                }
+                return 0;
+            }
+            const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+            return @atomicRmw(T, &base[idx], .Max, val, .monotonic);
+        }
+
+        /// Atomically computes `slot = @min(slot, val)` on global memory and returns the previous value.
+        /// Restricted to unsigned `u32`/`u64` matching ZestSSA `.gpu_atomic` unsigned min semantics.
+        pub inline fn atomicMin(self: Self, idx: u32, val: T) T {
+            comptime assertUnsignedAtomicElem(T);
+            if (runtime_safety) {
+                if (isValidGlobalAccess(T, self.addr, self.len, idx)) {
+                    @setRuntimeSafety(false);
+                    const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+                    return @atomicRmw(T, &base[idx], .Min, val, .monotonic);
+                }
+                return 0;
+            }
+            const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
+            return @atomicRmw(T, &base[idx], .Min, val, .monotonic);
         }
     };
 }
@@ -408,9 +467,19 @@ pub const Dispatch = struct {
         return @workItemId(0);
     }
 
+    /// Returns the Y local invocation index within the current workgroup.
+    pub inline fn localIdY() u32 {
+        return @workItemId(1);
+    }
+
     /// Returns the X dimension of the workgroup (`LocalSize.x`).
     pub inline fn workgroupSizeX() u32 {
         return @workGroupSize(0);
+    }
+
+    /// Returns the Y dimension of the workgroup (`LocalSize.y`).
+    pub inline fn workgroupSizeY() u32 {
+        return @workGroupSize(1);
     }
 
     /// Synchronizes execution and workgroup-shared memory across all invocations in the workgroup.

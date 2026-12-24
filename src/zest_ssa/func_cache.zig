@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 19;
+pub const CACHE_FORMAT_VERSION: u32 = 20;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -165,6 +165,10 @@ pub const CacheConfig = struct {
     allow_jump_table: bool,
     use_rethunk: bool = false,
     use_ibt: bool = false,
+    /// True when indirect calls lower to `call __x86_indirect_thunk_<reg>`.
+    use_retpoline_calls: bool = false,
+    /// True when indirect branches (e.g. jump tables) lower to `jmp __x86_indirect_thunk_<reg>`.
+    use_retpoline_branches: bool = false,
     needs_stack_probe: bool,
     arch: std.Target.Cpu.Arch,
     os_tag: std.Target.Os.Tag,
@@ -335,6 +339,8 @@ pub fn computeKey(
     hashBool(&h, config.allow_jump_table);
     hashBool(&h, config.use_rethunk);
     hashBool(&h, config.use_ibt);
+    hashBool(&h, config.use_retpoline_calls);
+    hashBool(&h, config.use_retpoline_branches);
     hashBool(&h, config.needs_stack_probe);
     hashU32(&h, @backingInt(config.arch));
     hashU32(&h, @backingInt(config.os_tag));

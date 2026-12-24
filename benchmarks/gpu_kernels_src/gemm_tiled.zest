@@ -1,0 +1,74 @@
+//! 100% Core Zest (`-fzest`-verified) 16x16 tiled shared-memory FP32 GEMM kernel
+//! compiled zero-LLVM through `-fzest -> AIR -> ZestSSA -> gpu_uniformity -> PTX 7.8`.
+//!
+//! Exercises 2D grids (`groupIdX/Y`), 2D workgroups (`localIdX/Y`), two separate
+//! `SharedBuf(f32, 256, ...)` tiles (2048 B shared memory), multiple `barrierWorkgroup()`
+//! calls inside the K-tile loop, and non-multiple-of-16 boundary masking.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const GemmPush = extern struct {
+    a: gk.ConstGlobalSlice(f32),
+    b: gk.ConstGlobalSlice(f32),
+    c: gk.GlobalSlice(f32),
+    m: u32,
+    n: u32,
+    k: u32,
+    pad: u32 = 0,
+};
+
+const pc = gk.PushRoot(GemmPush, "pc");
+const tile_a = gk.SharedBuf(f32, 256, "tile_a");
+const tile_b = gk.SharedBuf(f32, 256, "tile_b");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 16, .y = 16, .z = 1 } }) void {
+    const tx = gk.Dispatch.localIdX();
+    const ty = gk.Dispatch.localIdY();
+    const row = gk.Dispatch.groupIdY() *% 16 +% ty;
+    const col = gk.Dispatch.groupIdX() *% 16 +% tx;
+
+    const a = pc.field("a");
+    const b = pc.field("b");
+    const c = pc.field("c");
+    const m = pc.field("m");
+    const n = pc.field("n");
+    const k = pc.field("k");
+
+    // Uniform overflow-free size checks in u64 (no integer division or traps).
+    const mk: u64 = @as(u64, m) *% @as(u64, k);
+    const kn: u64 = @as(u64, k) *% @as(u64, n);
+    const mn: u64 = @as(u64, m) *% @as(u64, n);
+    const bad = (@intFromBool(m == 0) |
+        @intFromBool(n == 0) |
+        @intFromBool(k == 0) |
+        @intFromBool(mk > @as(u64, a.length())) |
+        @intFromBool(kn > @as(u64, b.length())) |
+        @intFromBool(mn > @as(u64, c.length()))) != 0;
+    if (bad) return;
+
+    var acc: f32 = 0.0;
+    const smem_idx = ty *% 16 +% tx;
+    var tk: u32 = 0;
+    while (tk < k) : (tk +%= 16) {
+        const a_col = tk +% tx;
+        const a_val: f32 = if (row < m and a_col < k) a.load(row *% k +% a_col) else 0.0;
+        const b_row = tk +% ty;
+        const b_val: f32 = if (b_row < k and col < n) b.load(b_row *% n +% col) else 0.0;
+
+        tile_a.store(smem_idx, a_val);
+        tile_b.store(smem_idx, b_val);
+        gk.Dispatch.barrierWorkgroup();
+
+        var p: u32 = 0;
+        while (p < 16) : (p +%= 1) {
+            acc += tile_a.load(ty *% 16 +% p) * tile_b.load(p *% 16 +% tx);
+        }
+        gk.Dispatch.barrierWorkgroup();
+
+        if (k -% tk <= 16) break;
+    }
+
+    if (row < m and col < n) {
+        c.store(row *% n +% col, acc);
+    }
+}

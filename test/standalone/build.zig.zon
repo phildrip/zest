@@ -193,6 +193,12 @@
         .elf_symbol_visibility = .{
             .path = "elf_symbol_visibility",
         },
+        .elf_section_flags = .{
+            .path = "elf_section_flags",
+        },
+        .x86_64_retpoline_thunks = .{
+            .path = "x86_64_retpoline_thunks",
+        },
         .run_args = .{
             .path = "run_args",
         },
