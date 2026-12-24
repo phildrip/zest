@@ -13,7 +13,7 @@
 //!
 //! Push root layout (112 bytes exact, zero implicit padding):
 //! - `packed_w`:       `ConstGlobalSlice(u32)` (16 B, offset 0)
-//! - `scales`:         `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `scales`:         `ConstGlobalSlice(u16)` (16 B, offset 16)
 //! - `x`:              `ConstGlobalSlice(f32)` (16 B, offset 32)
 //! - `top_idx`:        `ConstGlobalSlice(u32)` (16 B, offset 48)
 //! - `top_weights`:    `ConstGlobalSlice(f32)` (16 B, offset 64)
@@ -32,7 +32,7 @@ const gk = @import("std").zest.gpu.kernel;
 
 const MoeGateUpPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     x: gk.ConstGlobalSlice(f32),
     top_idx: gk.ConstGlobalSlice(u32),
     top_weights: gk.ConstGlobalSlice(f32),
@@ -143,7 +143,7 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
 
             inline for (0..rows_per_wg) |r| {
                 const g_packed = packed_w.load(g_word_bases[r] +% w_idx);
-                const g_scale = scales.load(g_blk_bases[r] +% blk);
+                const g_scale = gk.Dispatch.f16ToF32U16(scales.load(g_blk_bases[r] +% blk));
                 var g_dot: f32 = 0.0;
                 inline for (0..8) |j| {
                     const q: f32 = @floatFromInt((g_packed >> @as(u5, j * 4)) & 0xf);
@@ -152,7 +152,7 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
                 gate_acc[r] += (g_dot - neg_8_x) * g_scale;
 
                 const u_packed = packed_w.load(u_word_bases[r] +% w_idx);
-                const u_scale = scales.load(u_blk_bases[r] +% blk);
+                const u_scale = gk.Dispatch.f16ToF32U16(scales.load(u_blk_bases[r] +% blk));
                 var u_dot: f32 = 0.0;
                 inline for (0..8) |j| {
                     const q: f32 = @floatFromInt((u_packed >> @as(u5, j * 4)) & 0xf);

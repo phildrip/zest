@@ -509,6 +509,11 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (!inst.ty.isFloat()) return error.TypeMismatch;
             if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
         },
+        .f16_to_f32 => {
+            if (inst.ty != .f32) return error.TypeMismatch;
+            const aty = func.instConst(inst.data.un.a).ty;
+            if (aty != .i16 and aty != .i32) return error.TypeMismatch;
+        },
         .icmp => {
             if (inst.ty != .i1) return error.TypeMismatch;
             const aty = func.instConst(inst.data.icmp.a).ty;

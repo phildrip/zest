@@ -15,6 +15,8 @@ extern fn __zest_gpu_subgroup_lane_id() u32;
 extern fn __zest_gpu_subgroup_id() u32;
 extern fn __zest_gpu_num_subgroups() u32;
 extern fn __zest_gpu_subgroup_size() u32;
+extern fn __zest_gpu_f16_to_f32(bits: u32) f32;
+extern fn __zest_gpu_f16_to_f32_u16(bits: u16) f32;
 
 /// Synchronizes execution and workgroup-shared memory visibility across all invocations
 /// in the current workgroup (`OpControlBarrier Workgroup Workgroup AcquireRelease|WorkgroupMemory`).
@@ -57,4 +59,16 @@ pub inline fn numSubgroups() u32 {
 /// Returns the hardware subgroup width (e.g. 64 on AMD RADV wave64, 32 on wave32/NVIDIA).
 pub inline fn subgroupSize() u32 {
     return __zest_gpu_subgroup_size();
+}
+
+/// Converts IEEE-754 binary16 in the low 16 bits of `bits` to `f32` via hardware
+/// `v_cvt_f32_f16` on AMDGCN (upper 16 bits are ignored).
+pub inline fn f16ToF32(bits: u32) f32 {
+    return __zest_gpu_f16_to_f32(bits);
+}
+
+/// Converts a `u16` IEEE-754 binary16 bit pattern directly to `f32` via hardware
+/// `v_cvt_f32_f16` without emitting a redundant `u16 -> u32` zero-extension.
+pub inline fn f16ToF32U16(bits: u16) f32 {
+    return __zest_gpu_f16_to_f32_u16(bits);
 }

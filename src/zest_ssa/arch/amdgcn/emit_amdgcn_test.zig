@@ -3675,4 +3675,193 @@ fn runZestH002LiveTests(
             .{ compiled.sgpr_count, compiled.vgpr_count },
         );
     }
+
+    // 13. Hardware `v_cvt_f32_f16` converting ALL 65,536 IEEE-754 binary16 bit patterns
+    //     bit-exact on live `/dev/kfd` via both dirty-upper-16-bit `u32` packed words and
+    //     direct `u16` `global_load_ushort` (shares the single PASID-safe `dev`/`live_mods`).
+    {
+        var f = Func.init("cvt_f32_f16_all", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const in_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const out_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+        const in16_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 16 });
+        const out16_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 24 });
+
+        const gid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .global_id_x });
+        const c2_64 = try f.addIconst(gpa, bb0, .i64, 2);
+        const c1_64 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c16_32 = try f.addIconst(gpa, bb0, .i32, 16);
+        const z_gid = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = gid } });
+
+        const off4 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = z_gid, .b = c2_64 } });
+        const off2 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = z_gid, .b = c1_64 } });
+        const off8 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = z_gid, .b = try f.addIconst(gpa, bb0, .i64, 3) } });
+
+        // Dual-packed u32 path: lo = word[15:0] (dirty upper 16 bits), hi = word >> 16.
+        const w_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = in_p, .b = off4 } });
+        const word = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = w_ptr, .off = 0, .flags = globalMemFlags(4) } });
+        const lo_f = try f.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = word } });
+        const hi_u = try f.appendInst(gpa, bb0, .shr_u, .i32, .{ .bin = .{ .a = word, .b = c16_32 } });
+        const hi_f = try f.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = hi_u } });
+        const out_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_p, .b = off8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = lo_f, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = hi_f, .off = 4, .flags = globalMemFlags(4) } });
+
+        // Direct u16 load path (`global_load_ushort` -> `v_cvt_f32_f16`).
+        const h_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = in16_p, .b = off2 } });
+        const h16 = try f.appendInst(gpa, bb0, .load, .i16, .{ .load = .{ .ptr = h_ptr, .off = 0, .flags = globalMemFlags(2) } });
+        const h_f = try f.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = h16 } });
+        const o16_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out16_p, .b = off4 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = o16_ptr, .val = h_f, .off = 0, .flags = globalMemFlags(4) } });
+
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 32,
+            .entry_name = "cvt_f32_f16_all",
+        });
+        defer compiled.deinit(gpa);
+
+        var mod = try dev.loadHsaco(compiled.hsaco);
+        errdefer mod.deinit(dev);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("cvt_f32_f16_all");
+
+        const n_f16: usize = 65536;
+        const in_pages = try mmapHostPages(n_f16 * 4);
+        defer munmapHostPages(in_pages);
+        const out_pages = try mmapHostPages(n_f16 * 8);
+        defer munmapHostPages(out_pages);
+        const in16_pages = try mmapHostPages(n_f16 * 2);
+        defer munmapHostPages(in16_pages);
+        const out16_pages = try mmapHostPages(n_f16 * 4);
+        defer munmapHostPages(out16_pages);
+
+        const in_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(in_pages.ptr)))[0..n_f16];
+        const in_u16: []u16 = @as([*]u16, @ptrCast(@alignCast(in16_pages.ptr)))[0..n_f16];
+        const out_f16_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out_pages.ptr)))[0 .. n_f16 * 2];
+        const out16_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(out16_pages.ptr)))[0..n_f16];
+        for (0..n_f16) |i| {
+            const lo: u16 = @intCast(i);
+            const hi: u16 = @intCast(n_f16 - 1 - i);
+            in_u32[i] = @as(u32, lo) | (@as(u32, hi) << 16);
+            in_u16[i] = lo;
+        }
+        @memset(out_f16_u32, 0);
+        @memset(out16_u32, 0);
+
+        var in_buf = try dev.registerUserPtr(in_pages);
+        defer dev.freeBuffer(&in_buf);
+        var out_f16_buf = try dev.registerUserPtr(out_pages);
+        defer dev.freeBuffer(&out_f16_buf);
+        var in16_buf = try dev.registerUserPtr(in16_pages);
+        defer dev.freeBuffer(&in16_buf);
+        var out16_buf = try dev.registerUserPtr(out16_pages);
+        defer dev.freeBuffer(&out16_buf);
+
+        const Args = extern struct { in_p: u64, out_p: u64, in16_p: u64, out16_p: u64 };
+        const args: Args = .{
+            .in_p = in_buf.va_addr,
+            .out_p = out_f16_buf.va_addr,
+            .in16_p = in16_buf.va_addr,
+            .out16_p = out16_buf.va_addr,
+        };
+        try dev.dispatchSync(kern, .{ @intCast(n_f16), 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+
+        for (0..n_f16) |i| {
+            const lo: u16 = @intCast(i);
+            const hi: u16 = @intCast(n_f16 - 1 - i);
+            const lo_h: f16 = @bitCast(lo);
+            const hi_h: f16 = @bitCast(hi);
+            const exp_lo: u32 = @bitCast(@as(f32, @floatCast(lo_h)));
+            const exp_hi: u32 = @bitCast(@as(f32, @floatCast(hi_h)));
+
+            if (std.math.isNan(lo_h)) {
+                const got_lo_f: f32 = @bitCast(out_f16_u32[i * 2 + 0]);
+                const got_16_f: f32 = @bitCast(out16_u32[i]);
+                try testing.expect(std.math.isNan(got_lo_f));
+                try testing.expect(std.math.isNan(got_16_f));
+            } else {
+                try testing.expectEqual(exp_lo, out_f16_u32[i * 2 + 0]);
+                try testing.expectEqual(exp_lo, out16_u32[i]);
+            }
+            if (std.math.isNan(hi_h)) {
+                const got_hi_f: f32 = @bitCast(out_f16_u32[i * 2 + 1]);
+                try testing.expect(std.math.isNan(got_hi_f));
+            } else {
+                try testing.expectEqual(exp_hi, out_f16_u32[i * 2 + 1]);
+            }
+        }
+        std.debug.print("[AMDGCN LIVE] v_cvt_f32_f16 (65536/65536 binary16, u32-packed + u16): BIT-EXACT OK\n", .{});
+    }
+
+    // 14. Regression (Neon R1 #1): 32-bit float inline constants `240..247` (`0x3f80_0000`,
+    //     `0xbf00_0000`, `0x4080_0000`) MUST be materialized via `v_mov_b32` before
+    //     `v_cvt_f32_f16_e32` so GFX9 does not misinterpret `0xf0..0xf7` as FP16 constants!
+    {
+        var f = Func.init("cvt_f32_f16_inline_f32_bits", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const out_p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const bits_list = [_]u32{ 0x3f80_0000, 0xbf00_0000, 0x4080_0000 };
+        inline for (bits_list, 0..) |b, idx| {
+            const c = try f.addIconst(gpa, bb0, .i32, b);
+            const cvt = try f.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = c } });
+            _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{
+                .ptr = out_p,
+                .val = cvt,
+                .off = @intCast(idx * 4),
+                .flags = globalMemFlags(4),
+            } });
+        }
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "cvt_f32_f16_inline_f32_bits",
+        });
+        defer compiled.deinit(gpa);
+
+        // Verify no emitted word is `v_cvt_f32_f16_e32 vDst, 0xf0..0xf7` (`op=0x0b`, `src0=240..247`).
+        const code_bytes = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+        var wi: usize = 0;
+        while (wi + 4 <= code_bytes.len) : (wi += 4) {
+            const word = std.mem.readInt(u32, code_bytes[wi..][0..4], .little);
+            const is_vop1_cvt_f32_f16 = (word & 0xfe01_fe00) == ((0b0111111 << 25) | (@as(u32, emit_amdgcn.enc.Vop1.cvt_f32_f16) << 9));
+            if (is_vop1_cvt_f32_f16) {
+                const src0 = word & 0x1ff;
+                try testing.expect(src0 < 240 or src0 > 247);
+            }
+        }
+
+        var mod = try dev.loadHsaco(compiled.hsaco);
+        errdefer mod.deinit(dev);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("cvt_f32_f16_inline_f32_bits");
+
+        const pages = try mmapHostPages(4096);
+        defer munmapHostPages(pages);
+        const out_bits: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr)))[0..3];
+        @memset(out_bits, 0xdead_beef);
+        var buf = try dev.registerUserPtr(pages);
+        defer dev.freeBuffer(&buf);
+        const args: [1]u64 = .{buf.va_addr};
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+        try testing.expectEqual(@as(u32, 0x0000_0000), out_bits[0]);
+        try testing.expectEqual(@as(u32, 0x0000_0000), out_bits[1]);
+        try testing.expectEqual(@as(u32, 0x0000_0000), out_bits[2]);
+        std.debug.print("[AMDGCN LIVE] v_cvt_f32_f16 inline FP32-bit constants (0xf0..0xf7): OK\n", .{});
+    }
+}
+
+test "amdgcn: v_cvt_f32_f16 encoding matches gfx90c" {
+    // Exact hardware encoding verified against `llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx90c`.
+    const enc = emit_amdgcn.enc;
+    try testing.expectEqual(@as(u32, 0x7e02_1700), enc.vop1(enc.Vop1.cvt_f32_f16, 1, enc.vgpr(0)));
+    try testing.expectEqual(@as(u32, 0x7e02_1600), enc.vop1(enc.Vop1.cvt_f32_f16, 1, enc.sgpr(0)));
 }

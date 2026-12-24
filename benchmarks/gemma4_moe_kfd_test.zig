@@ -18,9 +18,9 @@ const testing = std.testing;
 const kfd = std.zest.gpu.kfd;
 const gk = std.zest.gpu.kernel;
 
-const default_weights_path = "/home/phil/git/llm-mojo/gemma4_moe_weights_q4.bin";
-const default_embed_path = "/home/phil/git/llm-mojo/gemma4_moe_embed_q4.bin";
-const default_hsaco_dir = "/home/phil/scratch/zest-work/gemma4_kfd_zest";
+const default_weights_path = "/home/phil/scratch/zest-work/gemma4_moe_weights_q4_f16.bin";
+const default_embed_path = "/home/phil/scratch/zest-work/gemma4_moe_embed_q4_f16.bin";
+const default_hsaco_dir = "/home/phil/scratch/zest-work/gemma4_kfd_zest_f16";
 
 const MoEConfig = struct {
     pub const embed_dim: u32 = 2816;
@@ -124,16 +124,16 @@ const LayerLayout = struct {
         const scales_base: usize = ed_p + ed_n / 2;
 
         const wq_s: usize = scales_base;
-        const wk_s: usize = wq_s + (wq_n / 32) * 4;
-        const wv_s: usize = wk_s + (wk_n / 32) * 4;
-        const wo_s: usize = wv_s + (wv_n / 32) * 4;
-        const wg_s: usize = wo_s + (wo_n / 32) * 4;
-        const wu_s: usize = wg_s + (wg_n / 32) * 4;
-        const wd_s: usize = wu_s + (wu_n / 32) * 4;
-        const wr_s: usize = wd_s + (wd_n / 32) * 4;
-        const egu_s: usize = wr_s + (wr_n / 32) * 4;
-        const ed_s: usize = egu_s + (egu_n / 32) * 4;
-        const unchanged: usize = ed_s + (ed_n / 32) * 4;
+        const wk_s: usize = wq_s + (wq_n / 32) * 2;
+        const wv_s: usize = wk_s + (wk_n / 32) * 2;
+        const wo_s: usize = wv_s + (wv_n / 32) * 2;
+        const wg_s: usize = wo_s + (wo_n / 32) * 2;
+        const wu_s: usize = wg_s + (wg_n / 32) * 2;
+        const wd_s: usize = wu_s + (wu_n / 32) * 2;
+        const wr_s: usize = wd_s + (wd_n / 32) * 2;
+        const egu_s: usize = wr_s + (wr_n / 32) * 2;
+        const ed_s: usize = egu_s + (egu_n / 32) * 2;
+        const unchanged: usize = ed_s + (ed_n / 32) * 2;
 
         const in_ln = unchanged;
         const pa_ln = in_ln + emb * 4;
@@ -212,7 +212,7 @@ const LayerLayout = struct {
 
 const Gemma4Q4GemvPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     x: gk.ConstGlobalSlice(f32),
     out: gk.GlobalSlice(f32),
     rows: u32,
@@ -221,7 +221,7 @@ const Gemma4Q4GemvPush = extern struct {
 
 const MoeGateUpPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     x: gk.ConstGlobalSlice(f32),
     top_idx: gk.ConstGlobalSlice(u32),
     top_weights: gk.ConstGlobalSlice(f32),
@@ -234,7 +234,7 @@ const MoeGateUpPush = extern struct {
 
 const MoeDownSumPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     act: gk.ConstGlobalSlice(f32),
     top_idx: gk.ConstGlobalSlice(u32),
     top_weights: gk.ConstGlobalSlice(f32),
@@ -590,14 +590,14 @@ fn loadTokenEmbedding(embed_path: [*:0]const u8, token_id: u32, out: []f32) !voi
     const scales_table_off: u64 = @as(u64, MoEConfig.vocab_size) * row_packed_bytes;
 
     var packed_row: [row_packed_bytes]u8 = undefined;
-    var scale_bytes: [row_blocks * 4]u8 = undefined;
+    var scale_bytes: [row_blocks * 2]u8 = undefined;
     try preadExact(fd, &packed_row, @as(u64, token_id) * row_packed_bytes);
-    try preadExact(fd, &scale_bytes, scales_table_off + @as(u64, token_id) * row_blocks * 4);
+    try preadExact(fd, &scale_bytes, scales_table_off + @as(u64, token_id) * row_blocks * 2);
 
     const prompt_scale: f32 = @sqrt(@as(f32, @floatFromInt(MoEConfig.embed_dim)));
     for (0..row_blocks) |b| {
-        const s_bits = std.mem.readInt(u32, scale_bytes[b * 4 ..][0..4], .little);
-        const scale: f32 = @as(f32, @bitCast(s_bits)) * prompt_scale;
+        const s_bits = std.mem.readInt(u16, scale_bytes[b * 2 ..][0..2], .little);
+        const scale: f32 = @as(f32, @floatCast(@as(f16, @bitCast(s_bits)))) * prompt_scale;
         const p_base = b * 16;
         const o_base = b * 32;
         for (0..16) |byte_i| {
@@ -645,7 +645,7 @@ fn runKfdLayer(
     // 2. Q / K / (V) projections (parallel after barrier on first).
     const pc_q: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wq_packed, (@as(usize, layout.q_dim) * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.wq_scales, (@as(usize, layout.q_dim) * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.wq_scales, (@as(usize, layout.q_dim) * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.norm_x),
         .out = KfdActivations.gSlice(f32, a.q),
         .rows = layout.q_dim,
@@ -655,7 +655,7 @@ fn runKfdLayer(
 
     const pc_k: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wk_packed, (@as(usize, layout.kv_dim) * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.wk_scales, (@as(usize, layout.kv_dim) * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.wk_scales, (@as(usize, layout.kv_dim) * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.norm_x),
         .out = KfdActivations.gSlice(f32, a.k),
         .rows = layout.kv_dim,
@@ -666,7 +666,7 @@ fn runKfdLayer(
     if (!layout.is_global) {
         const pc_v: Gemma4Q4GemvPush = .{
             .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wv_packed, (@as(usize, layout.kv_dim) * emb) / 8),
-            .scales = KfdActivations.cgWeight(f32, weights_va, layout.wv_scales, (@as(usize, layout.kv_dim) * emb) / 32),
+            .scales = KfdActivations.cgWeight(u16, weights_va, layout.wv_scales, (@as(usize, layout.kv_dim) * emb) / 32),
             .x = KfdActivations.cgSlice(f32, a.norm_x),
             .out = KfdActivations.gSlice(f32, a.v),
             .rows = layout.kv_dim,
@@ -709,7 +709,7 @@ fn runKfdLayer(
     // 5. O projection -> post-attn RMSNorm -> residual add -> `local_x`.
     const pc_wo: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wo_packed, (emb * @as(usize, layout.q_dim)) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.wo_scales, (emb * @as(usize, layout.q_dim)) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.wo_scales, (emb * @as(usize, layout.q_dim)) / 32),
         .x = KfdActivations.cgSlice(f32, a.attn_out),
         .out = KfdActivations.gSlice(f32, a.proj_attn_out),
         .rows = MoEConfig.embed_dim,
@@ -775,7 +775,7 @@ fn runKfdLayer(
     // 7. Parallel Shared Gate/Up + Router logits.
     const pc_sgate: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_gate_packed, (s_mlp * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_gate_scales, (s_mlp * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_gate_scales, (s_mlp * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.shared_in),
         .out = KfdActivations.gSlice(f32, a.shared_h1),
         .rows = MoEConfig.standard_mlp_dim,
@@ -785,7 +785,7 @@ fn runKfdLayer(
 
     const pc_sup: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_up_packed, (s_mlp * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_up_scales, (s_mlp * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_up_scales, (s_mlp * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.shared_in),
         .out = KfdActivations.gSlice(f32, a.shared_h2),
         .rows = MoEConfig.standard_mlp_dim,
@@ -795,7 +795,7 @@ fn runKfdLayer(
 
     const pc_rlog: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_router_packed, (n_exp * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_router_scales, (n_exp * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_router_scales, (n_exp * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.router_in),
         .out = KfdActivations.gSlice(f32, a.router_logits),
         .rows = MoEConfig.num_experts,
@@ -827,7 +827,7 @@ fn runKfdLayer(
     // 9. Shared Down + Top-8 Expert Gate+Up+GeGLU (2D grid: Y = top_k = 8!).
     const pc_sdown: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_down_packed, (emb * s_mlp) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_down_scales, (emb * s_mlp) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_down_scales, (emb * s_mlp) / 32),
         .x = KfdActivations.cgSlice(f32, a.shared_act),
         .out = KfdActivations.gSlice(f32, a.shared_mlp_out),
         .rows = MoEConfig.embed_dim,
@@ -837,7 +837,7 @@ fn runKfdLayer(
 
     const pc_mgu: MoeGateUpPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.experts_gate_up_packed, (n_exp * (e_mlp * 2) * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.experts_gate_up_scales, (n_exp * (e_mlp * 2) * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.experts_gate_up_scales, (n_exp * (e_mlp * 2) * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.moe_in),
         .top_idx = KfdActivations.cgSlice(u32, a.top_idx),
         .top_weights = KfdActivations.cgSlice(f32, a.top_weights),
@@ -863,7 +863,7 @@ fn runKfdLayer(
 
     const pc_mdown: MoeDownSumPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.experts_down_packed, (n_exp * emb * e_mlp) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.experts_down_scales, (n_exp * emb * e_mlp) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.experts_down_scales, (n_exp * emb * e_mlp) / 32),
         .act = KfdActivations.cgSlice(f32, a.exp_act),
         .top_idx = KfdActivations.cgSlice(u32, a.top_idx),
         .top_weights = KfdActivations.cgSlice(f32, a.top_weights),
@@ -928,6 +928,11 @@ fn sliceU32(bytes: []const u8, off: usize, count: usize) []const u32 {
     return p[0..count];
 }
 
+fn sliceU16(bytes: []const u8, off: usize, count: usize) []const u16 {
+    const p: [*]const u16 = @ptrCast(@alignCast(bytes.ptr + off));
+    return p[0..count];
+}
+
 fn sliceF32(bytes: []const u8, off: usize, count: usize) []const f32 {
     const p: [*]const f32 = @ptrCast(@alignCast(bytes.ptr + off));
     return p[0..count];
@@ -969,7 +974,7 @@ fn cpuApplyRope(vec: []f32, num_heads: u32, head_dim: u32, rotary_pairs: u32, po
     }
 }
 
-fn cpuQ4Gemv(packed_words: [*]const u32, scales: [*]const f32, x: []const f32, out: []f32, rows: usize, cols: usize) void {
+fn cpuQ4Gemv(packed_words: [*]const u32, scales: [*]const u16, x: []const f32, out: []f32, rows: usize, cols: usize) void {
     const row_words = cols >> 3;
     const n_blocks = cols >> 5;
     for (0..rows) |r| {
@@ -977,7 +982,7 @@ fn cpuQ4Gemv(packed_words: [*]const u32, scales: [*]const f32, x: []const f32, o
         const r_scales = scales + r * n_blocks;
         var acc: f32 = 0.0;
         for (0..n_blocks) |b| {
-            const scale = r_scales[b];
+            const scale: f32 = @floatCast(@as(f16, @bitCast(r_scales[b])));
             const w_base = b << 2;
             const x_base = b << 5;
             var blk_dot: f32 = 0.0;
@@ -1105,12 +1110,12 @@ fn runCpuLayer(
     defer gpa.free(local_x);
 
     cpuRmsNorm(x_in, sliceF32(w, layout.input_layernorm, emb), norm_x, MoEConfig.rms_norm_eps, 1.0);
-    cpuQ4Gemv(sliceU32(w, layout.wq_packed, @as(usize, layout.q_dim) * (emb / 8)).ptr, sliceF32(w, layout.wq_scales, @as(usize, layout.q_dim) * (emb / 32)).ptr, norm_x, q, layout.q_dim, emb);
-    cpuQ4Gemv(sliceU32(w, layout.wk_packed, @as(usize, layout.kv_dim) * (emb / 8)).ptr, sliceF32(w, layout.wk_scales, @as(usize, layout.kv_dim) * (emb / 32)).ptr, norm_x, k, layout.kv_dim, emb);
+    cpuQ4Gemv(sliceU32(w, layout.wq_packed, @as(usize, layout.q_dim) * (emb / 8)).ptr, sliceU16(w, layout.wq_scales, @as(usize, layout.q_dim) * (emb / 32)).ptr, norm_x, q, layout.q_dim, emb);
+    cpuQ4Gemv(sliceU32(w, layout.wk_packed, @as(usize, layout.kv_dim) * (emb / 8)).ptr, sliceU16(w, layout.wk_scales, @as(usize, layout.kv_dim) * (emb / 32)).ptr, norm_x, k, layout.kv_dim, emb);
     if (layout.is_global) {
         @memcpy(v, k);
     } else {
-        cpuQ4Gemv(sliceU32(w, layout.wv_packed, @as(usize, layout.kv_dim) * (emb / 8)).ptr, sliceF32(w, layout.wv_scales, @as(usize, layout.kv_dim) * (emb / 32)).ptr, norm_x, v, layout.kv_dim, emb);
+        cpuQ4Gemv(sliceU32(w, layout.wv_packed, @as(usize, layout.kv_dim) * (emb / 8)).ptr, sliceU16(w, layout.wv_scales, @as(usize, layout.kv_dim) * (emb / 32)).ptr, norm_x, v, layout.kv_dim, emb);
     }
 
     const q_nw = sliceF32(w, layout.q_norm, layout.head_dim);
@@ -1155,7 +1160,7 @@ fn runCpuLayer(
         }
     }
 
-    cpuQ4Gemv(sliceU32(w, layout.wo_packed, @as(usize, emb) * (layout.q_dim / 8)).ptr, sliceF32(w, layout.wo_scales, @as(usize, emb) * (layout.q_dim / 32)).ptr, attn_out, proj_attn, emb, layout.q_dim);
+    cpuQ4Gemv(sliceU32(w, layout.wo_packed, @as(usize, emb) * (layout.q_dim / 8)).ptr, sliceU16(w, layout.wo_scales, @as(usize, emb) * (layout.q_dim / 32)).ptr, attn_out, proj_attn, emb, layout.q_dim);
     cpuRmsNorm(proj_attn, sliceF32(w, layout.post_attention_layernorm, emb), proj_attn, MoEConfig.rms_norm_eps, 1.0);
     for (0..emb) |i| local_x[i] = x_in[i] + proj_attn[i];
 
@@ -1172,17 +1177,17 @@ fn runCpuLayer(
     defer gpa.free(s_norm_out);
 
     cpuRmsNorm(local_x, sliceF32(w, layout.pre_feedforward_layernorm, emb), norm_x, MoEConfig.rms_norm_eps, 1.0);
-    cpuQ4Gemv(sliceU32(w, layout.w_gate_packed, @as(usize, s_mlp) * (emb / 8)).ptr, sliceF32(w, layout.w_gate_scales, @as(usize, s_mlp) * (emb / 32)).ptr, norm_x, sh1, s_mlp, emb);
-    cpuQ4Gemv(sliceU32(w, layout.w_up_packed, @as(usize, s_mlp) * (emb / 8)).ptr, sliceF32(w, layout.w_up_scales, @as(usize, s_mlp) * (emb / 32)).ptr, norm_x, sh2, s_mlp, emb);
+    cpuQ4Gemv(sliceU32(w, layout.w_gate_packed, @as(usize, s_mlp) * (emb / 8)).ptr, sliceU16(w, layout.w_gate_scales, @as(usize, s_mlp) * (emb / 32)).ptr, norm_x, sh1, s_mlp, emb);
+    cpuQ4Gemv(sliceU32(w, layout.w_up_packed, @as(usize, s_mlp) * (emb / 8)).ptr, sliceU16(w, layout.w_up_scales, @as(usize, s_mlp) * (emb / 32)).ptr, norm_x, sh2, s_mlp, emb);
     cpuQuickGeGlu(sh1, sh2, sact);
-    cpuQ4Gemv(sliceU32(w, layout.w_down_packed, @as(usize, emb) * (s_mlp / 8)).ptr, sliceF32(w, layout.w_down_scales, @as(usize, emb) * (s_mlp / 32)).ptr, sact, s_mlp_out, emb, s_mlp);
+    cpuQ4Gemv(sliceU32(w, layout.w_down_packed, @as(usize, emb) * (s_mlp / 8)).ptr, sliceU16(w, layout.w_down_scales, @as(usize, emb) * (s_mlp / 32)).ptr, sact, s_mlp_out, emb, s_mlp);
     cpuRmsNorm(s_mlp_out, sliceF32(w, layout.post_feedforward_layernorm_1, emb), s_norm_out, MoEConfig.rms_norm_eps, 1.0);
 
     // Sparse Top-8 MoE.
     const r_scale_factor: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(emb)));
     cpuRmsNorm(local_x, sliceF32(w, layout.router_scale, emb), norm_x, MoEConfig.rms_norm_eps, r_scale_factor);
     var r_logits: [MoEConfig.num_experts]f32 = undefined;
-    cpuQ4Gemv(sliceU32(w, layout.w_router_packed, @as(usize, MoEConfig.num_experts) * (emb / 8)).ptr, sliceF32(w, layout.w_router_scales, @as(usize, MoEConfig.num_experts) * (emb / 32)).ptr, norm_x, &r_logits, MoEConfig.num_experts, emb);
+    cpuQ4Gemv(sliceU32(w, layout.w_router_packed, @as(usize, MoEConfig.num_experts) * (emb / 8)).ptr, sliceU16(w, layout.w_router_scales, @as(usize, MoEConfig.num_experts) * (emb / 32)).ptr, norm_x, &r_logits, MoEConfig.num_experts, emb);
     cpuRouterTopK(&r_logits, sliceF32(w, layout.router_per_expert_scale, MoEConfig.num_experts), &st.top_idx, &st.top_weights);
 
     const moe_in = try gpa.alloc(f32, emb);
@@ -1206,9 +1211,9 @@ fn runCpuLayer(
     const d_w_per_exp = @as(usize, emb) * (e_mlp / 8);
     const d_s_per_exp = @as(usize, emb) * (e_mlp / 32);
     const all_gu_w = sliceU32(w, layout.experts_gate_up_packed, @as(usize, MoEConfig.num_experts) * gu_w_per_exp);
-    const all_gu_s = sliceF32(w, layout.experts_gate_up_scales, @as(usize, MoEConfig.num_experts) * gu_s_per_exp);
+    const all_gu_s = sliceU16(w, layout.experts_gate_up_scales, @as(usize, MoEConfig.num_experts) * gu_s_per_exp);
     const all_d_w = sliceU32(w, layout.experts_down_packed, @as(usize, MoEConfig.num_experts) * d_w_per_exp);
-    const all_d_s = sliceF32(w, layout.experts_down_scales, @as(usize, MoEConfig.num_experts) * d_s_per_exp);
+    const all_d_s = sliceU16(w, layout.experts_down_scales, @as(usize, MoEConfig.num_experts) * d_s_per_exp);
 
     for (0..MoEConfig.top_k_experts) |slot| {
         const w_e = st.top_weights[slot];
@@ -1265,7 +1270,7 @@ fn activeDramBytes(layout: *const LayerLayout, active_experts: usize, seq_len: u
     const shared_elems: usize = @as(usize, MoEConfig.standard_mlp_dim) * MoEConfig.embed_dim * 3;
     const router_elems: usize = @as(usize, MoEConfig.num_experts) * MoEConfig.embed_dim;
     const expert_elems: usize = active_experts * @as(usize, MoEConfig.expert_mlp_dim) * MoEConfig.embed_dim * 3;
-    const q4_bytes = ((attn_elems + shared_elems + router_elems + expert_elems) / 32) * 20;
+    const q4_bytes = ((attn_elems + shared_elems + router_elems + expert_elems) / 32) * 18;
     const kv_bytes = 2 * @as(usize, seq_len) * layout.kv_dim * @sizeOf(f32);
     return q4_bytes + kv_bytes;
 }
@@ -1395,6 +1400,136 @@ test "gemma4: loadTokenEmbedding returns UnexpectedEof on truncated file" {
 
     var out: [MoEConfig.embed_dim]f32 = undefined;
     try testing.expectError(error.UnexpectedEof, loadTokenEmbedding(embed_path.ptr, 0, &out));
+}
+
+/// Verifies `gemma4_q4_gemv.zest` FP16 scale unpacking (`18 B/32w`, `global_load_ushort` +
+/// hardware `v_cvt_f32_f16`) live on `/dev/kfd` against `cpuQ4Gemv` across normal,
+/// subnormal (min `2^-24` and max `0x03ff`), positive/negative zero, negative scales,
+/// extreme exponents (`65504.0`, `2^-14`), and non-multiple-of-8 tail rows (`rows = 11`).
+fn verifyQ4GemvF16EdgeCases(dev: *kfd.KfdDevice, kernels: *const KfdKernels) !void {
+    const rows: usize = 11; // non-multiple of rows_per_wg (= 8) exercises tail row clamping
+    const cols: usize = 96; // 3 blocks/row (odd block count exercises unaligned u16 rows too!)
+    const n_blocks: usize = cols / 32;
+    const row_words: usize = cols / 8;
+
+    const slab_bytes: usize = 4096;
+    const pages = try mmapHostPages(slab_bytes);
+    defer munmapHostPages(pages);
+    @memset(pages, 0);
+    var gpu_buf = try dev.registerUserPtr(pages);
+    defer dev.freeBuffer(&gpu_buf);
+
+    const w_off: usize = 0; // 11 * 12 * 4 = 528 bytes
+    const s_off: usize = 1024; // 11 * 3 * 2 = 66 bytes
+    const x_off: usize = 2048; // 96 * 4 = 384 bytes
+    const out_off: usize = 3072; // 11 * 4 = 44 bytes
+
+    const packed_w: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr + w_off)))[0 .. rows * row_words];
+    const scales: []u16 = @as([*]u16, @ptrCast(@alignCast(pages.ptr + s_off)))[0 .. rows * n_blocks];
+    const x: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + x_off)))[0..cols];
+    const out_gpu: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + out_off)))[0..rows];
+
+    // IEEE-754 binary16 edge cases across rows:
+    // - row 0: strictly positive subnormals only (verifies GPU produces non-zero subnormal output!)
+    // - row 1: +0.0 and -0.0 only (verifies exact 0.0 output!)
+    // - remaining rows: cycle through +/-0, min/max subnormal, min normal, negative normal,
+    //   typical Gemma-4 scale, +/-1.0, and +/-65504.0.
+    const edge_scales = [_]u16{
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x0001, // smallest positive subnormal (~5.96e-8)
+        0x8001, // smallest negative subnormal (~-5.96e-8)
+        0x03ff, // largest subnormal (~6.097e-5)
+        0x0400, // smallest positive normal (2^-14)
+        0x1d3f, // ~0.0025 (typical Gemma-4 scale)
+        0x3c00, // +1.0
+        0xb800, // -0.5
+        0x7bff, // +65504.0 (max finite f16)
+        0xfbff, // -65504.0 (min finite f16)
+    };
+
+    for (0..cols) |c| {
+        const ci: i32 = @intCast(c);
+        x[c] = @as(f32, @floatFromInt(@rem(ci, 13) - 6)) * 0.25;
+    }
+    for (0..rows) |r| {
+        for (0..n_blocks) |b| {
+            scales[r * n_blocks + b] = if (r == 0)
+                if (b == 0) 0x0001 else 0x03ff
+            else if (r == 1)
+                if (b == 0) 0x0000 else 0x8000
+            else
+                edge_scales[(r + b) % edge_scales.len];
+            for (0..4) |w| {
+                const seed: u32 = @intCast((r * 17 + b * 5 + w * 3) & 0xf);
+                packed_w[r * row_words + b * 4 + w] =
+                    (seed) |
+                    (((seed +% 1) & 0xf) << 4) |
+                    (((seed +% 3) & 0xf) << 8) |
+                    (((seed +% 5) & 0xf) << 12) |
+                    (((seed +% 7) & 0xf) << 16) |
+                    (((seed +% 9) & 0xf) << 20) |
+                    (((seed +% 11) & 0xf) << 24) |
+                    (((seed +% 13) & 0xf) << 28);
+            }
+        }
+    }
+
+    var out_cpu: [rows]f32 = undefined;
+    cpuQ4Gemv(packed_w.ptr, scales.ptr, x, &out_cpu, rows, cols);
+
+    if (builtin.cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true });
+    const pc: Gemma4Q4GemvPush = .{
+        .packed_w = KfdActivations.cgSlice(u32, packed_w),
+        .scales = KfdActivations.cgSlice(u16, scales),
+        .x = KfdActivations.cgSlice(f32, x),
+        .out = KfdActivations.gSlice(f32, out_gpu),
+        .rows = @intCast(rows),
+        .cols = @intCast(cols),
+    };
+    const sig = try dev.allocSignal();
+    try dev.enqueueScoped(
+        kernels.q4_gemv,
+        .{ ceilDiv(@intCast(rows), 8) * 64, 1, 1 },
+        .{ 64, 1, 1 },
+        std.mem.asBytes(&pc),
+        true,
+        .system,
+        .system,
+        sig,
+    );
+    try dev.submitAndWait(sig);
+
+    // Explicitly verify subnormal row is non-zero and all-zero row is exact 0.0.
+    try testing.expect(out_cpu[0] != 0.0 and out_gpu[0] != 0.0);
+    try testing.expectEqual(@as(f32, 0.0), out_cpu[1]);
+    try testing.expectEqual(@as(f32, 0.0), out_gpu[1]);
+
+    // Scale-aware per-row tolerance derived from the sum of absolute per-block contributions
+    // so tiny subnormal rows cannot hide behind a coarse 1e-4 absolute floor.
+    for (0..rows) |r| {
+        const ref = out_cpu[r];
+        const got = out_gpu[r];
+        var row_abs_block_sum: f32 = 0.0;
+        for (0..n_blocks) |b| {
+            const sc: f32 = @floatCast(@as(f16, @bitCast(scales[r * n_blocks + b])));
+            var blk_dot: f32 = 0.0;
+            var blk_x_sum: f32 = 0.0;
+            for (0..4) |w| {
+                const pw = packed_w[r * row_words + b * 4 + w];
+                const xb = b * 32 + w * 8;
+                inline for (0..8) |j| {
+                    const xv = x[xb + j];
+                    blk_x_sum += xv;
+                    blk_dot += @as(f32, @floatFromInt((pw >> @as(u5, j * 4)) & 0xf)) * xv;
+                }
+            }
+            row_abs_block_sum += @abs((blk_dot - 8.0 * blk_x_sum) * sc);
+        }
+        const tol = @max(@as(f32, 1e-11), row_abs_block_sum * 1e-5);
+        try testing.expectApproxEqAbs(ref, got, tol);
+    }
+    std.debug.print("[KFD Q4_0 FP16 Edge Cases] 11 rows x 96 cols (subnormals, +/-0, +/-65504, odd blocks): OK\n", .{});
 }
 
 /// Verifies `gemma4_argmax.zest` live on `/dev/kfd` against CPU `argmax` semantics across
@@ -1549,6 +1684,7 @@ test "gemma4: live gfx90c /dev/kfd Layer 0 (sliding) & Layer 5 (global) parity +
         };
     }
 
+    try verifyQ4GemvF16EdgeCases(&dev, &kernels);
     try verifyGpuArgmax(&dev, &kernels);
     try verifyAndBenchLayer(gpa, &dev, &kernels, &act, &cpu_st, &embeds, &tokens, 0, &LayerLayout.sliding, "Layer 0 (Sliding Attention)");
     try verifyAndBenchLayer(gpa, &dev, &kernels, &act, &cpu_st, &embeds, &tokens, 5, &LayerLayout.global, "Layer 5 (Global Attention)");

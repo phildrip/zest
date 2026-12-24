@@ -522,4 +522,16 @@ pub const Dispatch = struct {
     pub inline fn subgroupSize() u32 {
         return intrinsics.subgroupSize();
     }
+
+    /// Converts IEEE-754 binary16 in the low 16 bits of `bits` to `f32` via hardware
+    /// `v_cvt_f32_f16` on AMDGCN (upper 16 bits are ignored).
+    pub inline fn f16ToF32(bits: u32) f32 {
+        return intrinsics.f16ToF32(bits);
+    }
+
+    /// Converts a `u16` IEEE-754 binary16 bit pattern directly to `f32` via hardware
+    /// `v_cvt_f32_f16` without emitting a redundant `u16 -> u32` zero-extension.
+    pub inline fn f16ToF32U16(bits: u16) f32 {
+        return intrinsics.f16ToF32U16(bits);
+    }
 };

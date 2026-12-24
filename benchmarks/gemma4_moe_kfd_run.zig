@@ -287,7 +287,7 @@ fn enqueueKernel(
     if (prep.record_meta) {
         const t_enq = nowNs();
         _ = try tr.session.recordDispatch(.{
-            .name_id = tr.name_ids[@intFromEnum(kid)],
+            .name_id = tr.name_ids[@backingInt(kid)],
             .flags = @intFromBool(barrier),
             .layer_idx = layer_idx,
             .grid_y = @intCast(@min(prep.grid_y_wg, std.math.maxInt(u16))),
@@ -304,17 +304,25 @@ fn enqueueKernel(
     try dev.enqueueScoped(kernel, grid_xyz, wg_xyz, buf[0..total_len], barrier, acquire_scope, release_scope, sig);
 }
 
-inline fn q4GemvBytes(rows: u32, cols: u32) u64 {
+/// Computes nominal DRAM bytes moved for one Q4_0 GEMV dispatch (`rows × cols`),
+/// counting `18 B / 32w` for FP16 block scales or `20 B / 32w` for legacy FP32 scales
+/// plus the FP32 input and output vectors.
+inline fn q4GemvBytes(rows: u32, cols: u32, f16_scales: bool) u64 {
     const elems = @as(u64, rows) * @as(u64, cols);
-    return (elems * 5) / 8 + (@as(u64, rows) + @as(u64, cols)) * 4;
+    const weight_bytes = if (f16_scales) (elems * 9) / 16 else (elems * 5) / 8;
+    return weight_bytes + (@as(u64, rows) + @as(u64, cols)) * 4;
 }
 
-pub const default_weights_path = "/home/phil/git/llm-mojo/gemma4_moe_weights_q4.bin";
-pub const default_embed_path = "/home/phil/git/llm-mojo/gemma4_moe_embed_q4.bin";
+pub const default_weights_path_f32 = "/home/phil/git/llm-mojo/gemma4_moe_weights_q4.bin";
+pub const default_embed_path_f32 = "/home/phil/git/llm-mojo/gemma4_moe_embed_q4.bin";
+pub const default_hsaco_dir_f32 = "/home/phil/scratch/zest-work/gemma4_kfd_zest";
+
+pub const default_weights_path = "/home/phil/scratch/zest-work/gemma4_moe_weights_q4_f16.bin";
+pub const default_embed_path = "/home/phil/scratch/zest-work/gemma4_moe_embed_q4_f16.bin";
 pub const default_final_norm_path = "/home/phil/git/llm-mojo/gemma4_moe_final_norm.bin";
 pub const default_tokenizer_path =
     "/home/phil/git/llm-mojo/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant/tokenizer.json";
-pub const default_hsaco_dir = "/home/phil/scratch/zest-work/gemma4_kfd_zest";
+pub const default_hsaco_dir = "/home/phil/scratch/zest-work/gemma4_kfd_zest_f16";
 
 pub const default_max_seq_len: u32 = 256;
 pub const default_gen_tokens: usize = 32;
@@ -326,9 +334,9 @@ pub const turn_end_token_id: u32 = 106; // <turn|>
 // Verified verbatim against `tokenizer.json` and identical to `benchmarks/gemma4_moe_run.zig`.
 pub const default_prompt_text = "Explain what a GPU warp is in two sentences.";
 pub const default_prompt_ids = [_]u32{
-    2,      105,    2364,   107,   155122, 1144,  496,   39937,
-    89914,  563,    528,    1156,  23974,  236761, 106,  107,
-    105,    4368,   107,
+    2,     105,  2364, 107,  155122, 1144,   496, 39937,
+    89914, 563,  528,  1156, 23974,  236761, 106, 107,
+    105,   4368, 107,
 };
 
 // Measured Vulkan RADV `wc-alloc` reference numbers from `benchmarks/gemma4_moe_run.zig`
@@ -403,6 +411,14 @@ pub const LayerLayout = struct {
     aligned_size: usize,
 
     pub fn make(comptime is_global: bool) LayerLayout {
+        return makeFmt(is_global, false);
+    }
+
+    /// Builds byte offsets for either a sliding or global layer using IEEE-754 binary16
+    /// scales (`f16_scales = true`, `18 B / 32w`) or legacy FP32 scales (`20 B / 32w`).
+    /// Packed nibble offsets stay identical; only the scale plane width and trailing
+    /// norm/scalar offsets shift by the saved 2 bytes per 32-weight block.
+    pub fn makeFmt(comptime is_global: bool, comptime f16_scales: bool) LayerLayout {
         const heads: u32 = 16;
         const head_dim: u32 = if (is_global) 512 else 256;
         const kv_heads: u32 = if (is_global) 2 else 8;
@@ -410,6 +426,7 @@ pub const LayerLayout = struct {
         const kv_dim: u32 = kv_heads * head_dim;
         const rotary_pairs: u32 = if (is_global) 64 else head_dim / 2;
         const rope_theta: f32 = if (is_global) 1_000_000.0 else 10_000.0;
+        const scale_sz: usize = if (f16_scales) 2 else 4;
 
         const emb: usize = MoEConfig.embed_dim;
         const s_mlp: usize = MoEConfig.standard_mlp_dim;
@@ -440,16 +457,16 @@ pub const LayerLayout = struct {
         const scales_base: usize = ed_p + ed_n / 2;
 
         const wq_s: usize = scales_base;
-        const wk_s: usize = wq_s + (wq_n / 32) * 4;
-        const wv_s: usize = wk_s + (wk_n / 32) * 4;
-        const wo_s: usize = wv_s + (wv_n / 32) * 4;
-        const wg_s: usize = wo_s + (wo_n / 32) * 4;
-        const wu_s: usize = wg_s + (wg_n / 32) * 4;
-        const wd_s: usize = wu_s + (wu_n / 32) * 4;
-        const wr_s: usize = wd_s + (wd_n / 32) * 4;
-        const egu_s: usize = wr_s + (wr_n / 32) * 4;
-        const ed_s: usize = egu_s + (egu_n / 32) * 4;
-        const unchanged: usize = ed_s + (ed_n / 32) * 4;
+        const wk_s: usize = wq_s + (wq_n / 32) * scale_sz;
+        const wv_s: usize = wk_s + (wk_n / 32) * scale_sz;
+        const wo_s: usize = wv_s + (wv_n / 32) * scale_sz;
+        const wg_s: usize = wo_s + (wo_n / 32) * scale_sz;
+        const wu_s: usize = wg_s + (wg_n / 32) * scale_sz;
+        const wd_s: usize = wu_s + (wu_n / 32) * scale_sz;
+        const wr_s: usize = wd_s + (wd_n / 32) * scale_sz;
+        const egu_s: usize = wr_s + (wr_n / 32) * scale_sz;
+        const ed_s: usize = egu_s + (egu_n / 32) * scale_sz;
+        const unchanged: usize = ed_s + (ed_n / 32) * scale_sz;
 
         const in_ln = unchanged;
         const pa_ln = in_ln + emb * 4;
@@ -512,8 +529,10 @@ pub const LayerLayout = struct {
         };
     }
 
-    pub const sliding: LayerLayout = make(false);
-    pub const global: LayerLayout = make(true);
+    pub const sliding: LayerLayout = makeFmt(false, false);
+    pub const global: LayerLayout = makeFmt(true, false);
+    pub const sliding_f16: LayerLayout = makeFmt(false, true);
+    pub const global_f16: LayerLayout = makeFmt(true, true);
 
     pub inline fn isGlobalLayer(layer_idx: usize) bool {
         return layer_idx % 6 == 5;
@@ -522,13 +541,28 @@ pub const LayerLayout = struct {
     pub inline fn forLayer(layer_idx: usize) *const LayerLayout {
         return if (isGlobalLayer(layer_idx)) &global else &sliding;
     }
+
+    /// Returns the precomputed layer layout matching `layer_idx` (global every 6th layer
+    /// starting at 5) and the active scale format (`f16_scales = true` for `18 B / 32w`).
+    pub inline fn forLayerFmt(layer_idx: usize, f16_scales: bool) *const LayerLayout {
+        if (f16_scales) return if (isGlobalLayer(layer_idx)) &global_f16 else &sliding_f16;
+        return forLayer(layer_idx);
+    }
 };
 
-/// Byte sizes inside the flat `gemma4_moe_embed_q4.bin` table.
+/// Byte sizes inside the flat `gemma4_moe_embed_q4*.bin` table.
 pub const EmbedLayout = struct {
     pub const packed_bytes: usize = @as(usize, MoEConfig.vocab_size) * (MoEConfig.embed_dim / 2);
     pub const scales_bytes: usize = @as(usize, MoEConfig.vocab_size) * (MoEConfig.embed_dim / 32) * 4;
+    pub const scales_bytes_f16: usize = @as(usize, MoEConfig.vocab_size) * (MoEConfig.embed_dim / 32) * 2;
     pub const total_bytes: usize = packed_bytes + scales_bytes;
+    pub const total_bytes_f16: usize = packed_bytes + scales_bytes_f16;
+
+    /// Returns the exact byte length of the tied Q4_0 embedding / LM head table for the
+    /// active scale format (`415,236,096 B` for FP16 scales, `461,373,440 B` for FP32).
+    pub inline fn totalBytes(f16_scales: bool) usize {
+        return if (f16_scales) total_bytes_f16 else total_bytes;
+    }
 
     pub const final_norm_raw_bytes: usize = @as(usize, MoEConfig.embed_dim) * @sizeOf(f32);
     pub const final_norm_aligned_bytes: usize = std.mem.alignForward(usize, final_norm_raw_bytes, 4096);
@@ -540,10 +574,17 @@ const total_packets_per_token: usize = 25 * 25 + 5 * 24 + 4;
 
 comptime {
     std.debug.assert(LayerLayout.global.aligned_size * 5 + LayerLayout.sliding.aligned_size * 25 == 15_311_790_080);
+    std.debug.assert(LayerLayout.global_f16.aligned_size * 5 + LayerLayout.sliding_f16.aligned_size * 25 == 13_780_869_120);
+    std.debug.assert(LayerLayout.sliding_f16.input_layernorm % 4 == 0);
+    std.debug.assert(LayerLayout.global_f16.input_layernorm % 4 == 0);
+    std.debug.assert(EmbedLayout.packed_bytes % 4 == 0);
     std.debug.assert(EmbedLayout.packed_bytes == 369_098_752);
     std.debug.assert(EmbedLayout.scales_bytes == 92_274_688);
+    std.debug.assert(EmbedLayout.scales_bytes_f16 == 46_137_344);
     std.debug.assert(EmbedLayout.total_bytes == 461_373_440);
+    std.debug.assert(EmbedLayout.total_bytes_f16 == 415_236_096);
     std.debug.assert(EmbedLayout.total_bytes % 4096 == 0);
+    std.debug.assert(EmbedLayout.total_bytes_f16 % 4096 == 0);
     std.debug.assert(total_packets_per_token <= kfd.ring_capacity);
 }
 
@@ -551,7 +592,7 @@ comptime {
 
 const Gemma4Q4GemvPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     x: gk.ConstGlobalSlice(f32),
     out: gk.GlobalSlice(f32),
     rows: u32,
@@ -560,7 +601,7 @@ const Gemma4Q4GemvPush = extern struct {
 
 const MoeGateUpPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     x: gk.ConstGlobalSlice(f32),
     top_idx: gk.ConstGlobalSlice(u32),
     top_weights: gk.ConstGlobalSlice(f32),
@@ -573,7 +614,7 @@ const MoeGateUpPush = extern struct {
 
 const MoeDownSumPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     act: gk.ConstGlobalSlice(f32),
     top_idx: gk.ConstGlobalSlice(u32),
     top_weights: gk.ConstGlobalSlice(f32),
@@ -822,6 +863,7 @@ pub const KfdModel = struct {
         weights_path: [*:0]const u8,
         embed_path: [*:0]const u8,
         final_norm_path: [*:0]const u8,
+        f16_scales: bool,
         print_progress: bool,
     ) !KfdModel {
         var model: KfdModel = .{};
@@ -843,7 +885,7 @@ pub const KfdModel = struct {
 
         var file_off: u64 = 0;
         for (0..MoEConfig.num_layers) |li| {
-            const layout = LayerLayout.forLayer(li);
+            const layout = LayerLayout.forLayerFmt(li, f16_scales);
             const pages = try mmapHostPages(layout.aligned_size);
             host.layers[li] = pages;
 
@@ -871,8 +913,9 @@ pub const KfdModel = struct {
             }
         }
 
-        // Tied Q4_0 embedding / LM head (440 MiB, exact 4096-byte multiple).
-        const embed_pages = try mmapHostPages(EmbedLayout.total_bytes);
+        // Tied Q4_0 embedding / LM head (396 MiB FP16 or 440 MiB FP32, exact 4096-byte multiple).
+        const embed_bytes = EmbedLayout.totalBytes(f16_scales);
+        const embed_pages = try mmapHostPages(embed_bytes);
         host.embed = embed_pages;
         {
             const t0 = nowNs();
@@ -882,7 +925,7 @@ pub const KfdModel = struct {
             const t2 = nowNs();
             model.stats.disk_read_ns += elapsedNs(t0, t1);
             model.stats.userptr_map_ns += elapsedNs(t1, t2);
-            model.stats.total_bytes += EmbedLayout.total_bytes;
+            model.stats.total_bytes += embed_bytes;
         }
 
         // Final RMSNorm weights (11,264 B padded to 12,288 B for USERPTR page alignment).
@@ -905,29 +948,50 @@ pub const KfdModel = struct {
 
     /// Reconstructs token `token_id`'s Q4_0 embedding directly from the cached UMA
     /// table and scales by `sqrt(embed_dim)`, matching `gemma4_moe_run.zig`.
-    pub fn reconstructEmbedding(self: *const KfdModel, host: *const ModelHostPages, token_id: u32, out: []f32) !void {
+    pub fn reconstructEmbedding(self: *const KfdModel, host: *const ModelHostPages, token_id: u32, f16_scales: bool, out: []f32) !void {
         if (token_id >= MoEConfig.vocab_size) return error.InvalidTokenId;
         if (out.len != MoEConfig.embed_dim) return error.InvalidBufferLength;
         _ = self;
         const raw = host.embed orelse return error.ModelNotLoaded;
+        if (raw.len < EmbedLayout.totalBytes(f16_scales)) return error.InvalidBufferLength;
 
         const row_packed_bytes = MoEConfig.embed_dim / 2;
         const row_blocks = MoEConfig.embed_dim / 32;
         const packed_row = raw[@as(usize, token_id) * row_packed_bytes ..][0..row_packed_bytes];
-        const scales_base: [*]const f32 = @ptrCast(@alignCast(raw[EmbedLayout.packed_bytes..].ptr));
-        const row_scales = scales_base + @as(usize, token_id) * row_blocks;
-
+        const scale_off = EmbedLayout.packed_bytes;
         const prompt_scale: f32 = @sqrt(@as(f32, @floatFromInt(MoEConfig.embed_dim)));
-        for (0..row_blocks) |b| {
-            const scale: f32 = row_scales[b] * prompt_scale;
-            const p_base = b * 16;
-            const o_base = b * 32;
-            for (0..16) |byte_i| {
-                const byte = packed_row[p_base + byte_i];
-                const lo: f32 = @floatFromInt(@as(i32, byte & 0xf) - 8);
-                const hi: f32 = @floatFromInt(@as(i32, byte >> 4) - 8);
-                out[o_base + byte_i * 2] = lo * scale;
-                out[o_base + byte_i * 2 + 1] = hi * scale;
+
+        // Compute only the active typed scale pointer so FP16 buffers never form an OOB
+        // `[*]const f32` view past the end of the smaller 396 MiB embedding slab.
+        if (f16_scales) {
+            const scales_f16_base: [*]const u16 = @ptrCast(@alignCast(raw[scale_off..].ptr));
+            const row_scales_f16 = scales_f16_base + @as(usize, token_id) * row_blocks;
+            for (0..row_blocks) |b| {
+                const scale: f32 = @as(f32, @floatCast(@as(f16, @bitCast(row_scales_f16[b])))) * prompt_scale;
+                const p_base = b * 16;
+                const o_base = b * 32;
+                for (0..16) |byte_i| {
+                    const byte = packed_row[p_base + byte_i];
+                    const lo: f32 = @floatFromInt(@as(i32, byte & 0xf) - 8);
+                    const hi: f32 = @floatFromInt(@as(i32, byte >> 4) - 8);
+                    out[o_base + byte_i * 2] = lo * scale;
+                    out[o_base + byte_i * 2 + 1] = hi * scale;
+                }
+            }
+        } else {
+            const scales_f32_base: [*]const f32 = @ptrCast(@alignCast(raw[scale_off..].ptr));
+            const row_scales_f32 = scales_f32_base + @as(usize, token_id) * row_blocks;
+            for (0..row_blocks) |b| {
+                const scale: f32 = row_scales_f32[b] * prompt_scale;
+                const p_base = b * 16;
+                const o_base = b * 32;
+                for (0..16) |byte_i| {
+                    const byte = packed_row[p_base + byte_i];
+                    const lo: f32 = @floatFromInt(@as(i32, byte & 0xf) - 8);
+                    const hi: f32 = @floatFromInt(@as(i32, byte >> 4) - 8);
+                    out[o_base + byte_i * 2] = lo * scale;
+                    out[o_base + byte_i * 2 + 1] = hi * scale;
+                }
             }
         }
     }
@@ -1185,6 +1249,7 @@ fn enqueueKfdLayer(
     x_in: []const f32,
     x_out: []f32,
     pos: u32,
+    f16_scales: bool,
     final_sig: ?kfd.KfdSignal,
 ) !void {
     const wg: [3]u32 = .{ 64, 1, 1 };
@@ -1216,34 +1281,34 @@ fn enqueueKfdLayer(
     // 2. Q / K / (V) projections (parallel after barrier on Q).
     const pc_q: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wq_packed, (@as(usize, layout.q_dim) * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.wq_scales, (@as(usize, layout.q_dim) * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.wq_scales, (@as(usize, layout.q_dim) * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.norm_x),
         .out = KfdActivations.gSlice(f32, a.q),
         .rows = layout.q_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.q_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_q), q4GemvBytes(layout.q_dim, MoEConfig.embed_dim), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.q_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_q), q4GemvBytes(layout.q_dim, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_k: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wk_packed, (@as(usize, layout.kv_dim) * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.wk_scales, (@as(usize, layout.kv_dim) * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.wk_scales, (@as(usize, layout.kv_dim) * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.norm_x),
         .out = KfdActivations.gSlice(f32, a.k),
         .rows = layout.kv_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_k), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim), false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_k), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
 
     if (!layout.is_global) {
         const pc_v: Gemma4Q4GemvPush = .{
             .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wv_packed, (@as(usize, layout.kv_dim) * emb) / 8),
-            .scales = KfdActivations.cgWeight(f32, weights_va, layout.wv_scales, (@as(usize, layout.kv_dim) * emb) / 32),
+            .scales = KfdActivations.cgWeight(u16, weights_va, layout.wv_scales, (@as(usize, layout.kv_dim) * emb) / 32),
             .x = KfdActivations.cgSlice(f32, a.norm_x),
             .out = KfdActivations.gSlice(f32, a.v),
             .rows = layout.kv_dim,
             .cols = MoEConfig.embed_dim,
         };
-        try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_v), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim), false, .agent, .agent, null);
+        try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(layout.kv_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_v), q4GemvBytes(layout.kv_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
     }
 
     // 3. Per-head Q/K/V RMSNorm + RoPE + KV cache store.
@@ -1282,13 +1347,13 @@ fn enqueueKfdLayer(
     // 5. O projection -> post-attn RMSNorm -> residual add -> `local_x`.
     const pc_wo: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.wo_packed, (emb * @as(usize, layout.q_dim)) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.wo_scales, (emb * @as(usize, layout.q_dim)) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.wo_scales, (emb * @as(usize, layout.q_dim)) / 32),
         .x = KfdActivations.cgSlice(f32, a.attn_out),
         .out = KfdActivations.gSlice(f32, a.proj_attn_out),
         .rows = MoEConfig.embed_dim,
         .cols = layout.q_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_wo), q4GemvBytes(MoEConfig.embed_dim, layout.q_dim), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_wo), q4GemvBytes(MoEConfig.embed_dim, layout.q_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_pa_norm: Gemma4RmsNormPush = .{
         .x = KfdActivations.cgSlice(f32, a.proj_attn_out),
@@ -1348,33 +1413,33 @@ fn enqueueKfdLayer(
     // 7. Parallel Shared Gate/Up + Router logits.
     const pc_sgate: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_gate_packed, (s_mlp * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_gate_scales, (s_mlp * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_gate_scales, (s_mlp * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.shared_in),
         .out = KfdActivations.gSlice(f32, a.shared_h1),
         .rows = MoEConfig.standard_mlp_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sgate), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sgate), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_sup: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_up_packed, (s_mlp * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_up_scales, (s_mlp * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_up_scales, (s_mlp * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.shared_in),
         .out = KfdActivations.gSlice(f32, a.shared_h2),
         .rows = MoEConfig.standard_mlp_dim,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sup), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim), false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.standard_mlp_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sup), q4GemvBytes(MoEConfig.standard_mlp_dim, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
 
     const pc_rlog: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_router_packed, (n_exp * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_router_scales, (n_exp * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_router_scales, (n_exp * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.router_in),
         .out = KfdActivations.gSlice(f32, a.router_logits),
         .rows = MoEConfig.num_experts,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.num_experts, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_rlog), q4GemvBytes(MoEConfig.num_experts, MoEConfig.embed_dim), false, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.num_experts, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_rlog), q4GemvBytes(MoEConfig.num_experts, MoEConfig.embed_dim, f16_scales), false, .agent, .agent, null);
 
     // 8. Shared GeGLU + Router Top-8.
     const pc_geglu: Gemma4GeGluPush = .{
@@ -1401,17 +1466,17 @@ fn enqueueKfdLayer(
     // 9. Shared Down + Top-8 Expert Gate+Up+GeGLU (2D grid: Y = top_k = 8).
     const pc_sdown: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.w_down_packed, (emb * s_mlp) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.w_down_scales, (emb * s_mlp) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.w_down_scales, (emb * s_mlp) / 32),
         .x = KfdActivations.cgSlice(f32, a.shared_act),
         .out = KfdActivations.gSlice(f32, a.shared_mlp_out),
         .rows = MoEConfig.embed_dim,
         .cols = MoEConfig.standard_mlp_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sdown), q4GemvBytes(MoEConfig.embed_dim, MoEConfig.standard_mlp_dim), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_sdown), q4GemvBytes(MoEConfig.embed_dim, MoEConfig.standard_mlp_dim, f16_scales), true, .agent, .agent, null);
 
     const pc_mgu: MoeGateUpPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.experts_gate_up_packed, (n_exp * (e_mlp * 2) * emb) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.experts_gate_up_scales, (n_exp * (e_mlp * 2) * emb) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.experts_gate_up_scales, (n_exp * (e_mlp * 2) * emb) / 32),
         .x = KfdActivations.cgSlice(f32, a.moe_in),
         .top_idx = KfdActivations.cgSlice(u32, a.top_idx),
         .top_weights = KfdActivations.cgSlice(f32, a.top_weights),
@@ -1422,7 +1487,8 @@ fn enqueueKfdLayer(
         .num_experts = MoEConfig.num_experts,
     };
     // Nominal unpruned top-8 traffic (actual DRAM reads drop slightly when router prunes < 0.05).
-    const mgu_bytes: u64 = (@as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.expert_mlp_dim * 2) * @as(u64, MoEConfig.embed_dim) * 5) / 8 +
+    const mgu_elems: u64 = @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.expert_mlp_dim * 2) * @as(u64, MoEConfig.embed_dim);
+    const mgu_bytes: u64 = (if (f16_scales) (mgu_elems * 9) / 16 else (mgu_elems * 5) / 8) +
         (@as(u64, MoEConfig.embed_dim) + @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.expert_mlp_dim)) * 4;
     try enqueueKernel(dev, tracer, .moe_gate_up, k.moe_gate_up, li, .{ ceilDiv(MoEConfig.expert_mlp_dim, 4) * 64, MoEConfig.top_k_experts, 1 }, wg, std.mem.asBytes(&pc_mgu), mgu_bytes, false, .agent, .agent, null);
 
@@ -1440,7 +1506,7 @@ fn enqueueKfdLayer(
 
     const pc_mdown: MoeDownSumPush = .{
         .packed_w = KfdActivations.cgWeight(u32, weights_va, layout.experts_down_packed, (n_exp * emb * e_mlp) / 8),
-        .scales = KfdActivations.cgWeight(f32, weights_va, layout.experts_down_scales, (n_exp * emb * e_mlp) / 32),
+        .scales = KfdActivations.cgWeight(u16, weights_va, layout.experts_down_scales, (n_exp * emb * e_mlp) / 32),
         .act = KfdActivations.cgSlice(f32, a.exp_act),
         .top_idx = KfdActivations.cgSlice(u32, a.top_idx),
         .top_weights = KfdActivations.cgSlice(f32, a.top_weights),
@@ -1450,7 +1516,8 @@ fn enqueueKfdLayer(
         .top_k = MoEConfig.top_k_experts,
         .num_experts = MoEConfig.num_experts,
     };
-    const mdown_bytes: u64 = (@as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.embed_dim) * @as(u64, MoEConfig.expert_mlp_dim) * 5) / 8 +
+    const mdown_elems: u64 = @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.embed_dim) * @as(u64, MoEConfig.expert_mlp_dim);
+    const mdown_bytes: u64 = (if (f16_scales) (mdown_elems * 9) / 16 else (mdown_elems * 5) / 8) +
         (@as(u64, MoEConfig.embed_dim) + @as(u64, MoEConfig.top_k_experts) * @as(u64, MoEConfig.expert_mlp_dim)) * 4;
     try enqueueKernel(dev, tracer, .moe_down_sum, k.moe_down_sum, li, .{ ceilDiv(MoEConfig.embed_dim, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_mdown), mdown_bytes, false, .agent, .agent, null);
 
@@ -1508,6 +1575,7 @@ fn runForwardAllLayers(
     model: *const KfdModel,
     a: *const KfdActivations,
     pos: u32,
+    f16_scales: bool,
     compute_logits: bool,
     capture_trace: bool,
 ) !void {
@@ -1535,12 +1603,12 @@ fn runForwardAllLayers(
         const x_in = if ((li & 1) == 0) a.state_a else a.state_b;
         const x_out = if ((li & 1) == 0) a.state_b else a.state_a;
         const layer_sig: ?kfd.KfdSignal = if (!compute_logits and li + 1 == MoEConfig.num_layers) sig else null;
-        try enqueueKfdLayer(dev, tracer, k, model.layers[li].va_addr, LayerLayout.forLayer(li), a, li, x_in, x_out, pos, layer_sig);
+        try enqueueKfdLayer(dev, tracer, k, model.layers[li].va_addr, LayerLayout.forLayerFmt(li, f16_scales), a, li, x_in, x_out, pos, f16_scales, layer_sig);
     }
 
     if (compute_logits) {
         const final_hidden = if ((MoEConfig.num_layers & 1) == 0) a.state_a else a.state_b;
-        try enqueueLmHead(dev, tracer, k, model, a, final_hidden, sig);
+        try enqueueLmHead(dev, tracer, k, model, a, final_hidden, f16_scales, sig);
     }
 
     const t_submit = if (tracer != null and capture_trace) nowNs() else 0;
@@ -1581,6 +1649,7 @@ fn enqueueLmHead(
     model: *const KfdModel,
     a: *const KfdActivations,
     hidden_in: []const f32,
+    f16_scales: bool,
     sig: ?kfd.KfdSignal,
 ) !void {
     const wg: [3]u32 = .{ 64, 1, 1 };
@@ -1598,13 +1667,13 @@ fn enqueueLmHead(
 
     const pc_lm: Gemma4Q4GemvPush = .{
         .packed_w = KfdActivations.cgWeight(u32, model.embed_buf.va_addr, 0, EmbedLayout.packed_bytes / @sizeOf(u32)),
-        .scales = KfdActivations.cgWeight(f32, model.embed_buf.va_addr, EmbedLayout.packed_bytes, EmbedLayout.scales_bytes / @sizeOf(f32)),
+        .scales = KfdActivations.cgWeight(u16, model.embed_buf.va_addr, EmbedLayout.packed_bytes, @as(usize, MoEConfig.vocab_size) * (MoEConfig.embed_dim / 32)),
         .x = KfdActivations.cgSlice(f32, a.final_norm_out),
         .out = KfdActivations.gSlice(f32, a.logits),
         .rows = MoEConfig.vocab_size,
         .cols = MoEConfig.embed_dim,
     };
-    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, -1, .{ ceilDiv(MoEConfig.vocab_size, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_lm), q4GemvBytes(MoEConfig.vocab_size, MoEConfig.embed_dim), true, .agent, .agent, null);
+    try enqueueKernel(dev, tracer, .q4_gemv, k.q4_gemv, -1, .{ ceilDiv(MoEConfig.vocab_size, 8) * 64, 1, 1 }, wg, std.mem.asBytes(&pc_lm), q4GemvBytes(MoEConfig.vocab_size, MoEConfig.embed_dim, f16_scales), true, .agent, .agent, null);
 
     // 2-stage GPU greedy argmax over 262,144 logits inside the same AQL batch:
     // Stage 0 (256 WGs × 256 threads) -> Stage 1 (1 WG × 256 threads, `release = .system`).
@@ -1744,6 +1813,10 @@ pub const CliOptions = struct {
     trace_summary: bool = false,
     trace_out: []const u8 = default_trace_out_path,
     trace_json_out: []const u8 = default_trace_json_path,
+    f16_scales: bool = true,
+    explicit_weights: bool = false,
+    explicit_embed: bool = false,
+    explicit_hsaco: bool = false,
 
     pub fn deinit(self: *CliOptions, gpa: std.mem.Allocator) void {
         if (self.custom_prompt_ids) |ids| {
@@ -1812,14 +1885,22 @@ pub fn parseCliArgs(gpa: std.mem.Allocator, args: []const []const u8) !CliOption
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             opts.hsaco_dir = args[i];
+            opts.explicit_hsaco = true;
         } else if (std.mem.eql(u8, arg, "--weights")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             opts.weights_path = args[i];
+            opts.explicit_weights = true;
         } else if (std.mem.eql(u8, arg, "--embed")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             opts.embed_path = args[i];
+            opts.explicit_embed = true;
+        } else if (std.mem.eql(u8, arg, "--f32-scales")) {
+            opts.f16_scales = false;
+            if (!opts.explicit_weights) opts.weights_path = default_weights_path_f32;
+            if (!opts.explicit_embed) opts.embed_path = default_embed_path_f32;
+            if (!opts.explicit_hsaco) opts.hsaco_dir = default_hsaco_dir_f32;
         } else if (std.mem.eql(u8, arg, "--final-norm")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -1864,7 +1945,7 @@ pub fn main(init: std.process.Init) !void {
     var opts = parseCliArgs(gpa, raw_args.items) catch |err| {
         std.debug.print("CLI error: {s}\n", .{@errorName(err)});
         std.debug.print(
-            "Usage: gemma4_moe_kfd_run [--prompt \"{s}\"] [--prompt-ids 2,105,...] [--max-tokens N] [--max-seq N] [--hsaco-dir PATH]\n",
+            "Usage: gemma4_moe_kfd_run [--prompt \"{s}\"] [--prompt-ids 2,105,...] [--max-tokens N] [--max-seq N] [--hsaco-dir PATH] [--f32-scales]\n",
             .{default_prompt_text},
         );
         return err;
@@ -1942,9 +2023,12 @@ pub fn main(init: std.process.Init) !void {
     const embed_z = try std.fmt.bufPrintSentinel(&embed_buf_path, "{s}", .{opts.embed_path}, 0);
     const final_norm_z = try std.fmt.bufPrintSentinel(&final_norm_buf_path, "{s}", .{opts.final_norm_path}, 0);
 
-    std.debug.print("\n[Loading full 30-layer weights + 440 MiB tied LM head + final norm into KFD USERPTR...]\n", .{});
+    std.debug.print("\n[Loading full 30-layer weights + {d} MiB tied LM head + final norm into KFD USERPTR ({s})...]\n", .{
+        EmbedLayout.totalBytes(opts.f16_scales) / (1024 * 1024),
+        if (opts.f16_scales) "FP16 scales 18 B/32w" else "FP32 scales 20 B/32w",
+    });
     const t_load0 = nowNs();
-    const model = try KfdModel.load(&dev, &model_host, weights_z.ptr, embed_z.ptr, final_norm_z.ptr, true);
+    const model = try KfdModel.load(&dev, &model_host, weights_z.ptr, embed_z.ptr, final_norm_z.ptr, opts.f16_scales, true);
     const load_total_ns = elapsedNs(t_load0, nowNs());
 
     const disk_read_s = @as(f64, @floatFromInt(model.stats.disk_read_ns)) / 1e9;
@@ -1973,8 +2057,8 @@ pub fn main(init: std.process.Init) !void {
         const pos: u32 = @intCast(pos_u);
         const is_last = (pos_u + 1 == prompt_ids.len);
         if (tracer) |tr| tr.beginToken(false);
-        try model.reconstructEmbedding(&model_host, tok, act.state_a);
-        try runForwardAllLayers(&dev, tracer, loaded_kernels, &model, &act, pos, is_last, false);
+        try model.reconstructEmbedding(&model_host, tok, opts.f16_scales, act.state_a);
+        try runForwardAllLayers(&dev, tracer, loaded_kernels, &model, &act, pos, opts.f16_scales, is_last, false);
     }
     const prefill_ns = elapsedNs(t_prefill0, nowNs());
     const prefill_ms = @as(f64, @floatFromInt(prefill_ns)) / 1_000_000.0;
@@ -2006,7 +2090,7 @@ pub fn main(init: std.process.Init) !void {
         if (tracer) |tr| tr.beginToken(capture_this);
         const t0 = nowNs();
         last_tok = next_tok;
-        try model.reconstructEmbedding(&model_host, last_tok, act.state_a);
+        try model.reconstructEmbedding(&model_host, last_tok, opts.f16_scales, act.state_a);
         const t_emb_done = nowNs();
         if (tracer) |tr| {
             if (capture_this) {
@@ -2020,7 +2104,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
         }
-        try runForwardAllLayers(&dev, tracer, loaded_kernels, &model, &act, pos, true, capture_this);
+        try runForwardAllLayers(&dev, tracer, loaded_kernels, &model, &act, pos, opts.f16_scales, true, capture_this);
         const t_arg0 = nowNs();
         next_tok = act.argmax_best_tok[0];
         const t_end = nowNs();
@@ -2051,9 +2135,9 @@ pub fn main(init: std.process.Init) !void {
     if (pos > 0 and pos <= opts.max_seq) {
         const bd_pos = pos - 1;
         if (tracer) |tr| tr.beginToken(false);
-        try model.reconstructEmbedding(&model_host, last_tok, act.state_a);
+        try model.reconstructEmbedding(&model_host, last_tok, opts.f16_scales, act.state_a);
         const tl0 = nowNs();
-        try runForwardAllLayers(&dev, tracer, loaded_kernels, &model, &act, bd_pos, false, false);
+        try runForwardAllLayers(&dev, tracer, loaded_kernels, &model, &act, bd_pos, opts.f16_scales, false, false);
         trunk_ms = @as(f64, @floatFromInt(elapsedNs(tl0, nowNs()))) / 1_000_000.0;
 
         const th0 = nowNs();
@@ -2067,11 +2151,11 @@ pub fn main(init: std.process.Init) !void {
             dev.releaseSignal(sig);
         };
         if (tracer) |tr| tr.beginToken(false);
-        try enqueueLmHead(&dev, tracer, loaded_kernels, &model, &act, act.state_a, sig);
+        try enqueueLmHead(&dev, tracer, loaded_kernels, &model, &act, act.state_a, opts.f16_scales, sig);
         try dev.submitAndWait(sig);
         const lm_head_ns = elapsedNs(th0, nowNs());
         lm_head_ms = @as(f64, @floatFromInt(lm_head_ns)) / 1_000_000.0;
-        lm_head_gbs = bytesPerSecGb(EmbedLayout.total_bytes, lm_head_ns);
+        lm_head_gbs = bytesPerSecGb(EmbedLayout.totalBytes(opts.f16_scales), lm_head_ns);
     }
 
     const avg_decode_ms = if (decode_count > 0)
@@ -2171,7 +2255,45 @@ test "gemma4 kfd: parseCliArgs defaults, valid flags, and error propagation" {
     defer defaults.deinit(gpa);
     try testing.expectEqual(@as(usize, default_gen_tokens), defaults.max_tokens);
     try testing.expectEqual(@as(u32, default_max_seq_len), defaults.max_seq);
+    try testing.expect(defaults.f16_scales);
+    try testing.expectEqualStrings(default_weights_path, defaults.weights_path);
+    try testing.expectEqualStrings(default_embed_path, defaults.embed_path);
+    try testing.expectEqualStrings(default_hsaco_dir, defaults.hsaco_dir);
     try testing.expectEqualSlices(u32, &default_prompt_ids, defaults.promptIds());
+
+    var f32_defaults = try parseCliArgs(gpa, &.{"--f32-scales"});
+    defer f32_defaults.deinit(gpa);
+    try testing.expect(!f32_defaults.f16_scales);
+    try testing.expectEqualStrings(default_weights_path_f32, f32_defaults.weights_path);
+    try testing.expectEqualStrings(default_embed_path_f32, f32_defaults.embed_path);
+    try testing.expectEqualStrings(default_hsaco_dir_f32, f32_defaults.hsaco_dir);
+
+    var override_before = try parseCliArgs(gpa, &.{
+        "--weights",    "/custom/w.bin",
+        "--embed",      "/custom/e.bin",
+        "--hsaco-dir",  "/custom/h",
+        "--f32-scales",
+    });
+    defer override_before.deinit(gpa);
+    try testing.expect(!override_before.f16_scales);
+    try testing.expectEqualStrings("/custom/w.bin", override_before.weights_path);
+    try testing.expectEqualStrings("/custom/e.bin", override_before.embed_path);
+    try testing.expectEqualStrings("/custom/h", override_before.hsaco_dir);
+
+    var override_after = try parseCliArgs(gpa, &.{
+        "--f32-scales",
+        "--weights",
+        "/after/w.bin",
+        "--embed",
+        "/after/e.bin",
+        "--hsaco-dir",
+        "/after/h",
+    });
+    defer override_after.deinit(gpa);
+    try testing.expect(!override_after.f16_scales);
+    try testing.expectEqualStrings("/after/w.bin", override_after.weights_path);
+    try testing.expectEqualStrings("/after/e.bin", override_after.embed_path);
+    try testing.expectEqualStrings("/after/h", override_after.hsaco_dir);
 
     var custom = try parseCliArgs(gpa, &.{
         "--prompt-ids", "2, 105, 2364",
@@ -2188,8 +2310,10 @@ test "gemma4 kfd: parseCliArgs defaults, valid flags, and error propagation" {
 
     var traced = try parseCliArgs(gpa, &.{
         "--trace-waves",
-        "--trace-out",      "/tmp/trace.json",
-        "--trace-json-out", "/tmp/sum.json",
+        "--trace-out",
+        "/tmp/trace.json",
+        "--trace-json-out",
+        "/tmp/sum.json",
     });
     defer traced.deinit(gpa);
     try testing.expect(traced.trace_waves);
@@ -2263,9 +2387,15 @@ test "gemma4 kfd: VocabDecoder decodes SentencePiece space marker and byte fallb
 test "gemma4 kfd: LayerLayout and AQL batch fit invariants" {
     try testing.expectEqual(@as(usize, 508_891_136), LayerLayout.sliding.aligned_size);
     try testing.expectEqual(@as(usize, 517_902_336), LayerLayout.global.aligned_size);
+    try testing.expectEqual(@as(usize, 458_010_624), LayerLayout.sliding_f16.aligned_size);
+    try testing.expectEqual(@as(usize, 466_120_704), LayerLayout.global_f16.aligned_size);
     try testing.expect(LayerLayout.forLayer(0).is_global == false);
     try testing.expect(LayerLayout.forLayer(5).is_global == true);
     try testing.expect(LayerLayout.forLayer(29).is_global == true);
+    try testing.expect(LayerLayout.forLayerFmt(0, true).aligned_size == LayerLayout.sliding_f16.aligned_size);
+    try testing.expect(LayerLayout.forLayerFmt(5, true).aligned_size == LayerLayout.global_f16.aligned_size);
+    try testing.expectEqual(@as(u64, 512 * 32 * 9 / 16 + (512 + 32) * 4), q4GemvBytes(512, 32, true));
+    try testing.expectEqual(@as(u64, 512 * 32 * 5 / 8 + (512 + 32) * 4), q4GemvBytes(512, 32, false));
     try testing.expect(total_packets_per_token == 749);
     try testing.expect(total_packets_per_token <= kfd.ring_capacity);
 }

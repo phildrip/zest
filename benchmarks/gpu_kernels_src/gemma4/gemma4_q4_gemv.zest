@@ -1,10 +1,12 @@
 //! 100% Core Zest (`-fzest`-verified) row-major split-plane Q4_0 GEMV for Gemma-4 26B-A4B
-//! MoE weights, compiled zero-LLVM via `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
+//! MoE weights (FP16 scales, 18 B / 32 weights matching GGML Q4_0), compiled zero-LLVM
+//! via `-fzest -> AIR -> ZestSSA -> AMDGCN (gfx90c) .hsaco`.
 //!
-//! Why: Reads `convert_gemma4_moe.py` weights straight out of zero-copy cached host UMA
-//! with zero repacking and zero `Int8` capability. Each 32-weight block occupies 4 contiguous
-//! `u32` words (low nibble = even element, high nibble = odd element, bias `+8`) paired
-//! with one `f32` scale.
+//! Why: Reads `convert_gemma4_moe.py` weights (converted to IEEE-754 binary16 scales)
+//! straight out of zero-copy cached host UMA with zero repacking and 10% lower DRAM
+//! bandwidth than FP32 scales. Each 32-weight block occupies 4 contiguous `u32` words
+//! (low nibble = even element, high nibble = odd element, bias `+8`) paired with one
+//! `u16` IEEE-754 binary16 scale unpacked via hardware `v_cvt_f32_f16`.
 //!
 //! How: One workgroup lane reads consecutive `u32` words (stride-1 coalesced 4-byte reads
 //! across wave64) and accumulates `rows_per_wg = 8` output rows simultaneously so each
@@ -12,7 +14,7 @@
 //!
 //! Push root layout (72 bytes exact, zero implicit padding):
 //! - `packed_w`: `ConstGlobalSlice(u32)` (16 B, offset 0)
-//! - `scales`:   `ConstGlobalSlice(f32)` (16 B, offset 16)
+//! - `scales`:   `ConstGlobalSlice(u16)` (16 B, offset 16)
 //! - `x`:        `ConstGlobalSlice(f32)` (16 B, offset 32)
 //! - `out`:      `GlobalSlice(f32)`      (16 B, offset 48)
 //! - `rows`:     `u32`                   (4 B, offset 64)
@@ -27,7 +29,7 @@ const gk = @import("std").zest.gpu.kernel;
 
 const Gemma4Q4GemvPush = extern struct {
     packed_w: gk.ConstGlobalSlice(u32),
-    scales: gk.ConstGlobalSlice(f32),
+    scales: gk.ConstGlobalSlice(u16),
     x: gk.ConstGlobalSlice(f32),
     out: gk.GlobalSlice(f32),
     rows: u32,
@@ -98,7 +100,7 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) voi
 
         inline for (0..rows_per_wg) |r| {
             const packed_q = packed_w.load(row_word_bases[r] +% w_idx);
-            const scale = scales.load(row_blk_bases[r] +% blk);
+            const scale = gk.Dispatch.f16ToF32U16(scales.load(row_blk_bases[r] +% blk));
             var q_dot: f32 = 0.0;
             inline for (0..8) |j| {
                 const q: f32 = @floatFromInt((packed_q >> @as(u5, j * 4)) & 0xf);

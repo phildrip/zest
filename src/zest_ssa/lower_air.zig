@@ -12237,6 +12237,7 @@ const LowerCtx = struct {
             barrier: ir.GpuBarrierKind,
             subgroup: ir.GpuSubgroupOp,
             builtin: ir.GpuBuiltin,
+            f16_to_f32,
         };
         const kind: Kind = if (std.mem.eql(u8, name, "__zest_gpu_barrier_wg"))
             .{ .barrier = .workgroup }
@@ -12254,6 +12255,8 @@ const LowerCtx = struct {
             .{ .builtin = .num_subgroups }
         else if (std.mem.eql(u8, name, "__zest_gpu_subgroup_size"))
             .{ .builtin = .subgroup_size }
+        else if (std.mem.eql(u8, name, "__zest_gpu_f16_to_f32") or std.mem.eql(u8, name, "__zest_gpu_f16_to_f32_u16"))
+            .f16_to_f32
         else
             return false;
 
@@ -12296,6 +12299,29 @@ const LowerCtx = struct {
                 if (info.signedness != .unsigned or info.bits != 32) return self.fail("gpu_intrinsic_sig");
                 const id = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_builtin, .i32, .{
                     .gpu_builtin = bk,
+                });
+                self.vals[bi] = .{ .scalar = id };
+                return true;
+            },
+            .f16_to_f32 => {
+                if (args.len != 1 or fn_info.param_types.len != 1) return self.fail("gpu_intrinsic_sig");
+                const param_ty: Type = .fromInterned(fn_info.param_types.get(ip)[0]);
+                if (param_ty.zigTypeTag(zcu) != .int or ret_ty.toIntern() != .f32_type) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                const info = param_ty.intInfo(zcu);
+                if (info.signedness != .unsigned or (info.bits != 16 and info.bits != 32)) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                const a_ty = self.air.typeOf(args[0], ip);
+                if (a_ty.zigTypeTag(zcu) != .int) return self.fail("gpu_intrinsic_sig");
+                const a_info = a_ty.intInfo(zcu);
+                if (a_info.signedness != .unsigned or (a_info.bits != 16 and a_info.bits != 32)) {
+                    return self.fail("gpu_intrinsic_sig");
+                }
+                const a = try self.lowerScalarRef(args[0]);
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .f16_to_f32, .f32, .{
+                    .un = .{ .a = a },
                 });
                 self.vals[bi] = .{ .scalar = id };
                 return true;
