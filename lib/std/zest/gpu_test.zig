@@ -13,7 +13,14 @@ const gpu = std.zest.gpu;
 const Device = gpu.Device;
 const DevicePtr = gpu.DevicePtr;
 const BufferUsage = gpu.BufferUsage;
-const GpuArena = gpu.GpuArena;
+const Buffer = gpu.Buffer;
+const Arena = gpu.Arena;
+
+comptime {
+    // Backwards-compatibility aliases for callers still using the stuttered v0.2 names.
+    std.debug.assert(gpu.GpuBuffer == gpu.Buffer);
+    std.debug.assert(gpu.GpuArena == gpu.Arena);
+}
 const DispatchDims = gpu.DispatchDims;
 const BarrierScope = gpu.BarrierScope;
 const sim_gpu = gpu.sim_gpu;
@@ -355,7 +362,7 @@ fn simSelfRmwAllowedKernel(d: *SimDispatch) anyerror!void {
     }
 }
 
-test "gpu: DevicePtr invariants and GpuArena alignment, bump, overflow, and reset" {
+test "gpu: DevicePtr invariants and Arena alignment, bump, overflow, and reset" {
     const gpa = testing.allocator;
     var dev = try Device.initSim(gpa, .{ .strategy = .fifo });
     defer dev.deinit();
@@ -364,9 +371,10 @@ test "gpu: DevicePtr invariants and GpuArena alignment, bump, overflow, and rese
     try testing.expect(null_p.isNull());
     try testing.expectEqual(@as(u64, 0), null_p.addr);
 
-    var arena = try GpuArena.initAlloc(&dev, 64, 16, .{});
+    var arena = try Arena.initAlloc(&dev, 64, 16, .{});
     defer arena.deinit(&dev);
-    const slab_ptr = arena.slab.devicePtr();
+    const slab_buf: Buffer(u8) = arena.slab;
+    const slab_ptr = slab_buf.devicePtr();
 
     try testing.expectEqual(@as(usize, 0), arena.bytesUsed());
     try testing.expectEqual(@as(usize, 64), arena.bytesRemaining());
@@ -421,7 +429,7 @@ test "gpu: DevicePtr invariants and GpuArena alignment, bump, overflow, and rese
     try testing.expectEqual(@as(usize, 64), arena.bytesUsed());
 
     // Zero-capacity host-visible slab returns OutOfMemory instead of asserting alignment on &.{} .
-    var empty_arena = try GpuArena.initAlloc(&dev, 0, 16, .{});
+    var empty_arena = try Arena.initAlloc(&dev, 0, 16, .{});
     defer empty_arena.deinit(&dev);
     try testing.expectError(error.OutOfMemory, empty_arena.alloc(u64, 1));
     try testing.expectError(error.OutOfMemory, empty_arena.allocAligned(u8, 1, 16));
@@ -905,9 +913,9 @@ test "gpu: live AMD RADV Vulkan 1.4 PhysicalStorageBuffer64 SAXPY, barrier chain
     try testing.expect(try vk_dev.pollTimeline(.{ .value = 0 }));
     try vk_dev.awaitTimeline(.{ .value = 0 });
 
-    // 2. Allocate a single 16-byte aligned slab via GpuArena and suballocate x, y, z, tmp, dst.
+    // 2. Allocate a single 16-byte aligned slab via Arena and suballocate x, y, z, tmp, dst.
     const slab_bytes: usize = 6 * @as(usize, n) * @sizeOf(f32);
-    var arena = try GpuArena.initAlloc(&vk_dev, slab_bytes, 16, .{});
+    var arena = try Arena.initAlloc(&vk_dev, slab_bytes, 16, .{});
     defer arena.deinit(&vk_dev);
 
     const x_sl = try arena.alloc(f32, n);

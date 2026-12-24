@@ -1252,13 +1252,17 @@ fn getNavShdrIndex(
     // outputs so downstream `--gc-sections` can discard unused functions and tables (e.g.
     // dead `compiler_rt` math helpers). Cap below 30,000 sections so matching `.rela.*`
     // sections never approach `SHN_LORESERVE` (65,280) with 16-bit `e_shnum`.
-    const split_sections = elf_file.base.isRelocatable() and
+    // Respect explicit `-fno-function-sections` / `-fno-data-sections` flags; when omitted
+    // (`null`), keep splitting enabled by default to preserve small GC'd outputs.
+    const can_split_sections = elf_file.base.isRelocatable() and
         elf_file.base.comp.cache_use != .incremental and
         elf_file.sections.items(.shdr).len < 30_000;
+    const split_function_sections = can_split_sections and (elf_file.base.comp.function_sections orelse true);
+    const split_data_sections = can_split_sections and (elf_file.base.comp.data_sections orelse true);
     const fqn_slice = nav.fqn.toSlice(ip);
 
     if (is_func) {
-        if (split_sections) {
+        if (split_function_sections) {
             return addPerNavSection(elf_file, ".text.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR, 1);
         }
         if (self.text_index) |symbol_index|
@@ -1279,7 +1283,7 @@ fn getNavShdrIndex(
             if (byte != 0) break false;
         } else true);
         if (is_bss) {
-            if (split_sections) {
+            if (split_data_sections) {
                 return addPerNavSection(elf_file, ".tbss.", fqn_slice, elf.SHT_NOBITS, elf.SHF_ALLOC | elf.SHF_WRITE | elf.SHF_TLS, 1);
             }
             if (self.tbss_index) |symbol_index|
@@ -1293,7 +1297,7 @@ fn getNavShdrIndex(
             self.tbss_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".tbss"), osec);
             return osec;
         }
-        if (split_sections) {
+        if (split_data_sections) {
             return addPerNavSection(elf_file, ".tdata.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE | elf.SHF_TLS, 1);
         }
         if (self.tdata_index) |symbol_index|
@@ -1308,7 +1312,7 @@ fn getNavShdrIndex(
         return osec;
     }
     if (nav.resolved.?.@"const") {
-        if (split_sections) {
+        if (split_data_sections) {
             return addPerNavSection(elf_file, ".data.rel.ro.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 1);
         }
         if (self.data_relro_index) |symbol_index|
@@ -1325,7 +1329,7 @@ fn getNavShdrIndex(
     if (nav_val.isUndef(zcu))
         return switch (opt_mode) {
             .debug, .safe => {
-                if (split_sections) {
+                if (split_data_sections) {
                     return addPerNavSection(elf_file, ".data.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, ptr_size);
                 }
                 if (self.data_index) |symbol_index|
@@ -1340,7 +1344,7 @@ fn getNavShdrIndex(
                 return osec;
             },
             .fast, .small => {
-                if (split_sections) {
+                if (split_data_sections) {
                     return addPerNavSection(elf_file, ".bss.", fqn_slice, elf.SHT_NOBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 1);
                 }
                 if (self.bss_index) |symbol_index|
@@ -1359,7 +1363,7 @@ fn getNavShdrIndex(
         if (byte != 0) break false;
     } else true;
     if (is_bss) {
-        if (split_sections) {
+        if (split_data_sections) {
             return addPerNavSection(elf_file, ".bss.", fqn_slice, elf.SHT_NOBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 1);
         }
         if (self.bss_index) |symbol_index|
@@ -1373,7 +1377,7 @@ fn getNavShdrIndex(
         self.bss_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".bss"), osec);
         return osec;
     }
-    if (split_sections) {
+    if (split_data_sections) {
         return addPerNavSection(elf_file, ".data.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, ptr_size);
     }
     if (self.data_index) |symbol_index|

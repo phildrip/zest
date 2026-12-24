@@ -27796,3 +27796,31 @@ test "func_cache: has_sse2 differentiates cache key" {
 
     try testing.expect(!std.mem.eql(u8, &key_on.digest, &key_off.digest));
 }
+
+test "func_cache: retpoline indirect thunk flags differentiate cache key" {
+    const gpa = testing.allocator;
+    var f = Func.init("retpoline_cache_key", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const c = try f.addIconst(gpa, bb0, .i64, 11);
+    _ = try f.addRet(gpa, bb0, &.{c});
+
+    const cfg_base = defaultTestCacheConfig();
+    var key_base = try func_cache.computeKey(gpa, &f, cfg_base);
+    defer key_base.deinit(gpa);
+
+    var cfg_calls = cfg_base;
+    cfg_calls.use_retpoline_calls = true;
+    var key_calls = try func_cache.computeKey(gpa, &f, cfg_calls);
+    defer key_calls.deinit(gpa);
+
+    var cfg_branches = cfg_base;
+    cfg_branches.use_retpoline_branches = true;
+    var key_branches = try func_cache.computeKey(gpa, &f, cfg_branches);
+    defer key_branches.deinit(gpa);
+
+    try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_calls.digest));
+    try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_branches.digest));
+    try testing.expect(!std.mem.eql(u8, &key_calls.digest, &key_branches.digest));
+}
