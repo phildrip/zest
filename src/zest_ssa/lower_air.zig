@@ -3261,7 +3261,7 @@ const LowerCtx = struct {
                     self.vals[bi] = try self.lowerSafeMul(bin.lhs, bin.rhs);
                 },
                 .atomic_rmw => {
-                    if (!self.isAarch64()) return self.fail("atomic_rmw");
+                    if (!self.isAarch64() and !self.is_spirv_kernel) return self.fail("atomic_rmw");
                     const pl_op = datas[bi].pl_op;
                     const extra = self.air.extraData(Air.AtomicRmw, pl_op.payload).data;
                     const ptr_ty = self.air.typeOf(pl_op.operand, ip);
@@ -3273,6 +3273,34 @@ const LowerCtx = struct {
                     }
                     if (self.oddUnsignedBits(val_ty) != null or self.oddSignedBits(val_ty) != null) return self.fail("atomic_rmw_odd");
                     const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_rmw_ty");
+                    var flags = try self.memFlagsForPtr(ptr_ty);
+                    if (flags.alignment() < sty.byteSize(self.target)) return self.fail("atomic_rmw_align");
+                    flags.is_atomic = true;
+                    if (self.is_spirv_kernel) {
+                        if (sty != .i32 and sty != .i64) return self.fail("atomic_rmw_gpu_ty");
+                        // PTX `atom.global.*` emitted by ZestSSA carries no acquire/release/seq_cst
+                        // scope or ordering qualifiers, so only unordered/monotonic map faithfully.
+                        const ord = extra.ordering();
+                        if (ord != .unordered and ord != .monotonic) return self.fail("atomic_rmw_gpu_ordering");
+                        // Require proven global address space so local/shared/generic pointers never
+                        // emit `atom.global.*` and fault on GPU silicon.
+                        if (flags.addr_space != .global) return self.fail("atomic_rmw_gpu_addrspace");
+                        const signed = self.isSignedIntType(val_ty);
+                        const gpu_op: ir.GpuAtomicOp = switch (extra.op()) {
+                            .Xchg => .xchg,
+                            .Add => .add,
+                            .Max => if (signed) return self.fail("atomic_rmw_gpu_signed") else .max,
+                            .Min => if (signed) return self.fail("atomic_rmw_gpu_signed") else .min,
+                            else => return self.fail("atomic_rmw_gpu_op"),
+                        };
+                        const ptr_id = try self.lowerScalarRef(pl_op.operand);
+                        const val_id = try self.lowerScalarRef(extra.operand);
+                        const old = try self.func.appendInst(self.gpa, self.cur_bb, .gpu_atomic, sty, .{
+                            .gpu_atomic = .{ .op = gpu_op, .flags = flags, .ptr = ptr_id, .val = val_id },
+                        });
+                        self.vals[bi] = .{ .scalar = old };
+                        continue;
+                    }
                     switch (sty) {
                         .i1 => switch (extra.op()) {
                             // `bool` in memory is 1 byte (`0`/`1`); only operations closed on `{0, 1}`
@@ -3284,9 +3312,6 @@ const LowerCtx = struct {
                         .ptr => if (extra.op() != .Xchg) return self.fail("atomic_rmw_ptr_op"),
                         else => return self.fail("atomic_rmw_sty"),
                     }
-                    var flags = try self.memFlagsForPtr(ptr_ty);
-                    if (flags.alignment() < sty.byteSize(self.target)) return self.fail("atomic_rmw_align");
-                    flags.is_atomic = true;
                     const signed = self.isSignedIntType(val_ty);
                     const op: ir.AtomicRmwOp = switch (extra.op()) {
                         .Xchg => .xchg,
