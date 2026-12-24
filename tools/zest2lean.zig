@@ -54,6 +54,33 @@ pub const Emitter = struct {
     /// True when emitting the body of a function whose return type is `?T`
     /// (`Option LeanT`), so non-optional `return expr` wraps `some (expr)`.
     returns_optional: bool = false,
+    /// Integer bit-widths of parameters and typed `const` locals in the current
+    /// function so `@as(target, expr)` emits Lean `.toUInt64`/etc. when widening.
+    local_ints: std.StringHashMapUnmanaged(IntWidth) = .empty,
+
+    const IntWidth = enum {
+        u8,
+        u16,
+        u32,
+        u64,
+
+        fn fromTypeName(name: []const u8) ?IntWidth {
+            if (std.mem.eql(u8, name, "u8")) return .u8;
+            if (std.mem.eql(u8, name, "u16")) return .u16;
+            if (std.mem.eql(u8, name, "u32")) return .u32;
+            if (std.mem.eql(u8, name, "u64") or std.mem.eql(u8, name, "usize")) return .u64;
+            return null;
+        }
+
+        fn leanMethod(self: IntWidth) []const u8 {
+            return switch (self) {
+                .u8 => "toUInt8",
+                .u16 => "toUInt16",
+                .u32 => "toUInt32",
+                .u64 => "toUInt64",
+            };
+        }
+    };
 
     /// Initializes a new `Emitter` over an already-parsed `Ast`.
     pub fn init(gpa: std.mem.Allocator, tree: *const Ast) Emitter {
@@ -66,6 +93,7 @@ pub const Emitter = struct {
 
     /// Releases all memory owned by the emitter.
     pub fn deinit(self: *Emitter) void {
+        self.local_ints.deinit(self.gpa);
         self.optional_fns.deinit(self.gpa);
         self.out.deinit();
     }
@@ -120,6 +148,8 @@ pub const Emitter = struct {
                 const init_node = vd.ast.init_node.unwrap() orelse return error.UnsupportedDecl;
                 if (self.isStructContainer(init_node)) {
                     try self.emitStruct(name, init_node);
+                } else if (self.isEnumContainer(init_node)) {
+                    try self.emitEnum(name, init_node);
                 } else {
                     try self.emitConst(name, vd.ast.type_node.unwrap(), init_node);
                 }
@@ -143,6 +173,45 @@ pub const Emitter = struct {
         var buf: [2]Ast.Node.Index = undefined;
         const c = self.tree.fullContainerDecl(&buf, node) orelse return false;
         return self.tree.tokenTag(c.ast.main_token) == .keyword_struct;
+    }
+
+    /// Returns true if `node` is an `enum { ... }` or `enum(Int) { ... }` container declaration.
+    fn isEnumContainer(self: *const Emitter, node: Ast.Node.Index) bool {
+        var buf: [2]Ast.Node.Index = undefined;
+        const c = self.tree.fullContainerDecl(&buf, node) orelse return false;
+        return self.tree.tokenTag(c.ast.main_token) == .keyword_enum;
+    }
+
+    /// Emits a pure fieldless Core `.zest` `enum` as a Lean 4 `inductive` type.
+    /// Fails closed on empty enums, explicit integer discriminants, or non-variant fields.
+    fn emitEnum(self: *Emitter, name: []const u8, node: Ast.Node.Index) Error!void {
+        var buf: [2]Ast.Node.Index = undefined;
+        const c = self.tree.fullContainerDecl(&buf, node) orelse return error.UnsupportedDecl;
+        if (c.ast.members.len == 0) return error.UnsupportedDecl;
+        if (c.ast.arg.unwrap()) |arg_node| {
+            if (self.tree.nodeTag(arg_node) != .identifier) return error.UnsupportedDecl;
+            const arg_name = self.tree.tokenSlice(self.tree.nodeMainToken(arg_node));
+            if (IntWidth.fromTypeName(arg_name) == null) return error.UnsupportedDecl;
+        }
+        const w = &self.out.writer;
+        try w.print("inductive {s} where\n", .{name});
+        for (c.ast.members) |member| {
+            const field = self.tree.fullContainerField(member) orelse return error.UnsupportedDecl;
+            if (!field.ast.tuple_like) return error.UnsupportedDecl;
+            if (field.ast.value_expr.unwrap() != null) return error.UnsupportedDecl;
+            if (field.ast.align_expr.unwrap() != null) return error.UnsupportedDecl;
+            if (field.ast.type_expr.unwrap()) |te| {
+                if (self.tree.nodeTag(te) != .identifier) return error.UnsupportedDecl;
+            }
+            if (self.tree.tokenTag(field.ast.main_token) != .identifier) return error.UnsupportedDecl;
+            const vname = self.tree.tokenSlice(field.ast.main_token);
+            // Reject non-exhaustive enums (`_`) because Lean `inductive` types are closed.
+            if (std.mem.eql(u8, vname, "_")) return error.UnsupportedDecl;
+            try w.writeAll("  | ");
+            try self.writeLeanIdent(vname);
+            try w.writeByte('\n');
+        }
+        try w.writeAll("  deriving DecidableEq, Repr, BEq\n\n");
     }
 
     /// Emits a Core `.zest` `struct` as a Lean 4 `structure`.
@@ -181,6 +250,7 @@ pub const Emitter = struct {
 
     /// Emits a top-level pure `pub fn` as a Lean 4 `def`.
     fn emitFn(self: *Emitter, name: []const u8, proto: Ast.full.FnProto, body: Ast.Node.Index) Error!void {
+        self.local_ints.clearRetainingCapacity();
         const w = &self.out.writer;
         try w.writeAll("def ");
         try self.writeLeanIdent(name);
@@ -189,6 +259,12 @@ pub const Emitter = struct {
             const ptok = param.name_token orelse return error.UnsupportedDecl;
             const pname = self.tree.tokenSlice(ptok);
             const pty = param.type_expr orelse return error.UnsupportedType;
+            if (self.tree.nodeTag(pty) == .identifier) {
+                const tname = self.tree.tokenSlice(self.tree.nodeMainToken(pty));
+                if (IntWidth.fromTypeName(tname)) |iw| {
+                    try self.local_ints.put(self.gpa, pname, iw);
+                }
+            }
             try w.writeAll(" (");
             try self.writeLeanIdent(pname);
             try w.writeAll(" : ");
@@ -252,6 +328,17 @@ pub const Emitter = struct {
         try self.emitStmtList(stmts, indent);
     }
 
+    /// Records `name`'s integer width in `local_ints` when `type_node` names a
+    /// supported fixed-width integer type (`u8`, `u16`, `u32`, `u64`, `usize`).
+    fn recordLocalIntType(self: *Emitter, name: []const u8, type_node: ?Ast.Node.Index) Error!void {
+        const ty = type_node orelse return;
+        if (self.tree.nodeTag(ty) != .identifier) return;
+        const tname = self.tree.tokenSlice(self.tree.nodeMainToken(ty));
+        if (IntWidth.fromTypeName(tname)) |iw| {
+            try self.local_ints.put(self.gpa, name, iw);
+        }
+    }
+
     /// Recursively emits a slice of statements so `const`, `if (...) return`, and
     /// `orelse` naturally nest over the remaining continuation.
     fn emitStmtList(self: *Emitter, stmts: []const Ast.Node.Index, indent: usize) Error!void {
@@ -289,6 +376,7 @@ pub const Emitter = struct {
                     const pair = self.tree.nodeData(init_node).node_and_node;
                     if (self.tree.nodeTag(pair[1]) == .@"return") {
                         // Early-return guard: `const x = a orelse return e; rest`
+                        try self.recordLocalIntType(name, vd.ast.type_node.unwrap());
                         try self.writeIndent(indent);
                         try w.writeAll("match ");
                         try self.emitExpr(pair[0], indent);
@@ -304,6 +392,7 @@ pub const Emitter = struct {
                         return self.emitStmtList(rest, indent + 2);
                     } else {
                         // Value fallback: `const x = a orelse b; rest`
+                        try self.recordLocalIntType(name, vd.ast.type_node.unwrap());
                         try self.writeIndent(indent);
                         try w.writeAll("let ");
                         try self.writeLeanIdent(name);
@@ -323,26 +412,33 @@ pub const Emitter = struct {
                 try w.writeAll("let ");
                 try self.writeLeanIdent(name);
                 if (vd.ast.type_node.unwrap()) |ty| {
+                    try self.recordLocalIntType(name, ty);
                     try w.writeAll(" : ");
                     try self.emitType(ty);
+                } else if (self.inferIntWidth(init_node)) |iw| {
+                    try self.local_ints.put(self.gpa, name, iw);
                 }
                 try w.writeAll(" := ");
                 try self.emitExpr(init_node, indent);
                 try w.writeByte('\n');
                 return self.emitStmtList(rest, indent);
             },
-            // `if (cond) return e;` followed by continuation `rest`
+            // `if (cond) return e;` or `if (cond) { return e; }` followed by continuation `rest`
             .if_simple, .@"if" => {
                 const if_node = self.tree.fullIf(stmt) orelse return error.UnsupportedStmt;
+                // Fail closed on optional/error payload captures (`if (opt) |v|`).
+                if (if_node.payload_token != null or if_node.error_token != null) {
+                    return error.UnsupportedStmt;
+                }
                 if (if_node.ast.else_expr.unwrap() == null and rest.len > 0) {
-                    if (self.tree.nodeTag(if_node.ast.then_expr) != .@"return") {
+                    const then_ret = self.unwrapSingleReturn(if_node.ast.then_expr) orelse {
                         return error.UnsupportedStmt;
-                    }
+                    };
                     try self.writeIndent(indent);
                     try w.writeAll("if ");
                     try self.emitExpr(if_node.ast.cond_expr, indent);
                     try w.writeAll(" then ");
-                    try self.emitReturnExpr(if_node.ast.then_expr, indent + 2);
+                    try self.emitReturnExpr(then_ret, indent + 2);
                     try w.writeByte('\n');
                     try self.writeIndent(indent);
                     try w.writeAll("else\n");
@@ -367,6 +463,16 @@ pub const Emitter = struct {
             },
             else => return error.UnsupportedStmt,
         }
+    }
+
+    /// Returns `node` if it is a `return` statement or a block containing a single
+    /// `return` statement (so `if (cond) { return x; }` translates cleanly).
+    fn unwrapSingleReturn(self: *const Emitter, node: Ast.Node.Index) ?Ast.Node.Index {
+        if (self.tree.nodeTag(node) == .@"return") return node;
+        var buf: [2]Ast.Node.Index = undefined;
+        const stmts = self.tree.blockStatements(&buf, node) orelse return null;
+        if (stmts.len == 1 and self.tree.nodeTag(stmts[0]) == .@"return") return stmts[0];
+        return null;
     }
 
     /// Emits a `return expr` node, automatically wrapping `some (...)` when the
@@ -433,6 +539,55 @@ pub const Emitter = struct {
                     if (ch != '_') try w.writeByte(ch);
                 }
             },
+            .char_literal => {
+                const raw = self.tree.tokenSlice(self.tree.nodeMainToken(node));
+                const parsed = std.zig.string_literal.parseCharLiteral(raw);
+                switch (parsed) {
+                    .success => |cp| {
+                        if (cp > 0xFF) return error.UnsupportedExpr;
+                        try w.print("0x{X:0>2}", .{cp});
+                    },
+                    .failure => return error.UnsupportedExpr,
+                }
+            },
+            .enum_literal => {
+                const name = self.tree.tokenSlice(self.tree.nodeMainToken(node));
+                try w.writeByte('.');
+                try self.writeLeanIdent(name);
+            },
+            .field_access => {
+                const pair = self.tree.nodeData(node).node_and_token;
+                try self.emitExpr(pair[0], indent);
+                try w.writeByte('.');
+                try self.writeLeanIdent(self.tree.tokenSlice(pair[1]));
+            },
+            .@"switch", .switch_comma => {
+                const sw = self.tree.fullSwitch(node) orelse return error.UnsupportedExpr;
+                if (sw.label_token != null) return error.UnsupportedExpr;
+                if (sw.ast.cases.len == 0) return error.UnsupportedExpr;
+                try w.writeAll("(match ");
+                try self.emitExpr(sw.ast.condition, indent);
+                try w.writeAll(" with\n");
+                for (sw.ast.cases, 0..) |case_node, ci| {
+                    const sc = self.tree.fullSwitchCase(case_node) orelse return error.UnsupportedExpr;
+                    if (sc.inline_token != null or sc.payload_token != null) return error.UnsupportedExpr;
+                    try self.writeIndent(indent);
+                    try w.writeAll("| ");
+                    if (sc.ast.values.len == 0) {
+                        try w.writeByte('_');
+                    } else {
+                        for (sc.ast.values, 0..) |val_node, vi| {
+                            if (self.tree.nodeTag(val_node) == .switch_range) return error.UnsupportedExpr;
+                            if (vi > 0) try w.writeAll(" | ");
+                            try self.emitExpr(val_node, indent + 2);
+                        }
+                    }
+                    try w.writeAll(" => ");
+                    try self.emitExpr(sc.ast.target_expr, indent + 2);
+                    if (ci + 1 < sw.ast.cases.len) try w.writeByte('\n');
+                }
+                try w.writeByte(')');
+            },
             .grouped_expression => {
                 try w.writeByte('(');
                 try self.emitExpr(self.tree.nodeData(node).node_and_token[0], indent);
@@ -448,11 +603,27 @@ pub const Emitter = struct {
                 try self.emitExpr(self.tree.nodeData(node).node, indent);
                 try w.writeByte(')');
             },
-            .add, .add_wrap, .sub, .sub_wrap, .mul, .mul_wrap, .div, .mod,
-            .bit_and, .bit_or, .bit_xor, .shl, .shr,
-            .equal_equal, .bang_equal,
-            .less_than, .less_or_equal, .greater_than, .greater_or_equal,
-            .bool_and, .bool_or,
+            .add,
+            .add_wrap,
+            .sub,
+            .sub_wrap,
+            .mul,
+            .mul_wrap,
+            .div,
+            .mod,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .shr,
+            .equal_equal,
+            .bang_equal,
+            .less_than,
+            .less_or_equal,
+            .greater_than,
+            .greater_or_equal,
+            .bool_and,
+            .bool_or,
             => {
                 const pair = self.tree.nodeData(node).node_and_node;
                 const op = switch (tag) {
@@ -509,6 +680,10 @@ pub const Emitter = struct {
             },
             .if_simple, .@"if" => {
                 const if_node = self.tree.fullIf(node) orelse return error.UnsupportedExpr;
+                // Fail closed on optional/error payload captures (`if (opt) |v|`).
+                if (if_node.payload_token != null or if_node.error_token != null) {
+                    return error.UnsupportedExpr;
+                }
                 const else_n = if_node.ast.else_expr.unwrap() orelse return error.UnsupportedExpr;
                 try w.writeAll("(if ");
                 try self.emitExpr(if_node.ast.cond_expr, indent);
@@ -560,11 +735,30 @@ pub const Emitter = struct {
                 const params = self.tree.builtinCallParams(&bbuf, node) orelse return error.UnsupportedBuiltin;
                 const bname = self.tree.tokenSlice(self.tree.nodeMainToken(node));
                 if (std.mem.eql(u8, bname, "@as") and params.len == 2) {
-                    try w.writeByte('(');
-                    try self.emitExpr(params[1], indent);
-                    try w.writeAll(" : ");
-                    try self.emitType(params[0]);
-                    try w.writeByte(')');
+                    const target_w: ?IntWidth = if (self.tree.nodeTag(params[0]) == .identifier)
+                        IntWidth.fromTypeName(self.tree.tokenSlice(self.tree.nodeMainToken(params[0])))
+                    else
+                        null;
+                    const src_tag = self.tree.nodeTag(params[1]);
+                    const src_w: ?IntWidth = if (src_tag == .number_literal or src_tag == .char_literal)
+                        null
+                    else
+                        self.inferIntWidth(params[1]);
+                    if (target_w != null and src_w != null and target_w.? != src_w.?) {
+                        // Fail closed on narrowing integer casts; only emit widening conversions.
+                        if (@backingInt(target_w.?) < @backingInt(src_w.?)) {
+                            return error.UnsupportedExpr;
+                        }
+                        try w.writeByte('(');
+                        try self.emitExpr(params[1], indent);
+                        try w.print(".{s})", .{target_w.?.leanMethod()});
+                    } else {
+                        try w.writeByte('(');
+                        try self.emitExpr(params[1], indent);
+                        try w.writeAll(" : ");
+                        try self.emitType(params[0]);
+                        try w.writeByte(')');
+                    }
                 } else if (std.mem.eql(u8, bname, "@addWithOverflow") and params.len == 2) {
                     try w.writeAll("(let __a := ");
                     try self.emitExpr(params[0], indent);
@@ -599,6 +793,34 @@ pub const Emitter = struct {
             }
         }
         try w.writeAll(name);
+    }
+
+    /// Best-effort integer width inference for local `@as(T, expr)` casts.
+    fn inferIntWidth(self: *const Emitter, node: Ast.Node.Index) ?IntWidth {
+        return switch (self.tree.nodeTag(node)) {
+            .identifier => self.local_ints.get(self.tree.tokenSlice(self.tree.nodeMainToken(node))),
+            .char_literal => .u8,
+            .grouped_expression => self.inferIntWidth(self.tree.nodeData(node).node_and_token[0]),
+            .add, .add_wrap, .sub, .sub_wrap, .mul, .mul_wrap, .div, .mod, .bit_and, .bit_or, .bit_xor => blk: {
+                const pair = self.tree.nodeData(node).node_and_node;
+                const lw = self.inferIntWidth(pair[0]);
+                const rw = self.inferIntWidth(pair[1]);
+                if (lw != null and rw != null) {
+                    break :blk if (@backingInt(lw.?) >= @backingInt(rw.?)) lw else rw;
+                }
+                break :blk lw orelse rw;
+            },
+            .builtin_call, .builtin_call_two, .builtin_call_comma, .builtin_call_two_comma => blk: {
+                var bbuf: [2]Ast.Node.Index = undefined;
+                const params = self.tree.builtinCallParams(&bbuf, node) orelse break :blk null;
+                const bname = self.tree.tokenSlice(self.tree.nodeMainToken(node));
+                if (std.mem.eql(u8, bname, "@as") and params.len == 2 and self.tree.nodeTag(params[0]) == .identifier) {
+                    break :blk IntWidth.fromTypeName(self.tree.tokenSlice(self.tree.nodeMainToken(params[0])));
+                }
+                break :blk null;
+            },
+            else => null,
+        };
     }
 
     fn writeIndent(self: *Emitter, n: usize) Error!void {
@@ -728,4 +950,125 @@ test "zest2lean fails closed on unsupported types, builtins, tuples, and non-ret
         \\}
     ;
     try std.testing.expectError(error.UnsupportedStmt, translateSource(gpa, bad_if, "t.zest", "T"));
+}
+
+test "zest2lean translates enum(u8), switch (multi-case + else), char literals, field access, and u8->u64 widening" {
+    const gpa = std.testing.allocator;
+    const sample: [:0]const u8 =
+        \\pub const LineState = enum(u8) {
+        \\    in_line,
+        \\    saw_cr,
+        \\    done,
+        \\    err,
+        \\};
+        \\
+        \\pub const FlagState = struct {
+        \\    invalid: bool,
+        \\    count: u64,
+        \\};
+        \\
+        \\pub fn stepLineByte(state: LineState, b: u8) LineState {
+        \\    return switch (state) {
+        \\        .in_line => if (b == '\r') .saw_cr else if (b == '\n' or b == '\t') LineState.err else .in_line,
+        \\        .saw_cr => if (b == 0x0A) .done else .err,
+        \\        .done, .err => .err,
+        \\    };
+        \\}
+        \\
+        \\pub fn isColon(b: u8) bool {
+        \\    return switch (b) {
+        \\        ':', ';' => true,
+        \\        else => false,
+        \\    };
+        \\}
+        \\
+        \\pub fn bump(st: FlagState, b: u8) FlagState {
+        \\    if (st.invalid or !isColon(b)) {
+        \\        return .{ .invalid = true, .count = st.count };
+        \\    }
+        \\    return .{ .invalid = false, .count = st.count + @as(u64, b - '0') };
+        \\}
+    ;
+
+    const out = try translateSource(gpa, sample, "fsm.zest", "Fsm");
+    defer gpa.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "inductive LineState where") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "| in_line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "| err") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "deriving DecidableEq, Repr, BEq") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "match state with") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "| .done | .err => .err") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "LineState.err") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "0x0D") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "0x0A") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "0x09") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "| 0x3A | 0x3B => true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "| _ => false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "st.invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "st.count") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ".toUInt64") != null);
+}
+
+test "zest2lean fails closed on enum values, switch ranges, non-ASCII char literals, and switch payloads" {
+    const gpa = std.testing.allocator;
+
+    const valued_enum: [:0]const u8 = "pub const E = enum(u8) { a = 1, b = 2 };";
+    try std.testing.expectError(error.UnsupportedDecl, translateSource(gpa, valued_enum, "t.zest", "T"));
+
+    const range_switch: [:0]const u8 =
+        \\pub fn f(b: u8) bool {
+        \\    return switch (b) {
+        \\        0x20...0x7E => true,
+        \\        else => false,
+        \\    };
+        \\}
+    ;
+    try std.testing.expectError(error.UnsupportedExpr, translateSource(gpa, range_switch, "t.zest", "T"));
+
+    const wide_char: [:0]const u8 = "pub fn f() u16 { return 'λ'; }";
+    try std.testing.expectError(error.UnsupportedExpr, translateSource(gpa, wide_char, "t.zest", "T"));
+}
+
+test "zest2lean rejects narrowing @as, non-exhaustive enums, and if-payload captures; widens typed value-orelse and char literals" {
+    const gpa = std.testing.allocator;
+
+    // 1. Narrowing @as must fail closed.
+    const narrow_as: [:0]const u8 = "pub fn f(x: u64) u8 { return @as(u8, x); }";
+    try std.testing.expectError(error.UnsupportedExpr, translateSource(gpa, narrow_as, "t.zest", "T"));
+
+    // 2. Non-exhaustive enum (`_`) must fail closed.
+    const non_exhaustive: [:0]const u8 = "pub const E = enum(u8) { a, b, _ };";
+    try std.testing.expectError(error.UnsupportedDecl, translateSource(gpa, non_exhaustive, "t.zest", "T"));
+
+    // 3. `if (opt) |v|` payload captures must fail closed (both stmt and expr forms).
+    const if_payload_stmt: [:0]const u8 =
+        \\pub fn f(opt: ?u8) u8 {
+        \\    if (opt) |v| return v;
+        \\    return 0;
+        \\}
+    ;
+    try std.testing.expectError(error.UnsupportedStmt, translateSource(gpa, if_payload_stmt, "t.zest", "T"));
+
+    const if_payload_expr: [:0]const u8 =
+        \\pub fn f(opt: ?u8) u8 {
+        \\    return if (opt) |v| v else 0;
+        \\}
+    ;
+    try std.testing.expectError(error.UnsupportedExpr, translateSource(gpa, if_payload_expr, "t.zest", "T"));
+
+    // 4. `@as(u64, '0')` emits `(0x30 : UInt64)` (NOT `0x30.toUInt64`), typed value-orelse tracks `u8` width,
+    //    and `pub inline fn` exports cleanly.
+    const sample: [:0]const u8 =
+        \\pub inline fn widen(opt: ?u8) u64 {
+        \\    const x: u8 = opt orelse 0;
+        \\    return @as(u64, '0') + @as(u64, x);
+        \\}
+    ;
+    const out = try translateSource(gpa, sample, "w.zest", "W");
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "def widen (opt : Option UInt8) : UInt64 :=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(0x30 : UInt64)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "0x30.toUInt64") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(x.toUInt64)") != null);
 }
