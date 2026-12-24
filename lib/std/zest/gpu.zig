@@ -33,6 +33,9 @@ pub const vulkan = @import("gpu/vulkan.zig");
 /// Pure-Zig bare-metal AMD `/dev/kfd` userspace compute runtime (zero ROCm/HIP/libc).
 pub const kfd = @import("gpu/kfd.zig");
 
+/// Pure-Zig dynamic NVIDIA CUDA Driver API (`libcuda.so.1`) runtime (zero CUDA SDK).
+pub const cuda = @import("gpu/cuda.zig");
+
 /// Zero-sync unified CPU+GPU dispatch and Wave64 hardware execution tracer (Core Zest).
 pub const trace = @import("gpu/trace.zest");
 

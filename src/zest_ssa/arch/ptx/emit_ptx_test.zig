@@ -754,20 +754,49 @@ test "ptx: divergent workgroup barrier and divergent subgroup op rejected by uni
     }
 }
 
+/// Resolves the Zest compiler binary for end-to-end PTX tests without hardcoded user paths.
+/// Checks `ZEST_BIN` first, then standard local build outputs (`./zest-out/bin/zest`,
+/// `./zig-out/bin/zest`), skipping cleanly if no compiler binary is staged.
+fn resolveZestBin(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(gpa);
+    defer env_map.deinit();
+
+    if (env_map.get("ZEST_BIN")) |override| {
+        if (override.len > 0) {
+            cwd.access(io, override, .{}) catch return error.SkipZigTest;
+            return try gpa.dupe(u8, override);
+        }
+    }
+
+    const exe = if (@import("builtin").os.tag == .windows) "zest.exe" else "zest";
+    const candidates = [_][]const u8{
+        "./zest-out/bin/" ++ exe,
+        "./zig-out/bin/" ++ exe,
+    };
+    for (candidates) |cand| {
+        cwd.access(io, cand, .{}) catch continue;
+        return try gpa.dupe(u8, cand);
+    }
+    return error.SkipZigTest;
+}
+
 test "ptx: end-to-end Core .zest kernels compile zero-LLVM via ZEST_SSA_PTX=1" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ptx_bin = "/home/phil/scratch/zest-bin/zest-ptx-030/bin/zest";
-    const out_dir = "/home/phil/scratch/zest-work/gpu_ptx_test";
+    const ptx_bin = try resolveZestBin(gpa, io);
+    defer gpa.free(ptx_bin);
 
-    // Skip cleanly if the branch-built compiler binary isn't staged yet.
-    std.Io.Dir.cwd().access(io, ptx_bin, .{}) catch return error.SkipZigTest;
-    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(out_dir);
+    const cache_dir = try std.fmt.allocPrint(gpa, "{s}/zig-cache", .{out_dir});
+    defer gpa.free(cache_dir);
 
     const Case = struct {
         name: []const u8,
         src: []const u8,
-        out: []const u8,
         want_smem: bool,
         want_barrier: bool,
         want_shfl: bool,
@@ -777,7 +806,6 @@ test "ptx: end-to-end Core .zest kernels compile zero-LLVM via ZEST_SSA_PTX=1" {
         .{
             .name = "saxpy",
             .src = "benchmarks/gpu_kernels_src/saxpy.zest",
-            .out = out_dir ++ "/saxpy.ptx",
             .want_smem = false,
             .want_barrier = false,
             .want_shfl = false,
@@ -786,7 +814,6 @@ test "ptx: end-to-end Core .zest kernels compile zero-LLVM via ZEST_SSA_PTX=1" {
         .{
             .name = "swiglu",
             .src = "benchmarks/gpu_kernels_src/swiglu.zest",
-            .out = out_dir ++ "/swiglu.ptx",
             .want_smem = false,
             .want_barrier = false,
             .want_shfl = false,
@@ -795,7 +822,6 @@ test "ptx: end-to-end Core .zest kernels compile zero-LLVM via ZEST_SSA_PTX=1" {
         .{
             .name = "rmsnorm",
             .src = "benchmarks/gpu_kernels_src/rmsnorm.zest",
-            .out = out_dir ++ "/rmsnorm.ptx",
             .want_smem = true,
             .want_barrier = true,
             .want_shfl = true,
@@ -815,7 +841,6 @@ test "ptx: end-to-end Core .zest kernels compile zero-LLVM via ZEST_SSA_PTX=1" {
             defer gpa.free(out_path);
             const emit_arg = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{out_path});
             defer gpa.free(emit_arg);
-            const cache_dir = out_dir ++ "/zig-cache";
 
             const res = try std.process.run(gpa, io, .{
                 .argv = &.{
@@ -1146,5 +1171,112 @@ test "ptx: neon round 1 regressions (pred select, volatile order, i1 const, narr
             .push_const_size = 0,
             .entry_name = "too_many_threads",
         }));
+    }
+}
+
+test "ptx: GPU atomic_rmw rejects non-monotonic orderings and non-global address spaces" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const ptx_bin = try resolveZestBin(gpa, io);
+    defer gpa.free(ptx_bin);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(out_dir);
+    const cache_dir = try std.fmt.allocPrint(gpa, "{s}/zig-cache", .{out_dir});
+    defer gpa.free(cache_dir);
+
+    const Probe = struct {
+        name: []const u8,
+        src: []const u8,
+        want_err: []const u8,
+    };
+    const probes = [_]Probe{
+        .{
+            .name = "order_acq_rel",
+            .src =
+            \\const gk = @import("std").zest.gpu.kernel;
+            \\const Push = extern struct { out: gk.GlobalSlice(u32) };
+            \\const pc = gk.PushRoot(Push, "pc");
+            \\export fn main() callconv(.{ .spirv_kernel = .{ .x = 32, .y = 1, .z = 1 } }) void {
+            \\    const out = pc.field("out");
+            \\    const ptr: [*]addrspace(.physical_storage_buffer) u32 = @ptrFromInt(out.addr);
+            \\    _ = @atomicRmw(u32, &ptr[0], .Add, 1, .acq_rel);
+            \\}
+            ,
+            .want_err = "atomic_rmw_gpu_ordering",
+        },
+        .{
+            .name = "order_seq_cst",
+            .src =
+            \\const gk = @import("std").zest.gpu.kernel;
+            \\const Push = extern struct { out: gk.GlobalSlice(u32) };
+            \\const pc = gk.PushRoot(Push, "pc");
+            \\export fn main() callconv(.{ .spirv_kernel = .{ .x = 32, .y = 1, .z = 1 } }) void {
+            \\    const out = pc.field("out");
+            \\    const ptr: [*]addrspace(.physical_storage_buffer) u32 = @ptrFromInt(out.addr);
+            \\    _ = @atomicRmw(u32, &ptr[0], .Add, 1, .seq_cst);
+            \\}
+            ,
+            .want_err = "atomic_rmw_gpu_ordering",
+        },
+        .{
+            .name = "addrspace_local",
+            .src =
+            \\const gk = @import("std").zest.gpu.kernel;
+            \\const Push = extern struct { out: gk.GlobalSlice(u32) };
+            \\const pc = gk.PushRoot(Push, "pc");
+            \\export fn main() callconv(.{ .spirv_kernel = .{ .x = 32, .y = 1, .z = 1 } }) void {
+            \\    var local: u32 = 0;
+            \\    const v = @atomicRmw(u32, &local, .Add, 1, .monotonic);
+            \\    pc.field("out").store(0, v);
+            \\}
+            ,
+            .want_err = "atomic_rmw_gpu_addrspace",
+        },
+    };
+
+    for (probes) |p| {
+        const src_path = try std.fmt.allocPrint(gpa, "{s}/{s}.zig", .{ out_dir, p.name });
+        defer gpa.free(src_path);
+        const out_path = try std.fmt.allocPrint(gpa, "{s}/{s}.ptx", .{ out_dir, p.name });
+        defer gpa.free(out_path);
+        const emit_arg = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{out_path});
+        defer gpa.free(emit_arg);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = src_path, .data = p.src });
+
+        var env_map: std.process.Environ.Map = .init(gpa);
+        defer env_map.deinit();
+        try env_map.put("ZEST_SSA_PTX", "1");
+        try env_map.put("ZEST_SSA_STATS", "1");
+
+        const res = try std.process.run(gpa, io, .{
+            .argv = &.{
+                ptx_bin,
+                "build-obj",
+                "-target",
+                "spirv64-vulkan-none",
+                "-OReleaseFast",
+                "--zig-lib-dir",
+                "lib",
+                "--cache-dir",
+                cache_dir,
+                "--global-cache-dir",
+                cache_dir,
+                emit_arg,
+                src_path,
+            },
+            .environ_map = &env_map,
+        });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+
+        const exited_ok = switch (res.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        try testing.expect(!exited_ok);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, p.want_err) != null);
     }
 }
