@@ -224,15 +224,20 @@ pub fn flush(
         std.mem.eql(u8, v, "1")
     else
         false;
+    const use_msl = if (comp.environ_map.get("ZEST_SSA_MSL")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
     const use_ptx = if (comp.environ_map.get("ZEST_SSA_PTX")) |v|
         std.mem.eql(u8, v, "1")
     else
         false;
     const gpu_mode_count: u8 = @as(u8, @intFromBool(use_amdgcn)) +
         @as(u8, @intFromBool(use_spirv)) +
+        @as(u8, @intFromBool(use_msl)) +
         @as(u8, @intFromBool(use_ptx));
     if (gpu_mode_count > 1) {
-        return diags.fail("ZEST_SSA_AMDGCN=1, ZEST_SSA_SPIRV=1, and ZEST_SSA_PTX=1 are mutually exclusive", .{});
+        return diags.fail("ZEST_SSA_AMDGCN=1, ZEST_SSA_SPIRV=1, ZEST_SSA_PTX=1, and ZEST_SSA_MSL=1 are mutually exclusive", .{});
     }
 
     if (linker.exports.count() == 1 and linker.objects.items.len == 0) {
@@ -241,7 +246,7 @@ pub fn flush(
         if (linker.mirs.getPtr(only_nav)) |kernel_mir| {
             if (kernel_mir.raw_spv != null or kernel_mir.raw_bytes != null) {
                 const mode_label = if (kernel_mir.raw_bytes != null)
-                    (if (use_ptx) "ZEST_SSA_PTX=1" else "ZEST_SSA_AMDGCN=1")
+                    (if (use_msl) "ZEST_SSA_MSL=1" else if (use_ptx) "ZEST_SSA_PTX=1" else "ZEST_SSA_AMDGCN=1")
                 else
                     "ZEST_SSA_SPIRV=1";
                 const zcu = comp.zcu.?;
@@ -297,7 +302,7 @@ pub fn flush(
     for (linker.mirs.values()) |*m| {
         if (m.raw_spv != null or m.raw_bytes != null) {
             const mode_label = if (m.raw_bytes != null)
-                (if (use_ptx) "ZEST_SSA_PTX=1" else "ZEST_SSA_AMDGCN=1")
+                (if (use_msl) "ZEST_SSA_MSL=1" else if (use_ptx) "ZEST_SSA_PTX=1" else "ZEST_SSA_AMDGCN=1")
             else
                 "ZEST_SSA_SPIRV=1";
             return diags.fail(
@@ -306,10 +311,16 @@ pub fn flush(
             );
         }
     }
-    // Never silently emit SPIR-V bytes when native AMDGCN or PTX was explicitly requested.
+    // Never silently emit SPIR-V bytes when native AMDGCN, PTX, or MSL was explicitly requested.
     if (use_amdgcn) {
         return diags.fail(
             "ZEST_SSA_AMDGCN=1 failed to emit native AMDGCN .hsaco (refusing to fall back to SPIR-V); re-run with ZEST_SSA_STATS=1 for details",
+            .{},
+        );
+    }
+    if (use_msl) {
+        return diags.fail(
+            "ZEST_SSA_MSL=1 failed to emit Apple MSL 2.4+ source text (refusing to fall back to SPIR-V); re-run with ZEST_SSA_STATS=1 for details",
             .{},
         );
     }
