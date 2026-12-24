@@ -158,6 +158,16 @@ test "IEEE-754 f32ToF16BitsHost exactness across normals, subnormals, clamps, an
     try testing.expect((nan_bits & 0x7c00) == 0x7c00 and (nan_bits & 0x03ff) != 0);
 }
 
+test "resolveHeteroCpuThreads is consistent and bounded across modes and host core counts" {
+    const auto_t = qwen3.resolveHeteroCpuThreads(.hetero_auto, 0);
+    try testing.expect(auto_t >= 1 and auto_t <= 64);
+    try testing.expectEqual(auto_t, qwen3.resolveHeteroCpuThreads(.hetero_split, 0));
+    try testing.expectEqual(@as(u32, 8), qwen3.resolveHeteroCpuThreads(.hetero_split, 8));
+    try testing.expectEqual(@as(u32, 8), qwen3.resolveHeteroCpuThreads(.hetero_auto, 8));
+    try testing.expectEqual(@as(u32, 64), qwen3.resolveHeteroCpuThreads(.hetero_split, 999));
+    try testing.expectEqual(@as(u32, 0), qwen3.resolveHeteroCpuThreads(.gpu_only, 12));
+}
+
 test "RoPE cos/sin table matches exact f64 scalar formula" {
     const max_seq: u32 = 16;
     const head_dim: u32 = 128;
@@ -276,7 +286,10 @@ test "Live GPU (KFD/CUDA) vs CPU reference parity on 2-layer synthetic Qwen3 (pr
     var cpu_logits: [256]f32 = undefined;
     try qwen3.cpuReferenceForward(gpa, model_bytes, &prompt, gen_steps, &cpu_tokens, &cpu_logits);
 
-    // KFD PASID hygiene: host arena + slabs strictly outlive `GpuRuntime`.
+    // KFD PASID hygiene: persistent CPU pool, host arena, and slabs strictly outlive `GpuRuntime`.
+    std.zest.gpu.cpu_exec.warmThreadPool(4);
+    defer std.zest.gpu.cpu_exec.shutdownThreadPool();
+
     var kfd_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer kfd_arena.deinit();
     var kfd_slabs: qwen3.KfdHostSlabs = .{};
@@ -540,6 +553,58 @@ test "Live GPU (KFD/CUDA) vs CPU reference parity on 2-layer synthetic Qwen3 (pr
         std.debug.print(
             "qwen3_test: LIVE CUDA FlashAttention-2 MMA PASS! max_t5={e:.2} max_t70={e:.2}\n",
             .{ max_f, max_f70 },
+        );
+    }
+
+    // Live KFD zero-copy UMA heterogeneous CPU+GPU prefill parity (T=72, gpu_only vs hetero_split,
+    // followed by autoregressive decode step to verify KV cache written after hetero QKV matches!).
+    if (rt.backend == .kfd) {
+        var prompt72: [72]u32 = undefined;
+        for (&prompt72, 0..) |*dst, idx| dst.* = @intCast((idx * 29 + 7) % 256);
+
+        var gpu_only_log72: [256]f32 = undefined;
+        var hetero_log72: [256]f32 = undefined;
+        var gpu_only_dec_log: [256]f32 = undefined;
+        var hetero_dec_log: [256]f32 = undefined;
+
+        engine_w.prefill_mode = .gpu_only;
+        try testing.expectEqual(@as(?std.zest.gpu.schedule.HeteroPlan, null), engine_w.resolveHeteroPlan(128, 1024, 512));
+
+        // Neon Round 1 #6: hetero_split with gpu_pct >= 100 must return null so forward()
+        // stays on the single-AQL-batch GPU-only path (zero unnecessary host sync stalls).
+        engine_w.prefill_mode = .hetero_split;
+        engine_w.hetero_gpu_pct = 100;
+        try testing.expectEqual(@as(?std.zest.gpu.schedule.HeteroPlan, null), engine_w.resolveHeteroPlan(128, 1024, 512));
+        engine_w.hetero_gpu_pct = 60;
+        try testing.expect(engine_w.resolveHeteroPlan(128, 1024, 512) != null);
+
+        engine_w.prefill_mode = .gpu_only;
+        const tok_gpu0 = try engine_w.forward(&prompt72, 0, .prefill_and_logits);
+        try engine_w.downloadLogits(&gpu_only_log72);
+        const tok_gpu1 = try engine_w.forward(&.{tok_gpu0}, 72, .decode_step);
+        try engine_w.downloadLogits(&gpu_only_dec_log);
+
+        engine_w.prefill_mode = .hetero_split;
+        engine_w.hetero_gpu_pct = 50;
+        engine_w.hetero_cpu_threads = 4;
+        const tok_het0 = try engine_w.forward(&prompt72, 0, .prefill_and_logits);
+        try engine_w.downloadLogits(&hetero_log72);
+        const tok_het1 = try engine_w.forward(&.{tok_het0}, 72, .decode_step);
+        try engine_w.downloadLogits(&hetero_dec_log);
+
+        var max_p72: f32 = 0.0;
+        var max_d72: f32 = 0.0;
+        for (0..256) |i| {
+            max_p72 = @max(max_p72, @abs(gpu_only_log72[i] - hetero_log72[i]));
+            max_d72 = @max(max_d72, @abs(gpu_only_dec_log[i] - hetero_dec_log[i]));
+        }
+        try testing.expect(max_p72 < 5e-3);
+        try testing.expect(max_d72 < 5e-3);
+        try testing.expectEqual(tok_gpu0, tok_het0);
+        try testing.expectEqual(tok_gpu1, tok_het1);
+        std.debug.print(
+            "qwen3_test: LIVE KFD Hetero CPU+GPU Prefill (T=72, 50% GPU + 4t CPU) PASS! max_prefill={e:.2} max_decode={e:.2} tok0={d} tok1={d}\n",
+            .{ max_p72, max_d72, tok_het0, tok_het1 },
         );
     }
 }

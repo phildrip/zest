@@ -23,6 +23,8 @@ const kfd = gpu.kfd;
 const gk = gpu.kernel;
 const graph = gpu.graph;
 const trace = gpu.trace;
+const schedule = gpu.schedule;
+const cpu_exec = gpu.cpu_exec;
 const manifest = @import("qwen3_manifest");
 
 pub const zqw3_magic: [4]u8 = .{ 'Z', 'Q', 'W', '3' };
@@ -83,6 +85,34 @@ pub const AttnBackend = enum(u8) {
     flash_mma,
 };
 
+/// Prefill linear-projection execution policy (composable enum replacing booleans).
+///
+/// - `.gpu_only`: executes all prefill projections on the active GPU backend.
+/// - `.hetero_auto`: on zero-copy KFD UMA when `T >= 128` (where GPU has >= 2 `BM=64`
+///   tiles), automatically runs concurrent CPU AVX2 + GPU `/dev/kfd` prefill projections.
+/// - `.hetero_split`: runs concurrent CPU AVX2 + GPU `/dev/kfd` execution via
+///   `cpu_exec.runHeteroSplit` on every prefill linear projection when `T >= 64` and
+///   `hetero_gpu_pct < 100`.
+pub const PrefillExecMode = enum(u8) {
+    gpu_only,
+    hetero_auto,
+    hetero_split,
+};
+
+/// Resolves the canonical bounded CPU worker thread count used by BOTH pre-KFD
+/// `cpu_exec.warmThreadPool(...)` and `Qwen3Engine.resolveHeteroPlan(...)`.
+///
+/// Why shared: Using one single source of truth guarantees `warmThreadPool` pre-spawns at
+/// least as many persistent workers as `resolveHeteroPlan` will ever dispatch (including on
+/// >16-thread hosts), preventing mid-inference `clone`/`mmap` while a `/dev/kfd` PASID is live.
+pub fn resolveHeteroCpuThreads(mode: PrefillExecMode, requested: u32) u32 {
+    if (mode == .gpu_only) return 0;
+    if (requested > 0) return @min(requested, 64);
+    const cpu_caps = cpu_exec.detectHostCpuCaps();
+    const default_thr = @max(cpu_caps.physical_cores, cpu_caps.logical_threads -| 4);
+    return @min(@max(default_thr, 1), 64);
+}
+
 /// Explicit AQL cache-coherence fence profile for batched KFD submissions.
 pub const DispatchFence = enum(u8) {
     /// First dispatch of a batch reading host-written token IDs (`.system` acquire, `.agent` release).
@@ -91,6 +121,8 @@ pub const DispatchFence = enum(u8) {
     gpu_chain,
     /// Final dispatch producing host-read outputs (`.agent` acquire, `.system` release, signal attached).
     batch_end,
+    /// Standalone host-synchronized dispatch (`.system` acquire, `.system` release, signal attached).
+    single_sync,
 };
 
 /// Identifier for every compiled Core `.zest` Qwen3 kernel in `qwen3_manifest`.
@@ -945,6 +977,11 @@ pub const GpuRuntime = struct {
                         rel = .system;
                         sig = try dev.allocSignal();
                     },
+                    .single_sync => {
+                        acq = .system;
+                        rel = .system;
+                        sig = try dev.allocSignal();
+                    },
                 }
                 errdefer if (sig) |s| dev.releaseSignal(s);
                 try dev.enqueueScoped(kern, grid_items, wg, push_bytes, true, acq, rel, sig);
@@ -1113,16 +1150,17 @@ pub const Qwen3Engine = struct {
     max_seq: u32,
     kv_layer_bytes: u64,
     attn_backend: AttnBackend = .auto,
+    prefill_mode: PrefillExecMode = .gpu_only,
+    hetero_gpu_pct: u8 = 60,
+    hetero_cpu_threads: u32 = 12,
+    scratch_coherence: KfdCoherence = .non_coherent,
 
     weights_slab: DeviceSlab,
     kv_slab: DeviceSlab,
     scratch_slab: DeviceSlab,
     persist_slab: DeviceSlab,
 
-    /// Validates runtime hardware/kernel-index limits against `(hdr, max_batch, max_seq)`,
-    /// plans & verifies the static per-layer scratch arena via `std.zest.gpu.graph.Graph`,
-    /// allocates KV/scratch/persistent device slabs, and uploads f64-precomputed RoPE tables.
-    /// Takes ownership of `weights_slab` upon success (caller retains ownership on error).
+    /// Initializes the engine with default `.non_coherent` GPU-cached scratch slab.
     pub fn init(
         rt: *GpuRuntime,
         hdr: Zqw3Header,
@@ -1131,6 +1169,28 @@ pub const Qwen3Engine = struct {
         max_seq: u32,
         kfd_slabs: *KfdHostSlabs,
         scratch_alloc: std.mem.Allocator,
+    ) !Qwen3Engine {
+        return initWithCoherence(rt, hdr, weights_slab, max_batch, max_seq, kfd_slabs, scratch_alloc, .non_coherent);
+    }
+
+    /// Validates runtime hardware/kernel-index limits against `(hdr, max_batch, max_seq)`,
+    /// plans & verifies the static per-layer scratch arena via `std.zest.gpu.graph.Graph`,
+    /// allocates KV/scratch/persistent device slabs, and uploads f64-precomputed RoPE tables.
+    ///
+    /// `scratch_coherence` controls KFD `USERPTR` caching for `scratch_slab`: `.non_coherent`
+    /// keeps `A` activations GPU L1/L2 cached across all N-tiles (synchronized across CPU/GPU
+    /// hetero splits via HSA `.system` fences + targeted `kfd.flushCacheRange`), while
+    /// `.coherent` enables hardware-snooped pages without explicit CPU cache flushes.
+    /// Takes ownership of `weights_slab` on success.
+    pub fn initWithCoherence(
+        rt: *GpuRuntime,
+        hdr: Zqw3Header,
+        weights_slab: DeviceSlab,
+        max_batch: u32,
+        max_seq: u32,
+        kfd_slabs: *KfdHostSlabs,
+        scratch_alloc: std.mem.Allocator,
+        scratch_coherence: KfdCoherence,
     ) !Qwen3Engine {
         if (max_batch == 0 or max_seq == 0) return error.InvalidConfig;
         if (hdr.head_dim > rt.subgroupSize() * 4) return error.UnsupportedHeadDim;
@@ -1166,7 +1226,7 @@ pub const Qwen3Engine = struct {
         errdefer rt.freeSlab(&kv_slab);
 
         const scratch_bytes: usize = std.math.cast(usize, @max(arena.arena_plan.planned_arena_bytes, tensor_align)) orelse return error.Overflow;
-        var scratch_slab = try rt.allocSlab(scratch_bytes, &kfd_slabs.scratch, .non_coherent);
+        var scratch_slab = try rt.allocSlab(scratch_bytes, &kfd_slabs.scratch, scratch_coherence);
         errdefer rt.freeSlab(&scratch_slab);
 
         const persist_bytes: usize = std.math.cast(usize, persist_layout.total_bytes) orelse return error.Overflow;
@@ -1190,6 +1250,7 @@ pub const Qwen3Engine = struct {
             .max_batch = max_batch,
             .max_seq = max_seq,
             .kv_layer_bytes = kv_layer_bytes,
+            .scratch_coherence = scratch_coherence,
             .weights_slab = weights_slab,
             .kv_slab = kv_slab,
             .scratch_slab = scratch_slab,
@@ -1291,8 +1352,172 @@ pub const Qwen3Engine = struct {
         }
     }
 
+    /// Resolves whether a prefill forward pass of `t_len` tokens should execute linear
+    /// projections heterogeneously across CPU AVX2 + GPU `/dev/kfd` over zero-copy UMA.
+    ///
+    /// Returns `null` when GPU-only single-batch execution should be used (including when
+    /// `prefill_mode == .hetero_split` with `hetero_gpu_pct >= 100`, avoiding unnecessary
+    /// per-op host sync barriers).
+    pub fn resolveHeteroPlan(self: *const Qwen3Engine, t_len: u32, n_out: u32, k_in: u32) ?schedule.HeteroPlan {
+        if (self.rt.backend != .kfd or t_len < 64 or self.prefill_mode == .gpu_only) return null;
+        if (self.weights_slab.host_ptr == null or self.scratch_slab.host_ptr == null or self.persist_slab.host_ptr == null) {
+            return null;
+        }
+        const resolved_thr = resolveHeteroCpuThreads(self.prefill_mode, self.hetero_cpu_threads);
+        switch (self.prefill_mode) {
+            .gpu_only => return null,
+            .hetero_auto => {
+                // Single BM=64 GPU tile (T < 128) cannot shrink GPU workgroups via row splitting.
+                if (t_len < 128) return null;
+                const cpu_caps = cpu_exec.detectHostCpuCaps();
+                const gpu_caps = self.rt.kfd_dev.?.deviceCaps();
+                var plans: [4]schedule.HeteroPlan = undefined;
+                const count = schedule.rankHeteroPlans(cpu_caps, gpu_caps, .gemm_f16, t_len, n_out, k_in, .auto, &plans);
+                if (count == 0 or plans[0].target != .hetero_split) return null;
+                return .{
+                    .target = .hetero_split,
+                    .gpu_share_pct = if (self.hetero_gpu_pct > 0 and self.hetero_gpu_pct < 100) self.hetero_gpu_pct else 60,
+                    .domain_relation = plans[0].domain_relation,
+                    .workload_class = plans[0].workload_class,
+                    .cpu_threads = @intCast(resolved_thr),
+                };
+            },
+            .hetero_split => {
+                // 100% GPU share needs zero CPU work — return null so `forward()` uses the
+                // fast single-AQL-batch GPU-only path without per-layer host sync stalls.
+                if (self.hetero_gpu_pct >= 100) return null;
+                const pct: u8 = self.hetero_gpu_pct;
+                const target: schedule.ExecTarget = if (pct == 0) .cpu_only else .hetero_split;
+                return .{
+                    .target = target,
+                    .gpu_share_pct = pct,
+                    .domain_relation = .same_memory_domain,
+                    .workload_class = .compute_bound,
+                    .cpu_threads = @intCast(resolved_thr),
+                };
+            },
+        }
+    }
+
+    /// Executes a zero-copy UMA heterogeneous prefill linear projection concurrently across
+    /// GPU `/dev/kfd` (`rows [0..gpu_rows)`) and CPU AVX2 (`rows [gpu_rows..t_len)`).
+    fn dispatchPrefillLinearHetero(
+        self: *Qwen3Engine,
+        plan: schedule.HeteroPlan,
+        a_slab: *const DeviceSlab,
+        a_off: u64,
+        a_coherence: KfdCoherence,
+        w_off: u64,
+        c_slab: *DeviceSlab,
+        c_off: u64,
+        c_coherence: KfdCoherence,
+        t_len: u32,
+        n_out: u32,
+        k_in: u32,
+        accum: GemmAccumMode,
+    ) !void {
+        const align_rows: u32 = if (t_len >= 256) 64 else if (t_len >= 128) 32 else 16;
+        const kid: KernelId = if (accum == .overwrite) .gemm_nt_portable_overwrite else .gemm_nt_portable_add;
+        const cpu_accum: cpu_exec.AccumMode = switch (accum) {
+            .overwrite => .overwrite,
+            .add_residual => .add_residual,
+        };
+
+        const a_host_bytes = a_slab.host_ptr.?[@intCast(a_off)..][0 .. @as(usize, t_len) * k_in * 4];
+        const w_host_bytes = self.weights_slab.host_ptr.?[@intCast(w_off)..][0 .. @as(usize, n_out) * k_in * 2];
+        const c_host_bytes = c_slab.host_ptr.?[@intCast(c_off)..][0 .. @as(usize, t_len) * n_out * 4];
+
+        const a_slice: []const f32 = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(a_host_bytes)));
+        const w_slice: []const u16 = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(w_host_bytes)));
+        const c_slice: []f32 = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(c_host_bytes)));
+
+        const GpuCtx = struct {
+            rt: *GpuRuntime,
+            kid: KernelId,
+            a_va: u64,
+            w_va: u64,
+            c_va: u64,
+            n: u32,
+            k: u32,
+
+            fn run(ctx: *@This(), row_start: u32, row_count: u32) anyerror!void {
+                if (row_count == 0) return;
+                const a_row_off: u64 = @as(u64, row_start) * @as(u64, ctx.k) * 4;
+                const c_row_off: u64 = @as(u64, row_start) * @as(u64, ctx.n) * 4;
+                const push: GemmNtPortablePush = .{
+                    .a = gk.ConstGlobalSlice(f32).init(ctx.a_va + a_row_off, row_count * ctx.k),
+                    .w = gk.ConstGlobalSlice(u16).init(ctx.w_va, ctx.n * ctx.k),
+                    .c = gk.GlobalSlice(f32).init(ctx.c_va + c_row_off, row_count * ctx.n),
+                    .m = row_count,
+                    .n = ctx.n,
+                    .k = ctx.k,
+                };
+                try ctx.rt.dispatch(
+                    ctx.kid,
+                    .{ ceilDivU32(ctx.n, 64), ceilDivU32(row_count, 64), 1 },
+                    .{ 256, 1, 1 },
+                    std.mem.asBytes(&push),
+                    .single_sync,
+                );
+                try ctx.rt.syncBatch();
+            }
+        };
+
+        const CpuCtx = struct {
+            a: []const f32,
+            w: []const u16,
+            c: []f32,
+            n: u32,
+            k: u32,
+            threads: u32,
+            accum: cpu_exec.AccumMode,
+            a_coh: KfdCoherence,
+            c_coh: KfdCoherence,
+
+            fn run(ctx: *@This(), row_start: u32, row_count: u32) void {
+                if (row_count == 0) return;
+                if (ctx.a_coh == .non_coherent) {
+                    const a_off_el: usize = @as(usize, row_start) * @as(usize, ctx.k);
+                    kfd.flushCacheRange(@intFromPtr(ctx.a.ptr + a_off_el), @as(usize, row_count) * @as(usize, ctx.k) * 4);
+                }
+                if (ctx.c_coh == .non_coherent and ctx.accum == .add_residual) {
+                    const c_off_el: usize = @as(usize, row_start) * @as(usize, ctx.n);
+                    kfd.flushCacheRange(@intFromPtr(ctx.c.ptr + c_off_el), @as(usize, row_count) * @as(usize, ctx.n) * 4);
+                }
+                cpu_exec.gemmF16WeightNtRows(ctx.a, ctx.w, ctx.c, row_start, row_count, ctx.n, ctx.k, ctx.threads, ctx.accum);
+                if (ctx.c_coh == .non_coherent) {
+                    const c_off_el: usize = @as(usize, row_start) * @as(usize, ctx.n);
+                    kfd.flushCacheRange(@intFromPtr(ctx.c.ptr + c_off_el), @as(usize, row_count) * @as(usize, ctx.n) * 4);
+                }
+            }
+        };
+
+        var gctx: GpuCtx = .{
+            .rt = self.rt,
+            .kid = kid,
+            .a_va = a_slab.va + a_off,
+            .w_va = self.weights_slab.va + w_off,
+            .c_va = c_slab.va + c_off,
+            .n = n_out,
+            .k = k_in,
+        };
+        var cctx: CpuCtx = .{
+            .a = a_slice,
+            .w = w_slice,
+            .c = c_slice,
+            .n = n_out,
+            .k = k_in,
+            .threads = plan.cpu_threads,
+            .accum = cpu_accum,
+            .a_coh = a_coherence,
+            .c_coh = c_coherence,
+        };
+        try cpu_exec.runHeteroSplit(*GpuCtx, plan, t_len, align_rows, &gctx, GpuCtx.run, &cctx, CpuCtx.run);
+    }
+
     /// Executes one full forward pass (`T` tokens starting at `pos_start`) on the active GPU
-    /// backend, returning the greedy next token ID (or `0` when `mode == .prefill_only`).
+    /// backend (or concurrently across CPU AVX2 + GPU `/dev/kfd` during hetero UMA prefill),
+    /// returning the greedy next token ID (or `0` when `mode == .prefill_only`).
     pub fn forward(
         self: *Qwen3Engine,
         tokens: []const u32,
@@ -1344,6 +1569,9 @@ pub const Qwen3Engine = struct {
         const sin_va = self.persistVa(self.persist_layout.sin_off);
         const tok_va = self.persistVa(self.persist_layout.tokens_off);
 
+        const hetero_plan_opt = self.resolveHeteroPlan(t_len, 2 * inter, h);
+        const use_hetero = hetero_plan_opt != null;
+
         // 0. Fused FP16 Embedding Lookup + Layer-0 Input RMSNorm
         const emb_push: EmbedRmsNormPush = .{
             .embed = gk.ConstGlobalSlice(u16).init(self.weights_slab.va + hdr.embed_off, hdr.vocab_size * h),
@@ -1356,7 +1584,14 @@ pub const Qwen3Engine = struct {
             .eps = hdr.rms_norm_eps,
             .seq_len = t_len,
         };
-        try self.rt.dispatch(.embed_rmsnorm, .{ t_len, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&emb_push), .batch_begin);
+        try self.rt.dispatch(
+            .embed_rmsnorm,
+            .{ t_len, 1, 1 },
+            .{ 256, 1, 1 },
+            std.mem.asBytes(&emb_push),
+            if (use_hetero) .single_sync else .batch_begin,
+        );
+        if (use_hetero) try self.rt.syncBatch();
 
         const is_decode = (t_len == 1);
 
@@ -1364,6 +1599,7 @@ pub const Qwen3Engine = struct {
         for (0..hdr.num_hidden_layers) |li| {
             const l: u32 = @intCast(li);
             const is_last_layer = (li + 1 == hdr.num_hidden_layers);
+            const layer_base_off: u64 = hdr.layers_off + @as(u64, l) * hdr.layer_stride;
 
             if (li > 0) {
                 const ln1_push: RmsNormPush = .{
@@ -1374,7 +1610,14 @@ pub const Qwen3Engine = struct {
                     .eps = hdr.rms_norm_eps,
                     .rows = t_len,
                 };
-                try self.rt.dispatch(.rmsnorm, .{ t_len, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&ln1_push), .gpu_chain);
+                try self.rt.dispatch(
+                    .rmsnorm,
+                    .{ t_len, 1, 1 },
+                    .{ 256, 1, 1 },
+                    std.mem.asBytes(&ln1_push),
+                    if (use_hetero) .single_sync else .gpu_chain,
+                );
+                if (use_hetero) try self.rt.syncBatch();
             }
 
             // QKV projection
@@ -1393,6 +1636,21 @@ pub const Qwen3Engine = struct {
                     .{ 256, 1, 1 },
                     std.mem.asBytes(&qkv_push),
                     .gpu_chain,
+                );
+            } else if (hetero_plan_opt) |hplan| {
+                try self.dispatchPrefillLinearHetero(
+                    hplan,
+                    &self.scratch_slab,
+                    self.arena.h1_off,
+                    self.scratch_coherence,
+                    layer_base_off + self.rel.qkv_weight,
+                    &self.scratch_slab,
+                    self.arena.qkv_off,
+                    self.scratch_coherence,
+                    t_len,
+                    qkvd,
+                    h,
+                    .overwrite,
                 );
             } else {
                 try self.dispatchPrefillLinear(h1_va, a16_qkv_va, w_qkv_va, qkv_va, t_len, qkvd, h, .overwrite, .gpu_chain);
@@ -1419,7 +1677,7 @@ pub const Qwen3Engine = struct {
                 .{ hdr.num_attention_heads + hdr.num_key_value_heads, t_len, 1 },
                 .{ 64, 1, 1 },
                 std.mem.asBytes(&rope_push),
-                .gpu_chain,
+                if (use_hetero) .batch_begin else .gpu_chain,
             );
 
             // Causal GQA Attention: Tensor Core FlashAttention-2 on CUDA prefill (`D=128`),
@@ -1457,8 +1715,9 @@ pub const Qwen3Engine = struct {
                     .{ hdr.num_attention_heads, t_len, 1 },
                     .{ attn_wg, 1, 1 },
                     std.mem.asBytes(&attn_push),
-                    .gpu_chain,
+                    if (use_hetero) .batch_end else .gpu_chain,
                 );
+                if (use_hetero) try self.rt.syncBatch();
             }
 
             // O projection + fused residual add into x
@@ -1478,6 +1737,21 @@ pub const Qwen3Engine = struct {
                     std.mem.asBytes(&o_push),
                     .gpu_chain,
                 );
+            } else if (hetero_plan_opt) |hplan| {
+                try self.dispatchPrefillLinearHetero(
+                    hplan,
+                    &self.scratch_slab,
+                    self.arena.attn_out_off,
+                    self.scratch_coherence,
+                    layer_base_off + self.rel.o_proj,
+                    &self.persist_slab,
+                    self.persist_layout.x_off,
+                    .coherent,
+                    t_len,
+                    h,
+                    qd,
+                    .add_residual,
+                );
             } else {
                 try self.dispatchPrefillLinear(attn_va, a16_o_va, w_o_va, x_va, t_len, h, qd, .add_residual, .gpu_chain);
             }
@@ -1491,7 +1765,14 @@ pub const Qwen3Engine = struct {
                 .eps = hdr.rms_norm_eps,
                 .rows = t_len,
             };
-            try self.rt.dispatch(.rmsnorm, .{ t_len, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&ln2_push), .gpu_chain);
+            try self.rt.dispatch(
+                .rmsnorm,
+                .{ t_len, 1, 1 },
+                .{ 256, 1, 1 },
+                std.mem.asBytes(&ln2_push),
+                if (use_hetero) .single_sync else .gpu_chain,
+            );
+            if (use_hetero) try self.rt.syncBatch();
 
             // FFN Gate + Up + SwiGLU
             const w_gu_va = self.layerVa(l, self.rel.gate_up_weight);
@@ -1510,6 +1791,35 @@ pub const Qwen3Engine = struct {
                     std.mem.asBytes(&gu_push),
                     .gpu_chain,
                 );
+            } else if (hetero_plan_opt) |hplan| {
+                try self.dispatchPrefillLinearHetero(
+                    hplan,
+                    &self.scratch_slab,
+                    self.arena.h2_off,
+                    self.scratch_coherence,
+                    layer_base_off + self.rel.gate_up_weight,
+                    &self.scratch_slab,
+                    self.arena.gate_up_off,
+                    self.scratch_coherence,
+                    t_len,
+                    2 * inter,
+                    h,
+                    .overwrite,
+                );
+                const sm_push: SiluMulPush = .{
+                    .gate_up = gk.ConstGlobalSlice(f32).init(gu_va, t_len * 2 * inter),
+                    .out = gk.GlobalSlice(f32).init(mid_va, t_len * inter),
+                    .seq_len = t_len,
+                    .inter = inter,
+                };
+                try self.rt.dispatch(
+                    .silu_mul,
+                    .{ ceilDivU32(t_len * inter, 256), 1, 1 },
+                    .{ 256, 1, 1 },
+                    std.mem.asBytes(&sm_push),
+                    .single_sync,
+                );
+                try self.rt.syncBatch();
             } else {
                 try self.dispatchPrefillLinear(h2_va, a16_gu_va, w_gu_va, gu_va, t_len, 2 * inter, h, .overwrite, .gpu_chain);
                 const sm_push: SiluMulPush = .{
@@ -1545,13 +1855,28 @@ pub const Qwen3Engine = struct {
                     std.mem.asBytes(&down_push),
                     down_fence,
                 );
+            } else if (hetero_plan_opt) |hplan| {
+                try self.dispatchPrefillLinearHetero(
+                    hplan,
+                    &self.scratch_slab,
+                    self.arena.ffn_mid_off,
+                    self.scratch_coherence,
+                    layer_base_off + self.rel.down_proj,
+                    &self.persist_slab,
+                    self.persist_layout.x_off,
+                    .coherent,
+                    t_len,
+                    h,
+                    inter,
+                    .add_residual,
+                );
             } else {
                 try self.dispatchPrefillLinear(mid_va, a16_down_va, w_down_va, x_va, t_len, h, inter, .add_residual, down_fence);
             }
         }
 
         if (mode == .prefill_only) {
-            try self.rt.syncBatch();
+            if (!use_hetero) try self.rt.syncBatch();
             return 0;
         }
 
@@ -1572,7 +1897,13 @@ pub const Qwen3Engine = struct {
             .eps = hdr.rms_norm_eps,
             .rows = 1,
         };
-        try self.rt.dispatch(.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&fn_push), .gpu_chain);
+        try self.rt.dispatch(
+            .rmsnorm,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            std.mem.asBytes(&fn_push),
+            if (use_hetero) .batch_begin else .gpu_chain,
+        );
 
         const lm_push: F16GemvPush = .{
             .w = gk.ConstGlobalSlice(u32).init(self.weights_slab.va + hdr.lm_head_off, hdr.vocab_size * (h / 2)),
@@ -1843,6 +2174,9 @@ const CliOpts = struct {
     model_path: ?[]const u8 = null,
     backend: RuntimeBackend = .auto,
     attn_backend: AttnBackend = .auto,
+    prefill_mode: PrefillExecMode = .gpu_only,
+    hetero_gpu_pct: u8 = 60,
+    hetero_cpu_threads: u32 = 12,
     prompt_csv: []const u8 = default_prompt_csv,
     check_csv: ?[]const u8 = null,
     gen_steps: u32 = 32,
@@ -1865,6 +2199,13 @@ fn parseAttnBackend(s: []const u8) !AttnBackend {
     return error.InvalidAttnBackend;
 }
 
+fn parsePrefillMode(s: []const u8) !PrefillExecMode {
+    if (std.mem.eql(u8, s, "gpu_only")) return .gpu_only;
+    if (std.mem.eql(u8, s, "hetero_auto")) return .hetero_auto;
+    if (std.mem.eql(u8, s, "hetero_split")) return .hetero_split;
+    return error.InvalidPrefillMode;
+}
+
 fn parseArgs(args: std.process.Args) !CliOpts {
     var opts: CliOpts = .{};
     var it = args.iterate();
@@ -1876,6 +2217,14 @@ fn parseArgs(args: std.process.Args) !CliOpts {
             opts.backend = try parseBackend(it.next() orelse return error.MissingArg);
         } else if (std.mem.eql(u8, arg, "--attn")) {
             opts.attn_backend = try parseAttnBackend(it.next() orelse return error.MissingArg);
+        } else if (std.mem.eql(u8, arg, "--prefill-mode")) {
+            opts.prefill_mode = try parsePrefillMode(it.next() orelse return error.MissingArg);
+        } else if (std.mem.eql(u8, arg, "--hetero-gpu-pct")) {
+            const pct = try std.fmt.parseInt(u32, it.next() orelse return error.MissingArg, 10);
+            if (pct > 100) return error.InvalidArgument;
+            opts.hetero_gpu_pct = @intCast(pct);
+        } else if (std.mem.eql(u8, arg, "--hetero-cpu-threads")) {
+            opts.hetero_cpu_threads = try std.fmt.parseInt(u32, it.next() orelse return error.MissingArg, 10);
         } else if (std.mem.eql(u8, arg, "--prompt-tokens")) {
             opts.prompt_csv = it.next() orelse return error.MissingArg;
         } else if (std.mem.eql(u8, arg, "--check-tokens")) {
@@ -1913,7 +2262,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const cli = try parseArgs(init.minimal.args);
     const model_path = cli.model_path orelse {
-        std.debug.print("usage: qwen3_run --model <qwen3_f16.bin> [--backend auto|cuda|kfd] [--attn auto|scalar|flash_mma] [--prompt-tokens <csv>] [--gen N] [--prefill-bench T] [--check-tokens <csv>] [--max-seq N] [--trace <path>]\n", .{});
+        std.debug.print("usage: qwen3_run --model <qwen3_f16.bin> [--backend auto|cuda|kfd] [--attn auto|scalar|flash_mma] [--prefill-mode gpu_only|hetero_auto|hetero_split] [--hetero-gpu-pct 0..100] [--hetero-cpu-threads N] [--prompt-tokens <csv>] [--gen N] [--prefill-bench T] [--check-tokens <csv>] [--max-seq N] [--trace <path>]\n", .{});
         return error.MissingModel;
     };
 
@@ -1947,6 +2296,15 @@ pub fn main(init: std.process.Init) !void {
     var generated = try gpa.alloc(u32, @max(cli.gen_steps, 1));
     defer gpa.free(generated);
 
+    // Pre-warm persistent CPU worker pool BEFORE KFD PASID creation when hetero prefill is
+    // enabled using the exact same `resolveHeteroCpuThreads` helper as `resolveHeteroPlan`
+    // so ZERO thread clone/mmap/munmap syscalls occur while /dev/kfd is active.
+    const warm_threads = resolveHeteroCpuThreads(cli.prefill_mode, cli.hetero_cpu_threads);
+    if (warm_threads > 0) {
+        cpu_exec.warmThreadPool(warm_threads);
+    }
+    defer if (warm_threads > 0) cpu_exec.shutdownThreadPool();
+
     // KFD PASID hygiene: host arena + anonymous host slabs MUST outlive `GpuRuntime` (`KfdDevice`).
     {
         var kfd_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1967,18 +2325,30 @@ pub fn main(init: std.process.Init) !void {
         const req_seq = std.math.add(u32, std.math.add(u32, max_batch, cli.gen_steps) catch return error.Overflow, 16) catch return error.Overflow;
         const max_seq: u32 = @max(cli.max_seq, req_seq);
 
-        var engine = try Qwen3Engine.init(&rt, hdr, loaded.slab, max_batch, max_seq, &kfd_slabs, kfd_arena.allocator());
+        // Keep scratch_slab GPU L1/L2 cached (.non_coherent) even in hetero mode:
+        // `qwen3_f16_gemm_nt_portable` re-reads `A` across up to 96 N-tiles (`gate_up`),
+        // so L2-caching `scratch_slab` + explicit HSA `.system` fences + targeted CPU
+        // `flushCacheRange` on CPU-owned rows avoids L2 bypass stalls on Vega 8.
+        const scratch_coh: KfdCoherence = .non_coherent;
+        var engine = try Qwen3Engine.initWithCoherence(&rt, hdr, loaded.slab, max_batch, max_seq, &kfd_slabs, kfd_arena.allocator(), scratch_coh);
         loaded.slab = .{}; // ownership moved to `engine`
         defer engine.deinit();
         engine.attn_backend = cli.attn_backend;
+        engine.prefill_mode = cli.prefill_mode;
+        engine.hetero_gpu_pct = cli.hetero_gpu_pct;
+        engine.hetero_cpu_threads = cli.hetero_cpu_threads;
 
         const ap = engine.arena.arena_plan;
         std.debug.print(
-            "qwen3_run: backend={s} tensor_cores={} attn={s} layers={d} hidden={d} q_dim={d} kv_dim={d} inter={d} vocab={d} tie={s}\n",
+            "qwen3_run: backend={s} tensor_cores={} attn={s} prefill={s}(gpu={d}%,cpu={d}t,scratch={s}) layers={d} hidden={d} q_dim={d} kv_dim={d} inter={d} vocab={d} tie={s}\n",
             .{
                 @tagName(rt.backend),
                 rt.hasTensorCores(),
                 @tagName(engine.attn_backend),
+                @tagName(engine.prefill_mode),
+                engine.hetero_gpu_pct,
+                engine.hetero_cpu_threads,
+                @tagName(engine.scratch_coherence),
                 hdr.num_hidden_layers,
                 hdr.hidden_size,
                 hdr.qDim(),
