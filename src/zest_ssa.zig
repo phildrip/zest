@@ -54,6 +54,9 @@ pub const amdgcn = struct {
 pub const msl = struct {
     pub const emit_msl = @import("zest_ssa/arch/msl/emit_msl.zig");
 };
+pub const ptx = struct {
+    pub const emit_ptx = @import("zest_ssa/arch/ptx/emit_ptx.zig");
+};
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 const X86Bits = @import("codegen/x86_64/bits.zig");
@@ -229,11 +232,18 @@ pub fn tryGenerateX86_64(
     // Disable jump tables when retpoline or IBT is active:
     // - retpoline forbids indirect jumps (`MITIGATION_RETPOLINE`);
     // - IBT (`endbr64`) faults with `#CP` on indirect jumps to basic-block targets lacking `endbr64`.
-    const has_retpoline = target_res.cpu.has(.x86, .retpoline) or
+    // When `retpoline_external_thunk` is also enabled, indirect calls (and any enabled
+    // indirect branches) lower through Linux's `__x86_indirect_thunk_<reg>` symbols.
+    const has_retpoline_calls = target_res.cpu.has(.x86, .retpoline) or
+        target_res.cpu.has(.x86, .retpoline_indirect_calls);
+    const has_retpoline_branches = target_res.cpu.has(.x86, .retpoline) or
         target_res.cpu.has(.x86, .retpoline_indirect_branches);
+    const use_retpoline_extern_thunk = target_res.cpu.has(.x86, .retpoline_external_thunk);
+    const use_retpoline_calls = has_retpoline_calls and use_retpoline_extern_thunk;
+    const use_retpoline_branches = has_retpoline_branches and use_retpoline_extern_thunk;
     const use_rethunk = target_res.cpu.has(.x86, .return_thunk_extern);
     const use_ibt = target_res.cpu.has(.x86, .ibt);
-    const allow_jump_table = !has_retpoline and !use_ibt;
+    const allow_jump_table = !has_retpoline_branches and !use_ibt;
 
     // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
     // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
@@ -261,6 +271,8 @@ pub fn tryGenerateX86_64(
             .allow_jump_table = allow_jump_table,
             .use_rethunk = use_rethunk,
             .use_ibt = use_ibt,
+            .use_retpoline_calls = use_retpoline_calls,
+            .use_retpoline_branches = use_retpoline_branches,
             .needs_stack_probe = isel_opts.needs_stack_probe,
             .arch = target_res.cpu.arch,
             .os_tag = target_res.os.tag,
@@ -523,7 +535,16 @@ pub fn tryGenerateX86_64(
     };
     defer alloc.deinit(gpa);
 
-    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table, use_rethunk, use_ibt) catch |err| switch (err) {
+    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, .{
+        .has_avx = isel_opts.has_avx,
+        .strip = mod.strip,
+        .needs_stack_probe = isel_opts.needs_stack_probe,
+        .allow_jump_table = allow_jump_table,
+        .use_rethunk = use_rethunk,
+        .use_ibt = use_ibt,
+        .use_retpoline_calls = use_retpoline_calls,
+        .use_retpoline_branches = use_retpoline_branches,
+    }) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});
@@ -986,10 +1007,12 @@ pub fn tryGenerateAarch64(
 /// - standalone native `gfx90c` ELF64 `.hsaco` bytes on `SpirvMir.raw_bytes` when
 ///   `ZEST_SSA_AMDGCN=1`,
 /// - standalone Apple Metal Shading Language (MSL 2.4+) UTF-8 text on `SpirvMir.raw_bytes`
-///   when `ZEST_SSA_MSL=1`, or
+///   when `ZEST_SSA_MSL=1`,
+/// - standalone NVIDIA PTX 7.8 (`sm_75`+) UTF-8 text on `SpirvMir.raw_bytes` when
+///   `ZEST_SSA_PTX=1`, or
 /// - standalone SPIR-V 1.6 words on `SpirvMir.raw_spv` when `ZEST_SSA_SPIRV=1`.
 ///
-/// All three backends are opt-in so default `stage2_spirv` compilations stay untouched.
+/// All four backends are opt-in so default `stage2_spirv` compilations stay untouched.
 /// Returns `null` on unsupported constructs, invalid push-constant layout, register
 /// exhaustion, or uniformity rejections so `codegen.zig` falls back cleanly.
 pub fn tryGenerateSpirv(
@@ -1017,9 +1040,14 @@ pub fn tryGenerateSpirv(
         std.mem.eql(u8, v, "1")
     else
         false;
+    const use_ptx = if (comp.environ_map.get("ZEST_SSA_PTX")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
     const gpu_mode_count: u8 = @as(u8, @intFromBool(use_amdgcn)) +
         @as(u8, @intFromBool(use_spirv)) +
-        @as(u8, @intFromBool(use_msl));
+        @as(u8, @intFromBool(use_msl)) +
+        @as(u8, @intFromBool(use_ptx));
     if (gpu_mode_count == 0) return null;
     if (gpu_mode_count > 1) return null; // Rejected loudly in `link/Spirv.zig:flush`.
 
@@ -1235,6 +1263,58 @@ pub fn tryGenerateSpirv(
             .entry_points = &.{},
             .raw_spv = null,
             .raw_bytes = res.msl,
+        };
+    }
+
+    if (use_ptx) {
+        const res = ptx.emit_ptx.emitPtxWithStats(gpa, &ssa_func, .{
+            .workgroup_size = .{ wg.x, wg.y, wg.z },
+            .push_const_size = push_const_size,
+            .entry_name = entry_name,
+            .check_uniformity = false,
+            .why_out = if (trace_matched or print_stats) &emit_why else null,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsupported,
+            error.InvalidPushConstantOffset,
+            error.DivergentWorkgroupBarrier,
+            error.DivergentSubgroupOp,
+            => {
+                if (trace_matched or print_stats) {
+                    logLine(zcu, "ZEST_SSA fallback (emit_ptx: {s} ({s})): {s}\n", .{ @errorName(err), emit_why orelse "other", fqn });
+                }
+                return null;
+            },
+        };
+
+        if (print_stats or trace_matched) {
+            logLine(zcu, "ZEST_SSA compiled (ptx): {s} (blocks={d}, insts={d}, loops={d}, bytes={d}, p={d}, r={d}, rd={d}, f={d}, fd={d}, smem={d}B, push={d}, wg={d}x{d}x{d})\n", .{
+                fqn,
+                res.blocks,
+                ssa_func.insts.items.len,
+                ssa_cfg.loops.len,
+                res.ptx.len,
+                res.pred_regs,
+                res.b32_regs,
+                res.b64_regs,
+                res.f32_regs,
+                res.f64_regs,
+                res.shared_bytes,
+                push_const_size,
+                wg.x,
+                wg.y,
+                wg.z,
+            });
+        }
+
+        return .{
+            .id_bound = 1,
+            .module = .empty,
+            .nav_refs = &.{},
+            .externs = &.{},
+            .entry_points = &.{},
+            .raw_spv = null,
+            .raw_bytes = res.ptx,
         };
     }
 

@@ -27,6 +27,7 @@ const a64_frame_layout = @import("arch/aarch64/frame_layout.zig");
 const a64_isel = @import("arch/aarch64/isel.zig");
 const gpu_uniformity = @import("gpu_uniformity.zig");
 const gpu_cfg_norm = @import("gpu_cfg_norm.zig");
+const ptx_emit = @import("arch/ptx/emit_ptx.zig");
 
 test {
     testing.refAllDecls(stack_budget);
@@ -35,6 +36,7 @@ test {
     testing.refAllDecls(export_lean);
     testing.refAllDecls(gpu_uniformity);
     testing.refAllDecls(gpu_cfg_norm);
+    testing.refAllDecls(ptx_emit);
 }
 
 const Func = ir.Func;
@@ -10317,7 +10319,7 @@ test "func_cache: AArch64 key sensitivity (is_extern, optimize_mode, CPU feature
         std.Target.aarch64.Feature.lse,
     }) |feat| {
         var cfg_feat = base_cfg;
-        cfg_feat.cpu_features.addFeature(@intFromEnum(feat));
+        cfg_feat.cpu_features.addFeature(@backingInt(feat));
         var kf = try func_cache.computeKey(gpa, &f_base, cfg_feat);
         defer kf.deinit(gpa);
         try testing.expect(!std.mem.eql(u8, &k_base.digest, &kf.digest));
@@ -13042,7 +13044,7 @@ test "AArch64 NEON: v128 regClass/byteSize, vec_loop -> isel + regalloc, and AAP
         const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p_a, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
         const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p_b, .off = 16, .flags = ir.MemFlags.fromAlign(4) } });
         const vfma = try f.appendInst(gpa, bb0, .vfma, .v128, .{ .vfma = .{ .elem = .f32, .a = va, .b = vs_f, .c = vb } });
-        const vmask = try f.appendInst(gpa, bb0, .vcmp, .v128, .{ .vcmp = .{ .elem = .f32, .is_float = true, .cond = @intFromEnum(ir.FCmpCond.ogt), .a = vfma, .b = vz } });
+        const vmask = try f.appendInst(gpa, bb0, .vcmp, .v128, .{ .vcmp = .{ .elem = .f32, .is_float = true, .cond = @backingInt(ir.FCmpCond.ogt), .a = vfma, .b = vz } });
         const vsel = try f.appendInst(gpa, bb0, .vselect, .v128, .{ .vselect = .{ .elem = .f32, .mask = vmask, .t = vfma, .f = vb } });
         _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_dst, .val = vsel, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
 
@@ -21230,7 +21232,7 @@ test "Phase 43 AArch64: HFA f64/f32 params" {
         const entry_mb = isel_res.vfunc.blocks.items[0];
         for (entry_mb.insts.items) |vid| {
             const vi = isel_res.vfunc.insts.items[vid.index()];
-            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            const op: a64_isel.A64Op = @fromBackingInt(@intCast(vi.arch_op));
             switch (op) {
                 .entry_args => {
                     saw_entry = true;
@@ -21291,7 +21293,7 @@ test "Phase 47 AArch64: AAPCS64 C.8 odd-ngrn GP-pair call site padding" {
         var saw_call = false;
         for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
             const vi = isel_res.vfunc.insts.items[vid.index()];
-            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            const op: a64_isel.A64Op = @fromBackingInt(@intCast(vi.arch_op));
             if (op == .call_direct) {
                 saw_call = true;
                 const ops = isel_res.vfunc.instOperands(vid);
@@ -21336,7 +21338,7 @@ test "Phase 47 AArch64: AAPCS64 C.8 odd-ngrn GP-pair call site padding" {
         var saw_call = false;
         for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
             const vi = isel_res.vfunc.insts.items[vid.index()];
-            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            const op: a64_isel.A64Op = @fromBackingInt(@intCast(vi.arch_op));
             if (op == .call_direct) {
                 saw_call = true;
                 const ops = isel_res.vfunc.instOperands(vid);
@@ -21390,7 +21392,7 @@ test "Phase 47 AArch64: AAPCS64 C.8 odd-ngrn GP-pair call site padding" {
         var saw_call = false;
         for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
             const vi = isel_res.vfunc.insts.items[vid.index()];
-            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            const op: a64_isel.A64Op = @fromBackingInt(@intCast(vi.arch_op));
             if (op == .call_direct) {
                 saw_call = true;
                 const ops = isel_res.vfunc.instOperands(vid);
@@ -21436,7 +21438,7 @@ test "Phase 47 AArch64: AAPCS64 C.8 odd-ngrn GP-pair call site padding" {
         var saw_call = false;
         for (isel_res.vfunc.blocks.items[0].insts.items) |vid| {
             const vi = isel_res.vfunc.insts.items[vid.index()];
-            const op: a64_isel.A64Op = @enumFromInt(vi.arch_op);
+            const op: a64_isel.A64Op = @fromBackingInt(@intCast(vi.arch_op));
             if (op == .call_direct) {
                 saw_call = true;
                 const ops = isel_res.vfunc.instOperands(vid);
@@ -27795,4 +27797,32 @@ test "func_cache: has_sse2 differentiates cache key" {
     defer key_off.deinit(gpa);
 
     try testing.expect(!std.mem.eql(u8, &key_on.digest, &key_off.digest));
+}
+
+test "func_cache: retpoline indirect thunk flags differentiate cache key" {
+    const gpa = testing.allocator;
+    var f = Func.init("retpoline_cache_key", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const c = try f.addIconst(gpa, bb0, .i64, 11);
+    _ = try f.addRet(gpa, bb0, &.{c});
+
+    const cfg_base = defaultTestCacheConfig();
+    var key_base = try func_cache.computeKey(gpa, &f, cfg_base);
+    defer key_base.deinit(gpa);
+
+    var cfg_calls = cfg_base;
+    cfg_calls.use_retpoline_calls = true;
+    var key_calls = try func_cache.computeKey(gpa, &f, cfg_calls);
+    defer key_calls.deinit(gpa);
+
+    var cfg_branches = cfg_base;
+    cfg_branches.use_retpoline_branches = true;
+    var key_branches = try func_cache.computeKey(gpa, &f, cfg_branches);
+    defer key_branches.deinit(gpa);
+
+    try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_calls.digest));
+    try testing.expect(!std.mem.eql(u8, &key_base.digest, &key_branches.digest));
+    try testing.expect(!std.mem.eql(u8, &key_calls.digest, &key_branches.digest));
 }

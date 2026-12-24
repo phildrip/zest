@@ -1,0 +1,103 @@
+//! 100% Core Zest (`-fzest`-verified) heavy-contention atomics & integer/bitwise ISA
+//! stress kernel compiled zero-LLVM through `-fzest -> AIR -> ZestSSA -> PTX 7.8`.
+//!
+//! Exercises:
+//! - Global `atomicAdd`, `atomicMax`, `atomicMin`, and a 16-bin atomic histogram under
+//!   heavy multi-workgroup contention (65,536 threads).
+//! - Signed/unsigned 32-bit div & rem (positive and negative operands), dynamic
+//!   `ashr`/`lshr`/`shl`, `@clz`/`@ctz`/`@popCount`, 64-bit `u64`/`i64` arithmetic &
+//!   shifts & bit ops, `select`, and `@bitCast` `f32 <-> u32`.
+
+const gk = @import("std").zest.gpu.kernel;
+
+const StressPush = extern struct {
+    atomics: gk.GlobalSlice(u32),
+    inputs: gk.ConstGlobalSlice(u32),
+    out_bits: gk.GlobalSlice(u32),
+    n: u32,
+    pad: u32 = 0,
+};
+
+const pc = gk.PushRoot(StressPush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 64, .y = 1, .z = 1 } }) void {
+    const idx = gk.Dispatch.globalIdX();
+    const atomics = pc.field("atomics");
+    const inputs = pc.field("inputs");
+    const out_bits = pc.field("out_bits");
+    const n = pc.field("n");
+
+    const out_needed: u64 = @as(u64, n) *% 8;
+    const bad = (@intFromBool(idx >= n) |
+        @intFromBool(atomics.length() < 19) |
+        @intFromBool(inputs.length() < n) |
+        @intFromBool(out_needed > @as(u64, out_bits.length()))) != 0;
+    if (bad) return;
+
+    const v = inputs.load(idx);
+
+    // 1. Heavy-contention global atomics: [0]=sum, [1]=max, [2]=min, [3..19]=histogram.
+    const add_val: u32 = (v & 0xFF) +% 1;
+    _ = atomics.atomicAdd(0, add_val);
+    _ = atomics.atomicMax(1, v);
+    _ = atomics.atomicMin(2, v);
+    const bin: u32 = (v ^ (v >> 4) ^ (v >> 11)) & 15;
+    _ = atomics.atomicAdd(3 +% bin, 1);
+
+    // 2. Signed i32 div/rem across positive & negative dividends and divisors.
+    // Clamp divisor magnitude to [2..33] so i32 minInt / -1 UB can never occur.
+    const sa: i32 = @bitCast(v);
+    const mag: i32 = @intCast((idx & 31) +% 2);
+    const sb: i32 = if ((idx & 32) != 0) -mag else mag;
+    const sdiv: i32 = @divTrunc(sa, sb);
+    const srem: i32 = @rem(sa, sb);
+
+    // 3. Unsigned u32 div/rem (divisor always >= 3).
+    const ub: u32 = (idx & 63) +% 3;
+    const udiv: u32 = v / ub;
+    const urem: u32 = v % ub;
+    const w2: u32 = udiv ^ (urem << 16);
+
+    // 4. Dynamic ashr, lshr, shl (all shift counts strictly in 0..31).
+    const sh: u5 = @intCast(idx & 31);
+    const sh2: u5 = @intCast((idx ^ 7) & 31);
+    const sh3: u5 = @intCast((idx +% 3) & 31);
+    const ashr_u: u32 = @bitCast(sa >> sh);
+    const w3: u32 = ashr_u ^ (v >> sh2) ^ (v << sh3);
+
+    // 5. 32-bit bit-manipulation ops (@clz, @ctz, @popCount).
+    const c32_lz: u32 = @intCast(@clz(v));
+    const c32_tz: u32 = @intCast(@ctz(v));
+    const c32_pc: u32 = @intCast(@popCount(v));
+    const w4: u32 = c32_lz | (c32_tz << 8) | (c32_pc << 16);
+
+    // 6. 64-bit u64/i64 arithmetic, shifts, and bit-manipulation ops.
+    const x64: u64 = (@as(u64, v) << 32) | @as(u64, v ^ 0xA5A5_5A5A);
+    const sh64: u6 = @intCast(idx & 63);
+    const inv_sh64: u6 = @intCast(63 - (idx & 63));
+    const s64: i64 = @bitCast(x64);
+    const ashr64: u64 = @bitCast(s64 >> sh64);
+    const y64: u64 = (x64 *% 0x9E37_79B9_7F4A_7C15) ^ (x64 >> sh64) ^ (x64 << inv_sh64) ^ ashr64;
+    const w5: u32 = @truncate(y64 ^ (y64 >> 32));
+
+    const c64_lz: u32 = @intCast(@clz(x64));
+    const c64_tz: u32 = @intCast(@ctz(x64));
+    const c64_pc: u32 = @intCast(@popCount(x64));
+    const w6: u32 = c64_lz | (c64_tz << 8) | (c64_pc << 16);
+
+    // 7. Exact f32 <-> u32 @bitCast + select roundtrip without NaN payload variance.
+    const norm_bits: u32 = 0x3F80_0000 | (v & 0x007F_FFFF);
+    const f: f32 = @bitCast(norm_bits);
+    const pick: f32 = if ((idx & 1) != 0) f + 1.5 else f - 0.5;
+    const w7: u32 = @bitCast(pick);
+
+    const base = idx *% 8;
+    out_bits.store(base +% 0, @bitCast(sdiv));
+    out_bits.store(base +% 1, @bitCast(srem));
+    out_bits.store(base +% 2, w2);
+    out_bits.store(base +% 3, w3);
+    out_bits.store(base +% 4, w4);
+    out_bits.store(base +% 5, w5);
+    out_bits.store(base +% 6, w6);
+    out_bits.store(base +% 7, w7);
+}

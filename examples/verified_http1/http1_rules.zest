@@ -1,0 +1,413 @@
+//! Pure value-level RFC 9110 / RFC 9112 HTTP/1.1 lexical and anti-smuggling
+//! state machines (`http1_rules.zest`).
+//!
+//! Why: Serves as the single source of truth for BOTH the runtime zero-copy
+//! parser (`http1.zest`) and the machine-checked Lean 4 proofs
+//! (`proofs/lean4/ZestProofs/Http1Generated.lean` + `Http1Proofs.lean`),
+//! auto-exported directly via `tools/zest2lean.zig`.
+//!
+//! How: Zero pointers, zero slices, zero heap allocation, zero mutation —
+//! pure functions over `u8`, `u16`, `u32`, `u64`, `bool`, fieldless `enum(u8)`
+//! types, and immutable state records. Pure leaf predicates/steppers are marked
+//! `pub inline fn` so `ZestSSA` eliminates cross-module call overhead on the hot path
+//! while `zest2lean.zig` emits identical Lean 4 definitions.
+
+/// Maximum accepted `Content-Length` or chunk size (`2^63 - 1`) to guarantee
+/// signed/unsigned length calculations never overflow 64-bit arithmetic.
+pub const max_body_len: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+
+/// Maximum accepted TCP/UDP port number (`2^16 - 1`) in RFC 9110 §7.2 `Host`.
+pub const max_port: u32 = 65535;
+
+/// Strict CRLF line-ending state machine.
+pub const LineState = enum(u8) {
+    in_line,
+    saw_cr,
+    done,
+    err,
+};
+
+/// Strict header field-name / colon / obs-fold state machine.
+pub const HeaderNameState = enum(u8) {
+    start,
+    in_name,
+    after_colon,
+    err,
+};
+
+/// Strict RFC 9110 §7.2 `Host = uri-host [ ":" port ]` state machine phase.
+///
+/// Why: Distinguishes bare reg-name/IPv4, bracketed IPv6 literals, and numeric
+/// ports so smuggling characters (`@`, `/`, `?`, `#`, `\`, whitespace, CTLs),
+/// unclosed/nested brackets, empty hosts/ports, and ports `> 65535` are rejected.
+pub const HostPhase = enum(u8) {
+    start,
+    in_host,
+    in_ipv6,
+    after_ipv6,
+    port_start,
+    in_port,
+    err,
+};
+
+/// Immutable state for `stepHostByte` / `finalizeHost`.
+pub const HostState = struct {
+    phase: HostPhase,
+    ipv6_had_char: bool,
+    port: u32,
+};
+
+/// Recognized RFC 9112 §7 transfer codings (plus `invalid` for any unknown token).
+pub const TeCoding = enum(u8) {
+    chunked,
+    compress,
+    deflate,
+    gzip,
+    invalid,
+};
+
+/// Immutable state tracking `Content-Length` and `Transfer-Encoding` framing
+/// headers across arbitrarily many header lines in a single HTTP/1.x message.
+pub const FramingState = struct {
+    invalid: bool,
+    has_cl: bool,
+    content_length: u64,
+    has_te: bool,
+    te_saw_chunked: bool,
+    te_chunked_final: bool,
+    te_header_open: bool,
+    te_header_had_item: bool,
+};
+
+/// Request message body framing classification (RFC 9112 §6.3 + strict anti-smuggling).
+pub const RequestFramingKind = enum(u8) {
+    none,
+    content_length,
+    chunked,
+    reject,
+};
+
+/// Response message body framing classification (RFC 9112 §6.3 including `1xx` / `103 Early Hints`).
+pub const ResponseFramingKind = enum(u8) {
+    interim_no_body,
+    no_body,
+    chunked,
+    content_length,
+    eof_delimited,
+    reject,
+};
+
+/// Returns true iff `b` is an ASCII decimal digit `'0'..'9'`.
+/// Why: Shared by `Content-Length`, status codes, `Host` port, and chunk headers.
+pub inline fn isDigit(b: u8) bool {
+    return b >= '0' and b <= '9';
+}
+
+/// Returns the numeric value `0..15` of an ASCII hex digit, or `null` otherwise.
+/// Why: Used by both the comptime lookup table and `accumChunkHex` for strict chunk sizing.
+pub inline fn hexDigitVal(b: u8) ?u8 {
+    if (b >= '0' and b <= '9') return b - '0';
+    if (b >= 'a' and b <= 'f') return b - 'a' + 10;
+    if (b >= 'A' and b <= 'F') return b - 'A' + 10;
+    return null;
+}
+
+/// RFC 9110 §5.6.2 `tchar` byte classifier:
+/// `!#$%&'*+-.^_`|~` | DIGIT | ALPHA.
+/// Why: Enforces strict method and header field-name syntax with no separators or CTLs.
+pub inline fn isTchar(b: u8) bool {
+    if (b >= '0' and b <= '9') return true;
+    if (b >= 'A' and b <= 'Z') return true;
+    if (b >= 'a' and b <= 'z') return true;
+    return switch (b) {
+        '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+/// RFC 9110 §5.5 field-value byte classifier:
+/// allows HTAB (`0x09`), SP (`0x20`), VCHAR (`0x21..0x7E`), and obs-text (`0x80..0xFF`);
+/// rejects NUL, CR, LF, all other CTLs (`0x00..0x08`, `0x0A..0x1F`), and DEL (`0x7F`).
+pub inline fn isFieldValueByte(b: u8) bool {
+    return b == 0x09 or (b >= 0x20 and b <= 0x7E) or b >= 0x80;
+}
+
+/// Strict HTTP/1.1 request-target byte classifier:
+/// VCHAR (`0x21..0x7E`) excluding fragment delimiter `#` (`0x23`).
+pub inline fn isRequestTargetByte(b: u8) bool {
+    return b >= 0x21 and b <= 0x7E and b != '#';
+}
+
+/// RFC 9112 §4 reason-phrase byte classifier:
+/// HTAB (`0x09`), SP (`0x20`), VCHAR (`0x21..0x7E`), and obs-text (`0x80..0xFF`).
+pub inline fn isReasonPhraseByte(b: u8) bool {
+    return b == 0x09 or (b >= 0x20 and b <= 0x7E) or b >= 0x80;
+}
+
+/// RFC 3986 §3.2.2 `reg-name` byte classifier (`unreserved / "%" / sub-delims`).
+/// Why: Rejects `@`, `/`, `?`, `#`, `\`, quotes, brackets, whitespace, CTLs, DEL,
+/// and non-ASCII bytes that enable `Host` authority-confusion attacks.
+pub inline fn isRegNameByte(b: u8) bool {
+    if (b >= '0' and b <= '9') return true;
+    if (b >= 'A' and b <= 'Z') return true;
+    if (b >= 'a' and b <= 'z') return true;
+    return switch (b) {
+        '-', '.', '_', '~', '%', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=' => true,
+        else => false,
+    };
+}
+
+/// Strict bracketed IPv6 literal body byte classifier (`HEXDIG / ":" / "."`).
+/// Why: Allows standard IPv6 and IPv4-mapped forms while rejecting brackets,
+/// `@`, `/`, `?`, `#`, whitespace, CTLs, and non-ASCII bytes.
+pub inline fn isIpv6Byte(b: u8) bool {
+    if (b >= '0' and b <= '9') return true;
+    if (b >= 'A' and b <= 'F') return true;
+    if (b >= 'a' and b <= 'f') return true;
+    return b == ':' or b == '.';
+}
+
+/// Returns the clean initial state for parsing an RFC 9110 §7.2 `Host` value.
+pub inline fn initHost() HostState {
+    return .{ .phase = .start, .ipv6_had_char = false, .port = 0 };
+}
+
+/// Returns the canonical absorbing invalid `HostState`.
+pub inline fn invalidHost() HostState {
+    return .{ .phase = .err, .ipv6_had_char = false, .port = 0 };
+}
+
+/// Advances the strict RFC 9110 §7.2 `Host` FSM by one byte.
+///
+/// How: Accepts either `reg-name` or a single leading `[IPv6]` literal,
+/// optionally followed by `:` and decimal digits accumulating `port <= 65535`
+/// with overflow-safe division check (`st.port > (max_port - d) / 10`).
+pub inline fn stepHostByte(st: HostState, b: u8) HostState {
+    return switch (st.phase) {
+        .start => if (b == '[')
+            .{ .phase = .in_ipv6, .ipv6_had_char = false, .port = 0 }
+        else if (isRegNameByte(b))
+            .{ .phase = .in_host, .ipv6_had_char = false, .port = 0 }
+        else
+            invalidHost(),
+        .in_host => if (isRegNameByte(b))
+            st
+        else if (b == ':')
+            .{ .phase = .port_start, .ipv6_had_char = false, .port = 0 }
+        else
+            invalidHost(),
+        .in_ipv6 => if (b == ']' and st.ipv6_had_char)
+            .{ .phase = .after_ipv6, .ipv6_had_char = true, .port = 0 }
+        else if (isIpv6Byte(b))
+            .{ .phase = .in_ipv6, .ipv6_had_char = true, .port = 0 }
+        else
+            invalidHost(),
+        .after_ipv6 => if (b == ':')
+            .{ .phase = .port_start, .ipv6_had_char = true, .port = 0 }
+        else
+            invalidHost(),
+        .port_start, .in_port => if (isDigit(b) and st.port <= (max_port - @as(u32, b - '0')) / 10)
+            .{ .phase = .in_port, .ipv6_had_char = st.ipv6_had_char, .port = st.port * 10 + @as(u32, b - '0') }
+        else
+            invalidHost(),
+        .err => invalidHost(),
+    };
+}
+
+/// Returns true iff `st` represents a complete, valid RFC 9110 §7.2 `Host` value.
+/// Rejects empty values (`.start`), unclosed IPv6 literals (`.in_ipv6`),
+/// trailing `:` with empty port (`.port_start`), and `.err`.
+pub inline fn finalizeHost(st: HostState) bool {
+    return switch (st.phase) {
+        .in_host, .after_ipv6, .in_port => true,
+        .start, .in_ipv6, .port_start, .err => false,
+    };
+}
+
+/// Advances the strict CRLF line-ending FSM by one byte.
+/// Bare LF, bare CR (followed by any byte != `0x0A`), NUL, CTLs, DEL, and any
+/// byte after `.done` or `.err` transition strictly to `.err`.
+pub inline fn stepLineByte(state: LineState, b: u8) LineState {
+    return switch (state) {
+        .in_line => if (b == 0x0D) .saw_cr else if (isFieldValueByte(b)) .in_line else .err,
+        .saw_cr => if (b == 0x0A) .done else .err,
+        .done, .err => .err,
+    };
+}
+
+/// Advances the strict header-name / colon / obs-fold FSM by one byte.
+/// Rejects leading SP/HTAB (obs-fold), empty names (`:`), and whitespace before `:`.
+pub inline fn stepHeaderNameByte(state: HeaderNameState, b: u8) HeaderNameState {
+    return switch (state) {
+        .start => if (isTchar(b)) .in_name else .err,
+        .in_name => if (isTchar(b)) .in_name else if (b == ':') .after_colon else .err,
+        .after_colon => if (isFieldValueByte(b)) .after_colon else .err,
+        .err => .err,
+    };
+}
+
+/// Returns the clean initial framing state before any headers are processed.
+pub inline fn initFraming() FramingState {
+    return .{
+        .invalid = false,
+        .has_cl = false,
+        .content_length = 0,
+        .has_te = false,
+        .te_saw_chunked = false,
+        .te_chunked_final = false,
+        .te_header_open = false,
+        .te_header_had_item = false,
+    };
+}
+
+/// Returns the canonical absorbing invalid framing state.
+pub inline fn invalidFraming() FramingState {
+    return .{
+        .invalid = true,
+        .has_cl = false,
+        .content_length = 0,
+        .has_te = false,
+        .te_saw_chunked = false,
+        .te_chunked_final = false,
+        .te_header_open = false,
+        .te_header_had_item = false,
+    };
+}
+
+/// Records a parsed `Content-Length` header value.
+/// Rejects if already invalid, if any `Transfer-Encoding` was seen, or if any
+/// previous `Content-Length` header was already seen (strict: rejects all duplicates).
+pub inline fn stepContentLength(st: FramingState, val: u64) FramingState {
+    if (st.invalid or st.has_te or st.has_cl or st.te_header_open) {
+        return invalidFraming();
+    }
+    return .{
+        .invalid = false,
+        .has_cl = true,
+        .content_length = val,
+        .has_te = st.has_te,
+        .te_saw_chunked = st.te_saw_chunked,
+        .te_chunked_final = st.te_chunked_final,
+        .te_header_open = st.te_header_open,
+        .te_header_had_item = st.te_header_had_item,
+    };
+}
+
+/// Opens a new `Transfer-Encoding` header line.
+/// Rejects if already invalid, if `Content-Length` was seen, or if a previous
+/// `Transfer-Encoding` header was not closed with `stepTeHeaderEnd`.
+pub inline fn stepTeHeaderStart(st: FramingState) FramingState {
+    if (st.invalid or st.has_cl or st.te_header_open) {
+        return invalidFraming();
+    }
+    return .{
+        .invalid = false,
+        .has_cl = st.has_cl,
+        .content_length = st.content_length,
+        .has_te = true,
+        .te_saw_chunked = st.te_saw_chunked,
+        .te_chunked_final = st.te_chunked_final,
+        .te_header_open = true,
+        .te_header_had_item = false,
+    };
+}
+
+/// Records one comma-separated transfer coding inside an open `Transfer-Encoding` header.
+/// Rejects unknown codings and ANY coding appearing after `chunked` (including duplicate `chunked`).
+pub inline fn stepTeCoding(st: FramingState, coding: TeCoding) FramingState {
+    if (st.invalid or !st.te_header_open or st.has_cl or st.te_saw_chunked) {
+        return invalidFraming();
+    }
+    return switch (coding) {
+        .invalid => invalidFraming(),
+        .chunked => .{
+            .invalid = false,
+            .has_cl = st.has_cl,
+            .content_length = st.content_length,
+            .has_te = true,
+            .te_saw_chunked = true,
+            .te_chunked_final = true,
+            .te_header_open = true,
+            .te_header_had_item = true,
+        },
+        .compress, .deflate, .gzip => .{
+            .invalid = false,
+            .has_cl = st.has_cl,
+            .content_length = st.content_length,
+            .has_te = true,
+            .te_saw_chunked = false,
+            .te_chunked_final = false,
+            .te_header_open = true,
+            .te_header_had_item = true,
+        },
+    };
+}
+
+/// Closes an open `Transfer-Encoding` header line. Rejects empty headers.
+pub inline fn stepTeHeaderEnd(st: FramingState) FramingState {
+    if (st.invalid or !st.te_header_open or !st.te_header_had_item) {
+        return invalidFraming();
+    }
+    return .{
+        .invalid = false,
+        .has_cl = st.has_cl,
+        .content_length = st.content_length,
+        .has_te = st.has_te,
+        .te_saw_chunked = st.te_saw_chunked,
+        .te_chunked_final = st.te_chunked_final,
+        .te_header_open = false,
+        .te_header_had_item = st.te_header_had_item,
+    };
+}
+
+/// Finalizes HTTP/1.x request body framing after all headers have been folded.
+/// Why: Rejects `Transfer-Encoding` on HTTP/1.0 (RFC 9112 §6.1 / smuggling prevention)
+/// as well as any `CL+TE`, invalid, open, or non-`chunked`-terminated TE state.
+pub inline fn finalizeRequestFraming(is_http_1_0: bool, st: FramingState) RequestFramingKind {
+    if (st.invalid or st.te_header_open) return .reject;
+    if (is_http_1_0 and st.has_te) return .reject;
+    if (st.has_te and (st.has_cl or !st.te_saw_chunked or !st.te_chunked_final)) return .reject;
+    if (st.has_te) return .chunked;
+    if (st.has_cl) return .content_length;
+    return .none;
+}
+
+/// Overflow-safe decimal digit accumulator for `Content-Length` values.
+/// Rejects non-digit bytes and any value exceeding `max_body_len` (`2^63 - 1`).
+pub inline fn accumDecimalLen(acc: u64, b: u8) ?u64 {
+    if (!isDigit(b)) return null;
+    const digit: u64 = @as(u64, b - '0');
+    if (acc > (max_body_len - digit) / 10) return null;
+    return acc * 10 + digit;
+}
+
+/// Overflow-safe hexadecimal digit accumulator for chunk-size headers.
+/// Rejects non-hex bytes and any value exceeding `max_body_len` (`2^63 - 1`).
+pub inline fn accumChunkHex(acc: u64, b: u8) ?u64 {
+    const d: u8 = hexDigitVal(b) orelse return null;
+    const digit: u64 = @as(u64, d);
+    if (acc > (max_body_len - digit) / 16) return null;
+    return acc * 16 + digit;
+}
+
+/// Complete, total, deterministic HTTP/1.x response body framing classifier
+/// (RFC 9112 §6.3, including explicit `1xx` / `103 Early Hints`, HTTP/1.0 TE
+/// rejection, strict `204`, and RFC 9110 §15.4.5 `304` allowing single valid CL).
+pub inline fn classifyResponseFraming(is_http_1_0: bool, status: u16, is_head_req: bool, st: FramingState) ResponseFramingKind {
+    if (status < 100 or status > 599) return .reject;
+    if (st.invalid or st.te_header_open) return .reject;
+    if (is_http_1_0 and st.has_te) return .reject;
+    if (st.has_te and st.has_cl) return .reject;
+    if (status >= 100 and status <= 199 and (st.has_cl or st.has_te)) return .reject;
+    if (status >= 100 and status <= 199) return .interim_no_body;
+    if (status == 204 and (st.has_cl or st.has_te)) return .reject;
+    if (status == 204) return .no_body;
+    if (status == 304 and st.has_te) return .reject;
+    if (status == 304) return .no_body;
+    if (is_head_req and st.has_te and (!st.te_saw_chunked or !st.te_chunked_final)) return .reject;
+    if (is_head_req) return .no_body;
+    if (st.has_te and (!st.te_saw_chunked or !st.te_chunked_final)) return .reject;
+    if (st.has_te) return .chunked;
+    if (st.has_cl) return .content_length;
+    return .eof_delimited;
+}
