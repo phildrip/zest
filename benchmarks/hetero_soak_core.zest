@@ -101,7 +101,7 @@ pub const SplitPolicy = enum(u8) {
 /// Computes an analytical `WorkCost` for a soak pillar and its active problem dimensions.
 ///
 /// Dimensions follow each pillar's natural shape:
-/// - `.image`: `(width, height, 0)` — 2D 3x3 blur + Sobel + ACES (~141 FLOPs, 32 B/px L2-reused).
+/// - `.image`: `(width, height, 0)` — 2D 3x3 blur + Sobel + ACES (~141 FLOPs, ~32 B/px: 1 RGBA read + 1 RGBA write via LDS halo tile).
 /// - `.rag`: `(batch, num_docs, dim)` — Phase B L2-normalized cosine similarity (streaming corpus).
 /// - `.physics`: `(grid_w, grid_h, csr_rows)` — dense GPU 2D stencil + irregular CPU CSR SpMV.
 /// - `.audio`: `(n_frames, n_freqs, n_mels)` — log-mel filterbank projection (LDS-tiled).
@@ -533,14 +533,84 @@ pub inline fn acesToneMap(v_in: f32) f32 {
     return y;
 }
 
-/// Pillar 1 CPU kernel: 2D 3x3 Gaussian blur + Sobel edge blend + ACES filmic tone-map
-/// over row-major FP32 RGBA image rows `[row_start .. row_start + row_count)`.
+/// Computes total KFD dispatch work-items `{ ceil(width/16)*256, ceil(row_count/16), 1 }`
+/// matching the `16x16` LDS halo-tiled `256x1x1` workgroup in `hetero_img_filter.zest`.
+/// Returns `error.GridOverflow` if `ceil(width / 16) * 256` exceeds `u32`.
+pub inline fn imgFilterGridDims(width: u32, row_count: u32) error{GridOverflow}![3]u32 {
+    if (width == 0 or row_count == 0) return .{ 0, 0, 1 };
+    const gx = (width - 1) / 16 + 1;
+    const gy = (row_count - 1) / 16 + 1;
+    const grid_x = std.math.mul(u32, gx, 256) catch return error.GridOverflow;
+    return .{ grid_x, gy, 1 };
+}
+
+const Vec4f = @Vector(4, f32);
+
+inline fn loadRgba(row: []const f32, off: usize) Vec4f {
+    return row[off..][0..4].*;
+}
+
+inline fn storeRgba(row: []f32, off: usize, v: Vec4f) void {
+    const arr: [4]f32 = v;
+    row[off..][0..4].* = arr;
+}
+
+/// Vectorized 4-lane ACES filmic tone-mapping curve clamped into `[0.0, 1.0]`.
+inline fn acesToneMapV4(v_in: Vec4f) Vec4f {
+    const zero: Vec4f = @splat(0.0);
+    const one: Vec4f = @splat(1.0);
+    const x: Vec4f = @max(v_in, zero);
+    const c251: Vec4f = @splat(2.51);
+    const c003: Vec4f = @splat(0.03);
+    const c243: Vec4f = @splat(2.43);
+    const c059: Vec4f = @splat(0.59);
+    const c014: Vec4f = @splat(0.14);
+    const num = x * (c251 * x + c003);
+    const den = x * (c243 * x + c059) + c014;
+    const y = num / den;
+    return @min(@max(y, zero), one);
+}
+
+/// Evaluates the 3x3 Gaussian blur + Sobel edge + ACES tone-map for one RGBA pixel, preserving alpha.
+inline fn filterPixelRgbaV4(
+    tl: Vec4f,
+    tc: Vec4f,
+    tr: Vec4f,
+    ml: Vec4f,
+    mc: Vec4f,
+    mr: Vec4f,
+    bl: Vec4f,
+    bc: Vec4f,
+    br: Vec4f,
+    eg_v: Vec4f,
+    exp_v: Vec4f,
+    inv16_v: Vec4f,
+) Vec4f {
+    const row_top = tl + (tc + tc) + tr;
+    const row_mid = (ml + ml) + ((mc + mc) + (mc + mc)) + (mr + mr);
+    const row_bot = bl + (bc + bc) + br;
+    const blur = (row_top + row_mid + row_bot) * inv16_v;
+    const gx = (tr - tl) + ((mr + mr) - (ml + ml)) + (br - bl);
+    const gy = row_bot - row_top;
+    const edge = @sqrt(gx * gx + gy * gy);
+    const blended = (blur + eg_v * edge) * exp_v;
+    var out_arr: [4]f32 = acesToneMapV4(blended);
+    const mc_arr: [4]f32 = mc;
+    // Preserve source alpha verbatim regardless of RGB blur/edge/ACES clamping.
+    out_arr[3] = mc_arr[3];
+    return out_arr;
+}
+
+/// Pillar 1 CPU kernel: SIMD `@Vector(4, f32)` RGBA 2D 3x3 Gaussian blur + Sobel edge
+/// blend + ACES filmic tone-map over row-major FP32 RGBA rows `[row_start .. row_start + row_count)`.
+///
+/// Why: AoS RGBA pixels (`[4]f32`) map directly onto one 128-bit `@Vector(4, f32)` register,
+/// processing R, G, B, and A in parallel with a 3-column sliding window (3 vector loads per
+/// interior pixel instead of 27 scalar loads) for coalesced cache-line throughput.
 ///
 /// Matches `benchmarks/gpu_kernels_src/hetero/hetero_img_filter.zest` formula-for-formula,
 /// clamping borders against the full `width x height` frame so GPU and CPU row slices join
-/// seamlessly across arbitrary odd image dimensions (e.g. `3853 x 2177`). Splits border
-/// columns (`x = 0`, `x = w - 1`) from the branch-free interior (`1 .. w - 1`) for clean
-/// instruction scheduling and zero ZestSSA fallback.
+/// seamlessly across arbitrary odd image dimensions (e.g. `3853 x 2177`).
 pub noinline fn imgFilterCpuRows(
     src: []const f32,
     dst: []f32,
@@ -557,7 +627,10 @@ pub noinline fn imgFilterCpuRows(
     const row_stride: usize = w * 4;
     const y_begin: usize = row_start;
     const y_end: usize = @min(y_begin + @as(usize, row_count), h);
-    const inv16: f32 = 1.0 / 16.0;
+
+    const eg_v: Vec4f = @splat(edge_gain);
+    const exp_v: Vec4f = @splat(exposure);
+    const inv16_v: Vec4f = @splat(1.0 / 16.0);
 
     var y = y_begin;
     while (y < y_end) : (y += 1) {
@@ -568,73 +641,49 @@ pub noinline fn imgFilterCpuRows(
         const r2 = src[y2 * row_stride ..][0..row_stride];
         const ro = dst[y * row_stride ..][0..row_stride];
 
-        // Left border pixel (x = 0)
-        {
-            const xr: usize = if (w > 1) 4 else 0;
-            inline for (0..3) |c| {
-                const tl = r0[c];
-                const tc = r0[c];
-                const tr = r0[xr + c];
-                const ml = r1[c];
-                const mc = r1[c];
-                const mr = r1[xr + c];
-                const bl = r2[c];
-                const bc = r2[c];
-                const br = r2[xr + c];
-                const blur = (tl + 2.0 * tc + tr + 2.0 * ml + 4.0 * mc + 2.0 * mr + bl + 2.0 * bc + br) * inv16;
-                const gx = (-tl + tr) + (-2.0 * ml + 2.0 * mr) + (-bl + br);
-                const gy = (-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br);
-                ro[c] = acesToneMap((blur + edge_gain * @sqrt(gx * gx + gy * gy)) * exposure);
-            }
-            ro[3] = r1[3];
-        }
-        if (w == 1) continue;
+        // Prime sliding 3x3 RGBA window at left border (x = 0, clamped to col 0).
+        var tc = loadRgba(r0, 0);
+        var mc = loadRgba(r1, 0);
+        var bc = loadRgba(r2, 0);
+        var tl = tc;
+        var ml = mc;
+        var bl = bc;
 
-        // Branch-free interior pixels x in [1 .. w - 1)
+        if (w == 1) {
+            storeRgba(ro, 0, filterPixelRgbaV4(tl, tc, tc, ml, mc, mc, bl, bc, bc, eg_v, exp_v, inv16_v));
+            continue;
+        }
+
+        var tr = loadRgba(r0, 4);
+        var mr = loadRgba(r1, 4);
+        var br = loadRgba(r2, 4);
+        storeRgba(ro, 0, filterPixelRgbaV4(tl, tc, tr, ml, mc, mr, bl, bc, br, eg_v, exp_v, inv16_v));
+
+        // Branch-free interior pixels x in [1 .. w - 1): 3 vector loads per pixel.
         var base: usize = 4;
         const interior_end: usize = (w - 1) * 4;
         while (base < interior_end) : (base += 4) {
-            const bl_off = base - 4;
-            const br_off = base + 4;
-            inline for (0..3) |c| {
-                const tl = r0[bl_off + c];
-                const tc = r0[base + c];
-                const tr = r0[br_off + c];
-                const ml = r1[bl_off + c];
-                const mc = r1[base + c];
-                const mr = r1[br_off + c];
-                const bl = r2[bl_off + c];
-                const bc = r2[base + c];
-                const br = r2[br_off + c];
-                const blur = (tl + 2.0 * tc + tr + 2.0 * ml + 4.0 * mc + 2.0 * mr + bl + 2.0 * bc + br) * inv16;
-                const gx = (-tl + tr) + (-2.0 * ml + 2.0 * mr) + (-bl + br);
-                const gy = (-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br);
-                ro[base + c] = acesToneMap((blur + edge_gain * @sqrt(gx * gx + gy * gy)) * exposure);
-            }
-            ro[base + 3] = r1[base + 3];
+            tl = tc;
+            ml = mc;
+            bl = bc;
+            tc = tr;
+            mc = mr;
+            bc = br;
+            const nr = base + 4;
+            tr = loadRgba(r0, nr);
+            mr = loadRgba(r1, nr);
+            br = loadRgba(r2, nr);
+            storeRgba(ro, base, filterPixelRgbaV4(tl, tc, tr, ml, mc, mr, bl, bc, br, eg_v, exp_v, inv16_v));
         }
 
-        // Right border pixel (x = w - 1)
-        {
-            const xl = interior_end - 4;
-            const xc = interior_end;
-            inline for (0..3) |c| {
-                const tl = r0[xl + c];
-                const tc = r0[xc + c];
-                const tr = r0[xc + c];
-                const ml = r1[xl + c];
-                const mc = r1[xc + c];
-                const mr = r1[xc + c];
-                const bl = r2[xl + c];
-                const bc = r2[xc + c];
-                const br = r2[xc + c];
-                const blur = (tl + 2.0 * tc + tr + 2.0 * ml + 4.0 * mc + 2.0 * mr + bl + 2.0 * bc + br) * inv16;
-                const gx = (-tl + tr) + (-2.0 * ml + 2.0 * mr) + (-bl + br);
-                const gy = (-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br);
-                ro[xc + c] = acesToneMap((blur + edge_gain * @sqrt(gx * gx + gy * gy)) * exposure);
-            }
-            ro[xc + 3] = r1[xc + 3];
-        }
+        // Right border pixel (x = w - 1, clamped to col w - 1).
+        tl = tc;
+        ml = mc;
+        bl = bc;
+        tc = tr;
+        mc = mr;
+        bc = br;
+        storeRgba(ro, interior_end, filterPixelRgbaV4(tl, tc, tr, ml, mc, mr, bl, bc, br, eg_v, exp_v, inv16_v));
     }
 }
 

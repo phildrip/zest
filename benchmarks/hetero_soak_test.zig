@@ -152,6 +152,78 @@ test "Pillar 1 image filter CPU rows match f64 reference across odd dims and spl
     try testing.expect(max_err < 1e-5);
 }
 
+test "Pillar 1 SIMD image filter matches f64 reference <= 1e-6 across even, odd, degenerate dims and edge cases" {
+    const gpa = testing.allocator;
+    const Case = struct { w: u32, h: u32, split: u32 };
+    const cases = [_]Case{
+        .{ .w = 64, .h = 32, .split = 16 },
+        .{ .w = 37, .h = 19, .split = 11 },
+        .{ .w = 1, .h = 1, .split = 0 },
+        .{ .w = 3, .h = 5, .split = 2 },
+        .{ .w = 1, .h = 5, .split = 3 },
+        .{ .w = 5, .h = 1, .split = 0 },
+        .{ .w = 2, .h = 2, .split = 1 },
+        .{ .w = 7, .h = 9, .split = 4 },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        const elems: usize = @as(usize, tc.w) * @as(usize, tc.h) * 4;
+        const src = try gpa.alloc(f32, elems);
+        defer gpa.free(src);
+        const dst = try gpa.alloc(f32, elems);
+        defer gpa.free(dst);
+        const ref = try gpa.alloc(f32, elems);
+        defer gpa.free(ref);
+
+        core.fillPositiveF32(src, 0x2000_0001 +% @as(u64, ci) *% 0x9e37_79b9, 2.5);
+        // Exercise ACES low clamp (<= 0), high clamp (> 1), and arbitrary finite alpha passthrough.
+        var p: usize = 0;
+        while (p < @as(usize, tc.w) * @as(usize, tc.h)) : (p += 1) {
+            if ((p % 7) == 0) {
+                src[p * 4 + 0] = -0.5;
+                src[p * 4 + 1] = 0.0;
+                src[p * 4 + 2] = 12.0;
+            }
+            src[p * 4 + 3] = if ((p & 1) == 0) -3.5 else 99.25;
+        }
+        poisonNan(dst);
+        refImgFilter(src, ref, tc.w, tc.h, 0.35, 1.15);
+
+        if (tc.split > 0) {
+            core.imgFilterCpuRows(src, dst, tc.w, tc.h, 0, tc.split, 0.35, 1.15);
+        }
+        if (tc.split < tc.h) {
+            core.imgFilterCpuRows(src, dst, tc.w, tc.h, tc.split, tc.h - tc.split, 0.35, 1.15);
+        }
+
+        const max_err = try core.checkMaxAbsErr(dst, ref, 1e-6);
+        try testing.expect(max_err <= 1e-6);
+    }
+
+    // Zero-dimension / out-of-range guards must leave sentinel output untouched.
+    var sentinel: [16]f32 = @splat(-7.0);
+    const dummy_src: [16]f32 = @splat(1.0);
+    core.imgFilterCpuRows(&dummy_src, &sentinel, 0, 2, 0, 2, 0.35, 1.15);
+    core.imgFilterCpuRows(&dummy_src, &sentinel, 2, 0, 0, 2, 0.35, 1.15);
+    core.imgFilterCpuRows(&dummy_src, &sentinel, 2, 2, 0, 0, 0.35, 1.15);
+    core.imgFilterCpuRows(&dummy_src, &sentinel, 2, 2, 2, 1, 0.35, 1.15);
+    for (sentinel) |v| try testing.expectEqual(@as(f32, -7.0), v);
+
+    // 16x16 LDS halo-tiled GPU dispatch grid helper (total work-items for 256x1x1 WG).
+    try testing.expectEqual([3]u32{ 240 * 256, 135, 1 }, try core.imgFilterGridDims(3840, 2160));
+    try testing.expectEqual([3]u32{ 241 * 256, 137, 1 }, try core.imgFilterGridDims(3853, 2177));
+    try testing.expectEqual([3]u32{ 256, 1, 1 }, try core.imgFilterGridDims(1, 1));
+    try testing.expectEqual([3]u32{ 256, 2, 1 }, try core.imgFilterGridDims(16, 17));
+    try testing.expectEqual([3]u32{ 0, 0, 1 }, try core.imgFilterGridDims(0, 16));
+    try testing.expectEqual([3]u32{ 0, 0, 1 }, try core.imgFilterGridDims(16, 0));
+
+    // Exact u32 overflow boundary for grid_x = ceil(width / 16) * 256.
+    try testing.expectEqual([3]u32{ 0xFFFF_FF00, 1, 1 }, try core.imgFilterGridDims(268_435_440, 1));
+    try testing.expectError(error.GridOverflow, core.imgFilterGridDims(268_435_441, 1));
+    try testing.expectError(error.GridOverflow, core.imgFilterGridDims(268_435_456, 1));
+    try testing.expectError(error.GridOverflow, core.imgFilterGridDims(std.math.maxInt(u32), 1));
+}
+
 test "Pillar 2 cosine similarity CPU rows match f64 reference, Top-1 ID, and zero-norm safety" {
     const gpa = testing.allocator;
     const nq: u32 = 19;

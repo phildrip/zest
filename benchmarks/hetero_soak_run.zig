@@ -625,8 +625,8 @@ fn runPillar1Image(
                 .edge_gain = self.edge_gain,
                 .exposure = self.exposure,
             };
-            const gx = ceilDivU32(self.width, 256);
-            try kfdDispatchSyncScoped(self.dev, self.kern, .{ gx * 256, row_count, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&push));
+            const grid = try core.imgFilterGridDims(self.width, row_count);
+            try kfdDispatchSyncScoped(self.dev, self.kern, grid, .{ 256, 1, 1 }, std.mem.asBytes(&push));
         }
     };
 
