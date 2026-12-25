@@ -1749,7 +1749,7 @@ fn x86MirToBlob(
                 std.mem.writeInt(u32, wire[4..8], d.x.payload, .little);
                 mem_extra_idx = d.x.payload;
             },
-            .mi_s => {
+            .mi_s, .mi_u => {
                 wire[0] = @backingInt(d.x.fixes);
                 std.mem.writeInt(u32, wire[4..8], d.x.payload, .little);
                 mem_extra_idx = d.x.payload + 1;
@@ -1931,7 +1931,7 @@ fn blobToX86Mir(
                 }
                 mem_extra_idx = d.rx.payload + 1;
             },
-            .mi_s => {
+            .mi_s, .mi_u => {
                 if (@as(u64, d.x.payload) + 4 >= blob.extra.len) {
                     insts.deinit(gpa);
                     return null;
@@ -2472,7 +2472,7 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .r2 = decodeReg(wire[2]) orelse return null,
             .payload = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .m, .mi_s => .{ .x = .{
+        .m, .mi_s, .mi_u => .{ .x = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .payload = std.mem.readInt(u32, wire[4..8], .little),
         } },

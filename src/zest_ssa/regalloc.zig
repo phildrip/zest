@@ -2640,6 +2640,13 @@ fn allocateClass(
         var chosen: PhysReg = .none;
         if (allowed != 0 and !blocked_by_term) {
             const pref_mask = if ((allowed & ~cur.avoid) != 0) allowed & ~cur.avoid else allowed;
+            // For low-weight rematerializable values (e.g. constants `0, 1, 5` with <= 2 uses
+            // outside loops live across a call: `1 def + <=2 uses` at depth 0 => weight <= 12),
+            // prefer `.remat` over dirtying a brand-new, previously unused callee-saved register
+            // (avoiding prologue push/pop on every call). Already-used callee-saved registers
+            // (`reg_occ.len > 0`) and loop-hot constants (depth >= 1 adds `loopWeight(1) = 128`
+            // per use) remain eligible as usual.
+            const avoid_fresh_callee_saved = remat_insts[vi] != .none and cur.weight <= loopWeight(0) * 3;
 
             // 1a. Try coalescing & affinity hints. Only direct `hints[vi]` (hi == 4) may bypass
             //     `cur.avoid`; transitive `aff_hint[root]` (hi == 5) must respect `pref_mask`!
@@ -2647,6 +2654,9 @@ fn allocateClass(
                 if (hr == .none) continue;
                 const check_mask = if (hi == 4) allowed else pref_mask;
                 if ((check_mask & hr.mask()) == 0) continue;
+                if (avoid_fresh_callee_saved and (callee_saved & hr.mask()) != 0 and reg_occ[hr.index()].items.len == 0) {
+                    continue;
+                }
                 if (!segmentsOverlap(reg_occ[hr.index()].items, cur.segs)) {
                     chosen = hr;
                     break;
@@ -2716,6 +2726,9 @@ fn allocateClass(
                     while (m != 0) {
                         const r_idx: u6 = @intCast(@ctz(m));
                         m &= m - 1;
+                        if (avoid_fresh_callee_saved and (callee_saved & (@as(u64, 1) << r_idx)) != 0 and reg_occ[r_idx].items.len == 0) {
+                            continue;
+                        }
                         if (!segmentsOverlap(reg_occ[r_idx].items, cur.segs)) {
                             chosen = PhysReg.fromIndex(r_idx);
                             break;
@@ -3650,7 +3663,7 @@ fn eliminateDeadBlockSpillStores(
                 return;
             }
             const out_start: u32 = @intCast(out.items.len);
-            for (range.start .. range.start + range.len) |abs_idx| {
+            for (range.start..range.start + range.len) |abs_idx| {
                 if (keep_mask[abs_idx]) {
                     out.appendAssumeCapacity(src[abs_idx]);
                 }
@@ -4172,7 +4185,7 @@ fn eliminateDeadBlockSpillLoads(
                 return;
             }
             const out_start: u32 = @intCast(out.items.len);
-            for (range.start .. range.start + range.len) |abs_idx| {
+            for (range.start..range.start + range.len) |abs_idx| {
                 if (keep_mask[abs_idx]) {
                     out.appendAssumeCapacity(src[abs_idx]);
                 }

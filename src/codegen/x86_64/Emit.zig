@@ -287,11 +287,14 @@ fn isMirUncondJmp(mi: Mir.Inst) bool {
 }
 
 /// Returns true iff `mi` unconditionally terminates linear fallthrough to `cur + 1`
-/// (unconditional jump, external-thunk tail jump, `ret`, `ud2`, or `int3` trap).
+/// (unconditional jump, symbol/external-thunk tail jump, `ret`, `ud2`, or `int3` trap).
 fn isMirNoFallthrough(mi: Mir.Inst) bool {
     if (isMirUncondJmp(mi)) return true;
     return switch (mi.tag) {
-        .j => mi.ops == .extern_func,
+        .j => switch (mi.ops) {
+            .extern_func, .nav, .uav, .lazy_sym => true,
+            else => false,
+        },
         .ret, .ud => true,
         .int => mi.ops == .none,
         else => false,
@@ -647,7 +650,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                                     emit.lower.target,
                                 ), reloc_info);
                             },
-                        } else if (target.is_extern) switch (lowered_inst.encoding.mnemonic) {
+                        } else if (target.is_extern and !target.force_pcrel_direct) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.ptr, 0) },
@@ -677,7 +680,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             else => unreachable,
                         }
                     } else if (emit.bin_file.cast(.macho)) |_| {
-                        if (target.is_extern) switch (lowered_inst.encoding.mnemonic) {
+                        if (target.is_extern and !target.force_pcrel_direct) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.ptr, 0) },

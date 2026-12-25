@@ -17,6 +17,22 @@ pub const LayoutError = error{
     Unsupported,
 } || Allocator.Error;
 
+/// Calling-convention mix of outgoing non-tail calls made by a function.
+///
+/// Why: Under AVX, Zig `.auto` callees may allocate 32-byte aligned `@Vector` locals
+/// relative to `rbp`, requiring 32-byte aligned `rsp` before outgoing `.auto` calls.
+/// Pure x86_64 SysV / Win64 C callees only require 16-byte stack alignment per the
+/// SysV AMD64 and Win64 ABIs, so C-ABI-only callers can omit dynamic `and $-32, %rsp`
+/// realignment while preserving full 32B alignment for `.auto` callers.
+pub const OutgoingCalls = enum(u2) {
+    /// No non-tail outgoing calls (leaf function or sibling tail calls only).
+    none,
+    /// Only C-ABI (`x86_64_sysv` / `x86_64_win`) non-tail calls (16B alignment suffices).
+    c_abi_only,
+    /// At least one Zig `.auto` non-tail call (requires 32B alignment under AVX).
+    includes_auto,
+};
+
 /// Architecture-independent inputs extracted from isel/regalloc for x86_64 frame layout.
 pub const FrameInputs = struct {
     /// Bitmask of callee-saved GP registers used by the function (`alloc.used_callee_saved_gp`).
@@ -28,11 +44,14 @@ pub const FrameInputs = struct {
     /// Optional per-IR-slot usage flags (`slot_used[i] == true` forces zero-size slots to
     /// occupy 1 byte; when `null`, all non-zero slots are laid out normally).
     slot_used: ?[]const bool = null,
-    /// True iff isel observed any direct or indirect call in this function.
+    /// Legacy boolean indicating outgoing calls (conservatively treated as `.includes_auto`
+    /// when `outgoing_calls == .none`). Prefer setting `outgoing_calls` directly.
     has_calls: bool = false,
+    /// Exact calling-convention mix of outgoing non-tail calls (`isel_res.outgoing_calls`).
+    outgoing_calls: OutgoingCalls = .none,
     /// True iff isel observed any `arg_addr` referencing caller stack arguments via `rbp`.
     has_arg_addr: bool = false,
-    /// True iff targeting AVX (Zig `.auto` ABI requires 32-byte aligned `rsp` before calls).
+    /// True iff targeting AVX (Zig `.auto` ABI requires 32-byte aligned `rsp` before `.auto` calls).
     has_avx: bool = false,
     /// True iff targeting Windows (prologue emits stack probes for adjustments > 4 KiB).
     needs_stack_probe: bool = false,
@@ -163,15 +182,24 @@ pub fn compute(
         spill_disps[i] = -@as(i32, @intCast(frame_cursor));
     }
 
+    const effective_calls: OutgoingCalls = if (inputs.outgoing_calls != .none)
+        inputs.outgoing_calls
+    else if (inputs.has_calls)
+        .includes_auto
+    else
+        .none;
+    const effective_has_calls = effective_calls != .none;
     const raw_local_bytes: u64 = frame_cursor - saved_bytes;
     const has_call_stack = ssa_func.call_stack_bytes > 0;
-    const has_frame = (saved_gp_count > 0) or (saved_fp_count > 0) or (raw_local_bytes > 0) or inputs.has_calls or inputs.has_arg_addr or has_call_stack;
-    // Zig `.auto` ABI requires 32-byte aligned `rsp` before calls on AVX targets (callees may
-    // allocate 32-byte aligned `@Vector` locals relative to `rbp`).
-    const base_stack_align: u32 = if (inputs.has_avx) 32 else 16;
+    const has_frame = (saved_gp_count > 0) or (saved_fp_count > 0) or (raw_local_bytes > 0) or effective_has_calls or inputs.has_arg_addr or has_call_stack;
+    // Only bump base stack alignment to 32B under AVX when making Zig `.auto` calls (whose
+    // callees may allocate 32B-aligned `@Vector` locals relative to `rbp`). Live >16B local
+    // slots are already rejected by `isel.zig`, `.v256` RA spills use unaligned `vmovdqu`,
+    // and pure SysV/Win64 C callers only require 16B stack alignment!
+    const base_stack_align: u32 = if (inputs.has_avx and effective_calls == .includes_auto) 32 else 16;
     const stack_align: u32 = @max(base_stack_align, @as(u32, ssa_func.call_stack_align));
     // Keep `(saved_bytes + sub_rsp_bytes)` 16-byte aligned whenever we have locals OR calls.
-    const need_16b_pad = (raw_local_bytes > 0) or ((inputs.has_calls or has_call_stack) and (saved_gp_count % 2 != 0));
+    const need_16b_pad = (raw_local_bytes > 0) or ((effective_has_calls or has_call_stack) and (saved_gp_count % 2 != 0));
     const sub_rsp_bytes_u64: u64 = if (need_16b_pad)
         std.mem.alignForward(u64, frame_cursor, 16) - saved_bytes
     else
@@ -180,7 +208,7 @@ pub fn compute(
         std.mem.alignForward(u64, @as(u64, ssa_func.call_stack_bytes), stack_align)
     else
         0;
-    const needs_dynamic_align = (inputs.has_calls or has_call_stack) and stack_align > 16;
+    const needs_dynamic_align = (effective_has_calls or has_call_stack) and stack_align > 16;
     if (sub_rsp_bytes_u64 + call_stack_aligned_u64 > max_stack_frame) return error.Unsupported;
 
     // Before `and rsp, -stack_align`, `rsp` is already 16-byte aligned (return address +

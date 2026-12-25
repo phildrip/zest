@@ -28426,7 +28426,7 @@ test "Wave A Rank 1: SysV varargs IR, verify, print, func_cache, and aarch64 rej
     const sysv_cc: u8 = @intCast(@backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv));
 
     // 1. Version bump check.
-    try testing.expectEqual(@as(u32, 24), func_cache.CACHE_FORMAT_VERSION);
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 24);
 
     // 2. Valid counts 0, 2, 8 pass verify; print emits `sysv_varargs_fp=N`; count 9 fails verify.
     {
@@ -28805,5 +28805,175 @@ test "Wave A Rank 3 (simplify_cfg): constant icmp and zext-wrapped icmp on br_if
         // `flag == 0` -> `cmp == true` -> 10; `flag == 1` -> `cmp == false` -> 20.
         try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 10 }, eval_mod.evalSsaFunc(&f, &.{0})));
         try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 20 }, eval_mod.evalSsaFunc(&f, &.{1})));
+    }
+}
+
+test "Wave B Rank 2A & 4A: pure-SysV 16B frame_layout, low-use remat over fresh callee-saved regs, and cache v25" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Cache format version bumped for Wave B MIR changes.
+    try testing.expectEqual(@as(u32, 25), func_cache.CACHE_FORMAT_VERSION);
+
+    // 2. Pure-SysV caller with `has_avx = true` needs ONLY 16B stack alignment (no dynamic `and $-32`),
+    //    whereas Zig `.auto` caller with `has_avx = true` still gets 32B dynamic alignment.
+    {
+        var f = Func.init("sysv_16b_align", t64);
+        defer f.deinit(gpa);
+        f.abi_cc = .sysv;
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var c_layout = try frame_layout.compute(gpa, &f, .{
+            .outgoing_calls = .c_abi_only,
+            .has_avx = true,
+        });
+        defer c_layout.deinit(gpa);
+        try testing.expect(c_layout.has_frame);
+        try testing.expectEqual(@as(u32, 16), c_layout.stack_align);
+        try testing.expect(!c_layout.needs_dynamic_align);
+        try testing.expectEqual(@as(u32, 0), c_layout.dynamic_align_pad_bytes);
+
+        var auto_layout = try frame_layout.compute(gpa, &f, .{
+            .outgoing_calls = .includes_auto,
+            .has_avx = true,
+        });
+        defer auto_layout.deinit(gpa);
+        try testing.expectEqual(@as(u32, 32), auto_layout.stack_align);
+        try testing.expect(auto_layout.needs_dynamic_align);
+        try testing.expectEqual(@as(u32, 16), auto_layout.dynamic_align_pad_bytes);
+
+        // Legacy `.has_calls = true` with default `.outgoing_calls = .none` remains conservative (32B under AVX).
+        var legacy_layout = try frame_layout.compute(gpa, &f, .{
+            .has_calls = true,
+            .has_avx = true,
+        });
+        defer legacy_layout.deinit(gpa);
+        try testing.expectEqual(@as(u32, 32), legacy_layout.stack_align);
+        try testing.expect(legacy_layout.needs_dynamic_align);
+
+        // Tail-call-only leaf (`.outgoing_calls = .none`, `.has_calls = false`, 0 locals, 0 saved regs) is frameless!
+        var tail_layout = try frame_layout.compute(gpa, &f, .{
+            .outgoing_calls = .none,
+            .has_avx = true,
+        });
+        defer tail_layout.deinit(gpa);
+        try testing.expect(!tail_layout.has_frame);
+        try testing.expectEqual(@as(u32, 8), tail_layout.totalStackBytes(0));
+
+        // Pure-SysV caller AND leaf with 32B-aligned `.v256` spill slots (emitted via unaligned
+        // `vmovdqu`) MUST stay 16B aligned with zero dynamic `and $-32, %rsp`!
+        const ymm_spills = [_]regalloc.SpillSlotInfo{
+            .{ .size = 8, .alignment = 8 },
+            .{ .size = 32, .alignment = 32 },
+        };
+        var c_ymm_layout = try frame_layout.compute(gpa, &f, .{
+            .outgoing_calls = .c_abi_only,
+            .spill_slots = &ymm_spills,
+            .has_avx = true,
+        });
+        defer c_ymm_layout.deinit(gpa);
+        try testing.expectEqual(@as(u32, 16), c_ymm_layout.stack_align);
+        try testing.expect(!c_ymm_layout.needs_dynamic_align);
+
+        var leaf_ymm_layout = try frame_layout.compute(gpa, &f, .{
+            .outgoing_calls = .none,
+            .spill_slots = &ymm_spills,
+            .has_avx = true,
+        });
+        defer leaf_ymm_layout.deinit(gpa);
+        try testing.expectEqual(@as(u32, 16), leaf_ymm_layout.stack_align);
+        try testing.expect(!leaf_ymm_layout.needs_dynamic_align);
+    }
+
+    // 3. Regalloc Rank 4A: `lappend`-shaped function with 3 low-use `is_remat` constants live
+    //    across a call MUST NOT dirty fresh callee-saved GP registers (uses `.remat` instead),
+    //    while a hot loop constant (loop_depth >= 1) STILL gets a callee-saved register!
+    {
+        const td: mach.TargetDesc = .{
+            .gp_allocatable = 0b1111_0111, // caller: 0,1,2; callee-saved: 4,5,6,7; scratch: 3
+            .fp_allocatable = 0b0000_0011,
+            .gp_caller_saved = 0b0000_0111,
+            .gp_callee_saved = 0b1111_0000,
+            .fp_caller_saved = 0b0000_0011,
+            .fp_callee_saved = 0,
+            .scratch_gp = mach.PhysReg.fromIndex(3),
+            .scratch_fp = mach.PhysReg.fromIndex(7),
+        };
+        var vf = mach.VFunc.init("lappend_remat_cold", td);
+        defer vf.deinit(gpa);
+        const mb0 = try vf.addBlock(gpa);
+        const p_live = try vf.addVReg(gpa, .gp, 8);
+        const c0 = try vf.addVReg(gpa, .gp, 8);
+        const c1 = try vf.addVReg(gpa, .gp, 8);
+        const c5 = try vf.addVReg(gpa, .gp, 8);
+        const sum1 = try vf.addVReg(gpa, .gp, 8);
+        const sum2 = try vf.addVReg(gpa, .gp, 8);
+        const sum3 = try vf.addVReg(gpa, .gp, 8);
+
+        _ = try vf.appendInst(gpa, mb0, 1, &.{.{ .vreg = p_live, .kind = .def, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } }}, .{});
+        _ = try vf.appendInst(gpa, mb0, 2, &.{.{ .vreg = c0, .kind = .def }}, .{ .flags = .{ .is_remat = true } });
+        _ = try vf.appendInst(gpa, mb0, 2, &.{.{ .vreg = c1, .kind = .def }}, .{ .flags = .{ .is_remat = true } });
+        _ = try vf.appendInst(gpa, mb0, 2, &.{.{ .vreg = c5, .kind = .def }}, .{ .flags = .{ .is_remat = true } });
+        // Call clobbers all caller-saved GP regs.
+        _ = try vf.appendInst(gpa, mb0, 3, &.{}, .{ .flags = .{ .is_call = true }, .clobbers_gp = td.gp_caller_saved });
+        _ = try vf.appendInst(gpa, mb0, 4, &.{
+            .{ .vreg = sum1, .kind = .def },
+            .{ .vreg = p_live, .kind = .use },
+            .{ .vreg = c0, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, mb0, 4, &.{
+            .{ .vreg = sum2, .kind = .def },
+            .{ .vreg = sum1, .kind = .use },
+            .{ .vreg = c1, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, mb0, 4, &.{
+            .{ .vreg = sum3, .kind = .def },
+            .{ .vreg = sum2, .kind = .use },
+            .{ .vreg = c5, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, mb0, 5, &.{.{ .vreg = sum3, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } }}, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Only `p_live` should consume 1 callee-saved reg; the 3 cold constants MUST NOT push 3 more!
+        try testing.expectEqual(@as(usize, 1), @popCount(alloc.used_callee_saved_gp));
+        try testing.expect(alloc.vreg_homes[c0.index()] == .remat);
+        try testing.expect(alloc.vreg_homes[c1.index()] == .remat);
+        try testing.expect(alloc.vreg_homes[c5.index()] == .remat);
+
+        // Contrast: a `is_remat` constant used inside a loop (depth 1) across a call STILL gets a callee-saved reg!
+        var vf_loop = mach.VFunc.init("loop_remat_hot", td);
+        defer vf_loop.deinit(gpa);
+        const lb0 = try vf_loop.addBlock(gpa);
+        const lb1 = try vf_loop.addBlock(gpa);
+        vf_loop.blocks.items[lb1.index()].loop_depth = 1;
+        const lb2 = try vf_loop.addBlock(gpa);
+        const hc = try vf_loop.addVReg(gpa, .gp, 8);
+        const acc_in = try vf_loop.addBlockParam(gpa, lb1, .gp, 8);
+        const acc_next = try vf_loop.addVReg(gpa, .gp, 8);
+        const init_v = try vf_loop.addVReg(gpa, .gp, 8);
+        _ = try vf_loop.appendInst(gpa, lb0, 1, &.{.{ .vreg = init_v, .kind = .def, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } }}, .{});
+        _ = try vf_loop.appendInst(gpa, lb0, 2, &.{.{ .vreg = hc, .kind = .def }}, .{ .flags = .{ .is_remat = true } });
+        _ = try vf_loop.appendInst(gpa, lb0, 6, &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf_loop.addEdge(gpa, lb0, lb1, &.{init_v});
+
+        _ = try vf_loop.appendInst(gpa, lb1, 3, &.{}, .{ .flags = .{ .is_call = true }, .clobbers_gp = td.gp_caller_saved });
+        _ = try vf_loop.appendInst(gpa, lb1, 4, &.{
+            .{ .vreg = acc_next, .kind = .def },
+            .{ .vreg = acc_in, .kind = .use },
+            .{ .vreg = hc, .kind = .use },
+        }, .{});
+        _ = try vf_loop.appendInst(gpa, lb1, 7, &.{.{ .vreg = acc_next, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+        try vf_loop.addEdge(gpa, lb1, lb1, &.{acc_next});
+        try vf_loop.addEdge(gpa, lb1, lb2, &.{});
+
+        _ = try vf_loop.appendInst(gpa, lb2, 5, &.{.{ .vreg = acc_next, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } }}, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        _ = try mach.splitCriticalEdges(gpa, &vf_loop);
+        var alloc_loop = try regalloc.allocate(gpa, &vf_loop);
+        defer alloc_loop.deinit(gpa);
+        try testing.expect(alloc_loop.vreg_homes[hc.index()] == .reg);
     }
 }
