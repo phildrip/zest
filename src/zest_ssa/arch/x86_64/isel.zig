@@ -244,6 +244,11 @@ pub const BrTableCase = struct {
 
 pub const BrTableData = struct {
     byte_size: u8,
+    /// True iff the switch value is proven zero-extended to all 64 bits in its physical
+    /// GP register (bits `[byte_size*8 .. 63]` are guaranteed zero across blocks,
+    /// `move_reg`, and `load_spill`), allowing `emit_mir` to omit redundant
+    /// `movzbl`/`movzwl`/`movl` before jump-table range-checking and indexing.
+    val_is_zext: bool = false,
     cases_start: u32,
     cases_len: u32,
 };
@@ -488,6 +493,103 @@ fn isGuaranteedZeroExt32(func: *const Func, val_id: InstId, opts: IselOptions) b
         },
         else => false,
     };
+}
+
+/// Returns true iff an individual SSA instruction `val_id` of width 1, 2, or 4 bytes is
+/// guaranteed to produce a zero-extended 64-bit value in its x86_64 GP register (all bits
+/// `[width*8 .. 63]` are zero, preserved across regalloc `movq` `move_reg` and `movzx`/`movl`
+/// `load_spill`). Conservative: returns `false` for ABI entry params, narrow ALU ops (`andb`/
+/// `addb`/`subb`), and PIC `load_rip` of `i8`/`i16` (which emits unextended `movb`/`movw`).
+fn isGuaranteedZeroExt64Single(func: *const Func, val_id: InstId, opts: IselOptions) bool {
+    const src = func.instConst(val_id);
+    return switch (src.ty) {
+        .i32 => isGuaranteedZeroExt32(func, val_id, opts),
+        .i8, .i16 => switch (src.op) {
+            .load => !isUnextLoadRip(func, src, opts),
+            .zext => true,
+            .iconst => blk: {
+                const max_v: u64 = if (src.ty == .i8) 0xff else 0xffff;
+                break :blk src.data.imm64 <= max_v;
+            },
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Cross-block zero-extension proof for `br_table` indices (`i8`/`i16`/`i32`).
+/// Extends `isGuaranteedZeroExt64Single` to non-entry block parameters whose every incoming
+/// non-self edge passes a value proven zero-extended by `isGuaranteedZeroExt64Single`.
+fn isGuaranteedZeroExt64(func: *const Func, cfg: *const cfg_mod.Cfg, val_id: InstId, opts: IselOptions) bool {
+    if (isGuaranteedZeroExt64Single(func, val_id, opts)) return true;
+    const src = func.instConst(val_id);
+    if (src.op != .block_param) return false;
+    if (src.ty != .i8 and src.ty != .i16 and src.ty != .i32) return false;
+    const bb = src.block;
+    if (bb == .none or bb.index() == 0) return false;
+    const param_idx = src.data.param_index;
+    const preds = cfg.preds(bb);
+    if (preds.len == 0) return false;
+
+    var saw_non_self = false;
+    for (preds) |p| {
+        const ptid = func.blockConst(p).terminator() orelse return false;
+        const pterm = func.instConst(ptid);
+        switch (pterm.op) {
+            .jmp => {
+                if (pterm.data.jmp.target != bb) continue;
+                const args = func.extraInsts(pterm.data.jmp.args);
+                if (param_idx >= args.len) return false;
+                const arg = args[param_idx];
+                if (arg != val_id) {
+                    if (!isGuaranteedZeroExt64Single(func, arg, opts)) return false;
+                    saw_non_self = true;
+                }
+            },
+            .br_if => {
+                const br = func.getBrIf(pterm.data.br_if.payload);
+                const edges = [2]struct { tgt: BlockId, args: ir.ExtraRange }{
+                    .{ .tgt = br.then_bb, .args = br.then_args },
+                    .{ .tgt = br.else_bb, .args = br.else_args },
+                };
+                for (edges) |e| {
+                    if (e.tgt != bb) continue;
+                    const args = func.extraInsts(e.args);
+                    if (param_idx >= args.len) return false;
+                    const arg = args[param_idx];
+                    if (arg != val_id) {
+                        if (!isGuaranteedZeroExt64Single(func, arg, opts)) return false;
+                        saw_non_self = true;
+                    }
+                }
+            },
+            .br_table => {
+                const view = func.getBrTable(pterm.data.br_table.payload);
+                if (view.default_bb == bb) {
+                    const args = func.extraInsts(view.default_args);
+                    if (param_idx >= args.len) return false;
+                    const arg = args[param_idx];
+                    if (arg != val_id) {
+                        if (!isGuaranteedZeroExt64Single(func, arg, opts)) return false;
+                        saw_non_self = true;
+                    }
+                }
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(func, @intCast(ci));
+                    if (c.target != bb) continue;
+                    const args = func.extraInsts(c.args);
+                    if (param_idx >= args.len) return false;
+                    const arg = args[param_idx];
+                    if (arg != val_id) {
+                        if (!isGuaranteedZeroExt64Single(func, arg, opts)) return false;
+                        saw_non_self = true;
+                    }
+                }
+            },
+            else => return false,
+        }
+    }
+    return saw_non_self;
 }
 
 fn scalarByteSize(ty: ScalarType) ?u8 {
@@ -1866,7 +1968,7 @@ fn matchBitmaskBranchOrdered(func: *const Func, range_id: InstId, bit_id: InstId
         .ult => if (lim_i.data.imm64 > 0) lim_i.data.imm64 - 1 else return null,
         else => return null,
     };
-    if (span_u > 63) return null;
+    if (span_u > 127) return null;
 
     const diff_ty = func.instConst(diff_id).ty;
     const bs: u8 = switch (diff_ty) {
@@ -1908,17 +2010,24 @@ fn matchBitmaskBranchOrdered(func: *const Func, range_id: InstId, bit_id: InstId
     if (func.instConst(mask_id).ty != .i64) return null;
 
     // 3. Verify `sh_amt` is `diff_id`, `diff_id & 63`, or `zext(.i64, diff_id) [& 63]`.
+    // When `sh_amt` is explicitly masked with `& 63`, register-register `bt r64, r64`
+    // (which takes bit index mod 64) matches IR semantics for spans up to 127 (enabling
+    // 128-bit split bitmasks where `mask_id = select(x < 64, lo_mask, hi_mask)`).
     var amt_id = sh_i.data.bin.b;
+    var had_mod64_mask = false;
     const amt_i = func.instConst(amt_id);
     if (amt_i.op == .bit_and) {
         const aa = func.instConst(amt_i.data.bin.a);
         const ab = func.instConst(amt_i.data.bin.b);
         if (ab.op == .iconst and ab.data.imm64 == 63) {
             amt_id = amt_i.data.bin.a;
+            had_mod64_mask = true;
         } else if (aa.op == .iconst and aa.data.imm64 == 63) {
             amt_id = amt_i.data.bin.b;
+            had_mod64_mask = true;
         }
     }
+    if (span_u > 63 and !had_mod64_mask) return null;
     const amt_unwrapped = func.instConst(amt_id);
     if (amt_id != diff_id) {
         if (!(amt_unwrapped.op == .zext and amt_unwrapped.data.un.a == diff_id)) return null;
@@ -6049,6 +6158,7 @@ const Ctx = struct {
                 const tbl_idx: u32 = @intCast(self.out.br_tables.items.len);
                 try self.out.br_tables.append(self.gpa, .{
                     .byte_size = bs,
+                    .val_is_zext = isGuaranteedZeroExt64(self.func, self.cfg, inst.data.br_table.val, self.opts),
                     .cases_start = cases_start,
                     .cases_len = view.case_count,
                 });

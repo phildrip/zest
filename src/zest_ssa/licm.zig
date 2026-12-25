@@ -4384,9 +4384,10 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             // e.g. string/lexer inner loops with separate normal & escape backedges.
             const latches = cfg.loopLatches(lid);
             if (latches.len == 0 or latches.len > 8) continue;
-            // Every predecessor of `hdr` must be either the unique external preheader
-            // or one of `latches`, so detaching `hdr` never leaves a dangling edge.
-            if (cfg.preds(hdr).len != 1 + latches.len) continue;
+
+            // Mark blocks belonging to this loop before classifying predecessors.
+            @memset(in_loop, false);
+            for (cfg.loopBlocks(lid)) |lb| in_loop[lb.index()] = true;
 
             var latches_ok = true;
             var any_jmp_latch = false;
@@ -4435,35 +4436,102 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             // jump and would otherwise ping-pong multi-exit loops across rounds.
             if (!latches_ok or !any_jmp_latch) continue;
 
-            // Mark blocks belonging to this loop.
-            @memset(in_loop, false);
-            for (cfg.loopBlocks(lid)) |lb| in_loop[lb.index()] = true;
-
-            // Find unique outside preheader `P` ending in `jmp hdr(...)` or a `br_if`
-            // with exactly one arm targeting `hdr` (which we split into a dedicated guard block).
-            var pre_bb: BlockId = .none;
+            // Collect unique outside predecessors (`1..8`). Every predecessor of `hdr` must be
+            // either an outside predecessor (ending in `.jmp` or `.br_if`) or one of `latches`,
+            // so detaching `hdr` never leaves a dangling edge. When `ext_preds >= 2` (e.g. an
+            // `if/else` diamond entering a loop whose empty preheader was forwarded away), we
+            // synthesize a dedicated preheader block `synth_pre` below.
+            var ext_preds_buf: [8]BlockId = undefined;
             var ext_preds: usize = 0;
+            var preds_ok = true;
             for (cfg.preds(hdr)) |p| {
-                if (!in_loop[p.index()]) {
+                if (in_loop[p.index()]) {
+                    var is_latch = false;
+                    for (latches) |latch| {
+                        if (latch == p) {
+                            is_latch = true;
+                            break;
+                        }
+                    }
+                    if (!is_latch) {
+                        preds_ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if (p == hdr or touched[p.index()]) {
+                    preds_ok = false;
+                    break;
+                }
+                var dup = false;
+                for (ext_preds_buf[0..ext_preds]) |prev_p| {
+                    if (prev_p == p) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    if (ext_preds >= ext_preds_buf.len) {
+                        preds_ok = false;
+                        break;
+                    }
+                    ext_preds_buf[ext_preds] = p;
                     ext_preds += 1;
-                    pre_bb = p;
                 }
             }
-            if (ext_preds != 1 or pre_bb == .none or touched[pre_bb.index()]) continue;
-            const pre_tid = func.blockConst(pre_bb).terminator() orelse continue;
-            const pre_term = func.instConst(pre_tid);
-            const pre_is_br_if: bool = switch (pre_term.op) {
-                .jmp => blk: {
-                    if (pre_term.data.jmp.target != hdr) continue;
-                    break :blk false;
-                },
-                .br_if => blk: {
-                    const pbr = func.getBrIf(pre_term.data.br_if.payload);
-                    if ((pbr.then_bb == hdr) == (pbr.else_bb == hdr)) continue;
-                    break :blk true;
-                },
-                else => continue,
-            };
+            if (!preds_ok or ext_preds == 0) continue;
+
+            var pre_is_br_if = false;
+            const hdr_param_count = func.blockConst(hdr).params.items.len;
+            for (ext_preds_buf[0..ext_preds]) |ep| {
+                const ep_tid = func.blockConst(ep).terminator() orelse {
+                    preds_ok = false;
+                    break;
+                };
+                const ep_term = func.instConst(ep_tid);
+                switch (ep_term.op) {
+                    .jmp => {
+                        if (ep_term.data.jmp.target != hdr or func.extraInsts(ep_term.data.jmp.args).len != hdr_param_count) {
+                            preds_ok = false;
+                            break;
+                        }
+                    },
+                    .br_if => {
+                        const pbr = func.getBrIf(ep_term.data.br_if.payload);
+                        if (ext_preds == 1) {
+                            if ((pbr.then_bb == hdr) == (pbr.else_bb == hdr)) {
+                                preds_ok = false;
+                                break;
+                            }
+                            const pa = func.extraInsts(if (pbr.then_bb == hdr) pbr.then_args else pbr.else_args);
+                            if (pa.len != hdr_param_count) {
+                                preds_ok = false;
+                                break;
+                            }
+                            pre_is_br_if = true;
+                        } else {
+                            if (pbr.then_bb != hdr and pbr.else_bb != hdr) {
+                                preds_ok = false;
+                                break;
+                            }
+                            if (pbr.then_bb == hdr and func.extraInsts(pbr.then_args).len != hdr_param_count) {
+                                preds_ok = false;
+                                break;
+                            }
+                            if (pbr.else_bb == hdr and func.extraInsts(pbr.else_args).len != hdr_param_count) {
+                                preds_ok = false;
+                                break;
+                            }
+                        }
+                    },
+                    else => {
+                        preds_ok = false;
+                        break;
+                    },
+                }
+            }
+            if (!preds_ok) continue;
+            const pre_bb: BlockId = ext_preds_buf[0];
 
             // Inspect header terminator: must be `br_if` with 1 in-loop target (`Body`)
             // and 1 out-of-loop target (`Exit`).
@@ -4510,34 +4578,31 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             const defs_slice = hdr_defs[0..total_hdr_defs];
 
             // Classify uses of header-defined values in all reachable blocks `u != hdr`.
-            // Allow promoting header defs to `exit_bb` params whenever ALL predecessors of `exit_bb`
-            // belong to this loop (either `hdr` or in-loop blocks dominated by `body_bb`, such as
-            // early `break` exits in 2-exit loops like Mandelbrot and insertion sort).
+            // Allow promoting header defs to `exit_bb` params whenever ALL non-header predecessors
+            // of `exit_bb` are strictly dominated by `body_bb` (covering both direct in-loop early
+            // `break` edges and intermediate early-exit landing pads `bb_break -> exit_bb` that do
+            // not reach a latch and thus are not in `in_loop`). Because `body_bb` dominates every
+            // such predecessor `ep`, `body_param_ids[di]` is guaranteed in scope at `ep`.
             var needs_body_param: [32]bool = @splat(false);
             var needs_exit_param: [32]bool = @splat(false);
             var exit_loop_only = exit_bb.index() != 0 and cfg.preds(exit_bb).len >= 1 and cfg.dominates(hdr, exit_bb);
             var exit_has_body_preds = false;
             if (exit_loop_only) {
                 for (cfg.preds(exit_bb)) |ep| {
-                    if (!in_loop[ep.index()]) {
+                    if (ep == hdr) continue;
+                    exit_has_body_preds = true;
+                    if (!cfg.dominates(body_bb, ep)) {
                         exit_loop_only = false;
                         break;
                     }
-                    if (ep != hdr) {
-                        exit_has_body_preds = true;
-                        if (!cfg.dominates(body_bb, ep)) {
-                            exit_loop_only = false;
-                            break;
-                        }
-                        const ep_tid = func.blockConst(ep).terminator() orelse {
-                            exit_loop_only = false;
-                            break;
-                        };
-                        const ep_op = func.instConst(ep_tid).op;
-                        if (ep_op != .jmp and ep_op != .br_if) {
-                            exit_loop_only = false;
-                            break;
-                        }
+                    const ep_tid = func.blockConst(ep).terminator() orelse {
+                        exit_loop_only = false;
+                        break;
+                    };
+                    const ep_op = func.instConst(ep_tid).op;
+                    if (ep_op != .jmp and ep_op != .br_if) {
+                        exit_loop_only = false;
+                        break;
                     }
                 }
             }
@@ -4595,12 +4660,7 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
                 }
             }
 
-            // Sanity-check incoming jump arities on `pre_bb` and every latch.
-            const pre_args = if (pre_is_br_if) blk: {
-                const pbr = func.getBrIf(pre_term.data.br_if.payload);
-                break :blk func.extraInsts(if (pbr.then_bb == hdr) pbr.then_args else pbr.else_args);
-            } else func.extraInsts(pre_term.data.jmp.args);
-            if (pre_args.len != hdr_blk.params.items.len) continue;
+            // Sanity-check incoming jump arities on every latch (outside preds already verified).
             var arity_ok = true;
             for (latches, 0..) |latch, l_idx| {
                 const l_tid = func.blockConst(latch).terminator().?;
@@ -4622,7 +4682,15 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             hdr_insts_buf.clearRetainingCapacity();
             try hdr_insts_buf.appendSlice(gpa, hdr_blk.insts.items[0..n_non_term]);
             init_args_buf.clearRetainingCapacity();
-            try init_args_buf.appendSlice(gpa, pre_args);
+            if (ext_preds == 1) {
+                const pre_tid_cur = func.blockConst(pre_bb).terminator().?;
+                const pre_term_cur = func.instConst(pre_tid_cur);
+                const pre_args = if (pre_is_br_if) blk: {
+                    const pbr = func.getBrIf(pre_term_cur.data.br_if.payload);
+                    break :blk func.extraInsts(if (pbr.then_bb == hdr) pbr.then_args else pbr.else_args);
+                } else func.extraInsts(pre_term_cur.data.jmp.args);
+                try init_args_buf.appendSlice(gpa, pre_args);
+            }
             orig_body_args_buf.clearRetainingCapacity();
             try orig_body_args_buf.appendSlice(gpa, func.extraInsts(if (body_is_then) br.then_args else br.else_args));
             orig_exit_args_buf.clearRetainingCapacity();
@@ -4730,12 +4798,43 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
                 }
             }
 
-            // Determine the entry guard block: reuse `pre_bb` when it ends in `jmp hdr`,
-            // or split the `br_if -> hdr` edge into a fresh dedicated guard block.
-            const entry_guard_bb: BlockId = if (pre_is_br_if) blk: {
+            // Determine the entry guard block:
+            // - When `ext_preds >= 2`: synthesize a dedicated preheader `synth_pre` with block
+            //   params matching `hdr`'s params, redirect every outside predecessor edge to
+            //   `synth_pre`, and clone the header guard into `synth_pre`.
+            // - When `ext_preds == 1` and `pre_is_br_if`: split the `br_if -> hdr` edge.
+            // - Otherwise reuse the unique `.jmp` preheader `pre_bb` directly.
+            const entry_guard_bb: BlockId = if (ext_preds > 1) blk_synth: {
+                const synth_pre = try func.addBlock(gpa);
+                init_args_buf.clearRetainingCapacity();
+                for (hdr_params_buf.items) |hp| {
+                    const sp = try func.addBlockParam(gpa, synth_pre, func.instConst(hp).ty);
+                    try init_args_buf.append(gpa, sp);
+                }
+                _ = try func.addJmp(gpa, synth_pre, hdr, &.{});
+                for (ext_preds_buf[0..ext_preds]) |ep| {
+                    const ep_tid = func.blockConst(ep).terminator().?;
+                    switch (func.instConst(ep_tid).op) {
+                        .jmp => {
+                            if (func.instConst(ep_tid).data.jmp.target == hdr) {
+                                func.instPtr(ep_tid).data.jmp.target = synth_pre;
+                            }
+                        },
+                        .br_if => {
+                            const pl = func.instConst(ep_tid).data.br_if.payload;
+                            const pbr = func.getBrIf(pl);
+                            if (pbr.then_bb == hdr) func.extra.items[pl + 0] = @backingInt(synth_pre);
+                            if (pbr.else_bb == hdr) func.extra.items[pl + 3] = @backingInt(synth_pre);
+                        },
+                        else => unreachable,
+                    }
+                }
+                break :blk_synth synth_pre;
+            } else if (pre_is_br_if) blk: {
                 const split_bb = try func.addBlock(gpa);
                 _ = try func.addJmp(gpa, split_bb, hdr, &.{});
-                const payload_idx = func.instConst(pre_tid).data.br_if.payload;
+                const pre_tid_cur = func.blockConst(pre_bb).terminator().?;
+                const payload_idx = func.instConst(pre_tid_cur).data.br_if.payload;
                 const pbr = func.getBrIf(payload_idx);
                 if (pbr.then_bb == hdr) {
                     func.extra.items[payload_idx + 0] = @backingInt(split_bb);
@@ -4823,7 +4922,7 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             func.blockPtr(hdr).insts.clearRetainingCapacity();
             func.blockPtr(hdr).params.clearRetainingCapacity();
 
-            touched[pre_bb.index()] = true;
+            for (ext_preds_buf[0..ext_preds]) |ep| touched[ep.index()] = true;
             touched[hdr.index()] = true;
             touched[body_bb.index()] = true;
             for (latches) |latch| touched[latch.index()] = true;

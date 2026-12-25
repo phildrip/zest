@@ -102,6 +102,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try fuseDisjointBitfieldBranches(gpa, func, &stats)) round_changed = true;
         if (try foldRangeCheckBranches(gpa, func, &stats)) round_changed = true;
         if (try foldOrChainToBitmaskBranches(gpa, func, &stats)) round_changed = true;
+        if (try foldTwoTargetBrTableToBitmask(gpa, func, &stats)) round_changed = true;
         if (try foldValueRangeAndBitmask(gpa, func, &stats)) round_changed = true;
         if (try tailMergeIdenticalReturnBlocks(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
@@ -1204,9 +1205,11 @@ const ConstRange = struct {
 };
 
 /// Matches a constant equality or non-wrapping unsigned range test on an integer `x`:
-/// `x == k`, `x <=u hi`, `x <u hi`, `(x - lo) <=u span`, or `(x - lo) <u span`.
-/// Rejects wrap-around ranges (`lo + span > full_mask`) so the matched interval `[lo, hi]`
-/// is exact after zero-extending `x` to `.i64` for 64-bit bitmask dispatch.
+/// `x == k`, `x <=u hi`, `x <u hi`, `x >=u lo` / `x >u lo` (when upper span `< 128`),
+/// `(x - lo) <=u span`, or `(x - lo) <u span`. Also peels a single lossless widening
+/// `zext(x)` when `[lo, hi]` fits inside `x`'s unsigned domain so mixed `u8`/`zext(u8)`
+/// checks share the same base value. Rejects wrap-around ranges (`lo + span > full_mask`)
+/// so the matched interval `[lo, hi]` is exact after zero-extending `x` to `.i64`.
 fn matchConstRange(func: *const Func, cond_id_in: InstId, negated_in: bool) ?ConstRange {
     var cond_id = cond_id_in;
     var negated = negated_in;
@@ -1236,9 +1239,9 @@ fn matchConstRange(func: *const Func, cond_id_in: InstId, negated_in: bool) ?Con
     const k = raw_k & info.mask;
     if (negated) cond = invertICmpCond(cond);
 
-    switch (cond) {
-        .eq => return .{ .base = lhs, .ty = ty, .lo = k, .hi = k },
-        .ule, .ult => {
+    const raw_range: ConstRange = switch (cond) {
+        .eq => .{ .base = lhs, .ty = ty, .lo = k, .hi = k },
+        .ule, .ult => blk_u: {
             const span: u64 = if (cond == .ule) k else if (k > 0) k - 1 else return null;
             const lhs_inst = func.instConst(lhs);
             if (lhs_inst.op == .sub and lhs_inst.ty == ty) {
@@ -1247,18 +1250,183 @@ fn matchConstRange(func: *const Func, cond_id_in: InstId, negated_in: bool) ?Con
                     const lo = sub_rhs.data.imm64 & info.mask;
                     const hi = std.math.add(u64, lo, span) catch return null;
                     if (hi <= info.mask) {
-                        return .{ .base = lhs_inst.data.bin.a, .ty = ty, .lo = lo, .hi = hi };
+                        break :blk_u .{ .base = lhs_inst.data.bin.a, .ty = ty, .lo = lo, .hi = hi };
                     }
                     return null;
                 }
             }
             if (span <= info.mask) {
-                return .{ .base = lhs, .ty = ty, .lo = 0, .hi = span };
+                break :blk_u .{ .base = lhs, .ty = ty, .lo = 0, .hi = span };
+            }
+            return null;
+        },
+        .uge, .ugt => blk_g: {
+            const lo: u64 = if (cond == .uge) k else if (k < info.mask) k + 1 else return null;
+            // Only match narrow upper-domain intervals (`[lo, info.mask]` with span < 128,
+            // e.g. `c >= 0x7f` on `u8`) to avoid synthesizing huge non-bitmaskable spans.
+            if (info.mask - lo < 128) {
+                break :blk_g .{ .base = lhs, .ty = ty, .lo = lo, .hi = info.mask };
             }
             return null;
         },
         else => return null,
+    };
+
+    // Peel lossless widening `zext(narrow)` when `[lo, hi]` lies wholly inside `narrow`'s range.
+    const base_inst = func.instConst(raw_range.base);
+    if (base_inst.op == .zext) {
+        const inner_id = base_inst.data.un.a;
+        const inner_ty = func.instConst(inner_id).ty;
+        if (scalarIntMask(inner_ty)) |inner_info| {
+            if (raw_range.hi <= inner_info.mask) {
+                return .{ .base = inner_id, .ty = inner_ty, .lo = raw_range.lo, .hi = raw_range.hi };
+            }
+        }
     }
+    return raw_range;
+}
+
+/// Strategy for lowering a set of constant integer intervals `[lo, hi]` on the same SSA value
+/// into a branchless membership predicate without `.rodata` tables or memory loads.
+const BitmaskPlan = union(enum) {
+    /// All values in `[min_c, max_c]` are contiguous 1s: lowers to `(x - min_c) <=u (max_c - min_c)`.
+    contiguous: struct { min_c: u64, max_c: u64 },
+    /// Span `max_c - min_c < 64`: lowers to a single 64-bit bitmask test.
+    single64: struct { min_c: u64, max_c: u64, mask: u64 },
+    /// All values `< 128` spanning both `[0..63]` and `[64..127]` (ASCII char classes such as
+    /// HTTP/1.1 `isTchar` `0x21..0x7e` and control-char sets `1..9, 0xb..0xc, 0xe..0x1f, 0x7f`):
+    /// lowers to two register-held 64-bit masks selected via `select(x < 64, lo_mask, hi_mask)`.
+    split128: struct { max_c: u64, lo_mask: u64, hi_mask: u64 },
+};
+
+/// Pure classifier inspecting `ranges` without mutating the IR.
+/// Returns `null` if the set has too few ranges for its span or exceeds both the 64-bit
+/// sliding-window bound (`max_c - min_c < 64`) and the 128-bit ASCII bound (`max_c < 128`).
+fn planRangesBitmask(ranges: []const ConstRange, min_for_64: usize, min_for_128: usize) ?BitmaskPlan {
+    if (ranges.len == 0) return null;
+    var min_c: u64 = std.math.maxInt(u64);
+    var max_c: u64 = 0;
+    for (ranges) |rg| {
+        if (rg.lo > rg.hi) return null;
+        if (rg.lo < min_c) min_c = rg.lo;
+        if (rg.hi > max_c) max_c = rg.hi;
+    }
+    if (max_c < min_c) return null;
+
+    const span = max_c - min_c;
+    if (span < 64) {
+        if (ranges.len < min_for_64) return null;
+        var mask: u64 = 0;
+        for (ranges) |rg| {
+            const lo_bit: u6 = @intCast(rg.lo - min_c);
+            const width: u7 = @intCast(rg.hi - rg.lo + 1);
+            const seg_mask: u64 = if (width == 64)
+                std.math.maxInt(u64)
+            else
+                ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
+            mask |= seg_mask;
+        }
+        if (mask == 0) return null;
+        const all_ones: u64 = if (span == 63) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(span + 1)) - 1;
+        if ((mask & all_ones) == all_ones) {
+            return .{ .contiguous = .{ .min_c = min_c, .max_c = max_c } };
+        }
+        return .{ .single64 = .{ .min_c = min_c, .max_c = max_c, .mask = mask } };
+    }
+
+    if (max_c < 128 and ranges.len >= min_for_128) {
+        var lo_mask: u64 = 0;
+        var hi_mask: u64 = 0;
+        for (ranges) |rg| {
+            if (rg.lo < 64) {
+                const seg_hi = @min(rg.hi, 63);
+                const lo_bit: u6 = @intCast(rg.lo);
+                const width: u7 = @intCast(seg_hi - rg.lo + 1);
+                const seg_mask: u64 = if (width == 64)
+                    std.math.maxInt(u64)
+                else
+                    ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
+                lo_mask |= seg_mask;
+            }
+            if (rg.hi >= 64) {
+                const seg_lo = @max(rg.lo, 64);
+                const lo_bit: u6 = @intCast(seg_lo - 64);
+                const width: u7 = @intCast(rg.hi - seg_lo + 1);
+                const seg_mask: u64 = if (width == 64)
+                    std.math.maxInt(u64)
+                else
+                    ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
+                hi_mask |= seg_mask;
+            }
+        }
+        if (lo_mask == 0 and hi_mask == 0) return null;
+        // Check if the merged union covers `[min_c, max_c]` contiguously (single range check!).
+        const total_pop: u64 = @as(u64, @popCount(lo_mask)) + @as(u64, @popCount(hi_mask));
+        if (total_pop == span + 1) {
+            return .{ .contiguous = .{ .min_c = min_c, .max_c = max_c } };
+        }
+        return .{ .split128 = .{ .max_c = max_c, .lo_mask = lo_mask, .hi_mask = hi_mask } };
+    }
+
+    return null;
+}
+
+/// Emits IR for a validated `BitmaskPlan` appended to the end of `bb`, returning the `.i1` predicate.
+fn emitBitmaskPlan(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    base: InstId,
+    ty: ScalarType,
+    plan: BitmaskPlan,
+) Allocator.Error!InstId {
+    return switch (plan) {
+        .contiguous => |c| try appendRangeCheck(gpa, func, bb, base, ty, c.min_c, c.max_c - c.min_c, false),
+        .single64 => |s| try appendBitmaskTest(gpa, func, bb, base, ty, s.min_c, s.max_c, s.mask),
+        .split128 => |s| try appendSplit128BitmaskTest(gpa, func, bb, base, ty, s.max_c, s.lo_mask, s.hi_mask),
+    };
+}
+
+/// Appends a branchless 128-bit split-bitmask membership test for `base` over `[0, max_c]`
+/// (`max_c < 128`, spanning both `0..63` and `64..127` — e.g., ASCII character classes like
+/// HTTP/1.1 `isTchar` `0x21..0x7e` and control-char classes `1..9, 0xb..0xc, 0xe..0x1f, 0x7f`):
+///   `x64      = zext64(base)`
+///   `in_range = x64 <=u max_c`
+///   `is_lo    = x64 <u 64`
+///   `sel_mask = select(is_lo, lo_mask, hi_mask)`
+///   `bit_set  = ((sel_mask >> (x64 & 63)) & 1) != 0`
+///   `res      = in_range & bit_set`
+/// Zero `.rodata` tables and zero memory loads; on x86_64 `isel` fuses `br_if(res)` into
+/// `cmp $64; cmovb; cmp $max_c; ja miss; bt sel_mask, x64; jc hit` (and strips `& 63` on `shrx`).
+fn appendSplit128BitmaskTest(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    base: InstId,
+    ty: ScalarType,
+    max_c: u64,
+    lo_mask: u64,
+    hi_mask: u64,
+) Allocator.Error!InstId {
+    const x64 = if (ty == .i64)
+        base
+    else
+        try func.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = base } });
+    const c_max = try func.addIconst(gpa, bb, .i64, max_c);
+    const in_range = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = x64, .b = c_max } });
+    const c_64 = try func.addIconst(gpa, bb, .i64, 64);
+    const is_lo = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = x64, .b = c_64 } });
+    const c_lo = try func.addIconst(gpa, bb, .i64, lo_mask);
+    const c_hi = try func.addIconst(gpa, bb, .i64, hi_mask);
+    const sel_mask = try func.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_lo, .t = c_lo, .f = c_hi } });
+    const c_63 = try func.addIconst(gpa, bb, .i64, 63);
+    const bit_idx = try func.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = x64, .b = c_63 } });
+    const shifted = try func.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = sel_mask, .b = bit_idx } });
+    const c_one = try func.addIconst(gpa, bb, .i64, 1);
+    const bit_val = try func.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = shifted, .b = c_one } });
+    const c_zero = try func.addIconst(gpa, bb, .i64, 0);
+    const bit_set = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = bit_val, .b = c_zero } });
+    return try func.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = in_range, .b = bit_set } });
 }
 
 /// Appends a branchless 64-bit bitmask membership test for `base` in `mask` over `[min_c, max_c]`
@@ -1497,8 +1665,8 @@ fn foldOrChainToBitmaskBranches(gpa: Allocator, func: *Func, stats: *Stats) Allo
             const r0 = matchConstRange(func, c0, st.neg0) orelse continue;
             if (st.next_args.len != 0) continue;
 
-            var ranges: [32]ConstRange = undefined;
-            var chain_bbs: [32]BlockId = undefined;
+            var ranges: [64]ConstRange = undefined;
+            var chain_bbs: [64]BlockId = undefined;
             ranges[0] = r0;
             var n_ranges: usize = 1;
             var n_chain: usize = 0;
@@ -1549,30 +1717,10 @@ fn foldOrChainToBitmaskBranches(gpa: Allocator, func: *Func, stats: *Stats) Allo
                 cur_args_empty = (false_args.len == 0);
             }
 
-            if (n_ranges < 3) continue;
-
-            var min_c: u64 = std.math.maxInt(u64);
-            var max_c: u64 = 0;
-            for (ranges[0..n_ranges]) |rg| {
-                if (rg.lo < min_c) min_c = rg.lo;
-                if (rg.hi > max_c) max_c = rg.hi;
-            }
-            if (max_c < min_c or (max_c - min_c) >= 64) continue;
-
-            var mask: u64 = 0;
-            for (ranges[0..n_ranges]) |rg| {
-                const lo_bit: u6 = @intCast(rg.lo - min_c);
-                const width: u7 = @intCast(rg.hi - rg.lo + 1);
-                const seg_mask: u64 = if (width == 64)
-                    std.math.maxInt(u64)
-                else
-                    ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
-                mask |= seg_mask;
-            }
-            if (mask == 0) continue;
+            const plan = planRangesBitmask(ranges[0..n_ranges], 3, 4) orelse continue;
 
             _ = func.blockPtr(bb0).insts.pop(); // remove `tid0` temporarily
-            const bm_cond = try appendBitmaskTest(gpa, func, bb0, r0.base, r0.ty, min_c, max_c, mask);
+            const bm_cond = try emitBitmaskPlan(gpa, func, bb0, r0.base, r0.ty, plan);
             func.instPtr(tid0).data.br_if.cond = bm_cond;
             func.extra.items[pl0 + 0] = @backingInt(st.true_bb);
             func.extra.items[pl0 + 1] = st.true_args.start;
@@ -1598,15 +1746,79 @@ fn foldOrChainToBitmaskBranches(gpa: Allocator, func: *Func, stats: *Stats) Allo
     return changed;
 }
 
+/// Lowers 2-outcome `br_table` terminators (e.g. Zig `switch (c) { '0'...'9', 'A'...'Z', ... => hit, else => miss }`)
+/// where every case targets the exact same `(hit_bb, hit_args)` into a target-independent
+/// 64-bit or 128-bit split bitmask `br_if`. Avoids 18-branch sequential fallback chains on
+/// ASCII character classifiers (`isTchar`, control-char tables) across both x86_64 and AArch64.
+fn foldTwoTargetBrTableToBitmask(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    var changed = false;
+    for (0..func.blocks.items.len) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const blk = func.blockConst(bb);
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_table) continue;
+
+        const view = func.getBrTable(term.data.br_table.payload);
+        if (view.case_count < 3 or view.case_count > 64) continue;
+        const val_id = term.data.br_table.val;
+        const val_ty = func.instConst(val_id).ty;
+        const info = scalarIntMask(val_ty) orelse continue;
+
+        const first_case = view.caseAt(func, 0);
+        const hit_bb = first_case.target;
+        const hit_args = first_case.args;
+        const hit_args_slice = func.extraInsts(hit_args);
+
+        var ranges: [64]ConstRange = undefined;
+        var all_same_hit = true;
+        for (0..view.case_count) |ci| {
+            const c = view.caseAt(func, @intCast(ci));
+            if (c.target != hit_bb or !std.mem.eql(InstId, func.extraInsts(c.args), hit_args_slice)) {
+                all_same_hit = false;
+                break;
+            }
+            if (c.lo > c.hi or c.hi > info.mask) {
+                all_same_hit = false;
+                break;
+            }
+            ranges[ci] = .{ .base = val_id, .ty = val_ty, .lo = c.lo, .hi = c.hi };
+        }
+        if (!all_same_hit) continue;
+
+        const plan = planRangesBitmask(ranges[0..view.case_count], 3, 4) orelse continue;
+        const def_bb = view.default_bb;
+        const def_args = view.default_args;
+
+        // Pop old `br_table`, emit bitmask predicate, and append replacement `br_if`.
+        _ = func.blockPtr(bb).insts.pop();
+        func.instPtr(tid).block = .none;
+        const bm_cond = try emitBitmaskPlan(gpa, func, bb, val_id, val_ty, plan);
+        const new_pl: u32 = @intCast(func.extra.items.len);
+        try func.extra.appendSlice(gpa, &.{
+            @backingInt(hit_bb),
+            hit_args.start,
+            hit_args.len,
+            @backingInt(def_bb),
+            def_args.start,
+            def_args.len,
+        });
+        _ = try func.appendInst(gpa, bb, .br_if, .void, .{ .br_if = .{ .cond = bm_cond, .payload = new_pl } });
+        stats.branches_folded += 1;
+        changed = true;
+    }
+    return changed;
+}
+
 /// Collects constant equality/range leaves of a `.i1` `bit_or` tree on the same `(base, ty)`.
 fn collectBitOrConstRanges(
     func: *const Func,
     id: InstId,
-    out: *[32]ConstRange,
+    out: *[64]ConstRange,
     count: *usize,
     depth: u8,
 ) bool {
-    if (depth > 16 or count.* >= out.len) return false;
+    if (depth > 64 or count.* >= out.len) return false;
     const inst = func.instConst(id);
     if (inst.op == .bit_or and inst.ty == .i1) {
         return collectBitOrConstRanges(func, inst.data.bin.a, out, count, depth + 1) and
@@ -1679,29 +1891,11 @@ fn foldValueRangeAndBitmask(gpa: Allocator, func: *Func, stats: *Stats) Allocato
                         }
                     }
                     if (!has_parent_or) {
-                        var ranges: [32]ConstRange = undefined;
+                        var ranges: [64]ConstRange = undefined;
                         var n_ranges: usize = 0;
-                        if (collectBitOrConstRanges(func, iid, &ranges, &n_ranges, 0) and n_ranges >= 3) {
-                            var min_c: u64 = std.math.maxInt(u64);
-                            var max_c: u64 = 0;
-                            for (ranges[0..n_ranges]) |rg| {
-                                if (rg.lo < min_c) min_c = rg.lo;
-                                if (rg.hi > max_c) max_c = rg.hi;
-                            }
-                            if (max_c >= min_c and (max_c - min_c) < 64) {
-                                var mask: u64 = 0;
-                                for (ranges[0..n_ranges]) |rg| {
-                                    const lo_bit: u6 = @intCast(rg.lo - min_c);
-                                    const width: u7 = @intCast(rg.hi - rg.lo + 1);
-                                    const seg_mask: u64 = if (width == 64)
-                                        std.math.maxInt(u64)
-                                    else
-                                        ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
-                                    mask |= seg_mask;
-                                }
-                                if (mask != 0) {
-                                    replacement = try appendBitmaskTest(gpa, func, bb, ranges[0].base, ranges[0].ty, min_c, max_c, mask);
-                                }
+                        if (collectBitOrConstRanges(func, iid, &ranges, &n_ranges, 0)) {
+                            if (planRangesBitmask(ranges[0..n_ranges], 3, 4)) |plan| {
+                                replacement = try emitBitmaskPlan(gpa, func, bb, ranges[0].base, ranges[0].ty, plan);
                             }
                         }
                     }

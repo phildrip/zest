@@ -28813,7 +28813,7 @@ test "Wave B Rank 2A & 4A: pure-SysV 16B frame_layout, low-use remat over fresh 
     const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
 
     // 1. Cache format version bumped for Wave B MIR changes.
-    try testing.expectEqual(@as(u32, 25), func_cache.CACHE_FORMAT_VERSION);
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 25);
 
     // 2. Pure-SysV caller with `has_avx = true` needs ONLY 16B stack alignment (no dynamic `and $-32`),
     //    whereas Zig `.auto` caller with `has_avx = true` still gets 32B dynamic alignment.
@@ -28976,4 +28976,486 @@ test "Wave B Rank 2A & 4A: pure-SysV 16B frame_layout, low-use remat over fresh 
         defer alloc_loop.deinit(gpa);
         try testing.expect(alloc_loop.vreg_homes[hc.index()] == .reg);
     }
+}
+
+test "Wave C Rank 5: 64-bit & 128-bit split bitmask folding for char branch chains and 2-target br_table" {
+    const gpa = testing.allocator;
+
+    const buildCharChainFunc = struct {
+        const RangeSpec = struct { lo: u8, hi: u8 };
+
+        fn buildChain(alloc: std.mem.Allocator, name: []const u8, specs: []const RangeSpec) !Func {
+            var f = Func.init(name, .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+
+            var test_bbs = try alloc.alloc(ir.BlockId, specs.len);
+            defer alloc.free(test_bbs);
+            for (0..specs.len) |i| test_bbs[i] = try f.addBlock(alloc);
+            const bb_hit = try f.addBlock(alloc);
+            const bb_miss = try f.addBlock(alloc);
+
+            const c_param = try f.addBlockParam(alloc, test_bbs[0], .i8);
+            for (specs, 0..) |sp, i| {
+                const cur = test_bbs[i];
+                const next_bb = if (i + 1 < specs.len) test_bbs[i + 1] else bb_miss;
+                const cond = if (sp.lo == sp.hi) blk_eq: {
+                    const ck = try f.addIconst(alloc, cur, .i8, sp.lo);
+                    break :blk_eq try f.appendInst(alloc, cur, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c_param, .b = ck } });
+                } else blk_rg: {
+                    const clo = try f.addIconst(alloc, cur, .i8, sp.lo);
+                    const diff = try f.appendInst(alloc, cur, .sub, .i8, .{ .bin = .{ .a = c_param, .b = clo } });
+                    const cspan = try f.addIconst(alloc, cur, .i8, sp.hi - sp.lo);
+                    break :blk_rg try f.appendInst(alloc, cur, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = diff, .b = cspan } });
+                };
+                _ = try f.addBrIf(alloc, cur, cond, bb_hit, &.{}, next_bb, &.{});
+            }
+
+            const k1 = try f.addIconst(alloc, bb_hit, .i64, 1);
+            _ = try f.addRet(alloc, bb_hit, &.{k1});
+            const k0 = try f.addIconst(alloc, bb_miss, .i64, 0);
+            _ = try f.addRet(alloc, bb_miss, &.{k0});
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    };
+
+    // 1. 4-case Tokenizer control-char chain (`1..9`, `0xb..0xc`, `0xe..0x1f`, `0x7f`) -> 128-bit split bitmask.
+    {
+        const specs = [_]buildCharChainFunc.RangeSpec{
+            .{ .lo = 0x01, .hi = 0x09 },
+            .{ .lo = 0x0b, .hi = 0x0c },
+            .{ .lo = 0x0e, .hi = 0x1f },
+            .{ .lo = 0x7f, .hi = 0x7f },
+        };
+        var orig = try buildCharChainFunc.buildChain(gpa, "ctrl_chars_orig", &specs);
+        defer orig.deinit(gpa);
+        var opt = try buildCharChainFunc.buildChain(gpa, "ctrl_chars_opt", &specs);
+        defer opt.deinit(gpa);
+
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        var br_count: usize = 0;
+        var has_select = false;
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                const op = opt.instConst(iid).op;
+                if (op == .br_if) br_count += 1;
+                if (op == .select) has_select = true;
+            }
+        }
+        try testing.expect(br_count <= 1);
+        try testing.expect(has_select);
+
+        for (0..256) |b| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{b});
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{b});
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 2. Full 18-case HTTP/1.1 `isTchar` branch chain (`0..9`, `A..Z`, `a..z`, `!#$%&'*+-.^_`|~`) -> 128-bit split bitmask.
+    {
+        const specs = [_]buildCharChainFunc.RangeSpec{
+            .{ .lo = '0', .hi = '9' },
+            .{ .lo = 'A', .hi = 'Z' },
+            .{ .lo = 'a', .hi = 'z' },
+            .{ .lo = '!', .hi = '!' },
+            .{ .lo = '#', .hi = '#' },
+            .{ .lo = '$', .hi = '$' },
+            .{ .lo = '%', .hi = '%' },
+            .{ .lo = '&', .hi = '&' },
+            .{ .lo = '\'', .hi = '\'' },
+            .{ .lo = '*', .hi = '*' },
+            .{ .lo = '+', .hi = '+' },
+            .{ .lo = '-', .hi = '-' },
+            .{ .lo = '.', .hi = '.' },
+            .{ .lo = '^', .hi = '^' },
+            .{ .lo = '_', .hi = '_' },
+            .{ .lo = '`', .hi = '`' },
+            .{ .lo = '|', .hi = '|' },
+            .{ .lo = '~', .hi = '~' },
+        };
+        var orig = try buildCharChainFunc.buildChain(gpa, "http_istchar_orig", &specs);
+        defer orig.deinit(gpa);
+        var opt = try buildCharChainFunc.buildChain(gpa, "http_istchar_opt", &specs);
+        defer opt.deinit(gpa);
+
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        var br_count: usize = 0;
+        var has_select = false;
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                const op = opt.instConst(iid).op;
+                if (op == .br_if) br_count += 1;
+                if (op == .select) has_select = true;
+            }
+        }
+        try testing.expect(br_count <= 1);
+        try testing.expect(has_select);
+
+        for (0..256) |b| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{b});
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{b});
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 3. Small 64-bit span chain (`'a'..'z'`, `'_'`, `'^'`) collapses to single 64-bit bitmask (no split select).
+    {
+        const specs = [_]buildCharChainFunc.RangeSpec{
+            .{ .lo = 'a', .hi = 'z' },
+            .{ .lo = '_', .hi = '_' },
+            .{ .lo = '^', .hi = '^' },
+        };
+        var orig = try buildCharChainFunc.buildChain(gpa, "ident_64_orig", &specs);
+        defer orig.deinit(gpa);
+        var opt = try buildCharChainFunc.buildChain(gpa, "ident_64_opt", &specs);
+        defer opt.deinit(gpa);
+
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        var br_count: usize = 0;
+        var has_shr = false;
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                const op = opt.instConst(iid).op;
+                if (op == .br_if) br_count += 1;
+                if (op == .shr_u) has_shr = true;
+            }
+        }
+        try testing.expect(br_count <= 1);
+        try testing.expect(has_shr);
+
+        for (0..256) |b| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{b});
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{b});
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 4. 2-target `br_table` (`switch`) for HTTP/1.1 `isTchar` collapses to 128-bit split bitmask.
+    {
+        const buildTcharSwitch = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("http_istchar_br_table", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i64);
+                const bb0 = try f.addBlock(alloc);
+                const bb_hit = try f.addBlock(alloc);
+                const bb_miss = try f.addBlock(alloc);
+                const c = try f.addBlockParam(alloc, bb0, .i8);
+                const cases = [_]Func.SwitchCaseInput{
+                    .{ .lo = '0', .hi = '9', .target = bb_hit, .args = &.{} },
+                    .{ .lo = 'A', .hi = 'Z', .target = bb_hit, .args = &.{} },
+                    .{ .lo = 'a', .hi = 'z', .target = bb_hit, .args = &.{} },
+                    .{ .lo = '!', .hi = '!', .target = bb_hit, .args = &.{} },
+                    .{ .lo = '#', .hi = '\'', .target = bb_hit, .args = &.{} },
+                    .{ .lo = '*', .hi = '+', .target = bb_hit, .args = &.{} },
+                    .{ .lo = '-', .hi = '.', .target = bb_hit, .args = &.{} },
+                    .{ .lo = '^', .hi = '`', .target = bb_hit, .args = &.{} },
+                    .{ .lo = '|', .hi = '|', .target = bb_hit, .args = &.{} },
+                    .{ .lo = '~', .hi = '~', .target = bb_hit, .args = &.{} },
+                };
+                _ = try f.addBrTable(alloc, bb0, c, bb_miss, &.{}, &cases);
+                const k1 = try f.addIconst(alloc, bb_hit, .i64, 1);
+                _ = try f.addRet(alloc, bb_hit, &.{k1});
+                const k0 = try f.addIconst(alloc, bb_miss, .i64, 0);
+                _ = try f.addRet(alloc, bb_miss, &.{k0});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildTcharSwitch(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildTcharSwitch(gpa);
+        defer opt.deinit(gpa);
+
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        var has_br_table = false;
+        var has_shr = false;
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                const op = opt.instConst(iid).op;
+                if (op == .br_table) has_br_table = true;
+                if (op == .shr_u) has_shr = true;
+            }
+        }
+        try testing.expect(!has_br_table);
+        try testing.expect(has_shr);
+
+        for (0..256) |b| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{b});
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{b});
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 5. Negative guards: side effect in intermediate block, mismatched `hit_bb` args,
+    //    and values >= 128 with span >= 64 MUST NOT transform.
+    {
+        // 5a. Side effect (`store`) in intermediate block.
+        var f_se = Func.init("chain_side_effect_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f_se.deinit(gpa);
+        try f_se.addRetType(gpa, .i64);
+        const b0 = try f_se.addBlock(gpa);
+        const b1 = try f_se.addBlock(gpa);
+        const b2 = try f_se.addBlock(gpa);
+        const b3 = try f_se.addBlock(gpa);
+        const bh = try f_se.addBlock(gpa);
+        const bm = try f_se.addBlock(gpa);
+        const c = try f_se.addBlockParam(gpa, b0, .i8);
+        const p = try f_se.addBlockParam(gpa, b0, .ptr);
+        const k10 = try f_se.addIconst(gpa, b0, .i8, 10);
+        const cmp0 = try f_se.appendInst(gpa, b0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = k10 } });
+        _ = try f_se.addBrIf(gpa, b0, cmp0, bh, &.{}, b1, &.{});
+        const k20 = try f_se.addIconst(gpa, b1, .i8, 20);
+        _ = try f_se.appendInst(gpa, b1, .store, .void, .{ .store = .{ .ptr = p, .val = k20, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const cmp1 = try f_se.appendInst(gpa, b1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = k20 } });
+        _ = try f_se.addBrIf(gpa, b1, cmp1, bh, &.{}, b2, &.{});
+        const k30 = try f_se.addIconst(gpa, b2, .i8, 30);
+        const cmp2 = try f_se.appendInst(gpa, b2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = k30 } });
+        _ = try f_se.addBrIf(gpa, b2, cmp2, bh, &.{}, b3, &.{});
+        const k120 = try f_se.addIconst(gpa, b3, .i8, 120);
+        const cmp3 = try f_se.appendInst(gpa, b3, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = k120 } });
+        _ = try f_se.addBrIf(gpa, b3, cmp3, bh, &.{}, bm, &.{});
+        const r1 = try f_se.addIconst(gpa, bh, .i64, 1);
+        _ = try f_se.addRet(gpa, bh, &.{r1});
+        const r0 = try f_se.addIconst(gpa, bm, .i64, 0);
+        _ = try f_se.addRet(gpa, bm, &.{r0});
+        try verify_mod.verify(gpa, &f_se);
+
+        _ = try simplify_cfg.run(gpa, &f_se);
+        try verify_mod.verify(gpa, &f_se);
+        var has_store = false;
+        var has_shr = false;
+        for (f_se.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                if (f_se.instConst(iid).op == .store) has_store = true;
+                if (f_se.instConst(iid).op == .shr_u) has_shr = true;
+            }
+        }
+        try testing.expect(has_store);
+        try testing.expect(!has_shr);
+
+        // 5b. Values >= 128 with span >= 64 (`0x10, 0x20, 0x30, 0x90`) MUST NOT fold to bitmask.
+        const hi_specs = [_]buildCharChainFunc.RangeSpec{
+            .{ .lo = 0x10, .hi = 0x10 },
+            .{ .lo = 0x20, .hi = 0x20 },
+            .{ .lo = 0x30, .hi = 0x30 },
+            .{ .lo = 0x90, .hi = 0x90 },
+        };
+        var f_hi = try buildCharChainFunc.buildChain(gpa, "chain_ge128_guard", &hi_specs);
+        defer f_hi.deinit(gpa);
+        _ = try simplify_cfg.run(gpa, &f_hi);
+        try verify_mod.verify(gpa, &f_hi);
+        var hi_br: usize = 0;
+        for (f_hi.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                if (f_hi.instConst(iid).op == .br_if) hi_br += 1;
+            }
+        }
+        try testing.expect(hi_br >= 2);
+
+        // 5c. Mismatched `hit_bb` args MUST NOT collapse chain across the mismatch.
+        var f_ma = Func.init("chain_mismatch_args_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f_ma.deinit(gpa);
+        try f_ma.addRetType(gpa, .i64);
+        const m0 = try f_ma.addBlock(gpa);
+        const m1 = try f_ma.addBlock(gpa);
+        const m2 = try f_ma.addBlock(gpa);
+        const m3 = try f_ma.addBlock(gpa);
+        const mh = try f_ma.addBlock(gpa);
+        const mm = try f_ma.addBlock(gpa);
+        const mc = try f_ma.addBlockParam(gpa, m0, .i8);
+        const a1 = try f_ma.addIconst(gpa, m0, .i64, 1);
+        const a2 = try f_ma.addIconst(gpa, m0, .i64, 2);
+        const mh_p = try f_ma.addBlockParam(gpa, mh, .i64);
+        const mc0 = try f_ma.appendInst(gpa, m0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mc, .b = try f_ma.addIconst(gpa, m0, .i8, 10) } });
+        _ = try f_ma.addBrIf(gpa, m0, mc0, mh, &.{a1}, m1, &.{});
+        const mc1 = try f_ma.appendInst(gpa, m1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mc, .b = try f_ma.addIconst(gpa, m1, .i8, 20) } });
+        _ = try f_ma.addBrIf(gpa, m1, mc1, mh, &.{a2}, m2, &.{});
+        const mc2 = try f_ma.appendInst(gpa, m2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mc, .b = try f_ma.addIconst(gpa, m2, .i8, 30) } });
+        _ = try f_ma.addBrIf(gpa, m2, mc2, mh, &.{a1}, m3, &.{});
+        const mc3 = try f_ma.appendInst(gpa, m3, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mc, .b = try f_ma.addIconst(gpa, m3, .i8, 120) } });
+        _ = try f_ma.addBrIf(gpa, m3, mc3, mh, &.{a1}, mm, &.{});
+        _ = try f_ma.addRet(gpa, mh, &.{mh_p});
+        _ = try f_ma.addRet(gpa, mm, &.{try f_ma.addIconst(gpa, mm, .i64, 0)});
+        try verify_mod.verify(gpa, &f_ma);
+
+        _ = try simplify_cfg.run(gpa, &f_ma);
+        try verify_mod.verify(gpa, &f_ma);
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 1 }, eval_mod.evalSsaFunc(&f_ma, &.{10})));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 2 }, eval_mod.evalSsaFunc(&f_ma, &.{20})));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 1 }, eval_mod.evalSsaFunc(&f_ma, &.{120})));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 0 }, eval_mod.evalSsaFunc(&f_ma, &.{99})));
+    }
+}
+
+test "Wave C Rank 6B: multi-exit counted loop rotation with early-exit landing pad & multi-pred preheader" {
+    const gpa = testing.allocator;
+
+    // 1. `mandelbrot`-shaped loop with an intermediate early-exit landing pad `bb_break`
+    //    (dominated by `bb_body`, NOT in `in_loop` because it never reaches the latch)
+    //    merging into `bb_exit`, where `bb_exit` directly uses header param `it`!
+    {
+        const buildMandelLandingPad = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("rotate_mandel_landing_pad", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i64);
+
+                const bb_entry = try f.addBlock(alloc);
+                const bb_hdr = try f.addBlock(alloc);
+                const bb_body = try f.addBlock(alloc);
+                const bb_break = try f.addBlock(alloc);
+                const bb_latch = try f.addBlock(alloc);
+                const bb_exit = try f.addBlock(alloc);
+
+                const max_it = try f.addBlockParam(alloc, bb_entry, .i64);
+                const thresh = try f.addBlockParam(alloc, bb_entry, .i64);
+                const c0 = try f.addIconst(alloc, bb_entry, .i64, 0);
+                const c1 = try f.addIconst(alloc, bb_entry, .i64, 1);
+                const c100 = try f.addIconst(alloc, bb_entry, .i64, 100);
+                _ = try f.addJmp(alloc, bb_entry, bb_hdr, &.{ c0, c0 });
+
+                const it = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const acc = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const lt = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = it, .b = max_it } });
+                _ = try f.addBrIf(alloc, bb_hdr, lt, bb_body, &.{}, bb_exit, &.{c0});
+
+                const esc = try f.appendInst(alloc, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = acc, .b = thresh } });
+                _ = try f.addBrIf(alloc, bb_body, esc, bb_break, &.{}, bb_latch, &.{});
+
+                // Intermediate landing pad outside `in_loop` computing an early-exit bonus.
+                const bonus = try f.appendInst(alloc, bb_break, .add, .i64, .{ .bin = .{ .a = acc, .b = c100 } });
+                _ = try f.addJmp(alloc, bb_break, bb_exit, &.{bonus});
+
+                const acc_n = try f.appendInst(alloc, bb_latch, .add, .i64, .{ .bin = .{ .a = acc, .b = it } });
+                const it_n = try f.appendInst(alloc, bb_latch, .add, .i64, .{ .bin = .{ .a = it, .b = c1 } });
+                _ = try f.addJmp(alloc, bb_latch, bb_hdr, &.{ it_n, acc_n });
+
+                const exit_tag = try f.addBlockParam(alloc, bb_exit, .i64);
+                const res = try f.appendInst(alloc, bb_exit, .add, .i64, .{ .bin = .{ .a = it, .b = exit_tag } });
+                _ = try f.addRet(alloc, bb_exit, &.{res});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildMandelLandingPad(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildMandelLandingPad(gpa);
+        defer opt.deinit(gpa);
+
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const rotated = try licm.rotateLoops(gpa, &opt, &cfg);
+        try testing.expectEqual(@as(u32, 1), rotated);
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &opt);
+        try testing.expectEqual(@as(usize, 1), cfg.loops.len);
+        for (cfg.loopLatches(cfg_mod.LoopId.fromIndex(0))) |lbb| {
+            try testing.expectEqual(ir.Opcode.br_if, opt.instConst(opt.blockConst(lbb).terminator().?).op);
+        }
+
+        for ([_]struct { u64, u64 }{ .{ 0, 10 }, .{ 1, 10 }, .{ 10, 0 }, .{ 10, 5 }, .{ 256, 40 }, .{ 256, 100000 } }) |pair| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{ pair[0], pair[1] });
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{ pair[0], pair[1] });
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 2. Multi-exit counted loop entered from an `if/else` diamond (2 outside predecessors to `bb_hdr`).
+    {
+        const buildDiamondPreLoop = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("rotate_multi_pred_preheader", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i64);
+
+                const bb_entry = try f.addBlock(alloc);
+                const bb_left = try f.addBlock(alloc);
+                const bb_right = try f.addBlock(alloc);
+                const bb_hdr = try f.addBlock(alloc);
+                const bb_body = try f.addBlock(alloc);
+                const bb_latch = try f.addBlock(alloc);
+                const bb_exit = try f.addBlock(alloc);
+
+                const sel = try f.addBlockParam(alloc, bb_entry, .i64);
+                const max_it = try f.addBlockParam(alloc, bb_entry, .i64);
+                const thresh = try f.addBlockParam(alloc, bb_entry, .i64);
+                const c0 = try f.addIconst(alloc, bb_entry, .i64, 0);
+                const c1 = try f.addIconst(alloc, bb_entry, .i64, 1);
+                const c3 = try f.addIconst(alloc, bb_entry, .i64, 3);
+                const is_zero = try f.appendInst(alloc, bb_entry, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = sel, .b = c0 } });
+                _ = try f.addBrIf(alloc, bb_entry, is_zero, bb_left, &.{}, bb_right, &.{});
+
+                _ = try f.addJmp(alloc, bb_left, bb_hdr, &.{ c0, c0 });
+                _ = try f.addJmp(alloc, bb_right, bb_hdr, &.{ c1, c3 });
+
+                const it = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const acc = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const lt = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = it, .b = max_it } });
+                _ = try f.addBrIf(alloc, bb_hdr, lt, bb_body, &.{}, bb_exit, &.{});
+
+                const esc = try f.appendInst(alloc, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = acc, .b = thresh } });
+                _ = try f.addBrIf(alloc, bb_body, esc, bb_exit, &.{}, bb_latch, &.{});
+
+                const acc_n = try f.appendInst(alloc, bb_latch, .add, .i64, .{ .bin = .{ .a = acc, .b = it } });
+                const it_n = try f.appendInst(alloc, bb_latch, .add, .i64, .{ .bin = .{ .a = it, .b = c1 } });
+                _ = try f.addJmp(alloc, bb_latch, bb_hdr, &.{ it_n, acc_n });
+
+                const out = try f.appendInst(alloc, bb_exit, .add, .i64, .{ .bin = .{ .a = it, .b = acc } });
+                _ = try f.addRet(alloc, bb_exit, &.{out});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildDiamondPreLoop(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildDiamondPreLoop(gpa);
+        defer opt.deinit(gpa);
+
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const rotated = try licm.rotateLoops(gpa, &opt, &cfg);
+        try testing.expectEqual(@as(u32, 1), rotated);
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &opt);
+        try testing.expectEqual(@as(usize, 1), cfg.loops.len);
+        for (cfg.loopLatches(cfg_mod.LoopId.fromIndex(0))) |lbb| {
+            try testing.expectEqual(ir.Opcode.br_if, opt.instConst(opt.blockConst(lbb).terminator().?).op);
+        }
+
+        for ([_]struct { u64, u64, u64 }{
+            .{ 0, 0, 10 },
+            .{ 1, 0, 10 },
+            .{ 0, 10, 5 },
+            .{ 1, 10, 5 },
+            .{ 0, 20, 100 },
+            .{ 1, 20, 100 },
+        }) |t| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{ t[0], t[1], t[2] });
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{ t[0], t[1], t[2] });
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 3. Cache format version bumped for Wave C.
+    try testing.expectEqual(@as(u32, 26), func_cache.CACHE_FORMAT_VERSION);
 }
