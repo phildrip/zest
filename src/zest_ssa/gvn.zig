@@ -989,10 +989,12 @@ const GvnCtx = struct {
                     return null;
                 }
                 if (b_i.op == .iconst and b_i.data.imm64 == 0) return a_id;
-                // Reassociate constant offsets: `add(add(x, c1), c2) -> add(x, c1 +% c2)` and
-                // `add(sub(x, c1), c2) -> add(x, c2 -% c1)`. Exact in wrapping modular arithmetic;
-                // collapses chained IV increments in unrolled loops so `isel` folds `shl(add(i, k), s)`
-                // directly into SIB displacements instead of keeping intermediate IVs live.
+                // Reassociate constant offsets:
+                // - `add(add(x, c1), c2) -> add(x, c1 +% c2)`
+                // - `add(sub(x, c1), c2) -> add(x, c2 -% c1)`
+                // - `add(sub(c1, x), c2) -> sub(c1 +% c2, x)` (or `neg(x)` when `c1 +% c2 == 0`)
+                // Exact in wrapping modular arithmetic for all integer widths; collapses chained
+                // IV increments in unrolled loops and `AllocSetFreeIndex`'s `31 - clz(x) + C`.
                 if (b_i.op == .iconst and (a_i.op == .add or a_i.op == .sub)) {
                     const a_rhs = self.func.instConst(a_i.data.bin.b);
                     if (a_rhs.op == .iconst) {
@@ -1012,6 +1014,27 @@ const GvnCtx = struct {
                         m.data = .{ .bin = .{ .a = base, .b = sum_c } };
                         self.stats.insts_simplified += 1;
                         return null;
+                    } else if (a_i.op == .sub) {
+                        const a_lhs = self.func.instConst(a_i.data.bin.a);
+                        if (a_lhs.op == .iconst) {
+                            const ty = inst.ty;
+                            const x_id = a_i.data.bin.b;
+                            const c_new = (a_lhs.data.imm64 +% b_i.data.imm64) & mask;
+                            if (c_new == 0) {
+                                if (ty == .i1) return x_id;
+                                const m = self.func.instPtr(iid);
+                                m.op = .neg;
+                                m.data = .{ .un = .{ .a = x_id } };
+                                self.stats.insts_simplified += 1;
+                                return null;
+                            }
+                            const new_c = try self.getOrCreateHoistedIconst(ty, c_new);
+                            const m = self.func.instPtr(iid);
+                            m.op = .sub;
+                            m.data = .{ .bin = .{ .a = new_c, .b = x_id } };
+                            self.stats.insts_simplified += 1;
+                            return null;
+                        }
                     }
                 }
                 // Rotate recognition: `add(shl(x, k), shr_u(x, W-k))` -> `rotl(x, k)`
@@ -1052,6 +1075,79 @@ const GvnCtx = struct {
                             self.stats.insts_simplified += 1;
                             return null;
                         }
+                    }
+                } else if (a_i.op == .sub and b_i.op == .iconst) {
+                    // Reassociate constant offsets in two's-complement modular arithmetic:
+                    // - `sub(sub(c1, x), c2) -> sub(c1 -% c2, x)` (collapses `AllocSetFreeIndex`'s
+                    //   `31 - lzcnt(size - 1) - 2` directly to `29 - lzcnt(size - 1)`!)
+                    // - `sub(sub(x, c1), c2) -> sub(x, c1 +% c2)` (or `x` when `c1 +% c2 == 0`).
+                    const ty = inst.ty;
+                    const a_lhs = self.func.instConst(a_i.data.bin.a);
+                    const a_rhs = self.func.instConst(a_i.data.bin.b);
+                    if (a_lhs.op == .iconst) {
+                        const x_id = a_i.data.bin.b;
+                        const c_new = (a_lhs.data.imm64 -% b_i.data.imm64) & mask;
+                        if (c_new == 0) {
+                            if (ty == .i1) return x_id;
+                            const m = self.func.instPtr(iid);
+                            m.op = .neg;
+                            m.data = .{ .un = .{ .a = x_id } };
+                            self.stats.insts_simplified += 1;
+                            return null;
+                        }
+                        const new_c = try self.getOrCreateHoistedIconst(ty, c_new);
+                        const m = self.func.instPtr(iid);
+                        m.op = .sub;
+                        m.data = .{ .bin = .{ .a = new_c, .b = x_id } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    } else if (a_rhs.op == .iconst) {
+                        const x_id = a_i.data.bin.a;
+                        const c_sum = (a_rhs.data.imm64 +% b_i.data.imm64) & mask;
+                        if (c_sum == 0) return x_id;
+                        if (isBlockParamBackedgeStep(self.func, bb, a_id, x_id)) return null;
+                        const sum_c = try self.getOrCreateHoistedIconst(ty, c_sum);
+                        const m = self.func.instPtr(iid);
+                        m.data = .{ .bin = .{ .a = x_id, .b = sum_c } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    }
+                } else if (a_i.op == .iconst and b_i.op == .sub) {
+                    // `sub(c2, sub(c1, x)) -> add(x, c2 -% c1)` (or `x` when `c2 == c1`).
+                    const b_lhs = self.func.instConst(b_i.data.bin.a);
+                    if (b_lhs.op == .iconst) {
+                        const ty = inst.ty;
+                        const x_id = b_i.data.bin.b;
+                        const diff = (a_i.data.imm64 -% b_lhs.data.imm64) & mask;
+                        if (diff == 0) return x_id;
+                        const diff_c = try self.getOrCreateHoistedIconst(ty, diff);
+                        const m = self.func.instPtr(iid);
+                        m.op = .add;
+                        m.data = .{ .bin = .{ .a = x_id, .b = diff_c } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    }
+                } else if (a_i.op == .iconst and b_i.op == .add) {
+                    // `sub(c2, add(x, c1)) -> sub(c2 -% c1, x)` (or `neg(x)` when `c2 == c1`).
+                    const b_rhs = self.func.instConst(b_i.data.bin.b);
+                    if (b_rhs.op == .iconst) {
+                        const ty = inst.ty;
+                        const x_id = b_i.data.bin.a;
+                        const diff = (a_i.data.imm64 -% b_rhs.data.imm64) & mask;
+                        if (diff == 0) {
+                            if (ty == .i1) return x_id;
+                            const m = self.func.instPtr(iid);
+                            m.op = .neg;
+                            m.data = .{ .un = .{ .a = x_id } };
+                            self.stats.insts_simplified += 1;
+                            return null;
+                        }
+                        const diff_c = try self.getOrCreateHoistedIconst(ty, diff);
+                        const m = self.func.instPtr(iid);
+                        m.op = .sub;
+                        m.data = .{ .bin = .{ .a = diff_c, .b = x_id } };
+                        self.stats.insts_simplified += 1;
+                        return null;
                     }
                 }
             },

@@ -29652,8 +29652,8 @@ test "Wave D1: min_for_128=6 threshold and masked br_table state-machine jump-th
         try testing.expectEqual(@as(u64, 5), eval_mod.evalSsaFunc(&f, &.{ 0x45, 0 }).ok);
     }
 
-    // 4. Cache format version bumped for Wave D.
-    try testing.expectEqual(@as(u32, 27), func_cache.CACHE_FORMAT_VERSION);
+    // 4. Cache format version bumped for Wave D (and subsequent waves).
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 27);
 }
 
 test "Wave D5.1: GVN signed power-of-2 division strength reduction (div_s)" {
@@ -29924,5 +29924,343 @@ test "Wave E1: large constant array memset and counted-loop struct splat IR shap
         }
         const f32_bits: u64 = @as(u32, @bitCast(@as(f32, 3.5)));
         try testing.expectEqual(f32_bits, eval_mod.evalSsaFunc(&f, &.{f32_bits}).ok);
+    }
+}
+
+test "Wave F4.1: GVN constant reassociation for add/sub with sub(C1, x) (AllocSetFreeIndex)" {
+    const gpa = testing.allocator;
+
+    // 1. `sub(sub(31, clz(x)), 2)` -> `sub(29, clz(x))` (`AllocSetFreeIndex` shape).
+    {
+        var f = Func.init("allocset_free_index_fold", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const lz = try f.appendInst(gpa, bb0, .clz, .i32, .{ .un = .{ .a = x } });
+        const c31 = try f.addIconst(gpa, bb0, .i32, 31);
+        const c2 = try f.addIconst(gpa, bb0, .i32, 2);
+        const s1 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = c31, .b = lz } });
+        const s2 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = s1, .b = c2 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var sub_count: usize = 0;
+        var saw_29 = false;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            const inst = f.instConst(iid);
+            if (inst.op == .sub) {
+                sub_count += 1;
+                const lhs = f.instConst(inst.data.bin.a);
+                if (lhs.op == .iconst and lhs.data.imm64 == 29) saw_29 = true;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), sub_count);
+        try testing.expect(saw_29);
+
+        for ([_]u32{ 1, 7, 8, 15, 16, 1024, 0x8000_0000, 0xffff_ffff }) |v| {
+            const expected: u32 = (31 -% @as(u32, @clz(v))) -% 2;
+            try testing.expectEqual(@as(u64, expected), eval_mod.evalSsaFunc(&f, &.{v}).ok);
+        }
+    }
+
+    // 2. `add(sub(10, x), 5)` -> `sub(15, x)` and `add(sub(10, x), -10)` -> `neg(x)`.
+    {
+        var f = Func.init("add_sub_c1_fold", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const c5 = try f.addIconst(gpa, bb0, .i32, 5);
+        const s1 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = c10, .b = x } });
+        const a1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s1, .b = c5 } });
+        _ = try f.addRet(gpa, bb0, &.{a1});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var add_count: usize = 0;
+        var sub_count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            const op = f.instConst(iid).op;
+            if (op == .add) add_count += 1;
+            if (op == .sub) sub_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), add_count);
+        try testing.expectEqual(@as(usize, 1), sub_count);
+        for ([_]u32{ 0, 1, 15, 100, 0xffff_ffff }) |v| {
+            try testing.expectEqual(@as(u64, (10 -% v) +% 5), eval_mod.evalSsaFunc(&f, &.{v}).ok);
+        }
+    }
+
+    // 3. `sub(sub(5, x), 5)` -> `neg(x)` (zero-constant cancel).
+    {
+        var f = Func.init("sub_sub_zero_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c5 = try f.addIconst(gpa, bb0, .i32, 5);
+        const s1 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = c5, .b = x } });
+        const s2 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = s1, .b = c5 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var neg_count: usize = 0;
+        var sub_count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            const op = f.instConst(iid).op;
+            if (op == .neg) neg_count += 1;
+            if (op == .sub) sub_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), neg_count);
+        try testing.expectEqual(@as(usize, 0), sub_count);
+        for ([_]u32{ 0, 1, 5, 0x8000_0000, 0xffff_ffff }) |v| {
+            try testing.expectEqual(@as(u64, 0 -% v), eval_mod.evalSsaFunc(&f, &.{v}).ok);
+        }
+    }
+
+    // 4. `sub(sub(x, 3), 4)` -> `sub(x, 7)` and wrapping cancellation `sub(sub(x, 0xffff_fffe), 2)` -> `x`.
+    {
+        var f = Func.init("sub_sub_rhs_fold", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c3 = try f.addIconst(gpa, bb0, .i32, 3);
+        const c4 = try f.addIconst(gpa, bb0, .i32, 4);
+        const s1 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = x, .b = c3 } });
+        const s2 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = s1, .b = c4 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var sub_count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .sub) sub_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), sub_count);
+        for ([_]u32{ 0, 7, 42, 0xffff_ffff }) |v| {
+            try testing.expectEqual(@as(u64, v -% 7), eval_mod.evalSsaFunc(&f, &.{v}).ok);
+        }
+    }
+
+    // 5. `sub(10, sub(3, x))` -> `add(x, 7)` and `sub(10, add(x, 3))` -> `sub(7, x)`.
+    {
+        var f = Func.init("sub_const_nested_fold", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const c3 = try f.addIconst(gpa, bb0, .i32, 3);
+        const s1 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = c3, .b = x } });
+        const s2 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = c10, .b = s1 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var sub_count: usize = 0;
+        var add_count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            const op = f.instConst(iid).op;
+            if (op == .sub) sub_count += 1;
+            if (op == .add) add_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), sub_count);
+        try testing.expectEqual(@as(usize, 1), add_count);
+        for ([_]u32{ 0, 3, 10, 0xffff_ffff }) |v| {
+            try testing.expectEqual(@as(u64, v +% 7), eval_mod.evalSsaFunc(&f, &.{v}).ok);
+        }
+    }
+}
+
+test "Wave F1: x86_64 frame_layout true omit_frame_pointer & func_cache key/version" {
+    const gpa = testing.allocator;
+
+    // 1. 1-callee-saved SysV caller (`palloc0`/`MemoryContextReset` shape):
+    //    `ret_addr (8) + push rbx (8) = 16` -> `!has_frame`, `sub_rsp_bytes == 0`!
+    {
+        var f = Func.init("ofp_1saved_caller", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        var layout = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = @as(u64, 1) << 2, // rbx
+            .outgoing_calls = .c_abi_only,
+            .omit_frame_pointer = true,
+        });
+        defer layout.deinit(gpa);
+        try testing.expect(!layout.has_frame);
+        try testing.expect(!layout.needs_dynamic_align);
+        try testing.expectEqual(@as(u8, 1), layout.saved_gp_count);
+        try testing.expectEqual(@as(u32, 8), layout.saved_bytes);
+        try testing.expectEqual(@as(u32, 0), layout.sub_rsp_bytes);
+        try testing.expectEqual(@as(u32, 0), layout.call_stack_aligned);
+        try testing.expectEqual(@as(i32, 16), layout.arg_addr_base_disp);
+        try testing.expectEqual(@as(u32, 16), layout.totalStackBytes(0));
+    }
+
+    // 2. 2-callee-saved SysV caller + 8B local slot + unused 0B slot + incoming stack param:
+    //    `[rsp+0..8)` local slot, `sub_rsp = 8`, `saved = 16`, `ret_addr = 8` -> `arg_addr_base = 32`!
+    {
+        var f = Func.init("ofp_2saved_slot_arg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        _ = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        _ = try f.addSlot(gpa, .{ .size = 0, .alignment = 1 });
+        var layout = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = (@as(u64, 1) << 2) | (@as(u64, 1) << 10), // 2 regs
+            .outgoing_calls = .c_abi_only,
+            .has_arg_addr = true,
+            .omit_frame_pointer = true,
+        });
+        defer layout.deinit(gpa);
+        try testing.expect(!layout.has_frame);
+        try testing.expectEqual(@as(i32, 0), layout.slot_disps[0]);
+        try testing.expectEqual(@as(i32, -1), layout.slot_disps[1]);
+        try testing.expectEqual(@as(u32, 8), layout.sub_rsp_bytes);
+        try testing.expectEqual(@as(i32, 32), layout.arg_addr_base_disp);
+        try testing.expectEqual(@as(u32, 32), layout.totalStackBytes(0));
+    }
+
+    // 3. 2-callee-saved SysV caller + 8B local slot + 16B outgoing call stack + spill slot:
+    //    `[rsp+0..16)` call stack, `[rsp+16..24)` local slot, `[rsp+24..32)` spill slot!
+    //    `pushed = 24`, `local_cursor = 16`, `alignForward(40, 16) - 24 = 24` -> `arg_addr_base = 16 + 24 + 24 = 64`!
+    {
+        var f = Func.init("ofp_2saved_callstack_spill", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.call_stack_bytes = 16;
+        _ = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const spills = [_]regalloc.SpillSlotInfo{.{ .size = 8, .alignment = 8 }};
+        var layout = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = (@as(u64, 1) << 2) | (@as(u64, 1) << 10),
+            .spill_slots = &spills,
+            .outgoing_calls = .c_abi_only,
+            .has_arg_addr = true,
+            .omit_frame_pointer = true,
+        });
+        defer layout.deinit(gpa);
+        try testing.expect(!layout.has_frame);
+        try testing.expectEqual(@as(u32, 16), layout.call_stack_aligned);
+        try testing.expectEqual(@as(i32, 16), layout.slot_disps[0]);
+        try testing.expectEqual(@as(i32, 24), layout.spill_disps[0]);
+        try testing.expectEqual(@as(u32, 24), layout.sub_rsp_bytes);
+        try testing.expectEqual(@as(i32, 64), layout.arg_addr_base_disp);
+        try testing.expectEqual(@as(u32, 64), layout.totalStackBytes(0));
+    }
+
+    // 4. Fail-safe guards: dynamic alignment, stack probes, transient pushes, and
+    //    `omit_frame_pointer = false` ALL keep `has_frame == true` with `arg_addr_base_disp == 16`!
+    {
+        var f = Func.init("ofp_failsafes", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        _ = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+
+        var l_dyn = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = @as(u64, 1) << 2,
+            .outgoing_calls = .includes_auto,
+            .has_avx = true,
+            .omit_frame_pointer = true,
+        });
+        defer l_dyn.deinit(gpa);
+        try testing.expect(l_dyn.has_frame);
+        try testing.expect(l_dyn.needs_dynamic_align);
+        try testing.expect(l_dyn.slot_disps[0] < 0);
+        try testing.expectEqual(@as(i32, 16), l_dyn.arg_addr_base_disp);
+
+        var l_probe = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = @as(u64, 1) << 2,
+            .outgoing_calls = .c_abi_only,
+            .needs_stack_probe = true,
+            .omit_frame_pointer = true,
+        });
+        defer l_probe.deinit(gpa);
+        try testing.expect(l_probe.has_frame);
+
+        var l_trans = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = @as(u64, 1) << 2,
+            .outgoing_calls = .c_abi_only,
+            .has_transient_push = true,
+            .omit_frame_pointer = true,
+        });
+        defer l_trans.deinit(gpa);
+        try testing.expect(l_trans.has_frame);
+
+        var l_off = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = @as(u64, 1) << 2,
+            .outgoing_calls = .c_abi_only,
+            .omit_frame_pointer = false,
+        });
+        defer l_off.deinit(gpa);
+        try testing.expect(l_off.has_frame);
+        try testing.expect(l_off.slot_disps[0] < 0);
+    }
+
+    // 5. `func_cache` hashes `omit_frame_pointer` distinctly and bumped `CACHE_FORMAT_VERSION` to 28.
+    {
+        try testing.expectEqual(@as(u32, 28), func_cache.CACHE_FORMAT_VERSION);
+        var f = Func.init("ofp_cache_key", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        const base_cfg: func_cache.CacheConfig = .{
+            .compiler_version = "test",
+            .mir_schema_hash = @splat(0),
+            .optimize_mode = .fast,
+            .pic = false,
+            .strip = false,
+            .omit_frame_pointer = false,
+            .any_error_tracing = false,
+            .allow_jump_table = true,
+            .needs_stack_probe = false,
+            .arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .gnu,
+            .ofmt = .elf,
+            .cpu_features = std.Target.Cpu.Feature.Set.empty,
+            .vec_cfg = .{},
+            .isel_opts = .{
+                .any_error_tracing = false,
+                .has_lzcnt = false,
+                .has_bmi = false,
+                .has_bmi2 = false,
+                .has_popcnt = false,
+                .has_ssse3 = false,
+                .has_sse4_1 = false,
+                .has_avx = false,
+                .has_avx2 = false,
+                .has_fma = false,
+                .needs_stack_probe = false,
+            },
+        };
+        var cfg_ofp = base_cfg;
+        cfg_ofp.omit_frame_pointer = true;
+
+        var k_false = try func_cache.computeKey(gpa, &f, base_cfg);
+        defer k_false.deinit(gpa);
+        var k_true = try func_cache.computeKey(gpa, &f, cfg_ofp);
+        defer k_true.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_false.digest, &k_true.digest));
     }
 }

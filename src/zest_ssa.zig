@@ -268,6 +268,7 @@ pub fn tryGenerateX86_64(
             .optimize_mode = mod.optimize_mode,
             .pic = mod.pic,
             .strip = mod.strip,
+            .omit_frame_pointer = mod.omit_frame_pointer,
             .any_error_tracing = comp.config.any_error_tracing,
             .allow_jump_table = allow_jump_table,
             .use_rethunk = use_rethunk,
@@ -540,6 +541,7 @@ pub fn tryGenerateX86_64(
     var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, .{
         .has_avx = isel_opts.has_avx,
         .strip = mod.strip,
+        .omit_frame_pointer = mod.omit_frame_pointer,
         .needs_stack_probe = isel_opts.needs_stack_probe,
         .allow_jump_table = allow_jump_table,
         .use_rethunk = use_rethunk,
@@ -695,6 +697,7 @@ pub fn tryGenerateAarch64(
             .optimize_mode = mod.optimize_mode,
             .pic = mod.pic,
             .strip = mod.strip,
+            .omit_frame_pointer = mod.omit_frame_pointer,
             .any_error_tracing = comp.config.any_error_tracing,
             .allow_jump_table = true,
             .needs_stack_probe = false,

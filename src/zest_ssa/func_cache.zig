@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 27;
+pub const CACHE_FORMAT_VERSION: u32 = 28;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -162,6 +162,7 @@ pub const CacheConfig = struct {
     optimize_mode: std.builtin.OptimizeMode,
     pic: bool,
     strip: bool,
+    omit_frame_pointer: bool = false,
     any_error_tracing: bool,
     allow_jump_table: bool,
     use_rethunk: bool = false,
@@ -336,6 +337,7 @@ pub fn computeKey(
     hashU8(&h, @backingInt(config.optimize_mode));
     hashBool(&h, config.pic);
     hashBool(&h, config.strip);
+    hashBool(&h, config.omit_frame_pointer);
     hashBool(&h, config.any_error_tracing);
     hashBool(&h, config.allow_jump_table);
     hashBool(&h, config.use_rethunk);
