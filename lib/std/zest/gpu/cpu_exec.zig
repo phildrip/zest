@@ -442,6 +442,55 @@ pub fn shutdownThreadPool() void {
     g_pool.shutdownAll();
 }
 
+/// Dispatches `[row_start .. row_start + row_count)` across up to `num_threads` workers
+/// on the persistent zero-`munmap` `PersistentPool` (calling thread + helpers).
+///
+/// Why: Arbitrary custom heterogeneous CPU+GPU pipelines (image filters, cosine similarity,
+/// 2D stencils, audio mel spectrograms) can reuse the exact same pre-warmed futex worker
+/// pool as `gemmF32Rows`, guaranteeing zero OS thread spawn/`munmap` syscalls while a
+/// `/dev/kfd` PASID is active. Re-entrant or contended calls fall back deterministically
+/// to inline execution on the caller without deadlocking or spawning ephemeral threads.
+pub fn parallelForRows(
+    row_start: u32,
+    row_count: u32,
+    num_threads: u32,
+    ctx: anytype,
+    comptime body: fn (@TypeOf(ctx), u32, u32) void,
+) void {
+    if (row_count == 0) return;
+    std.debug.assert(@as(u64, row_start) + @as(u64, row_count) <= std.math.maxInt(u32));
+    const requested: usize = if (num_threads == 0) 1 else @min(@as(usize, num_threads), max_worker_threads);
+    const workers: usize = @min(requested, @as(usize, row_count));
+    if (workers <= 1) {
+        body(ctx, row_start, row_count);
+        return;
+    }
+
+    const Ctx = @TypeOf(ctx);
+    const RowTask = struct {
+        ctx: Ctx,
+        row_start: u32,
+        row_count: u32,
+
+        fn run(wid: usize, total_w: usize, raw: *const anyopaque) void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const total: usize = self.row_count;
+            const base = total / total_w;
+            const extra = total % total_w;
+            const local_off = wid * base + @min(wid, extra);
+            const local_len = base + @as(usize, if (wid < extra) 1 else 0);
+            if (local_len == 0) return;
+            body(self.ctx, self.row_start + @as(u32, @intCast(local_off)), @as(u32, @intCast(local_len)));
+        }
+    };
+    const task: RowTask = .{
+        .ctx = ctx,
+        .row_start = row_start,
+        .row_count = row_count,
+    };
+    g_pool.dispatch(workers, RowTask.run, &task);
+}
+
 /// Detects host CPU capabilities portably across Linux, macOS, and Windows.
 ///
 /// Queries `std.Thread.getCpuCount()` for logical concurrency and inspects compile-time

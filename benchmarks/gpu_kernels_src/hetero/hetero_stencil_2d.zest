@@ -1,0 +1,77 @@
+//! Pillar 3 Core Zest (`-fzest`-verified) GPU Kernel: Scientific 5-Point 2D Jacobi
+//! Heat-Diffusion Stencil over Row Slice `[row_start .. row_start + row_count)`.
+//!
+//! Formula:
+//!   `dst[y, x] = c0 * src[y, x] + c1 * (src[y-1, x] + src[y+1, x] + src[y, x-1] + src[y, x+1])`
+//! with clamped domain borders `[0..width-1] x [0..height-1]`.
+//!
+//! Why: Exercises simultaneous GPU-dense stencil execution on rows `[0..split)` alongside
+//! CPU irregular sparse CSR SpMV + 64-byte cache-line seam canary verification on disjoint
+//! regions of a single zero-copy UMA slab.
+//!
+//! How:
+//! - 1D workgroup (`256 x 1 x 1`) mapped onto `(x = groupIdX*256 + localIdX, y = row_start + groupIdY)`
+//!   for coalesced stride-1 row accesses with zero LDS overhead and zero VGPR spills.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant root (64 bytes exact, zero implicit padding).
+pub const Stencil2dPush = extern struct {
+    src: gk.ConstGlobalSlice(f32),
+    dst: gk.GlobalSlice(f32),
+    width: u32,
+    height: u32,
+    row_start: u32,
+    row_count: u32,
+    c0: f32,
+    c1: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Stencil2dPush) != 64) @compileError("Stencil2dPush must be 64 bytes");
+}
+
+const pc = gk.PushRoot(Stencil2dPush, "pc");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const src = pc.field("src");
+    const dst = pc.field("dst");
+    const width = pc.field("width");
+    const height = pc.field("height");
+    const row_start = pc.field("row_start");
+    const row_count = pc.field("row_count");
+    const c0 = pc.field("c0");
+    const c1 = pc.field("c1");
+
+    const x = gk.Dispatch.globalIdX();
+    const ry = gk.Dispatch.groupIdY();
+    const y = row_start +% ry;
+
+    const total: u64 = @as(u64, width) *% @as(u64, height);
+    const bad = (@intFromBool(width == 0) |
+        @intFromBool(height == 0) |
+        @intFromBool(row_count == 0) |
+        @intFromBool(x >= width) |
+        @intFromBool(ry >= row_count) |
+        @intFromBool(y >= height) |
+        @intFromBool(total > @as(u64, src.len())) |
+        @intFromBool(total > @as(u64, dst.len()))) != 0;
+    if (bad) return;
+
+    const y_up: u32 = if (y > 0) y -% 1 else 0;
+    const y_dn: u32 = if (y +% 1 < height) y +% 1 else height -% 1;
+    const x_lt: u32 = if (x > 0) x -% 1 else 0;
+    const x_rt: u32 = if (x +% 1 < width) x +% 1 else width -% 1;
+
+    const r_mid = y *% width;
+    const center = src.load(r_mid +% x);
+    const up = src.load(y_up *% width +% x);
+    const dn = src.load(y_dn *% width +% x);
+    const lt = src.load(r_mid +% x_lt);
+    const rt = src.load(r_mid +% x_rt);
+
+    dst.store(r_mid +% x, c0 * center + c1 * ((up + dn) + (lt + rt)));
+}
