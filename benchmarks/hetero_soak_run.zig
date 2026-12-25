@@ -71,6 +71,7 @@ const CliOptions = struct {
     /// `0` = auto roofline-balanced GPU share per pillar (calibrated from measured GPU/CPU ms);
     /// `1..100` = explicit fixed GPU share override.
     gpu_share_pct: u8 = 0,
+    split_policy: core.SplitPolicy = .forced_soak,
     cpu_threads: u32 = 12,
     thermal_limit_c: u32 = 90,
     lifecycle_cycles: u32 = 0, // 0 => mode default
@@ -138,6 +139,12 @@ fn parsePillar(s: []const u8) !core.PillarFilter {
     return error.InvalidPillar;
 }
 
+fn parseSplitPolicy(s: []const u8) !core.SplitPolicy {
+    if (std.mem.eql(u8, s, "forced")) return .forced_soak;
+    if (std.mem.eql(u8, s, "auto")) return .auto_roofline;
+    return error.InvalidPolicy;
+}
+
 fn parseArgs(args: std.process.Args) !CliOptions {
     var opts: CliOptions = .{};
     var it = args.iterate();
@@ -145,6 +152,10 @@ fn parseArgs(args: std.process.Args) !CliOptions {
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--mode")) {
             opts.mode = try parseMode(it.next() orelse return error.MissingArg);
+        } else if (std.mem.eql(u8, arg, "--policy")) {
+            opts.split_policy = try parseSplitPolicy(it.next() orelse return error.MissingArg);
+        } else if (std.mem.startsWith(u8, arg, "--policy=")) {
+            opts.split_policy = try parseSplitPolicy(arg["--policy=".len..]);
         } else if (std.mem.eql(u8, arg, "--pillar")) {
             opts.pillar = try parsePillar(it.next() orelse return error.MissingArg);
         } else if (std.mem.eql(u8, arg, "--duration-mins")) {
@@ -573,7 +584,7 @@ fn runPillar1Image(
     ref_f32: []f32,
     wave_idx: u64,
     opts: CliOptions,
-) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, width: u32, height: u32, used_share: u8 } {
+) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, width: u32, height: u32, used_share: u8, plan: schedule.HeteroPlan } {
     const cpu_threads = opts.cpu_threads;
     const is_odd = (wave_idx & 1) == 1;
     const width: u32 = if (is_odd) 3853 else 3840;
@@ -688,7 +699,17 @@ fn runPillar1Image(
     // 3. Hetero split on ONE non-coherent UMA slab (align_rows = 4 guarantees 64B cache-line seam
     // even on odd prime widths like 3853 whenever both GPU and CPU write concurrently).
     const active_share = opts.resolveSharePct(gpu_ms, cpu_ms);
-    const plan = makePlan(active_share, cpu_threads);
+    const plan = core.resolvePillarPlan(
+        opts.split_policy,
+        .image,
+        cpu_exec.detectHostCpuCaps(),
+        dev.deviceCaps(),
+        active_share,
+        cpu_threads,
+        width,
+        height,
+        0,
+    );
     const split = plan.splitRows(height, 4);
     const row_bytes: usize = @as(usize, width) * 16;
     const seam_bytes: usize = @as(usize, split.gpu_rows) * row_bytes;
@@ -696,6 +717,7 @@ fn runPillar1Image(
 
     @memset(dst, std.math.nan(f32));
     kfd.flushCacheRange(@intFromPtr(dst.ptr), total_bytes);
+    cctx_dst.threads = if (plan.cpu_threads > 0) plan.cpu_threads else 1;
     const th0 = nowNs(io);
     try cpu_exec.runHeteroSplit(*GpuCtx, plan, height, 4, &gctx, GpuCtx.run, &cctx_dst, CpuCtx.run);
     const hetero_ms = @as(f64, @floatFromInt(nowNs(io) - th0)) / 1e6;
@@ -712,7 +734,8 @@ fn runPillar1Image(
         .max_err = max_err,
         .width = width,
         .height = height,
-        .used_share = active_share,
+        .used_share = plan.gpu_share_pct,
+        .plan = plan,
     };
 }
 
@@ -734,7 +757,7 @@ fn runPillar2Rag(
     ref_f32: []f32,
     wave_idx: u64,
     opts: CliOptions,
-) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, batch: u32, used_share: u8 } {
+) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, batch: u32, used_share: u8, plan_a: schedule.HeteroPlan, plan_b: schedule.HeteroPlan } {
     const cpu_threads = opts.cpu_threads;
     const batches = [_]u32{ 128, 133, 256, 512 };
     const b_dim: u32 = batches[@intCast(wave_idx % batches.len)];
@@ -925,18 +948,25 @@ fn runPillar2Rag(
 
     // 3. Hetero CPU+GPU pipeline (Phase A + Phase B + Phase C tiny cpu_only rerank)
     const active_share = opts.resolveSharePct(gpu_ms, cpu_ms);
-    const phase_a_plan = makePlan(active_share, cpu_threads);
-    const phase_b_plan = makePlan(active_share, cpu_threads);
+    const phase_a_plan = core.resolvePillarPlan(opts.split_policy, .llm, cpu_caps, gpu_caps, active_share, cpu_threads, b_dim, embed_dim, k_in);
+    const phase_b_plan = core.resolvePillarPlan(opts.split_policy, .rag, cpu_caps, gpu_caps, active_share, cpu_threads, b_dim, num_docs, embed_dim);
 
     @memset(q_embed, std.math.nan(f32));
     @memset(scores, std.math.nan(f32));
     kfd.flushCacheRange(@intFromPtr(q_embed.ptr), q_elems * 4);
+    c_gemm_dst.threads = if (phase_a_plan.cpu_threads > 0) phase_a_plan.cpu_threads else 1;
+    c_cos_dst.threads = if (phase_b_plan.cpu_threads > 0) phase_b_plan.cpu_threads else 1;
     const th0 = nowNs(io);
     try cpu_exec.runHeteroSplit(*GpuGemmCtx, phase_a_plan, b_dim, 32, &g_gemm, GpuGemmCtx.run, &c_gemm_dst, CpuGemmCtx.run);
-    // Sync GPU-written Q rows into CPU view before Phase B CPU workers read them.
+    // Sync GPU-written Q rows into CPU view before Phase B CPU workers read them,
+    // and always invalidate q_embed[0..64] (256 B) for CPU Phase C even when Phase B stays GPU-only.
     const split_a = phase_a_plan.splitRows(b_dim, 32);
     if (split_a.gpu_rows > 0) {
-        kfd.flushCacheRange(@intFromPtr(q_embed.ptr), @as(usize, split_a.gpu_rows) * embed_dim * 4);
+        if (phase_b_plan.target != .gpu_only) {
+            kfd.flushCacheRange(@intFromPtr(q_embed.ptr), @as(usize, split_a.gpu_rows) * embed_dim * 4);
+        } else {
+            kfd.flushCacheRange(@intFromPtr(q_embed.ptr), 64 * @sizeOf(f32));
+        }
     }
     try cpu_exec.runHeteroSplit(*GpuCosCtx, phase_b_plan, b_dim, 16, &g_cos, GpuCosCtx.run, &c_cos_dst, CpuCosCtx.run);
 
@@ -968,7 +998,9 @@ fn runPillar2Rag(
         .hetero_ms = hetero_ms,
         .max_err = max_err,
         .batch = b_dim,
-        .used_share = active_share,
+        .used_share = phase_b_plan.gpu_share_pct,
+        .plan_a = phase_a_plan,
+        .plan_b = phase_b_plan,
     };
 }
 
@@ -986,8 +1018,9 @@ fn runPillar3Physics(
     slab_b_u8: []u8,
     ref_u8: []u8,
     wave_idx: u64,
-    cpu_threads: u32,
-) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64 } {
+    opts: CliOptions,
+) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, plan: schedule.HeteroPlan } {
+    const cpu_threads = opts.cpu_threads;
     const width: u32 = 2048;
     const height: u32 = 2048;
     const grid_elems: usize = @as(usize, width) * height;
@@ -1181,13 +1214,41 @@ fn runPillar3Physics(
         .threads = cpu_threads,
     };
 
-    const hybrid_plan = core.makeHybridDomainPlan(cpu_threads);
+    const resolved_plan = core.resolvePillarPlan(
+        opts.split_policy,
+        .physics,
+        cpu_exec.detectHostCpuCaps(),
+        dev.deviceCaps(),
+        50,
+        cpu_threads,
+        width,
+        height,
+        csr_rows,
+    );
     const th0 = nowNs(io);
-    try cpu_exec.runHeteroSplit(*GpuStencilCtx, hybrid_plan, 2, 1, &gctx, GpuStencilCtx.runFullDomain, &c_csr, CpuCsrDomainCtx.runFullDomain);
+    switch (resolved_plan.target) {
+        .hetero_split => {
+            const hybrid_plan = core.makeHybridDomainPlan(cpu_threads);
+            try cpu_exec.runHeteroSplit(*GpuStencilCtx, hybrid_plan, 2, 1, &gctx, GpuStencilCtx.runFullDomain, &c_csr, CpuCsrDomainCtx.runFullDomain);
+        },
+        .cpu_only => {
+            c_dst.threads = if (resolved_plan.cpu_threads > 0) resolved_plan.cpu_threads else 1;
+            c_csr.threads = c_dst.threads;
+            c_dst.run(0, height);
+            c_csr.runFullDomain(0, 1);
+        },
+        .gpu_only => {
+            try gctx.runFullDomain(0, 1);
+            c_csr.runFullDomain(0, 1);
+        },
+        .auto => return error.UnexpectedUnresolvedPlan,
+    }
     const hetero_ms = @as(f64, @floatFromInt(nowNs(io) - th0)) / 1e6;
 
     // Invalidate GPU-written stencil + canary_a region (exact 64B seam) before CPU verification.
-    kfd.flushCacheRange(@intFromPtr(slab_b_u8.ptr), canary_a_off + 64);
+    if (resolved_plan.target != .cpu_only) {
+        kfd.flushCacheRange(@intFromPtr(slab_b_u8.ptr), canary_a_off + 64);
+    }
     try core.verifySeamCanary(canary_a, epoch_tag);
     try core.verifySeamCanary(canary_b, epoch_tag ^ 0x1357_9bdf);
 
@@ -1204,6 +1265,7 @@ fn runPillar3Physics(
         .cpu_ms = cpu_ms,
         .hetero_ms = hetero_ms,
         .max_err = @max(err_stencil, err_csr),
+        .plan = resolved_plan,
     };
 }
 
@@ -1224,7 +1286,7 @@ fn runPillar4Audio(
     ref_f32: []f32,
     wave_idx: u64,
     opts: CliOptions,
-) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, wake_us: f64, idle_cpu_ticks: u64 } {
+) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, wake_us: f64, idle_cpu_ticks: u64, plan: schedule.HeteroPlan } {
     const mode = opts.mode;
     const cpu_threads = opts.cpu_threads;
     // 30-second Whisper audio burst: 1500 frames x 201 FFT bins -> 1500 x 80 mel bins
@@ -1345,8 +1407,19 @@ fn runPillar4Audio(
 
     // 3. Steady-state Hetero burst benchmark (same 8-burst window as GPU-only and CPU-only)
     const active_share = opts.resolveSharePct(gpu_ms, cpu_ms);
-    const hetero_plan = makePlan(active_share, cpu_threads);
+    const hetero_plan = core.resolvePillarPlan(
+        opts.split_policy,
+        .audio,
+        cpu_exec.detectHostCpuCaps(),
+        dev.deviceCaps(),
+        active_share,
+        cpu_threads,
+        n_frames,
+        n_freqs,
+        n_mels,
+    );
     @memset(out, std.math.nan(f32));
+    c_dst.threads = if (hetero_plan.cpu_threads > 0) hetero_plan.cpu_threads else 1;
     const th_steady0 = nowNs(io);
     for (0..burst_reps) |_| {
         try cpu_exec.runHeteroSplit(*GpuMelCtx, hetero_plan, n_frames, 16, &gctx, GpuMelCtx.run, &c_dst, CpuMelCtx.run);
@@ -1397,6 +1470,7 @@ fn runPillar4Audio(
         .max_err = worst_err,
         .wake_us = wake_us_sum / @as(f64, @floatFromInt(pauses_ms.len)),
         .idle_cpu_ticks = idle_ticks_total,
+        .plan = hetero_plan,
     };
 }
 
@@ -1464,7 +1538,8 @@ fn runPillar5ChaosInSession(
     b_f32: []f32,
     c_f32: []f32,
     wave_idx: u64,
-) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, shapes_tested: u64 } {
+    opts: CliOptions,
+) !struct { gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, shapes_tested: u64, plan: schedule.HeteroPlan } {
     const Shape = struct { m: u32, n: u32, k: u32 };
     const shapes = [_]Shape{
         .{ .m = 64, .n = 64, .k = 64 },
@@ -1567,7 +1642,17 @@ fn runPillar5ChaosInSession(
     cpu_ms_2048 = @as(f64, @floatFromInt(nowNs(io) - tc0)) / 1e6;
 
     @memset(c2, std.math.nan(f32));
-    const p2048 = makePlan(60, 12);
+    const p2048 = core.resolvePillarPlan(
+        opts.split_policy,
+        .chaos,
+        cpu_exec.detectHostCpuCaps(),
+        dev.deviceCaps(),
+        60,
+        12,
+        dim,
+        dim,
+        dim,
+    );
     const th0 = nowNs(io);
     try cpu_exec.runHeteroSplit(*GpuGemmCtx, p2048, dim, gemm_sched.bm, &g2, GpuGemmCtx.run, &c2_ctx, CpuGemmCtx.run);
     hetero_ms_2048 = @as(f64, @floatFromInt(nowNs(io) - th0)) / 1e6;
@@ -1613,6 +1698,7 @@ fn runPillar5ChaosInSession(
         .hetero_ms = hetero_ms_2048,
         .max_err = worst_err,
         .shapes_tested = count_tested,
+        .plan = p2048,
     };
 }
 
@@ -1854,10 +1940,12 @@ fn runQwen3Sequence(
 fn runPillar6Llm(
     io: std.Io,
     engine: *qwen3.Qwen3Engine,
+    cpu_caps: schedule.CpuDeviceCaps,
+    gpu_caps: schedule.DeviceCaps,
     cache: *LlmRefCache,
     wave_idx: u64,
     opts: CliOptions,
-) !struct { gpu_ms: f64, hetero_ms: f64, decode_tok_s: f64, prompts_checked: u64, tokens_matched: u64 } {
+) !struct { gpu_ms: f64, hetero_ms: f64, decode_tok_s: f64, prompts_checked: u64, tokens_matched: u64, plan: schedule.HeteroPlan } {
     var prompt_buf: [512]u32 = undefined;
 
     // One-time GPU-only deterministic reference capture for all 8 prompt lengths.
@@ -1880,17 +1968,26 @@ fn runPillar6Llm(
     const pick_b = hetero_indices[@intCast(wave_idx % hetero_indices.len)];
     const picks = [_]usize{ pick_a, pick_b };
 
-    switch (opts.sharePolicy()) {
-        .auto_roofline => {
-            engine.prefill_mode = .hetero_auto;
-            engine.hetero_gpu_pct = 60;
+    const desired_llm_share: u8 = if (opts.sharePolicy() == .auto_roofline) 60 else opts.gpu_share_pct;
+    const llm_plan = core.resolvePillarPlan(opts.split_policy, .llm, cpu_caps, gpu_caps, desired_llm_share, opts.cpu_threads, 256, 3072, 1024);
+    switch (llm_plan.target) {
+        .gpu_only => {
+            engine.prefill_mode = .gpu_only;
+            engine.hetero_gpu_pct = 100;
+            engine.hetero_cpu_threads = 0;
         },
-        .fixed_override => {
+        .cpu_only => {
             engine.prefill_mode = .hetero_split;
-            engine.hetero_gpu_pct = opts.gpu_share_pct;
+            engine.hetero_gpu_pct = 0;
+            engine.hetero_cpu_threads = if (llm_plan.cpu_threads > 0) llm_plan.cpu_threads else 1;
         },
+        .hetero_split => {
+            engine.prefill_mode = .hetero_split;
+            engine.hetero_gpu_pct = llm_plan.gpu_share_pct;
+            engine.hetero_cpu_threads = if (llm_plan.cpu_threads > 0) llm_plan.cpu_threads else 1;
+        },
+        .auto => return error.UnexpectedUnresolvedPlan,
     }
-    engine.hetero_cpu_threads = opts.cpu_threads;
 
     var gpu_ms_sum: f64 = 0.0;
     var hetero_ms_sum: f64 = 0.0;
@@ -1932,6 +2029,7 @@ fn runPillar6Llm(
         .decode_tok_s = decode_tok_s,
         .prompts_checked = prompts_checked,
         .tokens_matched = tokens_matched,
+        .plan = llm_plan,
     };
 }
 
@@ -2126,10 +2224,11 @@ pub fn main(init: std.process.Init) !void {
         std.fmt.bufPrint(&share_buf, "{d}%", .{opts.gpu_share_pct}) catch "?";
     std.debug.print(
         "=== Real-World Hetero CPU+GPU Hammer & Soak Suite ===\n" ++
-            "Mode={s} Pillar={s} Duration={d}s GPU_Share={s} CPU_Threads={d} ThermalLimit={d}C\n" ++
+            "Mode={s} Policy={s} Pillar={s} Duration={d}s GPU_Share={s} CPU_Threads={d} ThermalLimit={d}C\n" ++
             "Host CPU={d}c/{d}t SIMD={d}b | Idle PPT={s}W SCLK={s}MHz GPU={s}C CPU={s}C\n",
         .{
             @tagName(opts.mode),
+            @tagName(opts.split_policy),
             @tagName(opts.pillar),
             opts.effectiveDurationSecs(),
             share_label,
@@ -2492,10 +2591,17 @@ pub fn main(init: std.process.Init) !void {
                     return err;
                 };
                 pillar_stats[@backingInt(core.PillarId.image)].record(r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, 1);
-                std.debug.print(
-                    "[R{d:0>3} P1 image  ] {d}x{d} ({d}%G) | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) err={e:.2}\n",
-                    .{ round_idx, r.width, r.height, r.used_share, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
-                );
+                if (opts.split_policy == .auto_roofline) {
+                    std.debug.print(
+                        "[R{d:0>3} P1 image  ] {d}x{d} [{s}/{s}/{d}%G] | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) err={e:.2}\n",
+                        .{ round_idx, r.width, r.height, @tagName(r.plan.workload_class), @tagName(r.plan.target), r.used_share, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                } else {
+                    std.debug.print(
+                        "[R{d:0>3} P1 image  ] {d}x{d} ({d}%G) | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) err={e:.2}\n",
+                        .{ round_idx, r.width, r.height, r.used_share, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                }
                 try logAndCheckWave(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .image, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, &last_sensor, &final_health);
             }
 
@@ -2505,23 +2611,37 @@ pub fn main(init: std.process.Init) !void {
                     return err;
                 };
                 pillar_stats[@backingInt(core.PillarId.rag)].record(r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, 1);
-                std.debug.print(
-                    "[R{d:0>3} P2 rag    ] B={d} ({d}%G) | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) Top1=EXACT err={e:.2}\n",
-                    .{ round_idx, r.batch, r.used_share, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
-                );
+                if (opts.split_policy == .auto_roofline) {
+                    std.debug.print(
+                        "[R{d:0>3} P2 rag    ] B={d} [A:{s}/{d}%G B:{s}/{s}/{d}%G] | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) Top1=EXACT err={e:.2}\n",
+                        .{ round_idx, r.batch, @tagName(r.plan_a.target), r.plan_a.gpu_share_pct, @tagName(r.plan_b.workload_class), @tagName(r.plan_b.target), r.plan_b.gpu_share_pct, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                } else {
+                    std.debug.print(
+                        "[R{d:0>3} P2 rag    ] B={d} ({d}%G) | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) Top1=EXACT err={e:.2}\n",
+                        .{ round_idx, r.batch, r.used_share, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                }
                 try logAndCheckWave(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .rag, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, &last_sensor, &final_health);
             }
 
             if (opts.pillarEnabled(.physics)) {
-                const r = runPillar3Physics(io, &dev, stencil_kern.?, a_buf.va_addr, b_buf.va_addr, slab_a_f32, slab_b_pages, ref_pages, round_idx, opts.cpu_threads) catch |err| {
+                const r = runPillar3Physics(io, &dev, stencil_kern.?, a_buf.va_addr, b_buf.va_addr, slab_a_f32, slab_b_pages, ref_pages, round_idx, opts) catch |err| {
                     recordFailureTelemetry(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .physics, err);
                     return err;
                 };
                 pillar_stats[@backingInt(core.PillarId.physics)].record(r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, 1);
-                std.debug.print(
-                    "[R{d:0>3} P3 physics] 2048^2+65kCSR+64BSeam | GPU+seq={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) Seam=OK err={e:.2}\n",
-                    .{ round_idx, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
-                );
+                if (opts.split_policy == .auto_roofline) {
+                    std.debug.print(
+                        "[R{d:0>3} P3 physics] 2048^2+65kCSR [{s}/{s}/{d}%G] | GPU+seq={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) Seam=OK err={e:.2}\n",
+                        .{ round_idx, @tagName(r.plan.workload_class), @tagName(r.plan.target), r.plan.gpu_share_pct, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                } else {
+                    std.debug.print(
+                        "[R{d:0>3} P3 physics] 2048^2+65kCSR+64BSeam | GPU+seq={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) Seam=OK err={e:.2}\n",
+                        .{ round_idx, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                }
                 try logAndCheckWave(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .physics, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, &last_sensor, &final_health);
             }
 
@@ -2534,28 +2654,42 @@ pub fn main(init: std.process.Init) !void {
                 audio_wake_us_sum += r.wake_us;
                 audio_idle_ticks_sum += r.idle_cpu_ticks;
                 audio_waves_cnt += 1;
-                std.debug.print(
-                    "[R{d:0>3} P4 audio  ] 1500x201->80 | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) wake={d:.1}us idleTicks={d} err={e:.2}\n",
-                    .{ round_idx, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.wake_us, r.idle_cpu_ticks, r.max_err },
-                );
+                if (opts.split_policy == .auto_roofline) {
+                    std.debug.print(
+                        "[R{d:0>3} P4 audio  ] 1500x201->80 [{s}/{s}/{d}%G] | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) wake={d:.1}us idleTicks={d} err={e:.2}\n",
+                        .{ round_idx, @tagName(r.plan.workload_class), @tagName(r.plan.target), r.plan.gpu_share_pct, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.wake_us, r.idle_cpu_ticks, r.max_err },
+                    );
+                } else {
+                    std.debug.print(
+                        "[R{d:0>3} P4 audio  ] 1500x201->80 | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) wake={d:.1}us idleTicks={d} err={e:.2}\n",
+                        .{ round_idx, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.wake_us, r.idle_cpu_ticks, r.max_err },
+                    );
+                }
                 try logAndCheckWave(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .audio, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, &last_sensor, &final_health);
             }
 
             if (opts.pillarEnabled(.chaos)) {
-                const r = runPillar5ChaosInSession(io, &dev, gemm_kerns[best_gemm_slot].?, best_gemm_sched, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, slab_a_f32, slab_b_f32, slab_c_f32, round_idx) catch |err| {
+                const r = runPillar5ChaosInSession(io, &dev, gemm_kerns[best_gemm_slot].?, best_gemm_sched, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, slab_a_f32, slab_b_f32, slab_c_f32, round_idx, opts) catch |err| {
                     recordFailureTelemetry(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .chaos, err);
                     return err;
                 };
                 pillar_stats[@backingInt(core.PillarId.chaos)].record(r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, r.shapes_tested);
-                std.debug.print(
-                    "[R{d:0>3} P5 chaos  ] 2048^3+5shapes | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) NaN=0 err={e:.2}\n",
-                    .{ round_idx, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
-                );
+                if (opts.split_policy == .auto_roofline) {
+                    std.debug.print(
+                        "[R{d:0>3} P5 chaos  ] 2048^3+5shapes [{s}/{s}/{d}%G] | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) NaN=0 err={e:.2}\n",
+                        .{ round_idx, @tagName(r.plan.workload_class), @tagName(r.plan.target), r.plan.gpu_share_pct, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                } else {
+                    std.debug.print(
+                        "[R{d:0>3} P5 chaos  ] 2048^3+5shapes | GPU={d:.2}ms CPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x vs GPU) NaN=0 err={e:.2}\n",
+                        .{ round_idx, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.gpu_ms / r.hetero_ms, r.max_err },
+                    );
+                }
                 try logAndCheckWave(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .chaos, r.gpu_ms, r.cpu_ms, r.hetero_ms, r.max_err, &last_sensor, &final_health);
             }
 
             if (opts.pillarEnabled(.llm)) {
-                const r = runPillar6Llm(io, &qwen3_engine.?, &llm_cache, round_idx, opts) catch |err| {
+                const r = runPillar6Llm(io, &qwen3_engine.?, cpu_caps, dev.deviceCaps(), &llm_cache, round_idx, opts) catch |err| {
                     recordFailureTelemetry(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .llm, err);
                     return err;
                 };
@@ -2564,10 +2698,17 @@ pub fn main(init: std.process.Init) !void {
                 llm_total_tokens += r.tokens_matched;
                 llm_decode_tok_s_sum += r.decode_tok_s;
                 llm_waves_cnt += 1;
-                std.debug.print(
-                    "[R{d:0>3} P6 qwen3  ] Prefill GPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x) | Decode={d:.2} tok/s | Parity={d}/{d} EXACT\n",
-                    .{ round_idx, r.gpu_ms, r.hetero_ms, if (r.hetero_ms > 0.0) r.gpu_ms / r.hetero_ms else 0.0, r.decode_tok_s, r.tokens_matched, r.tokens_matched },
-                );
+                if (opts.split_policy == .auto_roofline) {
+                    std.debug.print(
+                        "[R{d:0>3} P6 qwen3  ] [{s}/{s}/{d}%G] Prefill GPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x) | Decode={d:.2} tok/s | Parity={d}/{d} EXACT\n",
+                        .{ round_idx, @tagName(r.plan.workload_class), @tagName(r.plan.target), r.plan.gpu_share_pct, r.gpu_ms, r.hetero_ms, if (r.hetero_ms > 0.0) r.gpu_ms / r.hetero_ms else 0.0, r.decode_tok_s, r.tokens_matched, r.tokens_matched },
+                    );
+                } else {
+                    std.debug.print(
+                        "[R{d:0>3} P6 qwen3  ] Prefill GPU={d:.2}ms Hetero={d:.2}ms ({d:.2}x) | Decode={d:.2} tok/s | Parity={d}/{d} EXACT\n",
+                        .{ round_idx, r.gpu_ms, r.hetero_ms, if (r.hetero_ms > 0.0) r.gpu_ms / r.hetero_ms else 0.0, r.decode_tok_s, r.tokens_matched, r.tokens_matched },
+                    );
+                }
                 try logAndCheckWave(io, suite_start_ns, opts, &sensors, &guard, &mon, &pillar_stats, &total_waves, .llm, r.gpu_ms, 0.0, r.hetero_ms, 0.0, &last_sensor, &final_health);
             }
 

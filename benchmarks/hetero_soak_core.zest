@@ -90,6 +90,188 @@ pub const SharePolicy = enum(u8) {
     fixed_override,
 };
 
+/// Top-level heterogeneous gating policy controlling whether bandwidth/launch-bound
+/// pillars are forced into concurrent splits (`.forced_soak`) or routed via the
+/// hardware-aware roofline model (`.auto_roofline`).
+pub const SplitPolicy = enum(u8) {
+    forced_soak,
+    auto_roofline,
+};
+
+/// Computes an analytical `WorkCost` for a soak pillar and its active problem dimensions.
+///
+/// Dimensions follow each pillar's natural shape:
+/// - `.image`: `(width, height, 0)` — 2D 3x3 blur + Sobel + ACES (~141 FLOPs, 32 B/px L2-reused).
+/// - `.rag`: `(batch, num_docs, dim)` — Phase B L2-normalized cosine similarity (streaming corpus).
+/// - `.physics`: `(grid_w, grid_h, csr_rows)` — dense GPU 2D stencil + irregular CPU CSR SpMV.
+/// - `.audio`: `(n_frames, n_freqs, n_mels)` — log-mel filterbank projection (LDS-tiled).
+/// - `.chaos`: `(m, n, k)` — FP32 tiled GEMM.
+/// - `.llm`: `(tokens, out_dim, in_dim)` — F16 weight-NT prefill GEMM.
+pub fn pillarWorkCost(
+    pillar: PillarId,
+    dim_a: u32,
+    dim_b: u32,
+    dim_c: u32,
+) schedule.WorkCost {
+    return switch (pillar) {
+        .image => blk: {
+            const pixels: u64 = @as(u64, dim_a) *| @as(u64, dim_b);
+            break :blk (schedule.WorkCost{
+                .flops = 141,
+                .global_bytes = 32,
+                .cost_kind = .dense_fp32,
+            }).scale(pixels);
+        },
+        .rag => blk: {
+            if (dim_a == 0 or dim_b == 0 or dim_c == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .streaming };
+            }
+            // Phase B cosine similarity streams the corpus (> L2) across query tiles.
+            const pairs: u64 = @as(u64, dim_a) *| @as(u64, dim_b);
+            const dim_u: u64 = dim_c;
+            break :blk (schedule.WorkCost{
+                .flops = dim_u *| 4,
+                .global_bytes = dim_u *| 4,
+                .cost_kind = .streaming,
+            }).scale(pairs);
+        },
+        .physics => blk: {
+            const grid_cells: u64 = @as(u64, dim_a) *| @as(u64, dim_b);
+            const csr_rows: u64 = dim_c;
+            const flops: u64 = (grid_cells *| 7) +| (csr_rows *| 64);
+            const bytes: u64 = (grid_cells *| 12) +| (csr_rows *| 256);
+            break :blk .{
+                .flops = flops,
+                .global_bytes = bytes,
+                .cost_kind = .irregular_hybrid,
+            };
+        },
+        .audio => blk: {
+            const nf: u64 = dim_a;
+            const nfreq: u64 = dim_b;
+            const nm: u64 = dim_c;
+            if (nf == 0 or nfreq == 0 or nm == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .dense_fp32 };
+            }
+            const grid_x: u64 = (nm +| 15) / 16;
+            const grid_y: u64 = (nf +| 15) / 16;
+            const flops: u64 = (nf *| nfreq *| nm *| 2) +| (nf *| nm *| 20);
+            const global_bytes: u64 = (grid_x *| nf *| nfreq *| 4) +|
+                (grid_y *| nm *| nfreq *| 4) +|
+                (nf *| nm *| 4);
+            break :blk .{
+                .flops = flops,
+                .global_bytes = global_bytes,
+                .shared_bytes = grid_x *| grid_y *| 2176,
+                .cost_kind = .dense_fp32,
+            };
+        },
+        .chaos => blk: {
+            if (dim_a == 0 or dim_b == 0 or dim_c == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .dense_fp32 };
+            }
+            const m: u64 = dim_a;
+            const n: u64 = dim_b;
+            const k: u64 = dim_c;
+            const flops: u64 = m *| n *| k *| 2;
+            const bytes: u64 = ((m *| k) +| (k *| n) +| (m *| n)) *| 4;
+            break :blk .{
+                .flops = flops,
+                .global_bytes = bytes,
+                .shared_bytes = 8512,
+                .cost_kind = .dense_fp32,
+            };
+        },
+        .llm => blk: {
+            if (dim_a == 0 or dim_b == 0 or dim_c == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .dense_fp16 };
+            }
+            const m: u64 = dim_a;
+            const n: u64 = dim_b;
+            const k: u64 = dim_c;
+            const flops: u64 = m *| n *| k *| 2;
+            const bytes: u64 = (m *| k *| 4) +| (n *| k *| 2) +| (m *| n *| 4);
+            break :blk .{
+                .flops = flops,
+                .global_bytes = bytes,
+                .shared_bytes = 8512,
+                .cost_kind = .dense_fp16,
+            };
+        },
+    };
+}
+
+/// Resolves the active `HeteroPlan` for a pillar under either legacy `.forced_soak`
+/// or physics-guided `.auto_roofline` gating.
+///
+/// When `.auto_roofline` selects `.hetero_split` and the caller provides an interior
+/// empirically calibrated `measured_gpu_share_pct` (`1..99`), preserves that share so
+/// live APU throughput balance refines the analytical ranking; when roofline gates a
+/// pillar to `.gpu_only` or `.cpu_only`, honors that decision unconditionally.
+pub fn resolvePillarPlan(
+    policy: SplitPolicy,
+    pillar: PillarId,
+    cpu: schedule.CpuDeviceCaps,
+    gpu: schedule.DeviceCaps,
+    measured_gpu_share_pct: u8,
+    cpu_threads: u32,
+    dim_a: u32,
+    dim_b: u32,
+    dim_c: u32,
+) schedule.HeteroPlan {
+    const safe_thr: u16 = @intCast(@min(@max(cpu_threads, 1), 64));
+    const rel = cpu.domainRelation(gpu);
+
+    switch (policy) {
+        .forced_soak => {
+            if (pillar == .physics) return makeHybridDomainPlan(cpu_threads);
+            const target: schedule.ExecTarget = if (measured_gpu_share_pct == 0)
+                .cpu_only
+            else if (measured_gpu_share_pct >= 100)
+                .gpu_only
+            else
+                .hetero_split;
+            return .{
+                .target = target,
+                .gpu_share_pct = measured_gpu_share_pct,
+                .domain_relation = rel,
+                .workload_class = .compute_bound,
+                .cpu_threads = if (target == .gpu_only) 0 else safe_thr,
+            };
+        },
+        .auto_roofline => {
+            const cost = pillarWorkCost(pillar, dim_a, dim_b, dim_c);
+            var plans: [8]schedule.HeteroPlan = @splat(.{
+                .target = .gpu_only,
+                .gpu_share_pct = 100,
+                .domain_relation = rel,
+                .workload_class = .bandwidth_bound,
+                .cpu_threads = 0,
+            });
+            const n = schedule.rankHeteroPlansForCost(cpu, gpu, cost, .auto, &plans);
+            if (n == 0) {
+                return .{
+                    .target = .gpu_only,
+                    .gpu_share_pct = 100,
+                    .domain_relation = rel,
+                    .workload_class = .bandwidth_bound,
+                    .cpu_threads = 0,
+                };
+            }
+            var chosen = plans[0];
+            if (chosen.target == .hetero_split) {
+                if (measured_gpu_share_pct > 0 and measured_gpu_share_pct < 100) {
+                    chosen.gpu_share_pct = measured_gpu_share_pct;
+                }
+                chosen.cpu_threads = safe_thr;
+            } else if (chosen.target == .cpu_only and chosen.workload_class != .launch_bound) {
+                chosen.cpu_threads = safe_thr;
+            }
+            return chosen;
+        },
+    }
+}
+
 // ============================================================================
 // 2. Descriptor-Free GPU Push-Constant ABI Structs (Zero Implicit Padding)
 // ============================================================================

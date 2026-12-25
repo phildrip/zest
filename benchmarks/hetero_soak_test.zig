@@ -676,3 +676,88 @@ test "Pillar 3 hybrid independent-domain dispatch executes CPU CSR concurrently 
     try core.verifySeamCanary(canary_a, 0xabcd_1234);
     try core.verifySeamCanary(canary_b, 0x5678_ef01);
 }
+
+test "SplitPolicy.auto_roofline routes all 6 soak pillars cleanly across 5700G, High-BW UMA, and Discrete PCIe" {
+    const ryzen = schedule.CpuDeviceCaps.ryzen5700g();
+    const vega = schedule.DeviceCaps.amdGfx90c();
+
+    var hbw_cpu = ryzen;
+    hbw_cpu.memory_topology = .unified_high_bw;
+    hbw_cpu.est_mem_bw_gbps = 150;
+    var hbw_gpu = vega;
+    hbw_gpu.memory_topology = .unified_high_bw;
+
+    const host = schedule.CpuDeviceCaps.hostDiscrete(8, 256);
+    const nv = schedule.DeviceCaps.nvidiaSm89(58);
+
+    // 1. forced_soak preserves legacy split share unconditionally.
+    const forced_img = core.resolvePillarPlan(.forced_soak, .image, ryzen, vega, 78, 12, 3840, 2160, 0);
+    try testing.expectEqual(schedule.ExecTarget.hetero_split, forced_img.target);
+    try testing.expectEqual(@as(u8, 78), forced_img.gpu_share_pct);
+
+    // 2. auto_roofline on Ryzen 7 5700G (unified_shared_bus, 44 GB/s, ridge ~8.73 FLOPs/B):
+    //    - Image 4K (~4.4 FLOPs/B) -> bandwidth_bound -> gpu_only (100%G)
+    const auto_img = core.resolvePillarPlan(.auto_roofline, .image, ryzen, vega, 78, 12, 3840, 2160, 0);
+    try testing.expectEqual(schedule.WorkloadClass.bandwidth_bound, auto_img.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.gpu_only, auto_img.target);
+    try testing.expectEqual(@as(u8, 100), auto_img.gpu_share_pct);
+
+    //    - RAG Phase B cosine (streaming) -> bandwidth_bound -> gpu_only (100%G)
+    const auto_rag = core.resolvePillarPlan(.auto_roofline, .rag, ryzen, vega, 75, 12, 256, 4096, 768);
+    try testing.expectEqual(schedule.WorkloadClass.bandwidth_bound, auto_rag.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.gpu_only, auto_rag.target);
+    try testing.expectEqual(@as(u8, 100), auto_rag.gpu_share_pct);
+
+    //    - Physics (2D stencil + irregular CSR) -> irregular_hybrid -> compute_bound -> hetero_split
+    const auto_phys = core.resolvePillarPlan(.auto_roofline, .physics, ryzen, vega, 50, 12, 2048, 2048, 65536);
+    try testing.expectEqual(schedule.WorkloadClass.compute_bound, auto_phys.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.hetero_split, auto_phys.target);
+
+    //    - Audio 30s burst (1500x201->80, AI ~4.05 FLOPs/B) -> bandwidth_bound -> gpu_only on 5700G
+    const auto_aud_30s = core.resolvePillarPlan(.auto_roofline, .audio, ryzen, vega, 73, 12, 1500, 201, 80);
+    try testing.expectEqual(schedule.WorkloadClass.bandwidth_bound, auto_aud_30s.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.gpu_only, auto_aud_30s.target);
+
+    //    - Audio short micro-burst (100x201->80) -> launch_bound -> cpu_only
+    const auto_aud_micro = core.resolvePillarPlan(.auto_roofline, .audio, ryzen, vega, 73, 12, 100, 201, 80);
+    try testing.expectEqual(schedule.WorkloadClass.launch_bound, auto_aud_micro.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.cpu_only, auto_aud_micro.target);
+
+    //    - Chaos GEMM 2048^3 FP32 -> compute_bound -> hetero_split (preserving measured share)
+    const auto_chaos = core.resolvePillarPlan(.auto_roofline, .chaos, ryzen, vega, 60, 12, 2048, 2048, 2048);
+    try testing.expectEqual(schedule.WorkloadClass.compute_bound, auto_chaos.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.hetero_split, auto_chaos.target);
+    try testing.expectEqual(@as(u8, 60), auto_chaos.gpu_share_pct);
+
+    //    - Qwen3-0.6B Prefill (T=256, N=3072, K=1024, F16) -> compute_bound -> hetero_split
+    const auto_llm = core.resolvePillarPlan(.auto_roofline, .llm, ryzen, vega, 60, 12, 256, 3072, 1024);
+    try testing.expectEqual(schedule.WorkloadClass.compute_bound, auto_llm.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.hetero_split, auto_llm.target);
+
+    // 3. High-BW UMA (150 GB/s, ridge ~2.56): 4K Image crosses into compute_bound -> hetero_split!
+    const hbw_img = core.resolvePillarPlan(.auto_roofline, .image, hbw_cpu, hbw_gpu, 78, 12, 3840, 2160, 0);
+    try testing.expectEqual(schedule.WorkloadClass.compute_bound, hbw_img.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.hetero_split, hbw_img.target);
+
+    // 4. Discrete PCIe GPU + Host CPU: even streaming RAG cosine splits across additive VRAM + DRAM!
+    const pcie_rag = core.resolvePillarPlan(.auto_roofline, .rag, host, nv, 0, 8, 256, 4096, 768);
+    try testing.expectEqual(schedule.WorkloadClass.bandwidth_bound, pcie_rag.workload_class);
+    try testing.expectEqual(schedule.ExecTarget.hetero_split, pcie_rag.target);
+    try testing.expectEqual(schedule.DomainRelation.independent_memory_domains, pcie_rag.domain_relation);
+
+    // 5. Zero-dimension guards: any zero dim in .rag/.chaos/.llm returns zero WorkCost -> .launch_bound.
+    const zero_pillars = [_]core.PillarId{ .rag, .chaos, .llm };
+    const zero_triples = [_][3]u32{
+        .{ 0, 1024, 768 },
+        .{ 256, 0, 768 },
+        .{ 256, 1024, 0 },
+    };
+    for (zero_pillars) |p| {
+        for (zero_triples) |d| {
+            const wc = core.pillarWorkCost(p, d[0], d[1], d[2]);
+            try testing.expectEqual(@as(u64, 0), wc.flops);
+            try testing.expectEqual(@as(u64, 0), wc.global_bytes);
+            try testing.expectEqual(schedule.WorkloadClass.launch_bound, schedule.classifyWorkCost(ryzen, vega, wc));
+        }
+    }
+}

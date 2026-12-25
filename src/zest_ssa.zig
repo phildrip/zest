@@ -33,6 +33,7 @@ pub const regalloc = @import("zest_ssa/regalloc.zig");
 pub const stack_budget = @import("zest_ssa/stack_budget.zig");
 pub const func_cache = @import("zest_ssa/func_cache.zig");
 pub const gpu_uniformity = @import("zest_ssa/gpu_uniformity.zig");
+pub const gpu_cost = @import("zest_ssa/gpu_cost.zig");
 pub const x86_64 = struct {
     pub const target = @import("zest_ssa/arch/x86_64/target.zig");
     pub const isel = @import("zest_ssa/arch/x86_64/isel.zig");
