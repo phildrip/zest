@@ -1771,3 +1771,189 @@ pub fn rankHeteroPlans(
     const gpu_gflops = estGpuPeakGflops(gpu, op);
     return rankHeteroPlansWithClass(cpu, gpu, rel, wc, gpu_gflops, policy, out_plans);
 }
+
+/// CPU participation policy for a heterogeneous atomic work-stealing dispatch.
+///
+/// Uses an explicit enum instead of booleans so host workers can cleanly separate
+/// PCIe GPUs (where cross-bus atomic queue round-trips destroy throughput), unified
+/// APUs with a dynamic tail guard, and pure-CPU fallback drains.
+pub const WorkstealCpuPolicy = enum(u8) {
+    /// Host CPU workers do not touch the work queue (discrete PCIe GPUs, zero cores, or zero tiles).
+    disabled,
+    /// Host CPU workers steal tiles alongside the GPU and yield the final drain wave.
+    active_dynamic_tail,
+    /// Host CPU workers drain every remaining tile (e.g. when `gpu_workgroups == 0`).
+    active_full_drain,
+};
+
+/// Decision returned by `decideCpuTileClaim` before a CPU worker issues an atomic claim.
+pub const WorkstealClaimDecision = enum(u8) {
+    /// Proceed to claim the next tile from the shared atomic queue.
+    claim_tile,
+    /// Stop claiming so the faster GPU drains the remaining tail without a CPU straggler.
+    yield_to_gpu_tail,
+    /// All tiles have already been claimed (`cur_tile >= total_tiles`).
+    queue_exhausted,
+};
+
+/// Flat, hardware-agnostic launch and tail-guard plan for atomic work-stealing GEMM.
+///
+/// Why: Replaces machine-specific hardcoded workgroup counts and tile cutoffs (such as
+/// fixed `W=24`/`32` or `16`-tile guards) with pure integer geometry derived from
+/// live `DeviceCaps`, host core count, and GPU:CPU throughput ratio.
+///
+/// All fields are integers or enums (zero booleans, zero heap allocation).
+pub const WorkstealLaunchPlan = struct {
+    /// Persistent GPU workgroups to launch (`cu_count * target_wgs_per_cu`, clamped to `[0, total_tiles]`).
+    gpu_workgroups: u32,
+    /// Host CPU worker threads to launch (`0` when disabled; reserves 1 core for doorbell/polling when `cpu_cores >= 4` and GPU is active).
+    cpu_threads: u32,
+    /// Participation and tail-cutoff policy governing host CPU workers.
+    cpu_policy: WorkstealCpuPolicy,
+    /// Prior tail-guard size in tiles used before enough tiles are observed for live rate calibration.
+    initial_tail_guard: u32,
+    /// Minimum observed claimed tiles required before switching from `initial_tail_guard` to live ratio calibration.
+    min_calibration_tiles: u32,
+};
+
+/// Minimum total tiles below which dynamic tail guarding is disabled so tiny dispatches are never starved.
+const worksteal_min_guarded_tiles: u32 = 8;
+
+/// Default observation window (tiles) before switching from the prior GFLOP/s ratio to live claimed-tile counts.
+const worksteal_min_calibration_tiles: u32 = 16;
+
+/// Plans GPU workgroup count, CPU worker count, participation policy, and prior tail guard
+/// for a heterogeneous atomic work-stealing dispatch.
+///
+/// How:
+/// - All intermediate multiplications and rounding divisions use `u64` so arbitrary `u32`
+///   inputs (including `maxInt(u32)`) never overflow or trap.
+/// - `cpu_cores == 0` disables CPU workers (`.disabled`, `cpu_threads = 0`).
+/// - When `gpu_workgroups == 0` with available CPU cores and tiles, selects
+///   `.active_full_drain` with all cores (even on `discrete_pcie`, since zero GPU workgroups
+///   launch and there is zero PCIe contention) so the CPU drains the entire queue safely.
+/// - When `gpu_workgroups > 0` on `discrete_pcie`, disables CPU work-stealing (`.disabled`,
+///   `cpu_threads = 0`) to avoid expensive host<->device PCIe atomic queue contention.
+/// - On unified-memory APUs with both GPU and CPU active, computes the rounded integer
+///   speed ratio `max(1, round(gpu_gflops / max(1, cpu_gflops)))` and reserves
+///   `min(total_tiles / 4, max(gpu_workgroups / 2, ratio * 2))` tiles (`0` when `total_tiles < 8`).
+pub fn planWorkstealLaunch(
+    gpu: DeviceCaps,
+    cpu_cores: u32,
+    cpu_peak_gflops: u32,
+    gpu_effective_gflops: u32,
+    total_tiles: u32,
+    target_wgs_per_cu: u32,
+) WorkstealLaunchPlan {
+    if (total_tiles == 0) {
+        return .{
+            .gpu_workgroups = 0,
+            .cpu_threads = 0,
+            .cpu_policy = .disabled,
+            .initial_tail_guard = 0,
+            .min_calibration_tiles = 0,
+        };
+    }
+
+    const total_u64: u64 = total_tiles;
+    const raw_wgs: u64 = @as(u64, gpu.cu_count) * @as(u64, target_wgs_per_cu);
+    const gpu_workgroups: u32 = @intCast(if (raw_wgs > total_u64) total_u64 else raw_wgs);
+
+    if (cpu_cores == 0) {
+        return .{
+            .gpu_workgroups = gpu_workgroups,
+            .cpu_threads = 0,
+            .cpu_policy = .disabled,
+            .initial_tail_guard = 0,
+            .min_calibration_tiles = 0,
+        };
+    }
+
+    if (gpu_workgroups == 0) {
+        const cpu_threads: u32 = if (cpu_cores > total_tiles) total_tiles else cpu_cores;
+        return .{
+            .gpu_workgroups = 0,
+            .cpu_threads = cpu_threads,
+            .cpu_policy = .active_full_drain,
+            .initial_tail_guard = 0,
+            .min_calibration_tiles = 0,
+        };
+    }
+
+    if (gpu.memory_topology == .discrete_pcie) {
+        return .{
+            .gpu_workgroups = gpu_workgroups,
+            .cpu_threads = 0,
+            .cpu_policy = .disabled,
+            .initial_tail_guard = 0,
+            .min_calibration_tiles = 0,
+        };
+    }
+
+    // Reserve one host core/thread for GPU doorbell submission and completion polling when >= 4 exist.
+    const usable_cores: u32 = if (cpu_cores >= 4) cpu_cores - 1 else cpu_cores;
+    const cpu_threads: u32 = if (usable_cores > total_tiles) total_tiles else usable_cores;
+
+    var initial_tail_guard: u32 = 0;
+    if (total_tiles >= worksteal_min_guarded_tiles) {
+        const gpu_gf: u64 = gpu_effective_gflops;
+        const cpu_gf_safe: u64 = if (cpu_peak_gflops == 0) 1 else cpu_peak_gflops;
+        const rounded_ratio: u64 = (gpu_gf + cpu_gf_safe / 2) / cpu_gf_safe;
+        const ratio: u64 = if (rounded_ratio == 0) 1 else rounded_ratio;
+        const ratio_wave: u64 = ratio * 2;
+        const wg_wave: u64 = @as(u64, gpu_workgroups) / 2;
+        const raw_guard: u64 = if (ratio_wave > wg_wave) ratio_wave else wg_wave;
+        const max_guard: u64 = total_u64 / 4;
+        initial_tail_guard = @intCast(if (raw_guard > max_guard) max_guard else raw_guard);
+    }
+
+    return .{
+        .gpu_workgroups = gpu_workgroups,
+        .cpu_threads = cpu_threads,
+        .cpu_policy = .active_dynamic_tail,
+        .initial_tail_guard = initial_tail_guard,
+        .min_calibration_tiles = worksteal_min_calibration_tiles,
+    };
+}
+
+/// Decides whether a host CPU worker should claim the next tile from the shared work queue.
+///
+/// How:
+/// - Called right before `@atomicRmw(.Add, 1)` using the worker's observed queue head
+///   `cur_tile` and the aggregate `cpu_claimed` tile count across CPU workers.
+/// - Before `plan.min_calibration_tiles` (or when `cpu_claimed < 2`), applies the static
+///   prior `plan.initial_tail_guard` clamped to `total_tiles / 4`.
+/// - Once calibrated, estimates `gpu_claimed = saturating_sub(cur_tile, cpu_claimed)` and
+///   scales the live tail guard to `clamp(max(1, round(gpu_claimed / cpu_claimed)) * 2,
+///   min(gpu_workgroups * 2, total_tiles / 4))` using `u64` intermediates so the guard
+///   adapts automatically when GPU throughput speeds up or throttles.
+pub fn decideCpuTileClaim(
+    cur_tile: u32,
+    total_tiles: u32,
+    cpu_claimed: u32,
+    plan: WorkstealLaunchPlan,
+) WorkstealClaimDecision {
+    if (cur_tile >= total_tiles) return .queue_exhausted;
+    if (plan.cpu_policy == .disabled) return .yield_to_gpu_tail;
+    if (plan.cpu_policy == .active_full_drain or plan.gpu_workgroups == 0) return .claim_tile;
+    if (total_tiles < worksteal_min_guarded_tiles) return .claim_tile;
+
+    const remaining: u64 = total_tiles - cur_tile;
+    const cap_quarter: u64 = @as(u64, total_tiles) / 4;
+    var tail_guard: u64 = plan.initial_tail_guard;
+
+    if (cur_tile >= plan.min_calibration_tiles and cpu_claimed >= 2) {
+        const gpu_claimed: u64 = if (cur_tile > cpu_claimed) @as(u64, cur_tile - cpu_claimed) else 0;
+        const cpu_c: u64 = cpu_claimed;
+        const rounded_live: u64 = (gpu_claimed + cpu_c / 2) / cpu_c;
+        const live_ratio: u64 = if (rounded_live == 0) 1 else rounded_live;
+        const cap_wgs: u64 = @as(u64, plan.gpu_workgroups) * 2;
+        var dyn_guard: u64 = live_ratio * 2;
+        if (dyn_guard > cap_wgs) dyn_guard = cap_wgs;
+        tail_guard = dyn_guard;
+    }
+
+    if (tail_guard > cap_quarter) tail_guard = cap_quarter;
+    if (remaining <= tail_guard) return .yield_to_gpu_tail;
+    return .claim_tile;
+}

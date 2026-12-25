@@ -22,6 +22,7 @@ const gpu = std.zest.gpu;
 const gk = gpu.kernel;
 const kfd = gpu.kfd;
 const cpu_exec = gpu.cpu_exec;
+const sched = gpu.schedule;
 
 /// Push-constant root matching `gemm_portable.zest` (64 B).
 const GemmF32Push = extern struct {
@@ -162,6 +163,15 @@ fn gemmGflops(m: u32, n: u32, k: u32, us: f64) f64 {
     return flops / (us * 1_000.0);
 }
 
+/// Converts a measured floating-point GFLOP/s rate into a safe non-zero `u32` for `planWorkstealLaunch`.
+fn gflopsToU32(gf: f64) u32 {
+    if (!std.math.isFinite(gf) or gf <= 1.0) return 1;
+    const rounded = @round(gf);
+    const max_f: f64 = @floatFromInt(std.math.maxInt(u32));
+    if (rounded >= max_f) return std.math.maxInt(u32);
+    return @intFromFloat(rounded);
+}
+
 fn medianF64(samples: []f64) f64 {
     var i: usize = 1;
     while (i < samples.len) : (i += 1) {
@@ -200,6 +210,7 @@ fn fillDeterministicF16Small(buf: []u16, seed: u64) void {
 }
 
 /// CPU worker pool context for Spike 1 FP32 work-stealing using cache-blocked `cpu_exec.gemmF32Tile`.
+/// Delegates tail-cutoff gating to pure Core Zest `schedule.decideCpuTileClaim`.
 const CpuWorkStealF32Ctx = struct {
     a: []const f32,
     b: []const f32,
@@ -210,27 +221,29 @@ const CpuWorkStealF32Ctx = struct {
     k: u32,
     total_tiles: u32,
     tiles_n: u32,
-    cpu_tiles_claimed: u32 = 0,
+    plan: sched.WorkstealLaunchPlan,
+    /// Isolated on its own 64-byte cache line to avoid false sharing with read-only context fields.
+    cpu_tiles_claimed: u32 align(64) = 0,
 
     fn run(self: *CpuWorkStealF32Ctx, _: u32, _: u32) void {
-        var claimed: u32 = 0;
         while (true) {
+            const cur = @atomicLoad(u32, &self.queue[0], .monotonic);
+            const cpu_claimed = @atomicLoad(u32, &self.cpu_tiles_claimed, .monotonic);
+            if (sched.decideCpuTileClaim(cur, self.total_tiles, cpu_claimed, self.plan) != .claim_tile) break;
             const tile_id = @atomicRmw(u32, &self.queue[0], .Add, 1, .acq_rel);
             if (tile_id >= self.total_tiles) break;
-            claimed += 1;
+            _ = @atomicRmw(u32, &self.cpu_tiles_claimed, .Add, 1, .monotonic);
             const tile_y = tile_id / self.tiles_n;
             const tile_x = tile_id % self.tiles_n;
             cpu_exec.gemmF32Tile(self.a, self.b, self.c, self.m, self.n, self.k, tile_y * 64, tile_x * 64, 64, 64);
-        }
-        if (claimed != 0) {
-            _ = @atomicRmw(u32, &self.cpu_tiles_claimed, .Add, claimed, .monotonic);
         }
     }
 };
 
 /// CPU worker pool context for Spike 4 packed-2xFP16 work-stealing using `cpu_exec.gemmF16PkTile`.
 /// Records CPU-claimed tile IDs into a non-atomic host `tile_owner` byte slice (safe because
-/// every `tile_id` is uniquely claimed by at most one GPU workgroup or CPU thread).
+/// every `tile_id` is uniquely claimed by at most one GPU workgroup or CPU thread) and delegates
+/// tail-cutoff gating to pure Core Zest `schedule.decideCpuTileClaim`.
 const CpuWorkStealPkF16Ctx = struct {
     a_f16: []const u16,
     b_pk: []const u32,
@@ -244,23 +257,19 @@ const CpuWorkStealPkF16Ctx = struct {
     tile_n: u32,
     total_tiles: u32,
     tiles_n: u32,
-    /// When non-zero, CPU workers stop claiming once `total_tiles - queue[0] <= cpu_tail_guard`
-    /// so slower CPU tiles never become the straggler blocking the tail of a GPU-dominant dispatch.
-    /// Set to `0` whenever `w_gpu == 0` (CPU-only) so the CPU always drains the entire queue.
-    cpu_tail_guard: u32 = 0,
-    cpu_tiles_claimed: u32 = 0,
+    /// Hardware-agnostic launch and dynamic tail-guard plan from `schedule.planWorkstealLaunch`.
+    plan: sched.WorkstealLaunchPlan,
+    /// Isolated on its own 64-byte cache line to avoid false sharing with read-only context fields.
+    cpu_tiles_claimed: u32 align(64) = 0,
 
     fn run(self: *CpuWorkStealPkF16Ctx, _: u32, _: u32) void {
-        var claimed: u32 = 0;
-        const tail_guard = self.cpu_tail_guard;
         while (true) {
-            if (tail_guard != 0) {
-                const cur = @atomicLoad(u32, &self.queue[0], .monotonic);
-                if (cur >= self.total_tiles or self.total_tiles - cur <= tail_guard) break;
-            }
+            const cur = @atomicLoad(u32, &self.queue[0], .monotonic);
+            const cpu_claimed = @atomicLoad(u32, &self.cpu_tiles_claimed, .monotonic);
+            if (sched.decideCpuTileClaim(cur, self.total_tiles, cpu_claimed, self.plan) != .claim_tile) break;
             const tile_id = @atomicRmw(u32, &self.queue[0], .Add, 1, .acq_rel);
             if (tile_id >= self.total_tiles) break;
-            claimed += 1;
+            _ = @atomicRmw(u32, &self.cpu_tiles_claimed, .Add, 1, .monotonic);
             if (self.tile_owner) |own| own[tile_id] = 1;
             const tile_y = tile_id / self.tiles_n;
             const tile_x = tile_id % self.tiles_n;
@@ -276,9 +285,6 @@ const CpuWorkStealPkF16Ctx = struct {
                 self.tile_m,
                 self.tile_n,
             );
-        }
-        if (claimed != 0) {
-            _ = @atomicRmw(u32, &self.cpu_tiles_claimed, .Add, claimed, .monotonic);
         }
     }
 };
@@ -367,10 +373,32 @@ fn verifySampledPkF16(
     return .{ .max_f16 = max_f16, .max_f64 = max_f64 };
 }
 
-/// Explicitly verifies both GPU-owned tiles (`tile_owner[id] == 0` against exact `f16`
+/// Expected tile-owner participation derived from a `WorkstealLaunchPlan`.
+///
+/// Using an explicit enum lets `verifyWorkstealPkF16Ownership` enforce exact parity and
+/// non-zero tile checks across dual CPU+GPU, GPU-only (e.g. discrete PCIe), and CPU-only
+/// (`.active_full_drain`) plans without false `MissingCpuTiles`/`MissingGpuTiles` errors.
+const OwnerExpectation = enum(u8) {
+    none,
+    gpu_only,
+    cpu_only,
+    both,
+};
+
+fn expectedOwnersFromPlan(plan: sched.WorkstealLaunchPlan) OwnerExpectation {
+    const has_gpu = plan.gpu_workgroups > 0;
+    const has_cpu = plan.cpu_threads > 0 and plan.cpu_policy != .disabled;
+    if (has_gpu and has_cpu) return .both;
+    if (has_gpu) return .gpu_only;
+    if (has_cpu) return .cpu_only;
+    return .none;
+}
+
+/// Explicitly verifies GPU-owned tiles (`tile_owner[id] == 0` against exact `f16`
 /// accumulation ref `tol_gpu_f16` and reports `f64` diff) and CPU-owned tiles
 /// (`tile_owner[id] == 1` against exact `f64` ref `tol_cpu_f64`), cross-checking that
-/// `tile_owner` marks match `expected_cpu_tiles` and that both processors claimed tiles.
+/// `tile_owner` marks match `expected_cpu_tiles` and that every executor active under
+/// `owner_expect` claimed at least one tile.
 fn verifyWorkstealPkF16Ownership(
     a_f16: []const u16,
     b_pk: []const u32,
@@ -385,9 +413,11 @@ fn verifyWorkstealPkF16Ownership(
     tiles_n: u32,
     expected_gpu_tiles: u32,
     expected_cpu_tiles: u32,
+    owner_expect: OwnerExpectation,
     tol_gpu_f16: f32,
     tol_cpu_f64: f32,
 ) !struct { gpu_checked: u32, cpu_checked: u32, max_gpu_f16: f32, max_gpu_f64: f32, max_cpu_f64: f32 } {
+    if (owner_expect == .none) return error.NoActiveExecutors;
     if (tile_owner.len < total_tiles) return error.TileOwnerBufferTooSmall;
     var gpu_checked: u32 = 0;
     var cpu_checked: u32 = 0;
@@ -432,12 +462,12 @@ fn verifyWorkstealPkF16Ownership(
     if (owner_cpu_count + expected_gpu_tiles != total_tiles) {
         return error.TileAccountingMismatch;
     }
-    if (gpu_checked == 0) {
-        std.debug.print("ERROR: dual-owner verification saw 0 GPU tiles (expected {d})\n", .{expected_gpu_tiles});
+    if ((owner_expect == .both or owner_expect == .gpu_only) and gpu_checked == 0) {
+        std.debug.print("ERROR: ownership verification saw 0 GPU tiles (expected {d})\n", .{expected_gpu_tiles});
         return error.MissingGpuTiles;
     }
-    if (cpu_checked == 0) {
-        std.debug.print("ERROR: dual-owner verification saw 0 CPU tiles (expected {d})\n", .{expected_cpu_tiles});
+    if ((owner_expect == .both or owner_expect == .cpu_only) and cpu_checked == 0) {
+        std.debug.print("ERROR: ownership verification saw 0 CPU tiles (expected {d})\n", .{expected_cpu_tiles});
         return error.MissingCpuTiles;
     }
     if (max_gpu_f16 > tol_gpu_f16) {
@@ -502,8 +532,7 @@ fn dispatchWorkstealF32(
     io: std.Io,
     dev: *kfd.KfdDevice,
     kern: kfd.HsacoKernel,
-    w_gpu: u32,
-    cpu_threads: u32,
+    plan: sched.WorkstealLaunchPlan,
     a_va: u64,
     b_va: u64,
     c_va: u64,
@@ -543,27 +572,32 @@ fn dispatchWorkstealF32(
         .k = k,
         .total_tiles = total_tiles,
         .tiles_n = tiles_n,
+        .plan = plan,
     };
 
-    const sig = try dev.allocSignal();
-    defer dev.releaseSignal(sig);
+    const sig = if (plan.gpu_workgroups > 0) try dev.allocSignal() else null;
+    defer if (sig) |s| dev.releaseSignal(s);
 
     const t0 = nowNs(io);
-    try dev.enqueueScoped(
-        kern,
-        .{ w_gpu * 256, 1, 1 },
-        .{ 256, 1, 1 },
-        std.mem.asBytes(&push),
-        true,
-        .system,
-        .system,
-        sig,
-    );
-    dev.ringDoorbell();
-    if (cpu_threads > 0) {
-        cpu_exec.parallelForRows(0, cpu_threads, cpu_threads, &ws_ctx, CpuWorkStealF32Ctx.run);
+    if (sig) |s| {
+        try dev.enqueueScoped(
+            kern,
+            .{ plan.gpu_workgroups * 256, 1, 1 },
+            .{ 256, 1, 1 },
+            std.mem.asBytes(&push),
+            true,
+            .system,
+            .system,
+            s,
+        );
+        dev.ringDoorbell();
     }
-    try dev.submitAndWaitTimeout(sig, 30_000_000_000);
+    if (plan.cpu_threads > 0 and plan.cpu_policy != .disabled) {
+        cpu_exec.parallelForRows(0, plan.cpu_threads, plan.cpu_threads, &ws_ctx, CpuWorkStealF32Ctx.run);
+    }
+    if (sig) |s| {
+        try dev.submitAndWaitTimeout(s, 30_000_000_000);
+    }
     const t1 = nowNs(io);
 
     const gpu_tiles = @atomicLoad(u32, &queue_slice[16], .acquire);
@@ -626,8 +660,7 @@ fn dispatchWorkstealPkF16(
     kern: kfd.HsacoKernel,
     bm: u32,
     bn: u32,
-    w_gpu: u32,
-    cpu_threads: u32,
+    plan: sched.WorkstealLaunchPlan,
     a_va: u64,
     b_va: u64,
     c_va: u64,
@@ -662,9 +695,6 @@ fn dispatchWorkstealPkF16(
     }
     @atomicStore(u32, &queue_slice[0], 0, .seq_cst);
     @atomicStore(u32, &queue_slice[16], 0, .seq_cst);
-    // Heuristic: leave the final ~12.5% (small grids) or 16 tiles (large grids) for the faster GPU;
-    // disabled when `w_gpu == 0` so CPU-only dispatches drain every tile without deadlocking.
-    const tail_guard: u32 = if (w_gpu == 0) 0 else if (total_tiles <= 128) total_tiles / 8 else 16;
     var ws_ctx: CpuWorkStealPkF16Ctx = .{
         .a_f16 = a_slice,
         .b_pk = b_slice,
@@ -678,28 +708,32 @@ fn dispatchWorkstealPkF16(
         .tile_n = bn,
         .total_tiles = total_tiles,
         .tiles_n = tiles_n,
-        .cpu_tail_guard = tail_guard,
+        .plan = plan,
     };
 
-    const sig = try dev.allocSignal();
-    defer dev.releaseSignal(sig);
+    const sig = if (plan.gpu_workgroups > 0) try dev.allocSignal() else null;
+    defer if (sig) |s| dev.releaseSignal(s);
 
     const t0 = nowNs(io);
-    try dev.enqueueScoped(
-        kern,
-        .{ w_gpu * 256, 1, 1 },
-        .{ 256, 1, 1 },
-        std.mem.asBytes(&push),
-        true,
-        .system,
-        .system,
-        sig,
-    );
-    dev.ringDoorbell();
-    if (cpu_threads > 0) {
-        cpu_exec.parallelForRows(0, cpu_threads, cpu_threads, &ws_ctx, CpuWorkStealPkF16Ctx.run);
+    if (sig) |s| {
+        try dev.enqueueScoped(
+            kern,
+            .{ plan.gpu_workgroups * 256, 1, 1 },
+            .{ 256, 1, 1 },
+            std.mem.asBytes(&push),
+            true,
+            .system,
+            .system,
+            s,
+        );
+        dev.ringDoorbell();
     }
-    try dev.submitAndWaitTimeout(sig, 30_000_000_000);
+    if (plan.cpu_threads > 0 and plan.cpu_policy != .disabled) {
+        cpu_exec.parallelForRows(0, plan.cpu_threads, plan.cpu_threads, &ws_ctx, CpuWorkStealPkF16Ctx.run);
+    }
+    if (sig) |s| {
+        try dev.submitAndWaitTimeout(s, 30_000_000_000);
+    }
     const t1 = nowNs(io);
 
     const gpu_tiles = @atomicLoad(u32, &queue_slice[16], .acquire);
@@ -781,7 +815,10 @@ pub fn main(init: std.process.Init) !void {
     const queue_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, queue_pages));
 
     // Pre-warm persistent CPU worker pool BEFORE KfdDevice.init().
-    cpu_exec.warmThreadPool(16);
+    const host_cpu_caps = cpu_exec.detectHostCpuCaps();
+    const host_cpu_threads: u32 = host_cpu_caps.logical_threads;
+    const host_phys_cores: u32 = host_cpu_caps.physical_cores;
+    cpu_exec.warmThreadPool(host_cpu_threads);
     defer cpu_exec.shutdownThreadPool();
 
     std.debug.print("=== Ryzen 7 5700G Turbo Benchmark (Spike 1 + 3A + 3B-Turbo + Spike 4 1TF Chase) ===\n", .{});
@@ -791,6 +828,11 @@ pub fn main(init: std.process.Init) !void {
         defer kfd_arena.deinit();
         var dev = try kfd.KfdDevice.init(kfd_arena.allocator());
         defer dev.deinit();
+        const dev_caps = dev.deviceCaps();
+        std.debug.print(
+            "  Device caps: cu_count={d} subgroup={d} topology={s} host_threads={d} (phys={d})\n",
+            .{ dev_caps.cu_count, dev_caps.subgroup_size, @tagName(dev_caps.memory_topology), host_cpu_threads, host_phys_cores },
+        );
 
         var a_buf = try dev.registerUserPtrNonCoherent(a_pages);
         defer dev.freeBuffer(&a_buf);
@@ -880,20 +922,27 @@ pub fn main(init: std.process.Init) !void {
                 };
                 try dev.enqueueScoped(base_kern, .{ ((sh.n + 63) / 64) * 256, (gpu_rows + 63) / 64, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&push), true, .system, .system, sig);
                 dev.ringDoorbell();
-                cpu_exec.gemmF32Rows(a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], gpu_rows, cpu_rows, sh.n, sh.k, 16);
+                cpu_exec.gemmF32Rows(a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], gpu_rows, cpu_rows, sh.n, sh.k, host_cpu_threads);
                 try dev.submitAndWaitTimeout(sig, 30_000_000_000);
                 const t1 = nowNs(io);
                 samples[it] = @as(f64, @floatFromInt(t1 - t0)) / 1_000.0;
             }
             const static_gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..sh.iters]));
 
-            inline for ([_]u32{ 16, 32 }) |w_gpu| {
+            const tiles_m_f32 = (sh.m + 63) / 64;
+            const tiles_n_f32 = (sh.n + 63) / 64;
+            const total_tiles_f32 = tiles_m_f32 * tiles_n_f32;
+            const cpu_f32_gf_u32 = gflopsToU32(host_cpu_caps.effectivePeakGflopsF32());
+            const gpu_f32_gf_u32 = gflopsToU32(gpu_gf);
+
+            inline for ([_]u32{ 2, 4 }) |wgs_per_cu| {
+                const plan = sched.planWorkstealLaunch(dev_caps, host_phys_cores, cpu_f32_gf_u32, gpu_f32_gf_u32, total_tiles_f32, wgs_per_cu);
                 var last_gpu_t: u32 = 0;
                 var last_cpu_t: u32 = 0;
                 var total_t: u32 = 0;
-                _ = try dispatchWorkstealF32(io, &dev, ws_kern, w_gpu, 8, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], queue_u32, sh.m, sh.n, sh.k);
+                _ = try dispatchWorkstealF32(io, &dev, ws_kern, plan, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], queue_u32, sh.m, sh.n, sh.k);
                 for (0..sh.iters) |it| {
-                    const r = try dispatchWorkstealF32(io, &dev, ws_kern, w_gpu, 8, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], queue_u32, sh.m, sh.n, sh.k);
+                    const r = try dispatchWorkstealF32(io, &dev, ws_kern, plan, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], queue_u32, sh.m, sh.n, sh.k);
                     samples[it] = r.us;
                     last_gpu_t = r.gpu_tiles;
                     last_cpu_t = r.cpu_tiles;
@@ -903,11 +952,11 @@ pub fn main(init: std.process.Init) !void {
 
                 @memset(c_f32[0..c_len], std.math.nan(f32));
                 kfd.flushCacheRange(@intFromPtr(c_pages.ptr), @as(usize, c_len) * 4);
-                _ = try dispatchWorkstealF32(io, &dev, ws_kern, w_gpu, 8, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], queue_u32, sh.m, sh.n, sh.k);
+                _ = try dispatchWorkstealF32(io, &dev, ws_kern, plan, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], queue_u32, sh.m, sh.n, sh.k);
                 const max_err = try verifySampledF32(a_f32[0..a_len], b_f32[0..b_len], c_f32[0..c_len], sh.m, sh.n, sh.k, 5e-3);
                 std.debug.print(
-                    "  {s:<14} W={d:>2} c= 8 | GPU={d:>7.1} | Stat60={d:>7.1} | WS={d:>7.1} GF/s ({d:.2}x GPU, {d:.2}x Stat) | tiles g={d:>4} c={d:>4}/{d:<4} | err={e:.2}\n",
-                    .{ sh.label, w_gpu, gpu_gf, static_gf, ws_gf, ws_gf / gpu_gf, ws_gf / static_gf, last_gpu_t, last_cpu_t, total_t, max_err },
+                    "  {s:<14} W={d:>2} c={d:>2} tg={d:>2} | GPU={d:>7.1} | Stat60={d:>7.1} | WS={d:>7.1} GF/s ({d:.2}x GPU, {d:.2}x Stat) | tiles g={d:>4} c={d:>4}/{d:<4} | err={e:.2}\n",
+                    .{ sh.label, plan.gpu_workgroups, plan.cpu_threads, plan.initial_tail_guard, gpu_gf, static_gf, ws_gf, ws_gf / gpu_gf, ws_gf / static_gf, last_gpu_t, last_cpu_t, total_t, max_err },
                 );
             }
         }
@@ -1015,26 +1064,26 @@ pub fn main(init: std.process.Init) !void {
             }
             const gpu_solo_gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..sh.iters]));
 
-            // 2. CPU Solo (8 physical cores & 16 SMT threads, packed-FP16 AVX2)
+            // 2. CPU Solo (physical cores & logical SMT threads, packed-FP16 AVX2)
             const cpu_iters: usize = if (sh.m == 4096) 1 else 3;
-            cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, 8);
+            cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, host_phys_cores);
             for (0..cpu_iters) |it| {
                 const t0 = nowNs(io);
-                cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, 8);
+                cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, host_phys_cores);
                 const t1 = nowNs(io);
                 samples[it] = @as(f64, @floatFromInt(t1 - t0)) / 1_000.0;
             }
-            const cpu8_solo_gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..cpu_iters]));
-            cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, 16);
+            const cpu_phys_gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..cpu_iters]));
+            cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, host_cpu_threads);
             for (0..cpu_iters) |it| {
                 const t0 = nowNs(io);
-                cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, 16);
+                cpu_exec.gemmF16PkRows(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], 0, sh.m, sh.n, sh.k, host_cpu_threads);
                 const t1 = nowNs(io);
                 samples[it] = @as(f64, @floatFromInt(t1 - t0)) / 1_000.0;
             }
-            const cpu16_solo_gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..cpu_iters]));
-            const cpu_solo_gf = @max(cpu8_solo_gf, cpu16_solo_gf);
-            const cpu_best_t: u32 = if (cpu8_solo_gf >= cpu16_solo_gf) 8 else 16;
+            const cpu_log_gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..cpu_iters]));
+            const cpu_solo_gf = @max(cpu_phys_gf, cpu_log_gf);
+            const cpu_best_t: u32 = if (cpu_phys_gf >= cpu_log_gf) host_phys_cores else host_cpu_threads;
 
             // 3. Static 75/25 Split (GPU top rows aligned to win.bm, CPU bottom rows)
             const gpu_rows_raw = ((sh.m * 75) / 100) & ~(win.bm - 1);
@@ -1068,57 +1117,84 @@ pub fn main(init: std.process.Init) !void {
                 .{ sh.label, gpu_solo_gf, cpu_best_t, cpu_solo_gf, static_gf, gpu_solo_gf + cpu_solo_gf },
             );
 
-            // 4. Coherent UMA Work-Stealing sweep across both tile sizes, W_gpu, and cpu_threads.
+            // 4. Coherent UMA Work-Stealing planned via Core Zest `schedule.planWorkstealLaunch`.
             const WsVariant = struct { name: []const u8, kern: kfd.HsacoKernel, bm: u32, bn: u32 };
             const ws_variants = [_]WsVariant{
                 .{ .name = "ws64x128", .kern = ws_pk64x128_kern, .bm = 64, .bn = 128 },
                 .{ .name = "ws128x128", .kern = ws_pk128_kern, .bm = 128, .bn = 128 },
             };
             var best_ws_gf: f64 = -1.0;
-            var best_ws_desc: struct { name: []const u8, w: u32, ct: u32, gt: u32, ctt: u32, tot: u32 } = .{
+            var best_ws_desc: struct { name: []const u8, w: u32, ct: u32, tg: u32, gt: u32, ctt: u32, tot: u32 } = .{
                 .name = "none",
                 .w = 0,
                 .ct = 0,
+                .tg = 0,
                 .gt = 0,
                 .ctt = 0,
                 .tot = 0,
             };
+            const cpu_gf_u32 = gflopsToU32(cpu_solo_gf);
+            const gpu_gf_u32 = gflopsToU32(gpu_solo_gf);
             for (ws_variants) |wv| {
-                inline for ([_]u32{ 16, 24, 32 }) |w_gpu| {
-                    inline for ([_]u32{ 7, 8, 12, 15, 16 }) |ct| {
-                        _ = try dispatchWorkstealPkF16(io, &dev, wv.kern, wv.bm, wv.bn, w_gpu, ct, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], queue_u32, null, sh.m, sh.n, sh.k);
-                        var last_gt: u32 = 0;
-                        var last_ct: u32 = 0;
-                        var last_tot: u32 = 0;
-                        for (0..sh.iters) |it| {
-                            const r = try dispatchWorkstealPkF16(io, &dev, wv.kern, wv.bm, wv.bn, w_gpu, ct, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], queue_u32, null, sh.m, sh.n, sh.k);
-                            samples[it] = r.us;
-                            last_gt = r.gpu_tiles;
-                            last_ct = r.cpu_tiles;
-                            last_tot = r.total_tiles;
-                        }
-                        const gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..sh.iters]));
-                        if (gf > best_ws_gf) {
-                            best_ws_gf = gf;
-                            best_ws_desc = .{ .name = wv.name, .w = w_gpu, .ct = ct, .gt = last_gt, .ctt = last_ct, .tot = last_tot };
-                        }
-                        // Strict parity verification on representative configs (NaN-poisoned).
-                        if (w_gpu == 24 and ct == 8) {
-                            @memset(c_f32[0..c_len], std.math.nan(f32));
-                            kfd.flushCacheRange(@intFromPtr(c_pages.ptr), @as(usize, c_len) * 4);
-                            const vr = try dispatchWorkstealPkF16(io, &dev, wv.kern, wv.bm, wv.bn, w_gpu, ct, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], queue_u32, tile_owner, sh.m, sh.n, sh.k);
-                            const v = try verifyWorkstealPkF16Ownership(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], tile_owner, sh.m, sh.n, sh.k, wv.bm, wv.bn, vr.total_tiles, vr.tiles_n, vr.gpu_tiles, vr.cpu_tiles, 5e-4, 1e-4);
-                            std.debug.print(
-                                "    {s:<10} W={d:>2} c={d:>2} | WS={d:>7.1} GF/s | g={d:>4} c={d:>4}/{d:<4} | vfy g({d}):{e:.2}/{e:.2} c({d}):{e:.2}\n",
-                                .{ wv.name, w_gpu, ct, gf, vr.gpu_tiles, vr.cpu_tiles, vr.total_tiles, v.gpu_checked, v.max_gpu_f16, v.max_gpu_f64, v.cpu_checked, v.max_cpu_f64 },
-                            );
-                        }
+                const tiles_m = (sh.m + wv.bm - 1) / wv.bm;
+                const tiles_n = (sh.n + wv.bn - 1) / wv.bn;
+                const total_tiles = tiles_m * tiles_n;
+                inline for ([_]u32{ 2, 3, 4 }) |wgs_per_cu| {
+                    // Use physical cores (not SMT logical threads) so AVX2 workers avoid hyperthread contention
+                    // and leave PPT thermal/power headroom for the co-running Vega 8 iGPU.
+                    const plan = sched.planWorkstealLaunch(
+                        dev_caps,
+                        host_phys_cores,
+                        cpu_gf_u32,
+                        gpu_gf_u32,
+                        total_tiles,
+                        wgs_per_cu,
+                    );
+                    _ = try dispatchWorkstealPkF16(io, &dev, wv.kern, wv.bm, wv.bn, plan, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], queue_u32, null, sh.m, sh.n, sh.k);
+                    var last_gt: u32 = 0;
+                    var last_ct: u32 = 0;
+                    var last_tot: u32 = 0;
+                    for (0..sh.iters) |it| {
+                        const r = try dispatchWorkstealPkF16(io, &dev, wv.kern, wv.bm, wv.bn, plan, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], queue_u32, null, sh.m, sh.n, sh.k);
+                        samples[it] = r.us;
+                        last_gt = r.gpu_tiles;
+                        last_ct = r.cpu_tiles;
+                        last_tot = r.total_tiles;
+                    }
+                    const gf = gemmGflops(sh.m, sh.n, sh.k, medianF64(samples[0..sh.iters]));
+                    if (gf > best_ws_gf) {
+                        best_ws_gf = gf;
+                        best_ws_desc = .{
+                            .name = wv.name,
+                            .w = plan.gpu_workgroups,
+                            .ct = plan.cpu_threads,
+                            .tg = plan.initial_tail_guard,
+                            .gt = last_gt,
+                            .ctt = last_ct,
+                            .tot = last_tot,
+                        };
+                    }
+                    // Strict parity verification on representative planned configs (NaN-poisoned).
+                    if (wgs_per_cu == 3) {
+                        @memset(c_f32[0..c_len], std.math.nan(f32));
+                        kfd.flushCacheRange(@intFromPtr(c_pages.ptr), @as(usize, c_len) * 4);
+                        const vr = try dispatchWorkstealPkF16(io, &dev, wv.kern, wv.bm, wv.bn, plan, a_buf.va_addr, b_buf.va_addr, c_buf.va_addr, q_buf.va_addr, a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], queue_u32, tile_owner, sh.m, sh.n, sh.k);
+                        const v = try verifyWorkstealPkF16Ownership(a_f16[0..a_len], b_pk[0..b_pk_len], c_f32[0..c_len], tile_owner, sh.m, sh.n, sh.k, wv.bm, wv.bn, vr.total_tiles, vr.tiles_n, vr.gpu_tiles, vr.cpu_tiles, expectedOwnersFromPlan(plan), 5e-4, 1e-4);
+                        std.debug.print(
+                            "    {s:<10} W={d:>2} c={d:>2} tg={d:>2} | WS={d:>7.1} GF/s | g={d:>4} c={d:>4}/{d:<4} | vfy g({d}):{e:.2}/{e:.2} c({d}):{e:.2}\n",
+                            .{ wv.name, plan.gpu_workgroups, plan.cpu_threads, plan.initial_tail_guard, gf, vr.gpu_tiles, vr.cpu_tiles, vr.total_tiles, v.gpu_checked, v.max_gpu_f16, v.max_gpu_f64, v.cpu_checked, v.max_cpu_f64 },
+                        );
+                    } else {
+                        std.debug.print(
+                            "    {s:<10} W={d:>2} c={d:>2} tg={d:>2} | WS={d:>7.1} GF/s | g={d:>4} c={d:>4}/{d:<4}\n",
+                            .{ wv.name, plan.gpu_workgroups, plan.cpu_threads, plan.initial_tail_guard, gf, last_gt, last_ct, last_tot },
+                        );
                     }
                 }
             }
             std.debug.print(
-                "    BEST: {s} W={d} c={d} | {d:>7.1} GF/s ({d:.2}x GPU, {d:.2}x Stat75) | g={d} c={d}/{d}\n",
-                .{ best_ws_desc.name, best_ws_desc.w, best_ws_desc.ct, best_ws_gf, best_ws_gf / gpu_solo_gf, best_ws_gf / static_gf, best_ws_desc.gt, best_ws_desc.ctt, best_ws_desc.tot },
+                "    BEST: {s} W={d} c={d} tg={d} | {d:>7.1} GF/s ({d:.2}x GPU, {d:.2}x Stat75) | g={d} c={d}/{d}\n",
+                .{ best_ws_desc.name, best_ws_desc.w, best_ws_desc.ct, best_ws_desc.tg, best_ws_gf, best_ws_gf / gpu_solo_gf, best_ws_gf / static_gf, best_ws_desc.gt, best_ws_desc.ctt, best_ws_desc.tot },
             );
         }
     }

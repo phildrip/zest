@@ -1075,3 +1075,205 @@ test "classifyWorkCost and rankHeteroPlansForCost across 5700G, High-BW UMA, and
         try testing.expectEqual(sched.ExecTarget.hetero_split, p.target);
     }
 }
+
+test "planWorkstealLaunch disables CPU on discrete PCIe and scales cleanly across unified APUs" {
+    // 1. Discrete PCIe GPU (RTX 4090, 128 SMs): CPU must be disabled to avoid PCIe queue thrashing.
+    const rtx4090 = sched.DeviceCaps.nvidiaSm89(128);
+    const nv_plan = sched.planWorkstealLaunch(rtx4090, 16, 400, 40_000, 1024, 4);
+    try testing.expectEqual(@as(u32, 512), nv_plan.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 0), nv_plan.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.disabled, nv_plan.cpu_policy);
+    try testing.expectEqual(@as(u32, 0), nv_plan.initial_tail_guard);
+    try testing.expectEqual(@as(u32, 0), nv_plan.min_calibration_tiles);
+    try testing.expectEqual(sched.WorkstealClaimDecision.yield_to_gpu_tail, sched.decideCpuTileClaim(0, 1024, 0, nv_plan));
+    try testing.expectEqual(sched.WorkstealClaimDecision.queue_exhausted, sched.decideCpuTileClaim(1024, 1024, 0, nv_plan));
+
+    // 2. Ryzen 7 5700G FP16 (8 CUs, 2100 GF/s GPU vs 180 GF/s CPU -> ratio 12, W=32).
+    const vega = sched.DeviceCaps.amdGfx90c();
+    const vega_fp16_1k = sched.planWorkstealLaunch(vega, 16, 180, 2100, 128, 4);
+    try testing.expectEqual(@as(u32, 32), vega_fp16_1k.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 15), vega_fp16_1k.cpu_threads); // leaves 1 core free for polling
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_dynamic_tail, vega_fp16_1k.cpu_policy);
+    try testing.expectEqual(@as(u32, 24), vega_fp16_1k.initial_tail_guard); // min(32, max(16, 12*2))
+    try testing.expectEqual(@as(u32, 16), vega_fp16_1k.min_calibration_tiles);
+
+    const vega_fp16_4k = sched.planWorkstealLaunch(vega, 8, 180, 2100, 1024, 4);
+    try testing.expectEqual(@as(u32, 32), vega_fp16_4k.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 7), vega_fp16_4k.cpu_threads);
+    try testing.expectEqual(@as(u32, 24), vega_fp16_4k.initial_tail_guard);
+
+    // 3. Ryzen 7 5700G FP32 (8 CUs, 370 GF/s GPU vs 200 GF/s CPU -> ratio 2, W=32).
+    const vega_fp32 = sched.planWorkstealLaunch(vega, 8, 200, 370, 256, 4);
+    try testing.expectEqual(@as(u32, 32), vega_fp32.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 7), vega_fp32.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_dynamic_tail, vega_fp32.cpu_policy);
+    try testing.expectEqual(@as(u32, 16), vega_fp32.initial_tail_guard); // min(64, max(16, 2*2))
+
+    // 4. Steam Deck class 1:1 APU (8 CUs, ratio 1, W=24).
+    var deck = vega;
+    deck.cu_count = 8;
+    const deck_plan = sched.planWorkstealLaunch(deck, 8, 180, 180, 256, 3);
+    try testing.expectEqual(@as(u32, 24), deck_plan.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 7), deck_plan.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_dynamic_tail, deck_plan.cpu_policy);
+    try testing.expectEqual(@as(u32, 12), deck_plan.initial_tail_guard); // min(64, max(12, 1*2))
+
+    // 5. Apple M3 Max (40 CUs, unified_high_bw, 10:1 GPU:CPU ratio).
+    var m3_max = sched.DeviceCaps.appleM3();
+    m3_max.cu_count = 40;
+    const m3_plan = sched.planWorkstealLaunch(m3_max, 16, 400, 4000, 2048, 4);
+    try testing.expectEqual(@as(u32, 160), m3_plan.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 15), m3_plan.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_dynamic_tail, m3_plan.cpu_policy);
+    try testing.expectEqual(@as(u32, 80), m3_plan.initial_tail_guard); // min(512, max(80, 10*2))
+
+    // 6. Strix Halo class (40 CUs, unified_high_bw, 15:1 GPU:CPU ratio).
+    var strix = vega;
+    strix.cu_count = 40;
+    strix.memory_topology = .unified_high_bw;
+    const strix_plan = sched.planWorkstealLaunch(strix, 32, 600, 9000, 2048, 4);
+    try testing.expectEqual(@as(u32, 160), strix_plan.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 31), strix_plan.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_dynamic_tail, strix_plan.cpu_policy);
+    try testing.expectEqual(@as(u32, 80), strix_plan.initial_tail_guard); // min(512, max(80, 15*2))
+
+    // Higher GPU:CPU ratio increases tail guard when ratio*2 dominates gpu_workgroups/2.
+    const ratio_low = sched.planWorkstealLaunch(vega, 8, 200, 200, 512, 1); // W=8, wg/2=4, ratio=1 -> guard=4
+    const ratio_high = sched.planWorkstealLaunch(vega, 8, 200, 2000, 512, 1); // W=8, wg/2=4, ratio=10 -> guard=20
+    try testing.expectEqual(@as(u32, 4), ratio_low.initial_tail_guard);
+    try testing.expectEqual(@as(u32, 20), ratio_high.initial_tail_guard);
+    try testing.expect(ratio_high.initial_tail_guard > ratio_low.initial_tail_guard);
+}
+
+test "decideCpuTileClaim adapts tail guard to live GPU:CPU speed ratio and handles full drain" {
+    const vega = sched.DeviceCaps.amdGfx90c();
+    const plan = sched.planWorkstealLaunch(vega, 16, 180, 2100, 1024, 4);
+    try testing.expectEqual(@as(u32, 24), plan.initial_tail_guard);
+
+    // Before calibration (< min_calibration_tiles or cpu_claimed < 2), uses initial_tail_guard=24.
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(10, 1024, 1, plan));
+    // With total_tiles=64 and initial_tail_guard=16, at cur=47 (rem=17) claim; at cur=48 (rem=16) yield.
+    const plan64 = sched.planWorkstealLaunch(vega, 16, 180, 2100, 64, 4);
+    try testing.expectEqual(@as(u32, 16), plan64.initial_tail_guard);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(47, 64, 1, plan64));
+    try testing.expectEqual(sched.WorkstealClaimDecision.yield_to_gpu_tail, sched.decideCpuTileClaim(48, 64, 1, plan64));
+
+    // After calibration: GPU 10x faster than CPU (gpu_claimed=200, cpu_claimed=20 -> live_ratio=10 -> guard=20).
+    // At remaining=20 -> yield; at remaining=21 -> claim.
+    try testing.expectEqual(sched.WorkstealClaimDecision.yield_to_gpu_tail, sched.decideCpuTileClaim(1004, 1024, 91, plan)); // gpu=913, ratio=10, dyn=20, rem=20
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(1003, 1024, 91, plan)); // rem=21 > 20
+
+    // After calibration: GPU 1x equal to CPU (gpu_claimed==cpu_claimed -> live_ratio=1 -> guard=2).
+    // At remaining=20 -> claim; at remaining=3 -> claim; at remaining=2 -> yield.
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(1004, 1024, 502, plan)); // gpu=502, cpu=502, ratio=1, dyn=2
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(1021, 1024, 510, plan)); // rem=3 > 2
+    try testing.expectEqual(sched.WorkstealClaimDecision.yield_to_gpu_tail, sched.decideCpuTileClaim(1022, 1024, 511, plan)); // rem=2 <= 2
+
+    // Direct 10x vs 1x probe with identical remaining=15 on a 256-tile dispatch.
+    const probe_fast = sched.decideCpuTileClaim(241, 256, 22, plan); // gpu=219, cpu=22, ratio=10, dyn=20, rem=15 <= 20
+    const probe_even = sched.decideCpuTileClaim(241, 256, 120, plan); // gpu=121, cpu=120, ratio=1, dyn=2, rem=15 > 2
+    try testing.expectEqual(sched.WorkstealClaimDecision.yield_to_gpu_tail, probe_fast);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, probe_even);
+
+    // Exhausted queue always returns .queue_exhausted regardless of policy.
+    try testing.expectEqual(sched.WorkstealClaimDecision.queue_exhausted, sched.decideCpuTileClaim(1024, 1024, 100, plan));
+    try testing.expectEqual(sched.WorkstealClaimDecision.queue_exhausted, sched.decideCpuTileClaim(2000, 1024, 100, plan));
+
+    // cpu_claimed > cur_tile (race skew) never underflows and keeps claiming safely.
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(30, 1024, 50, plan));
+
+    // GPU-disabled (cu_count == 0 or target_wgs_per_cu == 0) -> .active_full_drain claims through total_tiles - 1.
+    var no_gpu = vega;
+    no_gpu.cu_count = 0;
+    const drain_plan = sched.planWorkstealLaunch(no_gpu, 8, 200, 0, 64, 4);
+    try testing.expectEqual(@as(u32, 0), drain_plan.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 8), drain_plan.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_full_drain, drain_plan.cpu_policy);
+    try testing.expectEqual(@as(u32, 0), drain_plan.initial_tail_guard);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(0, 64, 0, drain_plan));
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(63, 64, 63, drain_plan));
+    try testing.expectEqual(sched.WorkstealClaimDecision.queue_exhausted, sched.decideCpuTileClaim(64, 64, 64, drain_plan));
+
+    const zero_wg_plan = sched.planWorkstealLaunch(vega, 8, 200, 2100, 64, 0);
+    try testing.expectEqual(@as(u32, 0), zero_wg_plan.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 8), zero_wg_plan.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_full_drain, zero_wg_plan.cpu_policy);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(63, 64, 63, zero_wg_plan));
+}
+
+test "planWorkstealLaunch and decideCpuTileClaim overflow and tiny-boundary safety" {
+    const vega = sched.DeviceCaps.amdGfx90c();
+    const max_u32 = std.math.maxInt(u32);
+
+    // total_tiles = 0 -> everything disabled and zeroed.
+    const empty = sched.planWorkstealLaunch(vega, 16, 200, 2000, 0, 4);
+    try testing.expectEqual(@as(u32, 0), empty.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 0), empty.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.disabled, empty.cpu_policy);
+    try testing.expectEqual(@as(u32, 0), empty.initial_tail_guard);
+    try testing.expectEqual(sched.WorkstealClaimDecision.queue_exhausted, sched.decideCpuTileClaim(0, 0, 0, empty));
+
+    // total_tiles = 1 -> clamped W=1, c=1, initial_tail_guard=0 (tiny shape < 8 never starved).
+    const one = sched.planWorkstealLaunch(vega, 16, 200, 2000, 1, 4);
+    try testing.expectEqual(@as(u32, 1), one.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 1), one.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_dynamic_tail, one.cpu_policy);
+    try testing.expectEqual(@as(u32, 0), one.initial_tail_guard);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(0, 1, 0, one));
+
+    // total_tiles = 7 -> initial_tail_guard=0; total_tiles = 8 -> initial_tail_guard <= 2.
+    const seven = sched.planWorkstealLaunch(vega, 16, 200, 2000, 7, 4);
+    try testing.expectEqual(@as(u32, 0), seven.initial_tail_guard);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(6, 7, 3, seven));
+    const eight = sched.planWorkstealLaunch(vega, 16, 200, 2000, 8, 4);
+    try testing.expectEqual(@as(u32, 2), eight.initial_tail_guard);
+
+    // cpu_cores = 0, 1, 2, 3, 4, 16.
+    try testing.expectEqual(sched.WorkstealCpuPolicy.disabled, sched.planWorkstealLaunch(vega, 0, 200, 2000, 128, 4).cpu_policy);
+    try testing.expectEqual(@as(u32, 0), sched.planWorkstealLaunch(vega, 0, 200, 2000, 128, 4).cpu_threads);
+    try testing.expectEqual(@as(u32, 1), sched.planWorkstealLaunch(vega, 1, 200, 2000, 128, 4).cpu_threads);
+    try testing.expectEqual(@as(u32, 2), sched.planWorkstealLaunch(vega, 2, 200, 2000, 128, 4).cpu_threads);
+    try testing.expectEqual(@as(u32, 3), sched.planWorkstealLaunch(vega, 3, 200, 2000, 128, 4).cpu_threads);
+    try testing.expectEqual(@as(u32, 3), sched.planWorkstealLaunch(vega, 4, 200, 2000, 128, 4).cpu_threads);
+    try testing.expectEqual(@as(u32, 15), sched.planWorkstealLaunch(vega, 16, 200, 2000, 128, 4).cpu_threads);
+
+    // maxInt(u32) tiles, GFLOPs, cu_count, and wgs_per_cu must never overflow or trap.
+    var huge_gpu = vega;
+    huge_gpu.cu_count = max_u32;
+    const huge = sched.planWorkstealLaunch(huge_gpu, max_u32, 0, max_u32, max_u32, max_u32);
+    try testing.expectEqual(max_u32, huge.gpu_workgroups);
+    try testing.expectEqual(max_u32 - 1, huge.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_dynamic_tail, huge.cpu_policy);
+    try testing.expect(huge.initial_tail_guard <= max_u32 / 4);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(100, max_u32, 50, huge));
+    try testing.expectEqual(sched.WorkstealClaimDecision.yield_to_gpu_tail, sched.decideCpuTileClaim(max_u32 - 1, max_u32, 2, huge));
+    try testing.expectEqual(sched.WorkstealClaimDecision.queue_exhausted, sched.decideCpuTileClaim(max_u32, max_u32, 2, huge));
+
+    // Zero GFLOPs on both sides defaults cleanly to ratio=1.
+    const zero_gf = sched.planWorkstealLaunch(vega, 8, 0, 0, 256, 4);
+    try testing.expectEqual(@as(u32, 16), zero_gf.initial_tail_guard);
+
+    // Discrete PCIe GPU with zero active GPU workgroups (cu_count == 0 or target_wgs_per_cu == 0)
+    // must fall back to CPU .active_full_drain rather than dropping all tiles (no PCIe contention).
+    var pcie_no_cu = sched.DeviceCaps.nvidiaSm89(0);
+    const pcie_cu0 = sched.planWorkstealLaunch(pcie_no_cu, 12, 300, 0, 64, 4);
+    try testing.expectEqual(@as(u32, 0), pcie_cu0.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 12), pcie_cu0.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_full_drain, pcie_cu0.cpu_policy);
+    try testing.expectEqual(@as(u32, 0), pcie_cu0.initial_tail_guard);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(63, 64, 63, pcie_cu0));
+
+    const pcie_wg0 = sched.planWorkstealLaunch(sched.DeviceCaps.nvidiaSm89(128), 12, 300, 40_000, 64, 0);
+    try testing.expectEqual(@as(u32, 0), pcie_wg0.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 12), pcie_wg0.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.active_full_drain, pcie_wg0.cpu_policy);
+    try testing.expectEqual(@as(u32, 0), pcie_wg0.initial_tail_guard);
+    try testing.expectEqual(sched.WorkstealClaimDecision.claim_tile, sched.decideCpuTileClaim(63, 64, 63, pcie_wg0));
+
+    // Discrete PCIe with zero GPU workgroups AND zero CPU cores stays .disabled.
+    pcie_no_cu.cu_count = 0;
+    const pcie_none = sched.planWorkstealLaunch(pcie_no_cu, 0, 300, 0, 64, 4);
+    try testing.expectEqual(@as(u32, 0), pcie_none.gpu_workgroups);
+    try testing.expectEqual(@as(u32, 0), pcie_none.cpu_threads);
+    try testing.expectEqual(sched.WorkstealCpuPolicy.disabled, pcie_none.cpu_policy);
+}

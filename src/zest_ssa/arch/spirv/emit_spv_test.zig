@@ -1655,18 +1655,307 @@ test "emit_spv: zest-h00.2 live structured CFG normalization (multi-exit loop + 
     }
 }
 
-test "spirv: rejects is_wg_uniform gpu_atomic" {
+test "spirv: workgroupAtomicAdd lowers to thread-0 diamond with valid OpPhi edges" {
     const gpa = testing.allocator;
-    var f = Func.init("atomic_wg_uniform_reject", gpu_target);
+
+    // 1. Negative guards: reject non-.add, .i64, and .shared is_wg_uniform atomics.
+    {
+        var f = Func.init("atomic_wg_uniform_reject_op", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        var flags = globalMemFlags(4);
+        flags.is_atomic = true;
+        flags.is_wg_uniform = true;
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .min, .flags = flags, .ptr = ptr, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+        try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
+    }
+    {
+        var f = Func.init("atomic_wg_uniform_reject_i64", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        var flags = globalMemFlags(8);
+        flags.is_atomic = true;
+        flags.is_wg_uniform = true;
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i64, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ptr, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+        try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
+    }
+    {
+        var f = Func.init("atomic_wg_uniform_reject_shared", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 4, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const flags: MemFlags = .{ .align_log2 = 2, .addr_space = .shared, .is_atomic = true, .is_wg_uniform = true };
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = sp, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+        try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 0 }));
+    }
+
+    // 2. Positive test: single-block self-loop calling workgroupAtomicAdd AND branching to exit block with OpPhi!
+    var f = Func.init("wg_atomic_loop_spv", gpu_target);
     defer f.deinit(gpa);
-    const bb0 = try f.addBlock(gpa);
-    const ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
-    const one = try f.addIconst(gpa, bb0, .i32, 1);
+    const bb_entry = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+    const ctr_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const out_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+    const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+    const c4 = try f.addIconst(gpa, bb_entry, .i32, 4);
+    _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{c0});
+
+    const iter = try f.addBlockParam(gpa, bb_hdr, .i32);
     var flags = globalMemFlags(4);
     flags.is_atomic = true;
     flags.is_wg_uniform = true;
-    _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ptr, .val = one } });
+    const ticket = try f.appendInst(gpa, bb_hdr, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ctr_ptr, .val = c1 } });
+    const next_iter = try f.appendInst(gpa, bb_hdr, .add, .i32, .{ .bin = .{ .a = iter, .b = c1 } });
+    const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_iter, .b = c4 } });
+    _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{next_iter}, bb_exit, &.{ticket});
+
+    const final_ticket = try f.addBlockParam(gpa, bb_exit, .i32);
+    _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = final_ticket, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb_exit, &.{});
+    try verify_mod.verify(gpa, &f);
+
+    const words = try emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 16 });
+    defer gpa.free(words);
+
+    try testing.expectEqual(@as(u32, 0x07230203), words[0]);
+    const bound = words[3];
+    // Walk instructions to verify opcodes, entry point interface vars, and OpPhi predecessor labels.
+    var sel_merge_count: u32 = 0;
+    var barrier_count: u32 = 0;
+    var atomic_add_count: u32 = 0;
+    var local_inv_idx_var: u32 = 0;
+    var wg_var_ids: std.ArrayListUnmanaged(u32) = .empty;
+    defer wg_var_ids.deinit(gpa);
+    var entry_iface_ids: std.ArrayListUnmanaged(u32) = .empty;
+    defer entry_iface_ids.deinit(gpa);
+    var phi_preds: std.ArrayListUnmanaged(struct { phi_blk: u32, pred: u32 }) = .empty;
+    defer phi_preds.deinit(gpa);
+    var edge_preds: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer edge_preds.deinit(gpa);
+
+    var cur_lbl: u32 = 0;
+    var wi: usize = 5;
+    while (wi < words.len) {
+        const wc = words[wi] >> 16;
+        const op = words[wi] & 0xffff;
+        try testing.expect(wc >= 1 and wi + wc <= words.len);
+        const ops = words[wi + 1 .. wi + wc];
+        switch (op) {
+            15 => { // OpEntryPoint: model, fn_id, name..., iface_ids...
+                var name_end: usize = 2;
+                while (name_end < ops.len) : (name_end += 1) {
+                    const w = ops[name_end];
+                    if ((w & 0xff) == 0 or ((w >> 8) & 0xff) == 0 or ((w >> 16) & 0xff) == 0 or ((w >> 24) & 0xff) == 0) {
+                        name_end += 1;
+                        break;
+                    }
+                }
+                for (ops[name_end..]) |iface| try entry_iface_ids.append(gpa, iface);
+            },
+            59 => { // OpVariable: res_ty, res_id, storage_class
+                if (ops[2] == 4) try wg_var_ids.append(gpa, ops[1]); // Workgroup
+            },
+            71 => { // OpDecorate: target, decoration, ...
+                if (ops.len == 3 and ops[1] == 11 and ops[2] == 29) local_inv_idx_var = ops[0]; // BuiltIn LocalInvocationIndex
+            },
+            224 => barrier_count += 1, // OpControlBarrier
+            234 => atomic_add_count += 1, // OpAtomicIAdd
+            245 => { // OpPhi: ty, id, val0, pred0, ...
+                var pi: usize = 2;
+                while (pi + 1 < ops.len) : (pi += 2) {
+                    try phi_preds.append(gpa, .{ .phi_blk = cur_lbl, .pred = ops[pi + 1] });
+                }
+            },
+            247 => sel_merge_count += 1, // OpSelectionMerge
+            248 => cur_lbl = ops[0], // OpLabel
+            249 => { // OpBranch
+                const key: u64 = (@as(u64, cur_lbl) << 32) | ops[0];
+                try edge_preds.put(gpa, key, {});
+            },
+            250 => { // OpBranchConditional
+                const k1: u64 = (@as(u64, cur_lbl) << 32) | ops[1];
+                const k2: u64 = (@as(u64, cur_lbl) << 32) | ops[2];
+                try edge_preds.put(gpa, k1, {});
+                try edge_preds.put(gpa, k2, {});
+            },
+            else => {},
+        }
+        wi += wc;
+    }
+    try testing.expectEqual(@as(u32, 3), barrier_count);
+    try testing.expectEqual(@as(u32, 1), atomic_add_count);
+    try testing.expect(sel_merge_count >= 1);
+    try testing.expect(local_inv_idx_var != 0 and local_inv_idx_var < bound);
+    try testing.expect(wg_var_ids.items.len >= 1);
+    try testing.expect(std.mem.indexOfScalar(u32, entry_iface_ids.items, local_inv_idx_var) != null);
+    for (wg_var_ids.items) |wv| {
+        try testing.expect(std.mem.indexOfScalar(u32, entry_iface_ids.items, wv) != null);
+    }
+    // CRITICAL SPIR-V CFG invariant: every OpPhi incoming `(pred -> phi_blk)` MUST be a real branch edge!
+    try testing.expect(phi_preds.items.len >= 3); // entry->hdr, cont->hdr, wga_merge->exit
+    for (phi_preds.items) |pp| {
+        const key: u64 = (@as(u64, pp.pred) << 32) | pp.phi_blk;
+        try testing.expect(edge_preds.contains(key));
+    }
+}
+
+test "spirv: gpu_pk_fma_f16 lowers via GLSL.std.450 UnpackHalf2x16/Fma/PackHalf2x16" {
+    const gpa = testing.allocator;
+    var f = Func.init("pk_fma_spv", gpu_target);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const a = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const b = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 12 });
+    const c = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 16 });
+    const res = try f.appendInst(gpa, bb0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = b, .c = c } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = res, .off = 0, .flags = globalMemFlags(4) } });
     _ = try f.addRet(gpa, bb0, &.{});
     try verify_mod.verify(gpa, &f);
-    try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
+
+    const words = try emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 32, 1, 1 }, .push_const_size = 20 });
+    defer gpa.free(words);
+
+    var saw_glsl_import = false;
+    var unpack_cnt: u32 = 0;
+    var fma_cnt: u32 = 0;
+    var pack_cnt: u32 = 0;
+    var wi: usize = 5;
+    while (wi < words.len) {
+        const wc = words[wi] >> 16;
+        const op = words[wi] & 0xffff;
+        try testing.expect(wc >= 1 and wi + wc <= words.len);
+        const ops = words[wi + 1 .. wi + wc];
+        if (op == 11) saw_glsl_import = true; // OpExtInstImport
+        if (op == 12 and ops.len >= 4) { // OpExtInst
+            if (ops[3] == 62) unpack_cnt += 1; // UnpackHalf2x16
+            if (ops[3] == 50) fma_cnt += 1; // Fma
+            if (ops[3] == 58) pack_cnt += 1; // PackHalf2x16
+        }
+        wi += wc;
+    }
+    try testing.expect(saw_glsl_import);
+    try testing.expectEqual(@as(u32, 3), unpack_cnt);
+    try testing.expectEqual(@as(u32, 1), fma_cnt);
+    try testing.expectEqual(@as(u32, 1), pack_cnt);
+
+    // Negative: non-i32 operand fails closed.
+    var fbad = Func.init("pk_fma_bad_spv", gpu_target);
+    defer fbad.deinit(gpa);
+    const b0 = try fbad.addBlock(gpa);
+    const af = try fbad.appendInst(gpa, b0, .gpu_push_const, .f32, .{ .gpu_push_const = 0 });
+    const bi = try fbad.appendInst(gpa, b0, .gpu_push_const, .i32, .{ .gpu_push_const = 4 });
+    const ci = try fbad.appendInst(gpa, b0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    _ = try fbad.appendInst(gpa, b0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = af, .b = bi, .c = ci } });
+    _ = try fbad.addRet(gpa, b0, &.{});
+    try testing.expectError(error.Unsupported, emit_spv.emit(gpa, &fbad, .{ .workgroup_size = .{ 32, 1, 1 }, .push_const_size = 12 }));
+}
+
+test "spirv: two workgroupAtomicAdds in persistent multi-block loop have exact MemSem and OpPhi edges" {
+    const gpa = testing.allocator;
+    // bb_entry -> bb_hdr -> (bb_body -> bb_hdr, bb_exit) with TWO workgroupAtomicAdds in bb_body.
+    var f = Func.init("wg_atomic_two_persistent_spv", gpu_target);
+    defer f.deinit(gpa);
+    const bb_entry = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const ctr_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const out_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+    const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+    const c8 = try f.addIconst(gpa, bb_entry, .i32, 8);
+    _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{ c0, c0 });
+
+    const acc = try f.addBlockParam(gpa, bb_hdr, .i32);
+    const step = try f.addBlockParam(gpa, bb_hdr, .i32);
+    const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = step, .b = c8 } });
+    _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc});
+
+    var flags = globalMemFlags(4);
+    flags.is_atomic = true;
+    flags.is_wg_uniform = true;
+    const t0 = try f.appendInst(gpa, bb_body, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ctr_ptr, .val = c1 } });
+    const t1 = try f.appendInst(gpa, bb_body, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ctr_ptr, .val = c1 } });
+    const sum_t = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = t0, .b = t1 } });
+    const next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = acc, .b = sum_t } });
+    const next_step = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = step, .b = c1 } });
+    _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_acc, next_step });
+
+    const final_acc = try f.addBlockParam(gpa, bb_exit, .i32);
+    _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = final_acc, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb_exit, &.{});
+    try verify_mod.verify(gpa, &f);
+
+    const words = try emit_spv.emit(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 16 });
+    defer gpa.free(words);
+
+    // Map OpConstant u32 IDs to literal values so we can inspect exact MemSem operands.
+    var u32_consts: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer u32_consts.deinit(gpa);
+    var phi_preds: std.ArrayListUnmanaged(struct { phi_blk: u32, pred: u32 }) = .empty;
+    defer phi_preds.deinit(gpa);
+    var edge_preds: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer edge_preds.deinit(gpa);
+    var barrier_sems: std.ArrayListUnmanaged(u32) = .empty;
+    defer barrier_sems.deinit(gpa);
+    var atomic_sems: std.ArrayListUnmanaged(u32) = .empty;
+    defer atomic_sems.deinit(gpa);
+    var ty_i32_id: u32 = 0;
+
+    var cur_lbl: u32 = 0;
+    var wi: usize = 5;
+    while (wi < words.len) {
+        const wc = words[wi] >> 16;
+        const op = words[wi] & 0xffff;
+        try testing.expect(wc >= 1 and wi + wc <= words.len);
+        const ops = words[wi + 1 .. wi + wc];
+        switch (op) {
+            21 => if (ops[1] == 32 and ops[2] == 0) { // OpTypeInt 32 0
+                ty_i32_id = ops[0];
+            },
+            43 => if (ops[0] == ty_i32_id and ops.len == 3) { // OpConstant u32
+                try u32_consts.put(gpa, ops[1], ops[2]);
+            },
+            224 => try barrier_sems.append(gpa, u32_consts.get(ops[2]).?), // OpControlBarrier sem
+            234 => try atomic_sems.append(gpa, u32_consts.get(ops[4]).?), // OpAtomicIAdd sem
+            245 => {
+                var pi: usize = 2;
+                while (pi + 1 < ops.len) : (pi += 2) {
+                    try phi_preds.append(gpa, .{ .phi_blk = cur_lbl, .pred = ops[pi + 1] });
+                }
+            },
+            248 => cur_lbl = ops[0],
+            249 => try edge_preds.put(gpa, (@as(u64, cur_lbl) << 32) | ops[0], {}),
+            250 => {
+                try edge_preds.put(gpa, (@as(u64, cur_lbl) << 32) | ops[1], {});
+                try edge_preds.put(gpa, (@as(u64, cur_lbl) << 32) | ops[2], {});
+            },
+            else => {},
+        }
+        wi += wc;
+    }
+
+    // Two atomics -> 6 barriers: [0x148, 0x148, 0x108, 0x148, 0x148, 0x108]; 2 atomics: [0x48, 0x48].
+    try testing.expectEqualSlices(u32, &.{ 0x148, 0x148, 0x108, 0x148, 0x148, 0x108 }, barrier_sems.items);
+    try testing.expectEqualSlices(u32, &.{ 0x48, 0x48 }, atomic_sems.items);
+    try testing.expect(phi_preds.items.len >= 5); // 2x (entry->hdr, cont->hdr) + hdr->exit
+    for (phi_preds.items) |pp| {
+        try testing.expect(edge_preds.contains((@as(u64, pp.pred) << 32) | pp.phi_blk));
+    }
 }

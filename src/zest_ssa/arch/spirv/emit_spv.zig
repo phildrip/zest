@@ -216,6 +216,7 @@ const BuiltIn = struct {
     const workgroup_id: u32 = 26;
     const local_invocation_id: u32 = 27;
     const global_invocation_id: u32 = 28;
+    const local_invocation_index: u32 = 29;
     const subgroup_size: u32 = 36;
     const num_subgroups: u32 = 38;
     const subgroup_id: u32 = 40;
@@ -231,6 +232,7 @@ const Scope = struct {
 const MemSem = struct {
     const none: u32 = 0;
     const acquire_release: u32 = 0x08;
+    const uniform_memory: u32 = 0x40;
     const subgroup_memory: u32 = 0x80;
     const workgroup_memory: u32 = 0x100;
 };
@@ -247,6 +249,8 @@ const GlslOp = struct {
     const f_min: u32 = 37;
     const f_max: u32 = 40;
     const fma: u32 = 50;
+    const pack_half_2x16: u32 = 58;
+    const unpack_half_2x16: u32 = 62;
 };
 
 const execution_model_gl_compute: u32 = 5;
@@ -289,6 +293,7 @@ const BuiltinScalarKind = enum(u8) {
     subgroup_size,
     subgroup_id,
     num_subgroups,
+    local_invocation_index,
 };
 
 const PsbStructIds = struct {
@@ -360,6 +365,7 @@ const Emitter = struct {
     ty_i64: u32 = 0,
     ty_f32: u32 = 0,
     ty_f64: u32 = 0,
+    ty_v2f32: u32 = 0,
     ty_v3u32: u32 = 0,
     ty_fn_void: u32 = 0,
 
@@ -367,7 +373,8 @@ const Emitter = struct {
     pc_var: u32 = 0,
     pc_ptr_u32: u32 = 0,
     builtin_vec_vars: [5]u32 = @splat(0),
-    builtin_scalar_vars: [4]u32 = @splat(0),
+    builtin_scalar_vars: [5]u32 = @splat(0),
+    wg_atomic_slot_var: u32 = 0,
 
     ptr_types: std.AutoHashMapUnmanaged(PtrTypeKey, u32) = .empty,
     consts: std.AutoHashMapUnmanaged(ConstKey, u32) = .empty,
@@ -378,6 +385,11 @@ const Emitter = struct {
     val_ids: []u32 = &.{},
     ptr_origins: []PtrOrigin = &.{},
     block_labels: []u32 = &.{},
+    /// Actual SPIR-V block label emitting each basic block's terminator (tracks split
+    /// loop headers and `workgroupAtomicAdd` merge blocks for exact `OpPhi` edges).
+    bb_exit_label: []u32 = &.{},
+    /// Pre-allocated `{ then_lbl, merge_lbl }` pairs for each `is_wg_uniform` `.gpu_atomic`.
+    wg_atomic_labels: std.AutoHashMapUnmanaged(InstId, [2]u32) = .empty,
     ipdom: []const u32 = &.{},
     loop_info: []LoopEmitInfo = &.{},
     claimed_merge_blocks: []bool = &.{},
@@ -397,6 +409,8 @@ const Emitter = struct {
         if (self.val_ids.len > 0) self.gpa.free(self.val_ids);
         if (self.ptr_origins.len > 0) self.gpa.free(self.ptr_origins);
         if (self.block_labels.len > 0) self.gpa.free(self.block_labels);
+        if (self.bb_exit_label.len > 0) self.gpa.free(self.bb_exit_label);
+        self.wg_atomic_labels.deinit(self.gpa);
         if (self.loop_info.len > 0) self.gpa.free(self.loop_info);
         if (self.claimed_merge_blocks.len > 0) self.gpa.free(self.claimed_merge_blocks);
         for (self.phi_edges) |*list| list.deinit(self.gpa);
@@ -529,6 +543,15 @@ const Emitter = struct {
             .f64 => try self.getFloatType(64),
             .i128, .v128, .v256 => error.Unsupported,
         };
+    }
+
+    fn getVec2F32Type(self: *Emitter) EmitError!u32 {
+        if (self.ty_v2f32 == 0) {
+            const f32_ty = try self.getFloatType(32);
+            self.ty_v2f32 = self.allocId();
+            try self.emitOp(&self.types, .type_vector, &.{ self.ty_v2f32, f32_ty, 2 });
+        }
+        return self.ty_v2f32;
     }
 
     fn getVec3U32Type(self: *Emitter) EmitError!u32 {
@@ -686,6 +709,19 @@ const Emitter = struct {
         try self.emitOp(&self.types, .variable, &.{ ptr_u32, var_id, StorageClass.input });
         try self.interface_vars.append(self.gpa, var_id);
         self.builtin_scalar_vars[idx] = var_id;
+        return var_id;
+    }
+
+    /// Reserves a single `Workgroup`-storage-class `u32` slot used to broadcast
+    /// `workgroupAtomicAdd` results from thread 0 to all invocations in the workgroup.
+    fn ensureWgAtomicSlot(self: *Emitter) EmitError!u32 {
+        if (self.wg_atomic_slot_var != 0) return self.wg_atomic_slot_var;
+        const u32_ty = try self.getIntType(32);
+        const ptr_wg_u32 = try self.getPtrType(StorageClass.workgroup, u32_ty);
+        const var_id = self.allocId();
+        try self.emitOp(&self.types, .variable, &.{ ptr_wg_u32, var_id, StorageClass.workgroup });
+        try self.interface_vars.append(self.gpa, var_id);
+        self.wg_atomic_slot_var = var_id;
         return var_id;
     }
 
@@ -1075,7 +1111,55 @@ const Emitter = struct {
             },
             .gpu_atomic => {
                 const at = inst.data.gpu_atomic;
-                if (at.flags.is_wg_uniform) return error.Unsupported;
+                if (at.flags.is_wg_uniform) {
+                    if (at.op != .add or inst.ty != .i32 or self.func.instConst(at.val).ty != .i32) {
+                        return self.fail("wg_atomic_unsupported");
+                    }
+                    const origin = self.ptr_origins[at.ptr.index()];
+                    if (at.flags.addr_space == .shared or origin == .shared) {
+                        return self.fail("wg_atomic_shared");
+                    }
+                    const lbls = self.wg_atomic_labels.get(iid) orelse return self.fail("wg_atomic_labels");
+                    const then_lbl = lbls[0];
+                    const merge_lbl = lbls[1];
+                    const u32_ty = try self.getIntType(32);
+                    const bool_ty = try self.getBoolType();
+                    const wg_scope = try self.getConstU32(Scope.workgroup);
+                    // Leading and broadcast barriers order both UniformMemory (storage buffers) and WorkgroupMemory.
+                    const wg_dev_sem = try self.getConstU32(MemSem.acquire_release | MemSem.uniform_memory | MemSem.workgroup_memory);
+                    const wg_sem = try self.getConstU32(MemSem.acquire_release | MemSem.workgroup_memory);
+                    const dev_scope = try self.getConstU32(Scope.device);
+                    // AcquireRelease | UniformMemory satisfies VUID-StandaloneSpirv-MemorySemantics-10871.
+                    const atomic_sem = try self.getConstU32(MemSem.acquire_release | MemSem.uniform_memory);
+                    const c0 = try self.getConstU32(0);
+                    const slot_var = try self.ensureWgAtomicSlot();
+                    const lid_var = try self.ensureBuiltinScalarVar(.local_invocation_index, BuiltIn.local_invocation_index);
+
+                    // 1. Barrier orders prior device/workgroup accesses and protects the slot from prior readers.
+                    try self.emitOp(&self.body, .control_barrier, &.{ wg_scope, wg_scope, wg_dev_sem });
+                    const lid = self.allocId();
+                    try self.emitOp(&self.body, .load, &.{ u32_ty, lid, lid_var });
+                    const is_zero = self.allocId();
+                    try self.emitOp(&self.body, .i_equal, &.{ bool_ty, is_zero, lid, c0 });
+                    try self.emitOp(&self.body, .selection_merge, &.{ merge_lbl, 0 });
+                    try self.emitOp(&self.body, .branch_conditional, &.{ is_zero, then_lbl, merge_lbl });
+
+                    // 2. Thread 0 executes the device-scope atomic add and publishes the old value.
+                    try self.emitOp(&self.body, .label, &.{then_lbl});
+                    const ptr_id = (try self.emitPsbElemPtr(at.ptr, 0, .i32)).ptr_id;
+                    const val_id = self.val_ids[at.val.index()];
+                    const old_id = self.allocId();
+                    try self.emitOp(&self.body, .atomic_i_add, &.{ u32_ty, old_id, ptr_id, dev_scope, atomic_sem, val_id });
+                    try self.emitOp(&self.body, .store, &.{ slot_var, old_id });
+                    try self.emitOp(&self.body, .branch, &.{merge_lbl});
+
+                    // 3. Synchronize, broadcast to every lane, and fence before slot reuse.
+                    try self.emitOp(&self.body, .label, &.{merge_lbl});
+                    try self.emitOp(&self.body, .control_barrier, &.{ wg_scope, wg_scope, wg_dev_sem });
+                    try self.emitOp(&self.body, .load, &.{ u32_ty, dst_id, slot_var });
+                    try self.emitOp(&self.body, .control_barrier, &.{ wg_scope, wg_scope, wg_sem });
+                    return;
+                }
                 if (inst.ty == .i64) self.need_int64_atomics = true;
                 const ty_id = try self.getScalarType(inst.ty);
                 const val_id = self.val_ids[at.val.index()];
@@ -1303,7 +1387,29 @@ const Emitter = struct {
                     try self.emitOp(&self.body, .convert_u_to_f, &.{ ty_id, dst_id, src_id });
                 }
             },
-            .f16_to_f32, .gpu_pack_f16x2, .gpu_pk_fma_f16, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
+            .gpu_pk_fma_f16 => {
+                // Lower packed f16x2 FMA through core Vulkan 1.0 GLSL.std.450 ops (zero extra caps).
+                if (inst.ty != .i32 or
+                    self.func.instConst(inst.data.fma.a).ty != .i32 or
+                    self.func.instConst(inst.data.fma.b).ty != .i32 or
+                    self.func.instConst(inst.data.fma.c).ty != .i32)
+                {
+                    return self.fail("pk_fma_f16_type");
+                }
+                const ext_id = self.ensureGlslExt();
+                const v2f32_ty = try self.getVec2F32Type();
+                const u32_ty = try self.getIntType(32);
+                const va = self.allocId();
+                const vb = self.allocId();
+                const vc = self.allocId();
+                const vf = self.allocId();
+                try self.emitOp(&self.body, .ext_inst, &.{ v2f32_ty, va, ext_id, GlslOp.unpack_half_2x16, self.val_ids[inst.data.fma.a.index()] });
+                try self.emitOp(&self.body, .ext_inst, &.{ v2f32_ty, vb, ext_id, GlslOp.unpack_half_2x16, self.val_ids[inst.data.fma.b.index()] });
+                try self.emitOp(&self.body, .ext_inst, &.{ v2f32_ty, vc, ext_id, GlslOp.unpack_half_2x16, self.val_ids[inst.data.fma.c.index()] });
+                try self.emitOp(&self.body, .ext_inst, &.{ v2f32_ty, vf, ext_id, GlslOp.fma, va, vb, vc });
+                try self.emitOp(&self.body, .ext_inst, &.{ u32_ty, dst_id, ext_id, GlslOp.pack_half_2x16, vf });
+            },
+            .f16_to_f32, .gpu_pack_f16x2, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
             .float_to_int_s => {
                 if (inst.ty == .i1) return error.Unsupported;
                 const ty_id = try self.getScalarType(inst.ty);
@@ -1640,7 +1746,17 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
         em.claimed_merge_blocks[m_bb.index()] = true;
 
         const hdr_term = func.instConst(func.blockConst(loop.header).terminator().?);
-        const split_header = if (hdr_term.op == .br_if) blk: {
+        var hdr_has_wg_atomic = false;
+        for (func.blockConst(loop.header).insts.items) |hiid| {
+            const hinst = func.instConst(hiid);
+            if (hinst.op == .gpu_atomic and hinst.data.gpu_atomic.flags.is_wg_uniform) {
+                hdr_has_wg_atomic = true;
+                break;
+            }
+        }
+        // Force a dedicated OpLoopMerge header block when the header contains a
+        // workgroupAtomicAdd selection diamond so structured merge rules never collide.
+        const split_header = hdr_has_wg_atomic or if (hdr_term.op == .br_if) blk: {
             const br = func.getBrIf(hdr_term.data.br_if.payload);
             break :blk br.then_bb != m_bb and br.else_bb != m_bb;
         } else true;
@@ -1657,6 +1773,27 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
             .header_body_label = header_body,
             .cont_tramp_label = cont_tramp,
         };
+    }
+
+    // Pre-allocate synthetic sub-block labels for `is_wg_uniform` atomics and record each
+    // basic block's final emitted SPIR-V exit label so `OpPhi` edges always match actual CFG.
+    em.bb_exit_label = try gpa.alloc(u32, num_blocks);
+    for (0..num_blocks) |bi| em.bb_exit_label[bi] = em.block_labels[bi];
+    for (cfg.loops, 0..) |loop, li| {
+        if (em.loop_info[li].split_header) {
+            em.bb_exit_label[loop.header.index()] = em.loop_info[li].header_body_label;
+        }
+    }
+    for (cfg.rpo) |bb| {
+        for (func.blockConst(bb).insts.items) |iid| {
+            const inst = func.instConst(iid);
+            if (inst.op == .gpu_atomic and inst.data.gpu_atomic.flags.is_wg_uniform) {
+                const then_lbl = em.allocId();
+                const merge_lbl = em.allocId();
+                try em.wg_atomic_labels.put(gpa, iid, .{ then_lbl, merge_lbl });
+                em.bb_exit_label[bb.index()] = merge_lbl;
+            }
+        }
     }
 
     // Pre-allocate SPIR-V IDs for all constants, block params, and non-void instructions.
@@ -1723,7 +1860,7 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
                 }
                 const args = c.em.func.extraInsts(args_range);
                 const params = c.em.func.blockConst(target).params.items;
-                var pred_label = c.em.block_labels[c.from_bb.index()];
+                var pred_label = c.em.bb_exit_label[c.from_bb.index()];
                 var lid = c.em.cfg.block_loop[c.from_bb.index()];
                 while (lid != .none) : (lid = c.em.cfg.loops[lid.index()].parent) {
                     const li = &c.em.loop_info[lid.index()];
@@ -1731,9 +1868,6 @@ pub fn emit(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError![
                     if (c.from_bb == li.latch_bb and target == header and li.cont_tramp_label != 0) {
                         pred_label = li.cont_tramp_label;
                         break;
-                    }
-                    if (c.from_bb == header and li.split_header and pred_label == c.em.block_labels[c.from_bb.index()]) {
-                        pred_label = li.header_body_label;
                     }
                 }
                 for (params, args) |pid, aid| {
