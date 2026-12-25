@@ -1543,6 +1543,7 @@ const LowerCtx = struct {
             }
             return;
         }
+        if (self.is_spirv_kernel) return self.fail("gpu_memset");
         const bv = try self.func.addIconst(self.gpa, self.cur_bb, .i8, byte_val);
         const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
         _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
@@ -5621,94 +5622,10 @@ const LowerCtx = struct {
                             self.vals[bi] = .void;
                             continue;
                         }
-                        if (arr_ty.sentinel(zcu) != null) return self.fail("splat_arr_sentinel");
                         if (!self.isSupportedMemType(arr_ty)) return self.fail("splat_ty");
-                        const total_bytes = arr_ty.abiSize(zcu);
-                        const al = arr_ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                        const dst_flags = memFlagsForAlign(al, false);
-                        const elem_ty = arr_ty.childType(zcu);
-                        const arr_len = arr_ty.arrayLen(zcu);
-
-                        // Fast path 1: compile-time constant with a uniform byte pattern across
-                        // every element (all-zero scalar/struct/packed-struct/array/optional or
-                        // uniform byte like `0xaa`) -> single `emitFillConstBytes` (`.memset` > 64B).
-                        if (ty_op.operand.toInterned()) |op_ip| {
-                            if (self.uniformSplatByte(op_ip, 0, self.is_safe_mode)) |b| {
-                                const dst_ptr = try self.allocSlotForType(arr_ty);
-                                try self.emitFillConstBytes(dst_ptr, b, total_bytes, dst_flags);
-                                self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = arr_ty } };
-                                continue;
-                            }
-                        }
-
-                        // Fast path 2: runtime 1-byte scalar (`u8`/`i8`/`bool`) -> `.memset`,
-                        // or runtime `.iconst` with uniform bytes -> `emitFillConstBytes`.
-                        const elem_val = try self.lowerRef(ty_op.operand);
-                        if (elem_val == .scalar) {
-                            const elem_id = elem_val.scalar;
-                            const elem_inst = self.func.instConst(elem_id);
-                            const elem_bytes = elem_ty.abiSize(zcu);
-                            if (elem_inst.op == .iconst and elem_bytes >= 1 and elem_bytes <= 8) {
-                                if (uniformBytesOfU64(elem_inst.data.imm64, elem_bytes)) |b| {
-                                    const dst_ptr = try self.allocSlotForType(arr_ty);
-                                    try self.emitFillConstBytes(dst_ptr, b, total_bytes, dst_flags);
-                                    self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = arr_ty } };
-                                    continue;
-                                }
-                            }
-                            if (elem_bytes == 1 and (elem_inst.ty == .i8 or elem_inst.ty == .i1)) {
-                                const dst_ptr = try self.allocSlotForType(arr_ty);
-                                const byte_id = if (elem_inst.ty == .i8)
-                                    elem_id
-                                else
-                                    try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = elem_id } });
-                                const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), total_bytes);
-                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
-                                    .mem_op = .{ .dst = dst_ptr, .src_or_byte = byte_id, .len = len_c, .flags = dst_flags },
-                                });
-                                self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = arr_ty } };
-                                continue;
-                            }
-                        }
-
-                        // Fast path 3: small non-uniform runtime array (`<= 16` elems, `<= 128B`) -> unrolled stores.
-                        const elem_size = elem_ty.abiSize(zcu);
                         const dst_ptr = try self.allocSlotForType(arr_ty);
-                        if (arr_len <= 16 and total_bytes <= 128) {
-                            for (0..@intCast(arr_len)) |idx| {
-                                const off: u64 = @as(u64, idx) * elem_size;
-                                try self.emitStoreVal(dst_ptr, @intCast(off), elem_ty, elem_val, subFlags(dst_flags, off), false);
-                            }
-                            self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = arr_ty } };
-                            continue;
-                        }
-
-                        // General non-uniform runtime array `@splat(elem)`: emit a counted loop
-                        // filling `dst_ptr[0..total_bytes)` in steps of `elem_size`.
-                        const loop_bb = try self.func.addBlock(self.gpa);
-                        const done_bb = try self.func.addBlock(self.gpa);
-                        const ptr_ty = self.ptrIntTy();
-                        const zero_idx = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, 0);
-                        const end_off = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, total_bytes);
-                        const step_c = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, elem_size);
-                        _ = try self.func.addJmp(self.gpa, self.cur_bb, loop_bb, &.{zero_idx});
-
-                        self.cur_bb = loop_bb;
-                        const cur_off = try self.func.addBlockParam(self.gpa, loop_bb, ptr_ty);
-                        const elem_ptr = try self.func.appendInst(self.gpa, loop_bb, .ptr_add, .ptr, .{
-                            .bin = .{ .a = dst_ptr, .b = cur_off },
-                        });
-                        const elem_al = @min(al, elem_ty.abiAlignment(zcu).toByteUnits() orelse 1);
-                        try self.emitStoreVal(elem_ptr, 0, elem_ty, elem_val, memFlagsForAlign(elem_al, false), false);
-                        const next_off = try self.func.appendInst(self.gpa, self.cur_bb, .add, ptr_ty, .{
-                            .bin = .{ .a = cur_off, .b = step_c },
-                        });
-                        const more = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
-                            .icmp = .{ .cond = .ult, .a = next_off, .b = end_off },
-                        });
-                        _ = try self.func.addBrIf(self.gpa, self.cur_bb, more, loop_bb, &.{next_off}, done_bb, &.{});
-
-                        self.cur_bb = done_bb;
+                        const al = arr_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        try self.lowerArraySplatInto(dst_ptr, arr_ty, ty_op.operand, memFlagsForAlign(al, false), self.is_safe_mode);
                         self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = arr_ty } };
                         continue;
                     }
@@ -8300,6 +8217,7 @@ const LowerCtx = struct {
                 return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
             },
             .array => {
+                if (!agg_ty.hasRuntimeBits(zcu)) return .void;
                 const arr_len: usize = @intCast(agg_ty.arrayLen(zcu));
                 const elem_ty = agg_ty.childType(zcu);
                 const elem_size = elem_ty.abiSize(zcu);
@@ -8307,19 +8225,289 @@ const LowerCtx = struct {
                 const slot_ptr = try self.allocSlotForType(agg_ty);
                 const al = agg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
                 const flags = memFlagsForAlign(al, false);
+
+                // `Air/Legalize.zig` expands x86_64 runtime array `@splat(elem)` into an
+                // `.aggregate_init` whose `elems` slice repeats `elem` `arr_len` times.
+                // Recognize repeated-ref initializers (e.g. `zestDefaultInit([8192]u8)` or
+                // `[291]itemIdCompactData`) and lower via `lowerArraySplatInto` (single `.memset`
+                // for uniform/1B fills, or a compact counted loop for large non-uniform elements)
+                // instead of emitting `arr_len` unrolled scalar stores.
+                if (arr_len > 0) {
+                    const first = elems[0];
+                    var all_same_ref = true;
+                    for (elems[1..]) |e| {
+                        if (e != first) {
+                            all_same_ref = false;
+                            break;
+                        }
+                    }
+                    if (all_same_ref) {
+                        try self.lowerArraySplatInto(slot_ptr, agg_ty, first, flags, self.is_safe_mode);
+                        return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
+                    }
+                    // Distinct interned constants that all share one uniform byte pattern
+                    // (e.g. `[1024]u8{ 0, 0, ... }` with non-deduplicated refs) also fold to `.memset`
+                    // on CPU targets (GPU backends do not implement `.memset`).
+                    if (!self.is_spirv_kernel and arr_len > 16 and elem_size > 0) {
+                        var common_byte: ?u8 = null;
+                        var all_uniform = true;
+                        for (elems) |elem_ref| {
+                            const e_ip = elem_ref.toInterned() orelse {
+                                all_uniform = false;
+                                break;
+                            };
+                            const eb = self.uniformSplatByte(e_ip, 0, self.is_safe_mode) orelse {
+                                all_uniform = false;
+                                break;
+                            };
+                            if (common_byte) |prev| {
+                                if (prev != eb) {
+                                    all_uniform = false;
+                                    break;
+                                }
+                            } else {
+                                common_byte = eb;
+                            }
+                        }
+                        if (all_uniform) {
+                            if (common_byte) |b| {
+                                const data_bytes = std.math.mul(u64, arr_len, elem_size) catch return self.fail("arr_init_off");
+                                try self.emitFillConstBytes(slot_ptr, b, data_bytes, flags);
+                                if (agg_ty.sentinel(zcu)) |sent| {
+                                    try self.storeInternedConstInto(slot_ptr, data_bytes, sent.toIntern(), flags, self.is_safe_mode);
+                                }
+                                return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
+                            }
+                        }
+                    }
+                }
+
                 for (elems, 0..) |elem_ref, idx| {
                     const off = idx * elem_size;
                     if (off > std.math.maxInt(i32)) return self.fail("arr_init_off");
+                    if (elem_ref.toInterned()) |e_ip| {
+                        if (self.mapScalarType(elem_ty) == null and self.isSupportedMemType(elem_ty)) {
+                            try self.storeInternedConstInto(slot_ptr, off, e_ip, flags, self.is_safe_mode);
+                            continue;
+                        }
+                    }
                     const ev = try self.lowerRef(elem_ref);
-                    try self.emitStoreVal(slot_ptr, @intCast(off), elem_ty, ev, subFlags(flags, off), false);
+                    try self.emitStoreVal(slot_ptr, @intCast(off), elem_ty, ev, subFlags(flags, off), self.is_safe_mode);
                 }
                 if (agg_ty.sentinel(zcu)) |sent| {
                     const sent_off = arr_len * elem_size;
-                    try self.storeInternedConstInto(slot_ptr, sent_off, sent.toIntern(), flags, false);
+                    try self.storeInternedConstInto(slot_ptr, sent_off, sent.toIntern(), flags, self.is_safe_mode);
                 }
                 return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
             },
             else => return self.fail("agg_init_ty"),
+        }
+    }
+
+    /// Emits a compact counted loop storing `elem_val` into `dst_ptr[0..data_bytes)` in steps of
+    /// `elem_size`, using `subFlags(dst_flags, elem_size)` so alignment, `is_volatile`, and
+    /// `addr_space` are all preserved accurately across every iteration.
+    fn emitArraySplatLoop(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        elem_ty: Type,
+        elem_size: u64,
+        data_bytes: u64,
+        elem_val: LoweredVal,
+        dst_flags: MemFlags,
+        is_safe: bool,
+    ) LowerError!void {
+        const loop_bb = try self.func.addBlock(self.gpa);
+        const done_bb = try self.func.addBlock(self.gpa);
+        const ptr_ty = self.ptrIntTy();
+        const zero_idx = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, 0);
+        const end_off = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, data_bytes);
+        const step_c = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, elem_size);
+        _ = try self.func.addJmp(self.gpa, self.cur_bb, loop_bb, &.{zero_idx});
+
+        self.cur_bb = loop_bb;
+        const cur_off = try self.func.addBlockParam(self.gpa, loop_bb, ptr_ty);
+        const elem_ptr = try self.func.appendInst(self.gpa, loop_bb, .ptr_add, .ptr, .{
+            .bin = .{ .a = dst_ptr, .b = cur_off },
+        });
+        try self.emitStoreVal(elem_ptr, 0, elem_ty, elem_val, subFlags(dst_flags, elem_size), is_safe);
+        const next_off = try self.func.appendInst(self.gpa, self.cur_bb, .add, ptr_ty, .{
+            .bin = .{ .a = cur_off, .b = step_c },
+        });
+        const more = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = next_off, .b = end_off },
+        });
+        _ = try self.func.addBrIf(self.gpa, self.cur_bb, more, loop_bb, &.{next_off}, done_bb, &.{});
+        self.cur_bb = done_bb;
+    }
+
+    /// Fills an array stack slot `dst_ptr` of type `arr_ty` with repeated element `elem_ref`
+    /// (plus any array sentinel at offset `arr_len * elem_size`).
+    ///
+    /// Shared by AIR `.splat` and `Air/Legalize`-expanded `.aggregate_init` `.array`:
+    /// - Small arrays (`<= 16` elems and `<= 128B`) emit element-typed stores so `mem2reg`/SROA
+    ///   promotes local accumulators (`[4]f32`, `[4]u32`, `[1..16]u8`) to SSA registers on both
+    ///   CPU and GPU, avoiding wide-chunk store-to-load stalls and avoiding `rep stosb` on tiny
+    ///   runtime byte literals.
+    /// - Large uniform/1B CPU arrays lower to a single `.memset` (`rep stosb` on x86_64).
+    /// - Large non-uniform runtime arrays (and large GPU arrays) lower to a compact counted loop.
+    fn lowerArraySplatInto(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        arr_ty: Type,
+        elem_ref: Air.Inst.Ref,
+        dst_flags: MemFlags,
+        is_safe: bool,
+    ) LowerError!void {
+        const zcu = self.zcu;
+        const elem_ty = arr_ty.childType(zcu);
+        const arr_len = arr_ty.arrayLen(zcu);
+        const elem_size = elem_ty.abiSize(zcu);
+        const data_bytes = std.math.mul(u64, arr_len, elem_size) catch return self.fail("splat_size_ovf");
+        if (self.target.ptr_bits == 32 and data_bytes > std.math.maxInt(u32)) return self.fail("splat_size_ovf");
+        const is_small = arr_len <= 16 and data_bytes <= 128;
+
+        payload: {
+            if (arr_len == 0 or elem_size == 0 or !elem_ty.hasRuntimeBits(zcu)) break :payload;
+
+            // Step 1: Handle compile-time `undefined` before lowering so Debug/ReleaseSafe always
+            // poisons with `0xaa` (even for struct/aggregate elements, never copying an uninitialized
+            // temp slot or emitting an 8192-iter byte loop), while unsafe mode stays a zero-cost no-op.
+            if (elem_ref.toInterned()) |op_ip| {
+                if (Value.fromInterned(op_ip).isUndef(zcu)) {
+                    if (is_safe) {
+                        // Small scalar arrays keep element-typed poison stores so `mem2reg` can
+                        // still promote them on CPU and GPU.
+                        if (is_small) {
+                            if (self.mapScalarType(elem_ty)) |sty| {
+                                const poison = try self.emitSafetyPoison(sty);
+                                for (0..@intCast(arr_len)) |idx| {
+                                    const off: u64 = @as(u64, idx) * elem_size;
+                                    try self.emitStoreVal(dst_ptr, @intCast(off), elem_ty, .{ .scalar = poison }, subFlags(dst_flags, off), false);
+                                }
+                                break :payload;
+                            }
+                        }
+                        if (!self.is_spirv_kernel or data_bytes <= 64) {
+                            try self.emitFillConstBytes(dst_ptr, 0xaa, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                        if (self.mapScalarType(elem_ty)) |sty| {
+                            const poison = try self.emitSafetyPoison(sty);
+                            try self.emitArraySplatLoop(dst_ptr, elem_ty, elem_size, data_bytes, .{ .scalar = poison }, dst_flags, false);
+                            break :payload;
+                        }
+                        return self.fail("gpu_splat_undef");
+                    } else if (dst_flags.is_volatile) {
+                        if (!self.is_spirv_kernel or data_bytes <= 64) {
+                            try self.emitFillConstBytes(dst_ptr, 0, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                        if (self.mapScalarType(elem_ty)) |sty| {
+                            const zero_v = if (sty.isFloat())
+                                try self.func.addFconst(self.gpa, self.cur_bb, sty, 0)
+                            else
+                                try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                            try self.emitArraySplatLoop(dst_ptr, elem_ty, elem_size, data_bytes, .{ .scalar = zero_v }, dst_flags, false);
+                            break :payload;
+                        }
+                        return self.fail("gpu_splat_undef");
+                    } else {
+                        break :payload;
+                    }
+                }
+            }
+
+            // Step 2: Small arrays (`<= 16` elems and `<= 128B`) ALWAYS emit element-typed stores
+            // so `mem2reg`/SROA promotes `[4]f32{ 0, ... }`, `[4]u32{ 0, ... }`, and `[1]u8{ c }`
+            // cleanly on both CPU and GPU without store-to-load stalls or `rep stosb`.
+            if (is_small) {
+                if (elem_ref.toInterned()) |op_ip| {
+                    if (self.mapScalarType(elem_ty) == null and self.isSupportedMemType(elem_ty)) {
+                        for (0..@intCast(arr_len)) |idx| {
+                            try self.storeInternedConstInto(dst_ptr, @as(u64, idx) * elem_size, op_ip, dst_flags, is_safe);
+                        }
+                        break :payload;
+                    }
+                }
+                const elem_val = try self.lowerRef(elem_ref);
+                for (0..@intCast(arr_len)) |idx| {
+                    const off: u64 = @as(u64, idx) * elem_size;
+                    try self.emitStoreVal(dst_ptr, @intCast(off), elem_ty, elem_val, subFlags(dst_flags, off), is_safe);
+                }
+                break :payload;
+            }
+
+            // Step 3: Large arrays (`arr_len > 16` or `data_bytes > 128`):
+            // Fast path A (CPU only — GPU backends have no `.memset`): uniform-byte compile-time
+            // constant -> single `emitFillConstBytes` (`.memset` / `rep stosb`).
+            if (!self.is_spirv_kernel) {
+                if (elem_ref.toInterned()) |op_ip| {
+                    if (self.uniformSplatByte(op_ip, 0, is_safe)) |b| {
+                        try self.emitFillConstBytes(dst_ptr, b, data_bytes, dst_flags);
+                        break :payload;
+                    }
+                }
+            }
+
+            // Fast path B: runtime scalar `.undef`, uniform `.iconst`, `+0.0` `.fconst`, or
+            // 1-byte scalar (`u8`/`i8`/`bool`) -> single `emitFillConstBytes` / `.memset` (CPU).
+            const elem_val = try self.lowerRef(elem_ref);
+            if (elem_val == .scalar) {
+                const elem_id = elem_val.scalar;
+                const elem_inst = self.func.instConst(elem_id);
+                if (elem_inst.op == .undef) {
+                    if (is_safe) {
+                        if (!self.is_spirv_kernel) {
+                            try self.emitFillConstBytes(dst_ptr, 0xaa, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                    } else if (dst_flags.is_volatile) {
+                        if (!self.is_spirv_kernel) {
+                            try self.emitFillConstBytes(dst_ptr, 0, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                    } else {
+                        break :payload;
+                    }
+                }
+                if (!self.is_spirv_kernel) {
+                    if (elem_inst.op == .iconst and elem_size >= 1 and elem_size <= 8) {
+                        if (uniformBytesOfU64(elem_inst.data.imm64, elem_size)) |b| {
+                            try self.emitFillConstBytes(dst_ptr, b, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                    }
+                    if (elem_inst.op == .fconst and elem_inst.data.imm64 == 0 and
+                        (elem_inst.ty == .f32 or elem_inst.ty == .f64) and
+                        (elem_size == 4 or elem_size == 8))
+                    {
+                        try self.emitFillConstBytes(dst_ptr, 0, data_bytes, dst_flags);
+                        break :payload;
+                    }
+                    if (elem_size == 1 and elem_inst.op != .undef and (elem_inst.ty == .i8 or elem_inst.ty == .i1)) {
+                        const byte_id = if (elem_inst.ty == .i8)
+                            elem_id
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = elem_id } });
+                        const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), data_bytes);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
+                            .mem_op = .{ .dst = dst_ptr, .src_or_byte = byte_id, .len = len_c, .flags = dst_flags },
+                        });
+                        break :payload;
+                    }
+                }
+            }
+
+            // Step 4: General large non-uniform runtime array (or large GPU array): compact
+            // counted loop filling `dst_ptr[0..data_bytes)` in steps of `elem_size`.
+            try self.emitArraySplatLoop(dst_ptr, elem_ty, elem_size, data_bytes, elem_val, dst_flags, is_safe);
+        }
+
+        if (arr_ty.sentinel(zcu)) |sent| {
+            if (elem_ty.hasRuntimeBits(zcu)) {
+                try self.storeInternedConstInto(dst_ptr, data_bytes, sent.toIntern(), dst_flags, is_safe);
+            }
         }
     }
 

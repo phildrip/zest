@@ -787,6 +787,24 @@ pub fn defaultFunctionAlignment(target: *const std.Target) Alignment {
     };
 }
 
+/// Returns the default emitted alignment for a compiled function under `optimize_mode`.
+///
+/// On x86_64 in `.fast` / `.safe`, `codegen/x86_64/Emit.zig` pads loop headers to
+/// 32-byte offsets relative to function start (`loop_align_mask == 31`) so hot loops do
+/// not straddle a 32-byte fetch / uop-cache boundary. Aligning functions to 32 bytes in
+/// those modes guarantees every padded loop header actually lands on a 32-byte virtual
+/// address instead of ~50% randomly landing at `+16 mod 32` when function alignment is 16B.
+pub fn functionAlignment(target: *const std.Target, optimize_mode: std.builtin.OptimizeMode) Alignment {
+    return switch (optimize_mode) {
+        .small => minFunctionAlignment(target),
+        .debug => defaultFunctionAlignment(target),
+        .safe, .fast => switch (target.cpu.arch) {
+            .x86_64 => .@"32",
+            else => defaultFunctionAlignment(target),
+        },
+    };
+}
+
 /// This function returns 1 if function alignment is not observable or settable.
 pub fn minFunctionAlignment(target: *const std.Target) Alignment {
     return switch (target.cpu.arch) {

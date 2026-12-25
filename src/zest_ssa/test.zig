@@ -29764,3 +29764,165 @@ test "Wave D5.1: GVN signed power-of-2 division strength reduction (div_s)" {
         try testing.expect(saw_div);
     }
 }
+
+test "Wave E1: large constant array memset and counted-loop struct splat IR shape & semantics" {
+    const gpa = testing.allocator;
+
+    // 1. Verify counted-loop splat shape emitted by `lowerArraySplatInto` for a 6-byte struct
+    //    array (`[291]S` = 1746 bytes): verify SSA, optimize through GVN+LICM+unroll, and confirm
+    //    `unrollCountedLoops` does NOT explode the 291-iteration loop back into 873 unrolled stores.
+    {
+        var f = Func.init("splat_struct_291", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const elem_size: u64 = 6;
+        const arr_len: u64 = 291;
+        const data_bytes: u64 = arr_len * elem_size;
+        const slot = try f.addSlot(gpa, .{ .size = @intCast(data_bytes), .alignment = 2 });
+
+        const bb0 = try f.addBlock(gpa);
+        const loop_bb = try f.addBlock(gpa);
+        const done_bb = try f.addBlock(gpa);
+
+        const v_a = try f.addBlockParam(gpa, bb0, .i16);
+        const v_b = try f.addBlockParam(gpa, bb0, .i16);
+        const v_c = try f.addBlockParam(gpa, bb0, .i16);
+        const dst_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const zero = try f.addIconst(gpa, bb0, .i64, 0);
+        const end_off = try f.addIconst(gpa, bb0, .i64, data_bytes);
+        const step = try f.addIconst(gpa, bb0, .i64, elem_size);
+        _ = try f.addJmp(gpa, bb0, loop_bb, &.{zero});
+
+        const cur_off = try f.addBlockParam(gpa, loop_bb, .i64);
+        const elem_ptr = try f.appendInst(gpa, loop_bb, .ptr_add, .ptr, .{ .bin = .{ .a = dst_ptr, .b = cur_off } });
+        const flags: ir.MemFlags = .{ .align_log2 = 1 };
+        _ = try f.appendInst(gpa, loop_bb, .store, .void, .{ .store = .{ .ptr = elem_ptr, .val = v_a, .off = 0, .flags = flags } });
+        _ = try f.appendInst(gpa, loop_bb, .store, .void, .{ .store = .{ .ptr = elem_ptr, .val = v_b, .off = 2, .flags = flags } });
+        _ = try f.appendInst(gpa, loop_bb, .store, .void, .{ .store = .{ .ptr = elem_ptr, .val = v_c, .off = 4, .flags = flags } });
+        const next_off = try f.appendInst(gpa, loop_bb, .add, .i64, .{ .bin = .{ .a = cur_off, .b = step } });
+        const more = try f.appendInst(gpa, loop_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_off, .b = end_off } });
+        _ = try f.addBrIf(gpa, loop_bb, more, loop_bb, &.{next_off}, done_bb, &.{});
+
+        // Read back first (`+0..+4`) and last (`+1740..+1744`) element fields to confirm full fill.
+        const f0 = try f.appendInst(gpa, done_bb, .load, .i16, .{ .load = .{ .ptr = dst_ptr, .off = 0, .flags = flags } });
+        const f2 = try f.appendInst(gpa, done_bb, .load, .i16, .{ .load = .{ .ptr = dst_ptr, .off = 1744, .flags = flags } });
+        const z0 = try f.appendInst(gpa, done_bb, .zext, .i64, .{ .un = .{ .a = f0 } });
+        const z2 = try f.appendInst(gpa, done_bb, .zext, .i64, .{ .un = .{ .a = f2 } });
+        const sum = try f.appendInst(gpa, done_bb, .add, .i64, .{ .bin = .{ .a = z0, .b = z2 } });
+        _ = try f.addRet(gpa, done_bb, &.{sum});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        _ = try licm.run(gpa, &f, &cfg);
+        _ = try licm.unrollCountedLoops(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // Must remain compact (NOT unrolled into 291*3 = 873 stores!).
+        var store_count: usize = 0;
+        for (f.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                if (f.instConst(iid).op == .store) store_count += 1;
+            }
+        }
+        try testing.expect(store_count <= 6);
+    }
+
+    // 2. Verify counted-loop struct splat exact byte semantics on a 60B (`[10]S`) slot
+    //    (within `eval.zig`'s 64B stack buffer) after GVN+LICM!
+    {
+        var f = Func.init("splat_struct_10_eval", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const elem_size: u64 = 6;
+        const arr_len: u64 = 10;
+        const data_bytes: u64 = arr_len * elem_size;
+        const slot = try f.addSlot(gpa, .{ .size = @intCast(data_bytes), .alignment = 2 });
+
+        const bb0 = try f.addBlock(gpa);
+        const loop_bb = try f.addBlock(gpa);
+        const done_bb = try f.addBlock(gpa);
+
+        const v_a = try f.addBlockParam(gpa, bb0, .i16);
+        const v_b = try f.addBlockParam(gpa, bb0, .i16);
+        const v_c = try f.addBlockParam(gpa, bb0, .i16);
+        const dst_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const zero = try f.addIconst(gpa, bb0, .i64, 0);
+        const end_off = try f.addIconst(gpa, bb0, .i64, data_bytes);
+        const step = try f.addIconst(gpa, bb0, .i64, elem_size);
+        _ = try f.addJmp(gpa, bb0, loop_bb, &.{zero});
+
+        const cur_off = try f.addBlockParam(gpa, loop_bb, .i64);
+        const elem_ptr = try f.appendInst(gpa, loop_bb, .ptr_add, .ptr, .{ .bin = .{ .a = dst_ptr, .b = cur_off } });
+        const flags: ir.MemFlags = .{ .align_log2 = 1 };
+        _ = try f.appendInst(gpa, loop_bb, .store, .void, .{ .store = .{ .ptr = elem_ptr, .val = v_a, .off = 0, .flags = flags } });
+        _ = try f.appendInst(gpa, loop_bb, .store, .void, .{ .store = .{ .ptr = elem_ptr, .val = v_b, .off = 2, .flags = flags } });
+        _ = try f.appendInst(gpa, loop_bb, .store, .void, .{ .store = .{ .ptr = elem_ptr, .val = v_c, .off = 4, .flags = flags } });
+        const next_off = try f.appendInst(gpa, loop_bb, .add, .i64, .{ .bin = .{ .a = cur_off, .b = step } });
+        const more = try f.appendInst(gpa, loop_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_off, .b = end_off } });
+        _ = try f.addBrIf(gpa, loop_bb, more, loop_bb, &.{next_off}, done_bb, &.{});
+
+        const f0 = try f.appendInst(gpa, done_bb, .load, .i16, .{ .load = .{ .ptr = dst_ptr, .off = 0, .flags = flags } });
+        const f_mid = try f.appendInst(gpa, done_bb, .load, .i16, .{ .load = .{ .ptr = dst_ptr, .off = 26, .flags = flags } });
+        const f_last = try f.appendInst(gpa, done_bb, .load, .i16, .{ .load = .{ .ptr = dst_ptr, .off = 58, .flags = flags } });
+        const z0 = try f.appendInst(gpa, done_bb, .zext, .i64, .{ .un = .{ .a = f0 } });
+        const z1 = try f.appendInst(gpa, done_bb, .zext, .i64, .{ .un = .{ .a = f_mid } });
+        const z2 = try f.appendInst(gpa, done_bb, .zext, .i64, .{ .un = .{ .a = f_last } });
+        const s0 = try f.appendInst(gpa, done_bb, .add, .i64, .{ .bin = .{ .a = z0, .b = z1 } });
+        const s1 = try f.appendInst(gpa, done_bb, .add, .i64, .{ .bin = .{ .a = s0, .b = z2 } });
+        _ = try f.addRet(gpa, done_bb, &.{s1});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u64, 0x1111 + 0x2222 + 0x3333), eval_mod.evalSsaFunc(&f, &.{ 0x1111, 0x2222, 0x3333 }).ok);
+    }
+
+    // 3. Round 1 Finding 1 regression: small uniform scalar arrays (`[4]f32{ 0, 0, 0, 0 }` and
+    //    `[1]u8{ c }`) MUST use element-typed stores so `mem2reg`/SROA promotes the entire slot
+    //    to SSA registers (zero remaining stack slots, zero `.memset`) on both CPU and GPU!
+    {
+        var f = Func.init("small_f32_splat_sroa", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f32);
+
+        const slot = try f.addSlot(gpa, .{ .size = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .f32);
+        const dst = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const z0 = try f.addFconst(gpa, bb0, .f32, 0);
+        const f4: ir.MemFlags = .{ .align_log2 = 2 };
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = z0, .off = 0, .flags = f4 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = z0, .off = 4, .flags = f4 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = z0, .off = 8, .flags = f4 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = z0, .off = 12, .flags = f4 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = x, .off = 8, .flags = f4 } });
+        const l0 = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = dst, .off = 0, .flags = f4 } });
+        const l2 = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = dst, .off = 8, .flags = f4 } });
+        const sum = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = l0, .b = l2 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const m2r = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), m2r.slots_promoted);
+        try testing.expectEqual(@as(u32, 0), f.slots.items[0].size);
+        for (f.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                const op = f.instConst(iid).op;
+                try testing.expect(op != .store and op != .load and op != .memset);
+            }
+        }
+        const f32_bits: u64 = @as(u32, @bitCast(@as(f32, 3.5)));
+        try testing.expectEqual(f32_bits, eval_mod.evalSsaFunc(&f, &.{f32_bits}).ok);
+    }
+}

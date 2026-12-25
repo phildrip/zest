@@ -7089,10 +7089,8 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
                 const target = &mod.resolved_target.result;
                 break :a .fromIp(switch (nav.resolved.?.@"align") {
                     else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
-                    .none => switch (mod.optimize_mode) {
-                        .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
-                        .small => target_util.minFunctionAlignment(target),
-                    }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+                    .none => target_util.functionAlignment(target, mod.optimize_mode)
+                        .maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
                 });
             },
             else => switch (nav.resolved.?.@"align") {

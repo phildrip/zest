@@ -2921,13 +2921,15 @@ pub fn pendingSymbolTableEntry(coff: *Coff, si: Symbol.Index) !void {
 fn navSection(
     coff: *Coff,
     zcu: *Zcu,
+    nav_index: InternPool.Nav.Index,
     nav_resolved: @typeInfo(@FieldType(InternPool.Nav, "resolved")).optional.child,
 ) !Symbol.Index {
     const ip = &zcu.intern_pool;
+    const is_func = ip.isFunctionType(nav_resolved.type);
     const default: String, const attributes: ObjectSectionAttributes =
         if (nav_resolved.@"threadlocal" and coff.base.comp.config.any_non_single_threaded) .{
             .@".tls$", .{ .read = true, .write = true, .initialized = true },
-        } else if (ip.isFunctionType(nav_resolved.type)) .{
+        } else if (is_func) .{
             .@".text", .{ .read = true, .execute = true },
         } else if (nav_resolved.@"const") .{
             .@".rdata", .{ .read = true, .initialized = true },
@@ -2939,7 +2941,14 @@ fn navSection(
         (try coff.getOrPutOptionalString(nav_resolved.@"linksection".toSlice(ip))).unwrap() orelse default,
         switch (nav_resolved.@"linksection") {
             .none => coff.mf.flags.block_size,
-            else => switch (nav_resolved.@"align") {
+            else => if (is_func) blk: {
+                const mod = zcu.navFileScope(nav_index).mod.?;
+                const target = &mod.resolved_target.result;
+                break :blk switch (nav_resolved.@"align") {
+                    .none => .fromIp(target_util.functionAlignment(target, mod.optimize_mode)),
+                    else => |a| .fromIp(a.maxStrict(target_util.minFunctionAlignment(target))),
+                };
+            } else switch (nav_resolved.@"align") {
                 .none => .fromIp(Type.fromInterned(ip.typeOf(nav_resolved.value)).abiAlignment(zcu)),
                 else => |a| .fromIp(a),
             },
@@ -5515,7 +5524,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?);
+                const sec_si = try coff.navSection(zcu, nav_index, nav.resolved.?);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
                 if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
@@ -5645,22 +5654,29 @@ fn updateFuncInner(
     const ni = ni: {
         switch (si.get(coff).ni) {
             .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?);
-                try coff.nodes.ensureUnusedCapacity(gpa, 1);
-                if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
                 const mod = zcu.navFileScope(func.owner_nav).mod.?;
                 const target = &mod.resolved_target.result;
-                const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
-                    .alignment = switch (nav.resolved.?.@"align") {
-                        .none => switch (mod.optimize_mode) {
-                            .debug,
-                            .safe,
-                            .fast,
-                            => .fromIp(target_util.defaultFunctionAlignment(target)),
-                            .small => .fromIp(target_util.minFunctionAlignment(target)),
-                        },
-                        else => |a| .fromIp(a.maxStrict(target_util.minFunctionAlignment(target))),
-                    },
+                const func_align: Alignment = switch (nav.resolved.?.@"align") {
+                    .none => .fromIp(target_util.functionAlignment(target, mod.optimize_mode)),
+                    else => |a| .fromIp(a.maxStrict(target_util.minFunctionAlignment(target))),
+                };
+                const sec_si = try coff.navSection(zcu, func.owner_nav, nav.resolved.?);
+                const sec_ni = sec_si.node(coff);
+                // Ensure pre-existing custom `linksection` nodes (and their parent pseudo-section)
+                // are at least as aligned as `func_align`, because `MappedFile` aligns floating
+                // children relative to their parent node.
+                if (func_align.compare(.gt, sec_ni.alignment(&coff.mf))) {
+                    if (sec_ni.parent(&coff.mf).unwrap()) |parent_ni| {
+                        if (func_align.compare(.gt, parent_ni.alignment(&coff.mf))) {
+                            try parent_ni.realign(gpa, &coff.mf, func_align);
+                        }
+                    }
+                    try sec_ni.realign(gpa, &coff.mf, func_align);
+                }
+                try coff.nodes.ensureUnusedCapacity(gpa, 1);
+                if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
+                const ni = try sec_ni.addFloatingChild(gpa, &coff.mf, .{
+                    .alignment = func_align,
                     .moved = true,
                 });
                 coff.nodes.appendAssumeCapacity(.{ .nav = nmi });

@@ -2772,7 +2772,7 @@ fn initWipNavInner(
             try diw.writeInt(u32, 0, dwarf.endian);
             const target = &mod.resolved_target.result;
             try diw.writeUleb128(switch (nav.resolved.?.@"align") {
-                .none => target_info.defaultFunctionAlignment(target),
+                .none => target_info.functionAlignment(target, mod.optimize_mode),
                 else => |a| a.maxStrict(target_info.minFunctionAlignment(target)),
             }.toByteUnits().?);
             try diw.writeByte(@intFromBool(decl.linkage != .normal));

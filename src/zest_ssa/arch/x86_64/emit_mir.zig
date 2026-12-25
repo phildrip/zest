@@ -10011,3 +10011,154 @@ test "Wave D2/D5.2/D5.3: emitMir memmove extern call, redundant backedge mov eli
         try testing.expectEqual(@as(usize, 2), mov_rr_count);
     }
 }
+
+test "Wave E1: x86_64 functionAlignment matches loopAlignMask (32B in ReleaseFast/Safe, clamped by explicit align)" {
+    const testing = std.testing;
+    const target_util = @import("../../../target.zig");
+    const Emit = @import("../../../codegen/x86_64/Emit.zig");
+
+    var x86_target: std.Target = @import("builtin").target;
+    x86_target.cpu.arch = .x86_64;
+    var a64_target: std.Target = @import("builtin").target;
+    a64_target.cpu.arch = .aarch64;
+
+    // 1. Default function alignment under each optimize mode:
+    //    x86_64 ReleaseFast/ReleaseSafe MUST be 32B-aligned to honor 32B loop-header padding.
+    try testing.expectEqual(InternPool.Alignment.@"32", target_util.functionAlignment(&x86_target, .fast));
+    try testing.expectEqual(InternPool.Alignment.@"32", target_util.functionAlignment(&x86_target, .safe));
+    try testing.expectEqual(InternPool.Alignment.@"16", target_util.functionAlignment(&x86_target, .debug));
+    try testing.expectEqual(InternPool.Alignment.@"1", target_util.functionAlignment(&x86_target, .small));
+    // Non-x86_64 keeps architecture default alignment.
+    try testing.expectEqual(InternPool.Alignment.@"16", target_util.functionAlignment(&a64_target, .fast));
+    try testing.expectEqual(InternPool.Alignment.@"4", target_util.functionAlignment(&a64_target, .small));
+
+    // 2. Loop alignment mask matches and NEVER exceeds actual function alignment!
+    try testing.expectEqual(@as(u32, 31), Emit.computeLoopAlignMask(&x86_target, .fast, .none));
+    try testing.expectEqual(@as(u32, 31), Emit.computeLoopAlignMask(&x86_target, .safe, .none));
+    try testing.expectEqual(@as(u32, 15), Emit.computeLoopAlignMask(&x86_target, .debug, .none));
+    try testing.expectEqual(@as(u32, 0), Emit.computeLoopAlignMask(&x86_target, .small, .none));
+
+    // Explicit `align(N)` clamps loop alignment so padding never outstrips the function's own alignment.
+    try testing.expectEqual(@as(u32, 15), Emit.computeLoopAlignMask(&x86_target, .fast, .@"16"));
+    try testing.expectEqual(@as(u32, 7), Emit.computeLoopAlignMask(&x86_target, .fast, .@"8"));
+    try testing.expectEqual(@as(u32, 0), Emit.computeLoopAlignMask(&x86_target, .fast, .@"1"));
+    try testing.expectEqual(@as(u32, 31), Emit.computeLoopAlignMask(&x86_target, .fast, .@"64"));
+    try testing.expectEqual(@as(u32, 0), Emit.computeLoopAlignMask(&x86_target, .small, .@"64"));
+    try testing.expectEqual(@as(u32, 0), Emit.computeLoopAlignMask(&a64_target, .fast, .none));
+
+    // 3. Exhaustive invariant: for every (mode, explicit_align), emitted loop alignment divides function alignment.
+    const modes = [_]std.builtin.OptimizeMode{ .debug, .safe, .fast, .small };
+    const aligns = [_]InternPool.Alignment{ .none, .@"1", .@"4", .@"8", .@"16", .@"32", .@"64" };
+    for (modes) |mode| {
+        for (aligns) |al| {
+            const mask = Emit.computeLoopAlignMask(&x86_target, mode, al);
+            const loop_al: u64 = @as(u64, mask) + 1;
+            const fn_al_ip: InternPool.Alignment = switch (al) {
+                .none => target_util.functionAlignment(&x86_target, mode),
+                else => al.maxStrict(target_util.minFunctionAlignment(&x86_target)),
+            };
+            const fn_al = fn_al_ip.toByteUnits().?;
+            try testing.expect(std.math.isPowerOfTwo(loop_al));
+            try testing.expect(loop_al <= fn_al);
+            try testing.expectEqual(@as(u64, 0), fn_al % loop_al);
+        }
+    }
+
+    // 4. End-to-end x86_64 MIR check: 8192-byte `.memset` + sentinel lowers to a single
+    //    `rep stosb` (~15 MIR insts, NOT 8192 scalar stores!).
+    {
+        const gpa = testing.allocator;
+        const cfg_mod = @import("../../cfg.zig");
+        var f = ir.Func.init("splat_8192_rep_stosb", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = 8193, .alignment = 1 });
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const zero_b = try f.addIconst(gpa, bb0, .i8, 0);
+        const len_c = try f.addIconst(gpa, bb0, .i64, 8192);
+        const sent_c = try f.addIconst(gpa, bb0, .i8, 0xff);
+        _ = try f.appendInst(gpa, bb0, .memset, .void, .{
+            .mem_op = .{ .dst = dst, .src_or_byte = zero_b, .len = len_c, .flags = .{} },
+        });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{
+            .store = .{ .ptr = dst, .val = sent_c, .off = 8192, .flags = .{} },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var c = try cfg_mod.Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &c, .{});
+        defer isel_res.deinit(gpa);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_rep_stos = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |t, o, d| {
+            if (t == .sto and o == .none and d.none.fixes == .@"rep _sb") saw_rep_stos = true;
+        }
+        try testing.expect(saw_rep_stos);
+        try testing.expect(emit_res.mir.instructions.len < 32);
+    }
+
+    // 5. Round 1 Finding 1 & 2 regression:
+    //    (a) Safe-mode 8192-byte `0xaa` poison lowers to a single `rep stosb` (NOT 8192 stores);
+    //    (b) Small `[4]u8` runtime byte fill using element-typed stores emits scalar `mov`, ZERO `rep stosb`.
+    {
+        const gpa = testing.allocator;
+        const cfg_mod = @import("../../cfg.zig");
+
+        // (a) 8192B `0xaa` safe-mode poison -> single `rep stosb`.
+        var f_poison = ir.Func.init("splat_8192_safe_poison", .{ .ptr_bits = 64, .endian = .little });
+        defer f_poison.deinit(gpa);
+        const slot_p = try f_poison.addSlot(gpa, .{ .size = 8192, .alignment = 1 });
+        const bb_p = try f_poison.addBlock(gpa);
+        const dst_p = try f_poison.appendInst(gpa, bb_p, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot_p, .off = 0 } });
+        const poison_b = try f_poison.addIconst(gpa, bb_p, .i8, 0xaa);
+        const len_p = try f_poison.addIconst(gpa, bb_p, .i64, 8192);
+        _ = try f_poison.appendInst(gpa, bb_p, .memset, .void, .{
+            .mem_op = .{ .dst = dst_p, .src_or_byte = poison_b, .len = len_p, .flags = .{} },
+        });
+        _ = try f_poison.addRet(gpa, bb_p, &.{});
+        var cp = try cfg_mod.Cfg.compute(gpa, &f_poison);
+        defer cp.deinit(gpa);
+        var isel_p = try isel.select(gpa, &f_poison, &cp, .{});
+        defer isel_p.deinit(gpa);
+        var alloc_p = try regalloc.allocate(gpa, &isel_p.vfunc);
+        defer alloc_p.deinit(gpa);
+        var emit_p = try emitMir(gpa, &f_poison, &isel_p, &alloc_p, .{ .strip = true });
+        defer emit_p.mir.deinit(gpa);
+        var saw_rep_stos_p = false;
+        for (emit_p.mir.instructions.items(.tag), emit_p.mir.instructions.items(.ops), emit_p.mir.instructions.items(.data)) |t, o, d| {
+            if (t == .sto and o == .none and d.none.fixes == .@"rep _sb") saw_rep_stos_p = true;
+        }
+        try testing.expect(saw_rep_stos_p);
+        try testing.expect(emit_p.mir.instructions.len < 32);
+
+        // (b) Small `[4]u8` runtime byte stores -> scalar `mov` stores, ZERO `rep stosb`.
+        var f_small = ir.Func.init("splat_small_u8_no_stosb", .{ .ptr_bits = 64, .endian = .little });
+        defer f_small.deinit(gpa);
+        const slot_s = try f_small.addSlot(gpa, .{ .size = 4, .alignment = 1, .escaped = true });
+        const bb_s = try f_small.addBlock(gpa);
+        const c_val = try f_small.addBlockParam(gpa, bb_s, .i8);
+        const dst_s = try f_small.appendInst(gpa, bb_s, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot_s, .off = 0 } });
+        for (0..4) |off| {
+            _ = try f_small.appendInst(gpa, bb_s, .store, .void, .{
+                .store = .{ .ptr = dst_s, .val = c_val, .off = @intCast(off), .flags = .{} },
+            });
+        }
+        _ = try f_small.addRet(gpa, bb_s, &.{});
+        var cs = try cfg_mod.Cfg.compute(gpa, &f_small);
+        defer cs.deinit(gpa);
+        var isel_s = try isel.select(gpa, &f_small, &cs, .{});
+        defer isel_s.deinit(gpa);
+        var alloc_s = try regalloc.allocate(gpa, &isel_s.vfunc);
+        defer alloc_s.deinit(gpa);
+        var emit_s = try emitMir(gpa, &f_small, &isel_s, &alloc_s, .{ .strip = true });
+        defer emit_s.mir.deinit(gpa);
+        for (emit_s.mir.instructions.items(.tag), emit_s.mir.instructions.items(.ops), emit_s.mir.instructions.items(.data)) |t, o, d| {
+            try testing.expect(!(t == .sto and o == .none and d.none.fixes == .@"rep _sb"));
+        }
+    }
+}

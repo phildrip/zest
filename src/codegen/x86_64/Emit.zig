@@ -7,6 +7,10 @@ pic: bool,
 atom_id: link.File.AtomId,
 debug_output: link.File.DebugInfoOutput,
 w: *std.Io.Writer,
+/// Bitmask `(align - 1)` for padding x86_64 loop headers relative to function start.
+/// Computed by `computeLoopAlignMask` and clamped to the function's actual emitted
+/// alignment so loop padding never exceeds the function's own linker alignment guarantee.
+loop_align_mask: u32 = 0,
 
 prev_di_loc: Loc,
 /// Relative to the beginning of `code`.
@@ -192,10 +196,32 @@ fn maxMirInstBytes(mir: Mir, mi: Mir.Inst) ?u32 {
     };
 }
 
+/// Computes the bitmask `(align - 1)` used to pad x86_64 loop headers relative to
+/// function start. Clamped to the function's actual emitted alignment (`func_align - 1`)
+/// so explicit `align(N)` (e.g. `align(16)` / `align(1)`), `.small`, and lazy functions
+/// never emit NOP padding beyond the function's own linker alignment guarantee.
+pub fn computeLoopAlignMask(
+    target: *const std.Target,
+    opt_mode: std.builtin.OptimizeMode,
+    explicit_align: InternPool.Alignment,
+) u32 {
+    if (target.cpu.arch != .x86_64) return 0;
+    const want_align: u32 = switch (opt_mode) {
+        .fast, .safe => 32,
+        .debug => 16,
+        .small => 1,
+    };
+    const func_align_ip: InternPool.Alignment = switch (explicit_align) {
+        .none => target_util.functionAlignment(target, opt_mode),
+        else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+    };
+    const func_align: u64 = func_align_ip.toByteUnits() orelse 1;
+    const eff_align: u32 = @intCast(@min(@as(u64, want_align), func_align));
+    return if (eff_align <= 1) 0 else eff_align - 1;
+}
+
 fn loopAlignMask(emit: *const Emit) u32 {
-    if (emit.lower.target.cpu.arch != .x86_64) return 0;
-    const opt_mode = emit.bin_file.comp.root_mod.optimize_mode;
-    return if (opt_mode == .fast or opt_mode == .safe) 31 else 15;
+    return emit.loop_align_mask;
 }
 
 fn canUseShortJump(
@@ -1557,5 +1583,6 @@ const log = std.log.scoped(.emit);
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
 const std = @import("std");
+const target_util = @import("../../target.zig");
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");

@@ -1448,7 +1448,11 @@ fn updateNavCode(
 
     const mod = zcu.navFileScope(nav_index).mod.?;
     const target = &mod.resolved_target.result;
-    const required_alignment = switch (nav.resolved.?.@"align") {
+    const required_alignment = if (stt_bits == elf.STT_FUNC) switch (nav.resolved.?.@"align") {
+        .none => target_util.functionAlignment(target, mod.optimize_mode)
+            .maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+        else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+    } else switch (nav.resolved.?.@"align") {
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
