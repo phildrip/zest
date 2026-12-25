@@ -1134,6 +1134,33 @@ const GvnCtx = struct {
                         self.foldToIconst(iid, @bitCast(@divTrunc(sa, sb)));
                         return null;
                     }
+                    // Strength-reduce signed division by positive power-of-two `2^k` (`1 <= k <= W - 2`):
+                    //   k == 1: `shr_s(add(x, shr_u(x, W - 1)), 1)`
+                    //   k > 1:  `shr_s(add(x, shr_u(shr_s(x, W - 1), W - k)), k)`
+                    // Replaces slow `idiv` (~20-40 cycles) with 3-4 single-cycle shifts/adds.
+                    // Overflow-free across the entire signed range including `minInt` because
+                    // for `x < 0` and `1 <= k <= W - 2`, `minInt < x + (2^k - 1) <= 2^(W-2) - 2 < maxInt`.
+                    if (sb > 1 and std.math.isPowerOfTwo(@as(u64, @intCast(sb)))) {
+                        const k: u64 = @ctz(@as(u64, @intCast(sb)));
+                        if (k >= 1 and k < bits) {
+                            const ty = inst.ty;
+                            const wm1_c = try self.getOrCreateHoistedIconst(ty, bits - 1);
+                            const k_c = try self.getOrCreateHoistedIconst(ty, k);
+                            const bias = if (k == 1)
+                                try self.insertInstBefore(bb, idx, .shr_u, ty, .{ .bin = .{ .a = a_id, .b = wm1_c } })
+                            else blk_bias: {
+                                const sign = try self.insertInstBefore(bb, idx, .shr_s, ty, .{ .bin = .{ .a = a_id, .b = wm1_c } });
+                                const wmk_c = try self.getOrCreateHoistedIconst(ty, bits - k);
+                                break :blk_bias try self.insertInstBefore(bb, idx, .shr_u, ty, .{ .bin = .{ .a = sign, .b = wmk_c } });
+                            };
+                            const biased = try self.insertInstBefore(bb, idx, .add, ty, .{ .bin = .{ .a = a_id, .b = bias } });
+                            const m = self.func.instPtr(iid);
+                            m.op = .shr_s;
+                            m.data = .{ .bin = .{ .a = biased, .b = k_c } };
+                            self.stats.insts_simplified += 1;
+                            return null;
+                        }
+                    }
                 }
             },
             .rem_u => {

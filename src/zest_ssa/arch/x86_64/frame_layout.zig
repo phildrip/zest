@@ -55,6 +55,9 @@ pub const FrameInputs = struct {
     has_avx: bool = false,
     /// True iff targeting Windows (prologue emits stack probes for adjustments > 4 KiB).
     needs_stack_probe: bool = false,
+    /// Minimum outgoing call-stack reservation requested by ISel (e.g. 32B Win64 shadow
+    /// space for synthesized `call_memmove` in functions without other outgoing stack args).
+    min_call_stack_bytes: u32 = 0,
 };
 
 /// Exact x86_64 SysV / Win64 / Zig `.auto` ABI stack-frame layout computed before MIR emission.
@@ -190,7 +193,8 @@ pub fn compute(
         .none;
     const effective_has_calls = effective_calls != .none;
     const raw_local_bytes: u64 = frame_cursor - saved_bytes;
-    const has_call_stack = ssa_func.call_stack_bytes > 0;
+    const req_call_stack_bytes: u32 = @max(ssa_func.call_stack_bytes, inputs.min_call_stack_bytes);
+    const has_call_stack = req_call_stack_bytes > 0;
     const has_frame = (saved_gp_count > 0) or (saved_fp_count > 0) or (raw_local_bytes > 0) or effective_has_calls or inputs.has_arg_addr or has_call_stack;
     // Only bump base stack alignment to 32B under AVX when making Zig `.auto` calls (whose
     // callees may allocate 32B-aligned `@Vector` locals relative to `rbp`). Live >16B local
@@ -205,7 +209,7 @@ pub fn compute(
     else
         0;
     const call_stack_aligned_u64: u64 = if (has_call_stack)
-        std.mem.alignForward(u64, @as(u64, ssa_func.call_stack_bytes), stack_align)
+        std.mem.alignForward(u64, @as(u64, req_call_stack_bytes), stack_align)
     else
         0;
     const needs_dynamic_align = (effective_has_calls or has_call_stack) and stack_align > 16;

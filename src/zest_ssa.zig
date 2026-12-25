@@ -226,6 +226,7 @@ pub fn tryGenerateX86_64(
         .allow_abs_sym_sib = allow_abs_sym_sib,
         .use_sysv_auto_regs = x86_64_abi.useKernelSysvAutoRegs(target_res),
         .has_sse2 = has_sse2,
+        .c_abi_is_win64 = if (target_res.cCallingConvention()) |cc| cc == .x86_64_win else false,
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
@@ -295,6 +296,7 @@ pub fn tryGenerateX86_64(
                 .allow_abs_sym_sib = isel_opts.allow_abs_sym_sib,
                 .use_sysv_auto_regs = isel_opts.use_sysv_auto_regs,
                 .has_sse2 = isel_opts.has_sse2,
+                .c_abi_is_win64 = isel_opts.c_abi_is_win64,
             },
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);

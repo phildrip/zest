@@ -321,8 +321,102 @@ const ThreadSpec = union(enum) {
     none,
     br_if_param: struct { param_idx: u32 },
     br_if_icmp_param: struct { param_idx: u32, cond: ICmpCond, rhs_const: u64, cmp_ty: ScalarType },
-    br_table_param: struct { param_idx: u32 },
+    br_table_param: struct { param_idx: u32, val_mask: u64 },
 };
+
+const BrTableParamMatch = struct {
+    param_idx: u32,
+    /// Bitmask applied to an incoming constant argument to reproduce the exact value
+    /// dispatched by `br_table` (handles direct `br_table(param)` as well as Zig's
+    /// odd-width enum canonicalization `bit_and(param, mask)` and `zext`/`trunc(param)`).
+    val_mask: u64,
+};
+
+/// Matches a pure `br_table` dispatch block `bb` whose only live side effect is branching
+/// on one of its own block parameters `p`, optionally through a single single-use pure
+/// masking/width-conversion instruction (`bit_and(p, iconst)`, `zext(p)`, or `trunc(p)`).
+///
+/// Why: Zig labeled-switch state machines with odd-width enums (e.g. `Tokenizer.State`
+/// backed by `u6` -> `and $0x3f`) emit `[iconst(0x3f)?, bit_and(state, 0x3f), br_table]`
+/// in the dispatch header. Allowing that exact single-use mask lets `localizeBrTableEscapingParams`
+/// and `threadConstantBlockParams` eliminate 100% of indirect dispatch jumps on constant
+/// state transitions (`continue :state .identifier` -> tight direct inner loop).
+fn matchBrTableParam(func: *const Func, bb: BlockId, total_uses: []const u32) ?BrTableParamMatch {
+    const blk = func.blockConst(bb);
+    const n = blk.insts.items.len;
+    if (blk.params.items.len == 0 or n == 0 or n > 3) return null;
+    const term_id = blk.insts.items[n - 1];
+    const term = func.instConst(term_id);
+    if (term.op != .br_table) return null;
+
+    const val_id = term.data.br_table.val;
+    const val_inst = func.instConst(val_id);
+
+    if (n == 1) {
+        if (val_inst.op != .block_param or val_inst.block != bb) return null;
+        const info = scalarIntMask(val_inst.ty) orelse return null;
+        return .{ .param_idx = val_inst.data.param_index, .val_mask = info.mask };
+    }
+
+    // `n == 2` or `n == 3`: `val_id` must be a single-use pure transform in `bb`
+    // (`bit_and(param, iconst)`, `zext(param)`, or `trunc(param)`), and any third
+    // instruction in `bb` may only be the single-use `iconst` feeding `bit_and`.
+    if (val_inst.block != bb or total_uses[val_id.index()] != 1) return null;
+    var param_id: InstId = .none;
+    var const_id: InstId = .none;
+    var mask: u64 = 0;
+
+    switch (val_inst.op) {
+        .bit_and => {
+            const a_id = val_inst.data.bin.a;
+            const b_id = val_inst.data.bin.b;
+            const a_i = func.instConst(a_id);
+            const b_i = func.instConst(b_id);
+            const out_info = scalarIntMask(val_inst.ty) orelse return null;
+            if (a_i.op == .block_param and a_i.block == bb and b_i.op == .iconst) {
+                param_id = a_id;
+                const_id = b_id;
+                mask = b_i.data.imm64 & out_info.mask;
+            } else if (b_i.op == .block_param and b_i.block == bb and a_i.op == .iconst) {
+                param_id = b_id;
+                const_id = a_id;
+                mask = a_i.data.imm64 & out_info.mask;
+            } else {
+                return null;
+            }
+        },
+        .zext => {
+            const a_id = val_inst.data.un.a;
+            const a_i = func.instConst(a_id);
+            if (a_i.op != .block_param or a_i.block != bb) return null;
+            const in_info = scalarIntMask(a_i.ty) orelse return null;
+            param_id = a_id;
+            mask = in_info.mask;
+        },
+        .trunc => {
+            const a_id = val_inst.data.un.a;
+            const a_i = func.instConst(a_id);
+            if (a_i.op != .block_param or a_i.block != bb) return null;
+            const out_info = scalarIntMask(val_inst.ty) orelse return null;
+            param_id = a_id;
+            mask = out_info.mask;
+        },
+        else => return null,
+    }
+
+    // Ensure every non-terminator instruction in `bb` is strictly `val_id` or `const_id`
+    // (with `total_uses == 1`) so bypassing `bb` drops zero side effects or escaping defs.
+    for (blk.insts.items[0 .. n - 1]) |iid| {
+        if (iid == val_id) continue;
+        if (const_id != .none and iid == const_id and total_uses[iid.index()] == 1) continue;
+        return null;
+    }
+
+    return .{
+        .param_idx = func.instConst(param_id).data.param_index,
+        .val_mask = mask,
+    };
+}
 
 fn computeUseCounts(gpa: Allocator, func: *const Func) Allocator.Error![]u32 {
     const counts = try gpa.alloc(u32, func.insts.items.len);
@@ -417,18 +511,16 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
         const term_id = blk.insts.items[blk.insts.items.len - 1];
         const term = func.instConst(term_id);
 
-        if (blk.insts.items.len == 1) {
+        if (matchBrTableParam(func, bb, total_uses)) |m| {
+            params_local[bi] = blockParamsStayLocal(func, bb, total_uses);
+            specs[bi] = .{ .br_table_param = .{ .param_idx = m.param_idx, .val_mask = m.val_mask } };
+            any_spec = true;
+        } else if (blk.insts.items.len == 1) {
             params_local[bi] = blockParamsStayLocal(func, bb, total_uses);
             if (term.op == .br_if) {
                 const ci = func.instConst(term.data.br_if.cond);
                 if (ci.op == .block_param and ci.block == bb) {
                     specs[bi] = .{ .br_if_param = .{ .param_idx = ci.data.param_index } };
-                    any_spec = true;
-                }
-            } else if (term.op == .br_table) {
-                const vi = func.instConst(term.data.br_table.val);
-                if (vi.op == .block_param and vi.block == bb) {
-                    specs[bi] = .{ .br_table_param = .{ .param_idx = vi.data.param_index } };
                     any_spec = true;
                 }
             }
@@ -579,16 +671,13 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
     for (1..num_blocks) |bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
         const blk = func.blockConst(bb);
-        if (blk.insts.items.len != 1) continue;
         if (blk.params.items.len < 2 or blk.params.items.len > 17) continue;
-        const term = func.instConst(blk.insts.items[0]);
-        if (term.op != .br_table) continue;
-        const val_inst = func.instConst(term.data.br_table.val);
-        if (val_inst.op != .block_param or val_inst.block != bb) continue;
-        const sidx = val_inst.data.param_index;
+        const m = matchBrTableParam(func, bb, total_uses) orelse continue;
+        const sidx = m.param_idx;
         if (total_uses[blk.params.items[sidx].index()] != 1) continue;
         if (blockParamsStayLocal(func, bb, total_uses)) continue;
 
+        const term = func.instConst(blk.terminator().?);
         // Only localize if at least one incoming edge passes an `.iconst` for `sidx`
         // that resolves to a non-self target block.
         const view = func.getBrTable(term.data.br_table.payload);
@@ -598,15 +687,16 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
             const ptid = pblk.terminator() orelse continue;
             const pt = func.instConst(ptid);
             const checkArgs = struct {
-                fn f(fn_ptr: *const Func, er: ExtraRange, idx: usize, v: ir.Func.BrTableView, self_bb: BlockId) bool {
+                fn f(fn_ptr: *const Func, er: ExtraRange, idx: usize, vmask: u64, v: ir.Func.BrTableView, self_bb: BlockId) bool {
                     const args = fn_ptr.extraInsts(er);
                     if (idx >= args.len) return false;
                     const ai = fn_ptr.instConst(args[idx]);
                     if (ai.op != .iconst) return false;
+                    const cval = ai.data.imm64 & vmask;
                     var tgt = v.default_bb;
                     for (0..v.case_count) |ci| {
                         const c = v.caseAt(fn_ptr, @intCast(ci));
-                        if (ai.data.imm64 >= c.lo and ai.data.imm64 <= c.hi) {
+                        if (cval >= c.lo and cval <= c.hi) {
                             tgt = c.target;
                             break;
                         }
@@ -615,14 +705,14 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
                 }
             }.f;
             switch (pt.op) {
-                .jmp => if (pt.data.jmp.target == bb and checkArgs(func, pt.data.jmp.args, sidx, view, bb)) {
+                .jmp => if (pt.data.jmp.target == bb and checkArgs(func, pt.data.jmp.args, sidx, m.val_mask, view, bb)) {
                     has_const_edge = true;
                     break;
                 },
                 .br_if => {
                     const pbr = func.getBrIf(pt.data.br_if.payload);
-                    if ((pbr.then_bb == bb and checkArgs(func, pbr.then_args, sidx, view, bb)) or
-                        (pbr.else_bb == bb and checkArgs(func, pbr.else_args, sidx, view, bb)))
+                    if ((pbr.then_bb == bb and checkArgs(func, pbr.then_args, sidx, m.val_mask, view, bb)) or
+                        (pbr.else_bb == bb and checkArgs(func, pbr.else_args, sidx, m.val_mask, view, bb)))
                     {
                         has_const_edge = true;
                         break;
@@ -630,13 +720,13 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
                 },
                 .br_table => {
                     const pv = func.getBrTable(pt.data.br_table.payload);
-                    if (pv.default_bb == bb and checkArgs(func, pv.default_args, sidx, view, bb)) {
+                    if (pv.default_bb == bb and checkArgs(func, pv.default_args, sidx, m.val_mask, view, bb)) {
                         has_const_edge = true;
                         break;
                     }
                     for (0..pv.case_count) |ci| {
                         const c = pv.caseAt(func, @intCast(ci));
-                        if (c.target == bb and checkArgs(func, c.args, sidx, view, bb)) {
+                        if (c.target == bb and checkArgs(func, c.args, sidx, m.val_mask, view, bb)) {
                             has_const_edge = true;
                             break;
                         }
@@ -1717,7 +1807,7 @@ fn foldOrChainToBitmaskBranches(gpa: Allocator, func: *Func, stats: *Stats) Allo
                 cur_args_empty = (false_args.len == 0);
             }
 
-            const plan = planRangesBitmask(ranges[0..n_ranges], 3, 4) orelse continue;
+            const plan = planRangesBitmask(ranges[0..n_ranges], 3, 6) orelse continue;
 
             _ = func.blockPtr(bb0).insts.pop(); // remove `tid0` temporarily
             const bm_cond = try emitBitmaskPlan(gpa, func, bb0, r0.base, r0.ty, plan);
@@ -1786,7 +1876,7 @@ fn foldTwoTargetBrTableToBitmask(gpa: Allocator, func: *Func, stats: *Stats) All
         }
         if (!all_same_hit) continue;
 
-        const plan = planRangesBitmask(ranges[0..view.case_count], 3, 4) orelse continue;
+        const plan = planRangesBitmask(ranges[0..view.case_count], 3, 6) orelse continue;
         const def_bb = view.default_bb;
         const def_args = view.default_args;
 
@@ -1894,7 +1984,7 @@ fn foldValueRangeAndBitmask(gpa: Allocator, func: *Func, stats: *Stats) Allocato
                         var ranges: [64]ConstRange = undefined;
                         var n_ranges: usize = 0;
                         if (collectBitOrConstRanges(func, iid, &ranges, &n_ranges, 0)) {
-                            if (planRangesBitmask(ranges[0..n_ranges], 3, 4)) |plan| {
+                            if (planRangesBitmask(ranges[0..n_ranges], 3, 6)) |plan| {
                                 replacement = try emitBitmaskPlan(gpa, func, bb, ranges[0].base, ranges[0].ty, plan);
                             }
                         }
@@ -2575,7 +2665,7 @@ fn tryThreadEdge(
         .br_table_param => |s| {
             const arg_inst = func.instConst(args[s.param_idx]);
             if (arg_inst.op != .iconst) return null;
-            const v = arg_inst.data.imm64;
+            const v = arg_inst.data.imm64 & s.val_mask;
             const view = func.getBrTable(term_inst.data.br_table.payload);
             next_bb = view.default_bb;
             next_args = view.default_args;

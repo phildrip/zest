@@ -29020,17 +29020,43 @@ test "Wave C Rank 5: 64-bit & 128-bit split bitmask folding for char branch chai
         }
     };
 
-    // 1. 4-case Tokenizer control-char chain (`1..9`, `0xb..0xc`, `0xe..0x1f`, `0x7f`) -> 128-bit split bitmask.
+    // 1. 4-case 128-bit chain (`1..9`, `0xb..0xc`, `0xe..0x1f`, `0x7f`) stays below `min_for_128 = 6`
+    //    (avoiding 10-byte `movabs` bloat on tiny 4-range ASCII switches like `Tokenizer` identifiers),
+    //    while 6-case 128-bit chains collapse into a 128-bit split bitmask.
     {
-        const specs = [_]buildCharChainFunc.RangeSpec{
+        const specs4 = [_]buildCharChainFunc.RangeSpec{
             .{ .lo = 0x01, .hi = 0x09 },
             .{ .lo = 0x0b, .hi = 0x0c },
             .{ .lo = 0x0e, .hi = 0x1f },
             .{ .lo = 0x7f, .hi = 0x7f },
         };
-        var orig = try buildCharChainFunc.buildChain(gpa, "ctrl_chars_orig", &specs);
+        var orig4 = try buildCharChainFunc.buildChain(gpa, "ctrl_chars4_orig", &specs4);
+        defer orig4.deinit(gpa);
+        var opt4 = try buildCharChainFunc.buildChain(gpa, "ctrl_chars4_opt", &specs4);
+        defer opt4.deinit(gpa);
+
+        _ = try simplify_cfg.run(gpa, &opt4);
+        try verify_mod.verify(gpa, &opt4);
+
+        var has_select4 = false;
+        for (opt4.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                if (opt4.instConst(iid).op == .select) has_select4 = true;
+            }
+        }
+        try testing.expect(!has_select4);
+
+        const specs6 = [_]buildCharChainFunc.RangeSpec{
+            .{ .lo = 0x01, .hi = 0x09 },
+            .{ .lo = 0x0b, .hi = 0x0c },
+            .{ .lo = 0x0e, .hi = 0x1f },
+            .{ .lo = 0x41, .hi = 0x46 },
+            .{ .lo = 0x61, .hi = 0x66 },
+            .{ .lo = 0x7f, .hi = 0x7f },
+        };
+        var orig = try buildCharChainFunc.buildChain(gpa, "ctrl_chars_orig", &specs6);
         defer orig.deinit(gpa);
-        var opt = try buildCharChainFunc.buildChain(gpa, "ctrl_chars_opt", &specs);
+        var opt = try buildCharChainFunc.buildChain(gpa, "ctrl_chars_opt", &specs6);
         defer opt.deinit(gpa);
 
         _ = try simplify_cfg.run(gpa, &opt);
@@ -29456,6 +29482,285 @@ test "Wave C Rank 6B: multi-exit counted loop rotation with early-exit landing p
         }
     }
 
-    // 3. Cache format version bumped for Wave C.
-    try testing.expectEqual(@as(u32, 26), func_cache.CACHE_FORMAT_VERSION);
+    // 3. Cache format version bumped for Wave C+ (>= 26).
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 26);
+}
+
+test "Wave D1: min_for_128=6 threshold and masked br_table state-machine jump-threading" {
+    const gpa = testing.allocator;
+
+    // 1. 4-range ASCII identifier `br_table` (`'0'..'9'`, `'A'..'Z'`, `'_'`, `'a'..'z'`)
+    //    must NOT fire 128-bit split bitmask (`min_for_128 == 6`), while 6-range `br_table` DOES.
+    {
+        var f4 = Func.init("ident_4_ranges", .{ .ptr_bits = 64, .endian = .little });
+        defer f4.deinit(gpa);
+        try f4.addRetType(gpa, .i64);
+        const bb0 = try f4.addBlock(gpa);
+        const bb_hit = try f4.addBlock(gpa);
+        const bb_miss = try f4.addBlock(gpa);
+        const c = try f4.addBlockParam(gpa, bb0, .i8);
+        const cases4 = [_]Func.SwitchCaseInput{
+            .{ .lo = '0', .hi = '9', .target = bb_hit, .args = &.{} },
+            .{ .lo = 'A', .hi = 'Z', .target = bb_hit, .args = &.{} },
+            .{ .lo = '_', .hi = '_', .target = bb_hit, .args = &.{} },
+            .{ .lo = 'a', .hi = 'z', .target = bb_hit, .args = &.{} },
+        };
+        _ = try f4.addBrTable(gpa, bb0, c, bb_miss, &.{}, &cases4);
+        const k1 = try f4.addIconst(gpa, bb_hit, .i64, 1);
+        _ = try f4.addRet(gpa, bb_hit, &.{k1});
+        const k0 = try f4.addIconst(gpa, bb_miss, .i64, 0);
+        _ = try f4.addRet(gpa, bb_miss, &.{k0});
+        try verify_mod.verify(gpa, &f4);
+
+        _ = try simplify_cfg.run(gpa, &f4);
+        try verify_mod.verify(gpa, &f4);
+        // Must still be a `br_table` (not expanded to 128-bit `select` bitmask).
+        var saw_select = false;
+        var saw_br_table = false;
+        for (f4.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                if (f4.instConst(iid).op == .select) saw_select = true;
+                if (f4.instConst(iid).op == .br_table) saw_br_table = true;
+            }
+        }
+        try testing.expect(!saw_select);
+        try testing.expect(saw_br_table);
+    }
+
+    // 2. Tokenizer-style state-machine dispatch with `bit_and(state, 0x3f)` (u6 enum masking)
+    //    AND escaping loop-carried params (`tag`, `acc`): `localizeBrTableEscapingParams` +
+    //    `threadConstantBlockParams` must thread ALL constant state transitions directly,
+    //    eliminating the outer `br_table` dispatch loop completely!
+    {
+        const buildMaskedStateMachine = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("tok_masked_state_machine", .{ .ptr_bits = 64, .endian = .little });
+                errdefer f.deinit(alloc);
+                try f.addRetType(alloc, .i64);
+
+                const bb_entry = try f.addBlock(alloc);
+                const bb_hdr = try f.addBlock(alloc);
+                const bb_start = try f.addBlock(alloc);
+                const bb_ident = try f.addBlock(alloc);
+                const bb_num = try f.addBlock(alloc);
+                const bb_exit = try f.addBlock(alloc);
+
+                const n_in = try f.addBlockParam(alloc, bb_entry, .i64);
+                const kind_in = try f.addBlockParam(alloc, bb_entry, .i64);
+                const c0_8 = try f.addIconst(alloc, bb_entry, .i8, 0);
+                const c1_8 = try f.addIconst(alloc, bb_entry, .i8, 1);
+                const c2_8 = try f.addIconst(alloc, bb_entry, .i8, 2);
+                const c0_64 = try f.addIconst(alloc, bb_entry, .i64, 0);
+                const c1_64 = try f.addIconst(alloc, bb_entry, .i64, 1);
+                const c10_64 = try f.addIconst(alloc, bb_entry, .i64, 10);
+                const c100_64 = try f.addIconst(alloc, bb_entry, .i64, 100);
+                // Jump into state 0 (`.start`), tag = 0, rem = n_in
+                _ = try f.addJmp(alloc, bb_entry, bb_hdr, &.{ c0_8, c0_64, n_in });
+
+                // Dispatch header: `masked = bit_and(state, 0x3f); br_table(masked, ...)`
+                const st_p = try f.addBlockParam(alloc, bb_hdr, .i8);
+                const tag_p = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const rem_p = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const mask6 = try f.addIconst(alloc, bb_hdr, .i8, 0x3f);
+                const st_masked = try f.appendInst(alloc, bb_hdr, .bit_and, .i8, .{ .bin = .{ .a = st_p, .b = mask6 } });
+                const cases = [_]Func.SwitchCaseInput{
+                    .{ .lo = 0, .hi = 0, .target = bb_start, .args = &.{} },
+                    .{ .lo = 1, .hi = 1, .target = bb_ident, .args = &.{} },
+                    .{ .lo = 2, .hi = 2, .target = bb_num, .args = &.{} },
+                };
+                _ = try f.addBrTable(alloc, bb_hdr, st_masked, bb_exit, &.{}, &cases);
+
+                // `.start`: if kind_in == 0 goto `.ident` (tag=10), else goto `.num` (tag=100)
+                const is_ident = try f.appendInst(alloc, bb_start, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = kind_in, .b = c0_64 } });
+                _ = try f.addBrIf(alloc, bb_start, is_ident, bb_hdr, &.{ c1_8, c10_64, rem_p }, bb_hdr, &.{ c2_8, c100_64, rem_p });
+
+                // `.ident`: loop decrementing `rem_p` while `rem_p > 0`, adding 1 to `tag_p`
+                const id_more = try f.appendInst(alloc, bb_ident, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = rem_p, .b = c0_64 } });
+                const id_rem_n = try f.appendInst(alloc, bb_ident, .sub, .i64, .{ .bin = .{ .a = rem_p, .b = c1_64 } });
+                const id_tag_n = try f.appendInst(alloc, bb_ident, .add, .i64, .{ .bin = .{ .a = tag_p, .b = c1_64 } });
+                _ = try f.addBrIf(alloc, bb_ident, id_more, bb_hdr, &.{ c1_8, id_tag_n, id_rem_n }, bb_exit, &.{});
+
+                // `.num`: loop decrementing `rem_p` while `rem_p > 0`, adding 10 to `tag_p`
+                const num_more = try f.appendInst(alloc, bb_num, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = rem_p, .b = c0_64 } });
+                const num_rem_n = try f.appendInst(alloc, bb_num, .sub, .i64, .{ .bin = .{ .a = rem_p, .b = c1_64 } });
+                const num_tag_n = try f.appendInst(alloc, bb_num, .add, .i64, .{ .bin = .{ .a = tag_p, .b = c10_64 } });
+                _ = try f.addBrIf(alloc, bb_num, num_more, bb_hdr, &.{ c2_8, num_tag_n, num_rem_n }, bb_exit, &.{});
+
+                // Exit reads escaping `tag_p` directly!
+                _ = try f.addRet(alloc, bb_exit, &.{tag_p});
+                try verify_mod.verify(alloc, &f);
+                return f;
+            }
+        }.build;
+
+        var orig = try buildMaskedStateMachine(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildMaskedStateMachine(gpa);
+        defer opt.deinit(gpa);
+
+        _ = try simplify_cfg.run(gpa, &opt);
+        try verify_mod.verify(gpa, &opt);
+
+        // Outer `br_table` header must be 100% threaded away!
+        var br_table_count: usize = 0;
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                if (opt.instConst(iid).op == .br_table) br_table_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), br_table_count);
+
+        for ([_]struct { u64, u64 }{ .{ 0, 0 }, .{ 5, 0 }, .{ 0, 1 }, .{ 7, 1 }, .{ 12, 0 } }) |pair| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{ pair[0], pair[1] });
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{ pair[0], pair[1] });
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 3. Negative guard: if `st_masked = bit_and(state, mask)` has >1 use (escapes header),
+    //    `matchBrTableParam` MUST NOT bypass `bb_hdr`!
+    {
+        var f = Func.init("tok_masked_multi_use_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb_entry = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const st_in = try f.addBlockParam(gpa, bb_entry, .i8);
+        const c0 = try f.addIconst(gpa, bb_entry, .i8, 0);
+        const c1 = try f.addIconst(gpa, bb_entry, .i8, 1);
+        const flag = try f.addBlockParam(gpa, bb_entry, .i1);
+        _ = try f.addBrIf(gpa, bb_entry, flag, bb_hdr, &.{c0}, bb_hdr, &.{st_in});
+
+        const st_p = try f.addBlockParam(gpa, bb_hdr, .i8);
+        const mask6 = try f.addIconst(gpa, bb_hdr, .i8, 0x3f);
+        const st_masked = try f.appendInst(gpa, bb_hdr, .bit_and, .i8, .{ .bin = .{ .a = st_p, .b = mask6 } });
+        const cases = [_]Func.SwitchCaseInput{
+            .{ .lo = 0, .hi = 0, .target = bb_a, .args = &.{} },
+        };
+        _ = try f.addBrTable(gpa, bb_hdr, st_masked, bb_b, &.{}, &cases);
+        // `bb_a` uses `st_masked` directly!
+        const res_a = try f.appendInst(gpa, bb_a, .add, .i8, .{ .bin = .{ .a = st_masked, .b = c1 } });
+        _ = try f.addRet(gpa, bb_a, &.{res_a});
+        _ = try f.addRet(gpa, bb_b, &.{st_masked});
+        try verify_mod.verify(gpa, &f);
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, 1), eval_mod.evalSsaFunc(&f, &.{ 0, 1 }).ok);
+        try testing.expectEqual(@as(u64, 5), eval_mod.evalSsaFunc(&f, &.{ 0x45, 0 }).ok);
+    }
+
+    // 4. Cache format version bumped for Wave D.
+    try testing.expectEqual(@as(u32, 27), func_cache.CACHE_FORMAT_VERSION);
+}
+
+test "Wave D5.1: GVN signed power-of-2 division strength reduction (div_s)" {
+    const gpa = testing.allocator;
+
+    const buildDivS = struct {
+        fn build(alloc: std.mem.Allocator, ty: ir.ScalarType, divisor: u64) !Func {
+            var f = Func.init("div_s_test", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, ty);
+            const bb0 = try f.addBlock(alloc);
+            const x = try f.addBlockParam(alloc, bb0, ty);
+            const c = try f.addIconst(alloc, bb0, ty, divisor);
+            const q = try f.appendInst(alloc, bb0, .div_s, ty, .{ .bin = .{ .a = x, .b = c } });
+            _ = try f.addRet(alloc, bb0, &.{q});
+            try verify_mod.verify(alloc, &f);
+            return f;
+        }
+    }.build;
+
+    // 1. Exhaustive verification on ALL 256 `i8` inputs (`-128..127`) for every power-of-2 divisor `2^k` (`k = 1..6`).
+    for ([_]u64{ 2, 4, 8, 16, 32, 64 }) |d| {
+        var orig = try buildDivS(gpa, .i8, d);
+        defer orig.deinit(gpa);
+        var opt = try buildDivS(gpa, .i8, d);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+
+        _ = try gvn.run(gpa, &opt, &cfg);
+        try verify_mod.verify(gpa, &opt);
+
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                try testing.expect(opt.instConst(iid).op != .div_s);
+            }
+        }
+        for (0..256) |u| {
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{u});
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{u});
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 2. `i32` and `i64` boundary values (`minInt`, `-9`, `-8`, `-7`, `-1`, `0`, `1`, `7`, `8`, `maxInt`).
+    for ([_]u64{ 2, 4, 8, 128, 1 << 30 }) |d| {
+        var orig = try buildDivS(gpa, .i32, d);
+        defer orig.deinit(gpa);
+        var opt = try buildDivS(gpa, .i32, d);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+
+        _ = try gvn.run(gpa, &opt, &cfg);
+        try verify_mod.verify(gpa, &opt);
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                try testing.expect(opt.instConst(iid).op != .div_s);
+            }
+        }
+        const i32_edges = [_]i32{ std.math.minInt(i32), -9, -8, -7, -2, -1, 0, 1, 2, 7, 8, 9, std.math.maxInt(i32) };
+        for (i32_edges) |v| {
+            const u: u64 = @as(u32, @bitCast(v));
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{u});
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{u});
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    for ([_]u64{ 2, 4, 8, 1 << 31, 1 << 62 }) |d| {
+        var orig = try buildDivS(gpa, .i64, d);
+        defer orig.deinit(gpa);
+        var opt = try buildDivS(gpa, .i64, d);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+
+        _ = try gvn.run(gpa, &opt, &cfg);
+        try verify_mod.verify(gpa, &opt);
+        for (opt.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                try testing.expect(opt.instConst(iid).op != .div_s);
+            }
+        }
+        const i64_edges = [_]i64{ std.math.minInt(i64), -9, -8, -7, -2, -1, 0, 1, 2, 7, 8, 9, std.math.maxInt(i64) };
+        for (i64_edges) |v| {
+            const u: u64 = @bitCast(v);
+            const r_orig = eval_mod.evalSsaFunc(&orig, &.{u});
+            const r_opt = eval_mod.evalSsaFunc(&opt, &.{u});
+            try testing.expect(eval_mod.EvalResult.eql(r_orig, r_opt));
+        }
+    }
+
+    // 3. Negative guard: non-power-of-2 (`3`) and negative power-of-2 (`-2`, `-4`) MUST keep `.div_s`.
+    for ([_]u64{ 3, @bitCast(@as(i64, -2)), @bitCast(@as(i64, -4)) }) |d| {
+        var f = try buildDivS(gpa, .i64, d);
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        var saw_div = false;
+        for (f.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                if (f.instConst(iid).op == .div_s) saw_div = true;
+            }
+        }
+        try testing.expect(saw_div);
+    }
 }
