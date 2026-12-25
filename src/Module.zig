@@ -220,6 +220,12 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
             // are smaller than instructions for memory access via the stack pointer register (when omitting the frame pointer).
             break :b !target.cpu.arch.isX86();
         }
+        // In ReleaseFast on x86_64, omit the frame pointer by default (matching GCC/Clang -O2/-O3).
+        // ZestSSA emits exact `.eh_frame` CFI updates for `[rsp + off]` frames and forces
+        // `has_frame = true` whenever dynamic stack alignment, stack probes, or transient pushes apply.
+        if (optimize_mode == .fast and target.cpu.arch == .x86_64) {
+            break :b true;
+        }
         break :b false;
     };
 

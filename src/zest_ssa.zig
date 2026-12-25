@@ -11,6 +11,7 @@ const build_options = @import("build_options");
 const Air = @import("Air.zig");
 const Compilation = @import("Compilation.zig");
 const InternPool = @import("InternPool.zig");
+const Type = @import("Type.zig");
 const Zcu = @import("Zcu.zig");
 const link = @import("link.zig");
 const x86_64_abi = @import("codegen/x86_64/abi.zig");
@@ -256,6 +257,8 @@ pub fn tryGenerateX86_64(
         false);
     var cache_key: ?func_cache.KeyResult = null;
     defer if (cache_key) |*ck| ck.deinit(gpa);
+    const uav_bytes = try extractConstUavBytes(gpa, zcu, &ssa_func);
+    defer if (uav_bytes.len > 0) gpa.free(uav_bytes);
 
     if (cache_enabled) {
         comptime std.debug.assert(
@@ -299,6 +302,7 @@ pub fn tryGenerateX86_64(
                 .has_sse2 = isel_opts.has_sse2,
                 .c_abi_is_win64 = isel_opts.c_abi_is_win64,
             },
+            .uav_bytes = uav_bytes,
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
         const ck = &cache_key.?;
@@ -469,9 +473,14 @@ pub fn tryGenerateX86_64(
 
     if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
         post_licm_changed = true;
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        const uav_folded = gvn.foldConstUavLoads(&ssa_func, &ssa_cfg, uav_bytes);
+        if (uav_folded > 0) {
+            _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        }
         const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
-        if (gvn_u.changedAny() or scfg_u.changedAny()) {
+        if (gvn_u.changedAny() or uav_folded > 0 or scfg_u.changedAny()) {
             ssa_cfg.deinit(gpa);
             ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
         }
@@ -593,6 +602,33 @@ fn recomputeCfg(gpa: Allocator, ssa_func: *const ir.Func, ssa_cfg: *cfg.Cfg) All
     ssa_cfg.* = new_cfg;
 }
 
+/// Extracts immutable byte-array slices for `ssa_func.uavs` from `InternPool` once per
+/// function so both `func_cache.computeKey` and `gvn.foldConstUavLoads` share identical views.
+fn extractConstUavBytes(
+    gpa: Allocator,
+    zcu: *const Zcu,
+    ssa_func: *const ir.Func,
+) Allocator.Error![]?[]const u8 {
+    if (ssa_func.uavs.items.len == 0) return &.{};
+    const ip = &zcu.intern_pool;
+    const slices = try gpa.alloc(?[]const u8, ssa_func.uavs.items.len);
+    for (ssa_func.uavs.items, 0..) |uav, idx| {
+        slices[idx] = null;
+        const orig_ty: Type = .fromInterned(@fromBackingInt(@intCast(uav.orig_ty)));
+        if (!orig_ty.isConstPtr(zcu)) continue;
+        const key = ip.indexToKey(@fromBackingInt(@intCast(uav.val)));
+        if (key != .aggregate) continue;
+        const agg = key.aggregate;
+        if (agg.storage != .bytes) continue;
+        const agg_ty: Type = .fromInterned(agg.ty);
+        if (agg_ty.zigTypeTag(zcu) != .array) continue;
+        if (agg_ty.childType(zcu).toIntern() != .u8_type) continue;
+        const arr_len: usize = @intCast(agg_ty.arrayLenIncludingSentinel(zcu));
+        slices[idx] = agg.storage.bytes.toSlice(arr_len, ip);
+    }
+    return slices;
+}
+
 /// Attempts to compile `func_index` on AArch64 through ZestSSA's target-independent
 /// SSA middle-end, shared register allocator, and native `codegen/aarch64/Mir.zig`
 /// emitter. Returns `null` on any unsupported AIR/IR/ABI pattern so `codegen.zig`
@@ -686,6 +722,8 @@ pub fn tryGenerateAarch64(
         false);
     var cache_key: ?func_cache.KeyResult = null;
     defer if (cache_key) |*ck| ck.deinit(gpa);
+    const uav_bytes = try extractConstUavBytes(gpa, zcu, &ssa_func);
+    defer if (uav_bytes.len > 0) gpa.free(uav_bytes);
 
     if (cache_enabled) {
         comptime std.debug.assert(
@@ -721,6 +759,7 @@ pub fn tryGenerateAarch64(
                 .needs_stack_probe = false,
                 .allow_abs_sym_sib = false,
             },
+            .uav_bytes = uav_bytes,
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
         const ck = &cache_key.?;
@@ -889,9 +928,14 @@ pub fn tryGenerateAarch64(
 
         if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
             middle_end_changed = true;
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const uav_folded = gvn.foldConstUavLoads(&ssa_func, &ssa_cfg, uav_bytes);
+            if (uav_folded > 0) {
+                _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            }
             const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
-            if (gvn_u.changedAny() or scfg_u.changedAny()) {
+            if (gvn_u.changedAny() or uav_folded > 0 or scfg_u.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
             const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
@@ -1672,7 +1716,7 @@ fn x86MirToBlob(
         var mem_extra_idx: ?u32 = null;
 
         switch (op) {
-            .none, .pseudo_dbg_end_none => {
+            .none, .pseudo_dbg_end_none, .pseudo_cfi_remember_state_none, .pseudo_cfi_restore_state_none => {
                 wire[0] = @backingInt(d.none.fixes);
             },
             .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
@@ -2415,7 +2459,7 @@ fn decodeReg(b: u8) ?X86Bits.Register {
 
 fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_SIZE]u8) ?X86Mir.Inst.Data {
     return switch (op) {
-        .none, .pseudo_dbg_end_none => .{ .none = .{
+        .none, .pseudo_dbg_end_none, .pseudo_cfi_remember_state_none, .pseudo_cfi_restore_state_none => .{ .none = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
         } },
         .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => .{ .inst = .{

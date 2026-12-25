@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 29;
+pub const CACHE_FORMAT_VERSION: u32 = 31;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -180,6 +180,9 @@ pub const CacheConfig = struct {
     cpu_features: std.Target.Cpu.Feature.Set,
     vec_cfg: vec_loop.VecConfig,
     isel_opts: IselFlags,
+    /// Optional per-UAV immutable byte-array contents (parallel to `func.uavs`) so
+    /// constant-index UAV folding cannot collide two functions with differing literals.
+    uav_bytes: []const ?[]const u8 = &.{},
 };
 
 comptime {
@@ -415,6 +418,16 @@ pub fn computeKey(
     // NOT hashed because they shift across compilations; only counts and `lazy_sym.kind`
     // affect emitted MIR, and cache hits re-materialize the current compilation's exact IDs.
     hashU32(&h, @intCast(func.uavs.items.len));
+    hashU32(&h, @intCast(config.uav_bytes.len));
+    for (config.uav_bytes) |opt_b| {
+        if (opt_b) |bytes| {
+            hashBool(&h, true);
+            hashU32(&h, @intCast(bytes.len));
+            h.update(bytes);
+        } else {
+            hashBool(&h, false);
+        }
+    }
     hashU32(&h, @intCast(func.lazy_syms.items.len));
     for (func.lazy_syms.items) |ls| {
         hashU8(&h, ls.kind);

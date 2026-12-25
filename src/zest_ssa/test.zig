@@ -30868,3 +30868,510 @@ test "Wave G R1: evalPureDagWithBinding bounds diamond DAG traversal" {
     }
     try testing.expectEqual(@as(usize, 2), br_count);
 }
+
+test "Wave G2/G5-A: cache v30, 2-block early-exit loop unrolling (rotated & pre-test) + const UAV folding" {
+    const gpa = testing.allocator;
+
+    // 0. Cache format bumped to >= 30 for Wave G2/G5.
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 30);
+
+    // 1. Post-rotated 2-block early-exit counted loop (`eqIgnoreCaseLower` on "chunked"):
+    //    bb0 -> hdr(0): lower_lut[input[i]] != lit[i] ? early_exit : latch
+    //    latch: i_next = i + 1; i_next < 7 ? hdr(i_next) : normal_exit
+    {
+        var f = Func.init("eq_ignore_case_rotated_chunked", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        _ = try f.addUav(gpa, 100, 1); // uav#0: lower_lut
+        _ = try f.addUav(gpa, 101, 2); // uav#1: "chunked"
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_false = try f.addBlock(gpa);
+        const bb_true = try f.addBlock(gpa);
+
+        const input_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c7 = try f.addIconst(gpa, bb0, .i64, 7);
+        const lut_ptr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = 0 } });
+        const lit_ptr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = 1 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const inp_p = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = input_ptr, .b = iv } });
+        const lit_p = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = lit_ptr, .b = iv } });
+        const lit_b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = lit_p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const inp_b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = inp_p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const inp_z = try f.appendInst(gpa, bb_hdr, .zext, .i64, .{ .un = .{ .a = inp_b } });
+        const lut_p = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = lut_ptr, .b = inp_z } });
+        const low_b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = lut_p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const neq = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = low_b, .b = lit_b } });
+        _ = try f.addBrIf(gpa, bb_hdr, neq, bb_false, &.{}, bb_latch, &.{});
+
+        const c1 = try f.addIconst(gpa, bb_latch, .i64, 1);
+        const iv_next = try f.appendInst(gpa, bb_latch, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        const more = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv_next, .b = c7 } });
+        _ = try f.addBrIf(gpa, bb_latch, more, bb_hdr, &.{iv_next}, bb_true, &.{});
+
+        const rf = try f.addIconst(gpa, bb_false, .i1, 0);
+        _ = try f.addRet(gpa, bb_false, &.{rf});
+        const rt = try f.addIconst(gpa, bb_true, .i1, 1);
+        _ = try f.addRet(gpa, bb_true, &.{rt});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const unrolled = try licm.unrollCountedLoops(gpa, &f, &cfg);
+        try testing.expect(unrolled >= 1);
+        try verify_mod.verify(gpa, &f);
+
+        // Zero loops remain after full unroll!
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), cfg.loops.len);
+
+        // GVN + constant UAV byte folding turns all 7 `lit[0..6]` loads into immediate iconsts!
+        _ = try gvn.run(gpa, &f, &cfg);
+        const uav_bytes = [_]?[]const u8{ null, "chunked" };
+        const folded = gvn.foldConstUavLoads(&f, &cfg, &uav_bytes);
+        try testing.expectEqual(@as(u32, 7), folded);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // Verify all 7 literal bytes appear as immediate RHS/LHS operands on `icmp ne`.
+        var seen: [7]bool = @splat(false);
+        const expected = "chunked";
+        for (cfg.rpo) |bid| {
+            for (f.blockConst(bid).insts.items) |iid| {
+                const inst = f.instConst(iid);
+                if (inst.op != .icmp or inst.data.icmp.cond != .ne) continue;
+                const b = f.instConst(inst.data.icmp.b);
+                if (b.op != .iconst) continue;
+                for (expected, 0..) |ch, idx| {
+                    if (b.data.imm64 == ch) seen[idx] = true;
+                }
+            }
+        }
+        for (seen) |ok| try testing.expect(ok);
+    }
+
+    // 2. Pre-test 2-block early-exit counted loop (`hdr`: `i < 4` -> `body` / `normal_exit(i)`).
+    {
+        var f = Func.init("eq_ignore_case_pretest_gzip", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        _ = try f.addUav(gpa, 200, 1); // uav#0: "gzip"
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_early = try f.addBlock(gpa);
+        const bb_done = try f.addBlock(gpa);
+
+        const inp = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+        const lit = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = 0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_done, &.{iv});
+
+        const p1 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = inp, .b = iv } });
+        const p2 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = lit, .b = iv } });
+        const b1 = try f.appendInst(gpa, bb_body, .load, .i8, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const b2 = try f.appendInst(gpa, bb_body, .load, .i8, .{ .load = .{ .ptr = p2, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const neq = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b1, .b = b2 } });
+        const c1 = try f.addIconst(gpa, bb_body, .i64, 1);
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_body, neq, bb_early, &.{iv}, bb_hdr, &.{iv_next});
+
+        const ep = try f.addBlockParam(gpa, bb_early, .i64);
+        _ = try f.addRet(gpa, bb_early, &.{ep});
+        const dp = try f.addBlockParam(gpa, bb_done, .i64);
+        _ = try f.addRet(gpa, bb_done, &.{dp});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const unrolled = try licm.unrollCountedLoops(gpa, &f, &cfg);
+        try testing.expect(unrolled >= 1);
+        try verify_mod.verify(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), cfg.loops.len);
+        _ = try gvn.run(gpa, &f, &cfg);
+        const uav_bytes = [_]?[]const u8{"gzip"};
+        const folded = gvn.foldConstUavLoads(&f, &cfg, &uav_bytes);
+        try testing.expectEqual(@as(u32, 4), folded);
+    }
+
+    // 3. Soundness guard: 2-block early-exit loop whose body value is used directly
+    //    (non-edge-arg) in `early_exit` MUST NOT be unrolled!
+    {
+        var f = Func.init("early_exit_direct_use_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_false = try f.addBlock(gpa);
+        const bb_true = try f.addBlock(gpa);
+
+        const inp = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const p = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = inp, .b = iv } });
+        const b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        const z = try f.addIconst(gpa, bb_hdr, .i8, 0);
+        const neq = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = z } });
+        _ = try f.addBrIf(gpa, bb_hdr, neq, bb_false, &.{}, bb_latch, &.{});
+
+        const c1 = try f.addIconst(gpa, bb_latch, .i64, 1);
+        const iv_next = try f.appendInst(gpa, bb_latch, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        const more = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv_next, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_latch, more, bb_hdr, &.{iv_next}, bb_true, &.{});
+
+        // Direct non-edge-arg use of `iv` in `bb_false`!
+        _ = try f.addRet(gpa, bb_false, &.{iv});
+        _ = try f.addRet(gpa, bb_true, &.{c4});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const unrolled = try licm.unrollCountedLoops(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 0), unrolled);
+    }
+}
+
+test "Wave G5-B: AliasCtx base+nonneg-index disjointness & cross-block all-preds load forwarding" {
+    const gpa = testing.allocator;
+
+    // 1. Alias disjointness: `base + 0x23` (1B) vs `base + 0x28 + zext(u8/u32) * 16` (16B).
+    {
+        var f = Func.init("resowner_alias_disjoint", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx8 = try f.addBlockParam(gpa, bb0, .i8);
+        const idx32 = try f.addBlockParam(gpa, bb0, .i32);
+        const val = try f.addBlockParam(gpa, bb0, .i64);
+
+        const c_28 = try f.addIconst(gpa, bb0, .i64, 0x28);
+        const c_20 = try f.addIconst(gpa, bb0, .i64, 0x20);
+        const c_16 = try f.addIconst(gpa, bb0, .i64, 16);
+        const c_huge = try f.addIconst(gpa, bb0, .i64, 0xFFFF_FFFF);
+
+        const idx8_z = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = idx8 } });
+        const off8 = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = idx8_z, .b = c_16 } });
+        const arr8 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = c_28 } });
+        const st_ptr8 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = arr8, .b = off8 } });
+
+        const idx32_z = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = idx32 } });
+        const off32 = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = idx32_z, .b = c_16 } });
+        const st_ptr32 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = arr8, .b = off32 } });
+
+        // Overlapping base `0x20` vs load at `0x23`: MUST alias!
+        const arr_ov = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = c_20 } });
+        const st_ptr_ov = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = arr_ov, .b = off8 } });
+
+        // Huge multiplier that could wrap 64-bit address space: MUST alias!
+        const off_wrap = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = idx32_z, .b = c_huge } });
+        const st_ptr_wrap = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = arr8, .b = off_wrap } });
+
+        const n1 = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = base, .off = 0x23, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = st_ptr8, .val = val, .off = 0, .flags = .{} } });
+        const n2 = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = base, .off = 0x23, .flags = .{} } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i8, .{ .bin = .{ .a = n1, .b = n2 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var aa = try licm.AliasCtx.compute(gpa, &f, &cfg);
+        defer aa.deinit(gpa);
+
+        try testing.expect(!aa.mayAlias(base, 0x23, 1, st_ptr8, 0, 16));
+        try testing.expect(!aa.mayAlias(base, 0x23, 1, st_ptr32, 0, 16));
+        try testing.expect(aa.mayAlias(base, 0x23, 1, st_ptr_ov, 0, 16));
+        try testing.expect(aa.mayAlias(base, 0x23, 1, st_ptr_wrap, 0, 8));
+
+        // End-to-end `licm.run`: redundant reload `n2` must be eliminated!
+        const stats = try licm.run(gpa, &f, &cfg);
+        try testing.expect(stats.loads_forwarded >= 1);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    const countLiveOp = struct {
+        fn call(f: *const Func, op: ir.Opcode) usize {
+            var n: usize = 0;
+            for (f.blocks.items) |blk| {
+                for (blk.insts.items) |iid| {
+                    if (f.instConst(iid).op == op) n += 1;
+                }
+            }
+            return n;
+        }
+    }.call;
+
+    // 2. Cross-block all-preds load forwarding (same value across both preds).
+    {
+        var f = Func.init("all_preds_same_val_fwd", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addBrIf(gpa, bb0, cond, bb_a, &.{}, bb_b, &.{});
+
+        _ = try f.appendInst(gpa, bb_a, .store, .void, .{ .store = .{ .ptr = p, .val = x, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_a, bb_m, &.{});
+        _ = try f.appendInst(gpa, bb_b, .store, .void, .{ .store = .{ .ptr = p, .val = x, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_b, bb_m, &.{});
+
+        const ld = try f.appendInst(gpa, bb_m, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb_m, &.{ld});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const stats = try licm.run(gpa, &f, &cfg);
+        try testing.expect(stats.loads_forwarded >= 1);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), countLiveOp(&f, .load));
+    }
+
+    // 3. Cross-block all-preds load forwarding (differing values in 2 preds -> block param!).
+    {
+        var f = Func.init("all_preds_diff_val_fwd", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const va = try f.addBlockParam(gpa, bb0, .i64);
+        const vb = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addBrIf(gpa, bb0, cond, bb_a, &.{}, bb_b, &.{});
+
+        _ = try f.appendInst(gpa, bb_a, .store, .void, .{ .store = .{ .ptr = p, .val = va, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_a, bb_m, &.{});
+        _ = try f.appendInst(gpa, bb_b, .store, .void, .{ .store = .{ .ptr = p, .val = vb, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_b, bb_m, &.{});
+
+        const ld = try f.appendInst(gpa, bb_m, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb_m, &.{ld});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const stats = try licm.run(gpa, &f, &cfg);
+        try testing.expect(stats.loads_forwarded >= 1);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), countLiveOp(&f, .load));
+        try testing.expectEqual(@as(usize, 1), f.blockConst(bb_m).params.items.len);
+    }
+}
+
+test "Wave G2/G5 R1: cache v31 UAV bytes key, adjacent early-exit loops, unreachable preds, and select zero identity" {
+    const gpa = testing.allocator;
+
+    // 0. Cache format bumped to >= 31 for Round 1 fixes.
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 31);
+
+    // 1. Defect 1: `func_cache.computeKey` MUST distinguish identical IR with different UAV bytes!
+    {
+        var f = Func.init("uav_bytes_key_test", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        _ = try f.addUav(gpa, 10, 1);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = 0 } });
+        const b = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        _ = try f.addRet(gpa, bb0, &.{b});
+
+        var cfg1 = defaultTestCacheConfig();
+        const bytes1 = [_]?[]const u8{"chunked"};
+        cfg1.uav_bytes = &bytes1;
+        var cfg2 = defaultTestCacheConfig();
+        const bytes2 = [_]?[]const u8{"xxxxxxx"};
+        cfg2.uav_bytes = &bytes2;
+
+        var k1 = try func_cache.computeKey(gpa, &f, cfg1);
+        defer k1.deinit(gpa);
+        var k2 = try func_cache.computeKey(gpa, &f, cfg2);
+        defer k2.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k1.digest, &k2.digest));
+    }
+
+    // 2. Defect 4: Adjacent 2-block early-exit loops where `L1.early_bb == L2.header`
+    //    MUST both unroll cleanly with fresh `cfg.preds` and pass `verify.verify`!
+    {
+        var f = Func.init("adjacent_early_exit_loops", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h1 = try f.addBlock(gpa);
+        const bb_l1 = try f.addBlock(gpa);
+        const bb_h2 = try f.addBlock(gpa);
+        const bb_l2 = try f.addBlock(gpa);
+        const bb_m1 = try f.addBlock(gpa);
+        const bb_m2 = try f.addBlock(gpa);
+        const bb_fail = try f.addBlock(gpa);
+
+        const inp = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const k_a = try f.addIconst(gpa, bb0, .i8, 'a');
+        const k_b = try f.addIconst(gpa, bb0, .i8, 'b');
+        _ = try f.addJmp(gpa, bb0, bb_h1, &.{c0});
+
+        // L1: matches 3x 'a'; early exit jumps directly into L2.header(c0)!
+        const iv1 = try f.addBlockParam(gpa, bb_h1, .i64);
+        const p1 = try f.appendInst(gpa, bb_h1, .ptr_add, .ptr, .{ .bin = .{ .a = inp, .b = iv1 } });
+        const b1 = try f.appendInst(gpa, bb_h1, .load, .i8, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const ne1 = try f.appendInst(gpa, bb_h1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b1, .b = k_a } });
+        _ = try f.addBrIf(gpa, bb_h1, ne1, bb_h2, &.{c0}, bb_l1, &.{});
+        const one1 = try f.addIconst(gpa, bb_l1, .i64, 1);
+        const iv1_n = try f.appendInst(gpa, bb_l1, .add, .i64, .{ .bin = .{ .a = iv1, .b = one1 } });
+        const more1 = try f.appendInst(gpa, bb_l1, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv1_n, .b = c3 } });
+        _ = try f.addBrIf(gpa, bb_l1, more1, bb_h1, &.{iv1_n}, bb_m1, &.{});
+
+        // L2: matches 3x 'b'
+        const iv2 = try f.addBlockParam(gpa, bb_h2, .i64);
+        const p2 = try f.appendInst(gpa, bb_h2, .ptr_add, .ptr, .{ .bin = .{ .a = inp, .b = iv2 } });
+        const b2 = try f.appendInst(gpa, bb_h2, .load, .i8, .{ .load = .{ .ptr = p2, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const ne2 = try f.appendInst(gpa, bb_h2, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b2, .b = k_b } });
+        _ = try f.addBrIf(gpa, bb_h2, ne2, bb_fail, &.{}, bb_l2, &.{});
+        const one2 = try f.addIconst(gpa, bb_l2, .i64, 1);
+        const iv2_n = try f.appendInst(gpa, bb_l2, .add, .i64, .{ .bin = .{ .a = iv2, .b = one2 } });
+        const more2 = try f.appendInst(gpa, bb_l2, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv2_n, .b = c3 } });
+        _ = try f.addBrIf(gpa, bb_l2, more2, bb_h2, &.{iv2_n}, bb_m2, &.{});
+
+        const r1 = try f.addIconst(gpa, bb_m1, .i8, 1);
+        _ = try f.addRet(gpa, bb_m1, &.{r1});
+        const r2 = try f.addIconst(gpa, bb_m2, .i8, 2);
+        _ = try f.addRet(gpa, bb_m2, &.{r2});
+        const r0 = try f.addIconst(gpa, bb_fail, .i8, 0);
+        _ = try f.addRet(gpa, bb_fail, &.{r0});
+
+        // After `L1` unrolls, `L2.header` now has 3 external predecessors (one per unrolled
+        // mismatch edge from `L1`). With fresh CFG recomputation, `L2` safely skips unrolling
+        // instead of reading stale `cfg.preds` (`ext_preds == 1`) and crashing `verify` with
+        // `error.BlockArgCountMismatch`!
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const unrolled = try licm.unrollCountedLoops(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 1), unrolled);
+        try verify_mod.verify(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &f);
+        try testing.expectEqual(@as(usize, 1), cfg.loops.len);
+    }
+
+    // 3. Defect 5: Unreachable predecessor targeting merge block in `runLocalMemOpt` or
+    //    `header` in `tryUnrollEarlyExit2BlockLoop` MUST NOT corrupt block param arity!
+    {
+        var f = Func.init("unreach_pred_phi_fwd_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+        const bb_dead = try f.addBlock(gpa);
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const va = try f.addBlockParam(gpa, bb0, .i64);
+        const vb = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addBrIf(gpa, bb0, cond, bb_a, &.{}, bb_b, &.{});
+        _ = try f.appendInst(gpa, bb_a, .store, .void, .{ .store = .{ .ptr = p, .val = va, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_a, bb_m, &.{});
+        _ = try f.appendInst(gpa, bb_b, .store, .void, .{ .store = .{ .ptr = p, .val = vb, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_b, bb_m, &.{});
+        // Unreachable block jumping to `bb_m` with 0 args!
+        _ = try f.addJmp(gpa, bb_dead, bb_m, &.{});
+
+        const ld = try f.appendInst(gpa, bb_m, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb_m, &.{ld});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), f.blockConst(bb_m).params.items.len);
+    }
+    {
+        var f = Func.init("unreach_pred_unroll_guard", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_false = try f.addBlock(gpa);
+        const bb_true = try f.addBlock(gpa);
+        const bb_dead = try f.addBlock(gpa);
+
+        const inp = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const kz = try f.addIconst(gpa, bb0, .i8, 0);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const p = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = inp, .b = iv } });
+        const b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const ne = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = kz } });
+        _ = try f.addBrIf(gpa, bb_hdr, ne, bb_false, &.{}, bb_latch, &.{});
+        const one = try f.addIconst(gpa, bb_latch, .i64, 1);
+        const iv_n = try f.appendInst(gpa, bb_latch, .add, .i64, .{ .bin = .{ .a = iv, .b = one } });
+        const more = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv_n, .b = c3 } });
+        _ = try f.addBrIf(gpa, bb_latch, more, bb_hdr, &.{iv_n}, bb_true, &.{});
+        // Unreachable block passing 1 arg to `bb_hdr`!
+        _ = try f.addJmp(gpa, bb_dead, bb_hdr, &.{c0});
+
+        const rf = try f.addIconst(gpa, bb_false, .i8, 0);
+        _ = try f.addRet(gpa, bb_false, &.{rf});
+        const rt = try f.addIconst(gpa, bb_true, .i8, 1);
+        _ = try f.addRet(gpa, bb_true, &.{rt});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const unrolled = try licm.unrollCountedLoops(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 0), unrolled);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 4. Bonus GVN fold: `select(icmp_ne(x, 0), x, 0) -> x` and `select(icmp_eq(x, 0), 0, x) -> x`.
+    {
+        var f = Func.init("gvn_select_zero_identity", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const z = try f.addIconst(gpa, bb0, .i64, 0);
+        const ne = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x, .b = z } });
+        const s1 = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = ne, .t = x, .f = z } });
+        const eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = z, .b = s1 } });
+        const s2 = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = eq, .t = z, .f = s1 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        const ret_id = f.blockConst(bb0).terminator().?;
+        const ret_val = f.extraInsts(f.instConst(ret_id).data.ret.vals)[0];
+        try testing.expectEqual(x, ret_val);
+    }
+}

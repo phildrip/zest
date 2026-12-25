@@ -518,6 +518,87 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
     return stats;
 }
 
+/// Folds non-volatile, non-atomic scalar integer loads from constant byte offsets inside
+/// immutable `.uav` byte arrays (e.g. string literals after early-exit loop unrolling)
+/// directly into `iconst` instructions.
+///
+/// Why: `lower_air.tryFoldImmutableConstLoad` runs before loop unrolling, so `lit[i]` in
+/// `eqIgnoreCaseLower` stays a `.rodata` load during initial lowering. Once
+/// `licm.unrollCountedLoops` + `gvn.run` expose constant offsets `0, 1, ..., len-1`, this
+/// pure target-independent folder converts every literal byte load into an immediate,
+/// letting x86_64 ISel emit `cmpb $'c', %al` with zero `.rodata` loads or literal base regs.
+pub fn foldConstUavLoads(
+    func: *Func,
+    cfg: *const Cfg,
+    uav_bytes: []const ?[]const u8,
+) u32 {
+    if (uav_bytes.len == 0) return 0;
+    const endian = func.target.endian;
+    var folded: u32 = 0;
+
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
+        for (blk.insts.items) |iid| {
+            const inst = func.instConst(iid);
+            if (inst.op != .load) continue;
+            if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) continue;
+            if (inst.data.load.off < 0) continue;
+            const load_ty = inst.ty;
+            if (!load_ty.isInt() or load_ty == .i1 or load_ty == .i128) continue;
+            const byte_size = load_ty.byteSize(func.target);
+            if (byte_size == 0 or byte_size > 8) continue;
+
+            // Chase `ptr_add(base, iconst)` chain up to 8 hops to reach `sym_addr(.uav)`.
+            var cur = inst.data.load.ptr;
+            var total_off: u64 = @intCast(inst.data.load.off);
+            var matched_bytes: ?[]const u8 = null;
+            var depth: u8 = 0;
+            while (depth < 8) : (depth += 1) {
+                const p = func.instConst(cur);
+                switch (p.op) {
+                    .ptr_add => {
+                        const off_i = func.instConst(p.data.bin.b);
+                        if (off_i.op != .iconst) break;
+                        const delta_u: u64 = if (func.target.ptr_bits == 32) blk: {
+                            const s: i32 = @bitCast(@as(u32, @truncate(off_i.data.imm64)));
+                            if (s < 0) break;
+                            break :blk @intCast(s);
+                        } else blk: {
+                            const s: i64 = @bitCast(off_i.data.imm64);
+                            if (s < 0) break;
+                            break :blk @intCast(s);
+                        };
+                        total_off = std.math.add(u64, total_off, delta_u) catch break;
+                        cur = p.data.bin.a;
+                    },
+                    .sym_addr => {
+                        if (p.data.sym.kind != .uav) break;
+                        if (p.data.sym.id >= uav_bytes.len) break;
+                        matched_bytes = uav_bytes[p.data.sym.id];
+                        break;
+                    },
+                    else => break,
+                }
+            }
+            const bytes = matched_bytes orelse continue;
+            if (total_off > bytes.len or bytes.len - total_off < byte_size) continue;
+            const off_usize: usize = @intCast(total_off);
+            const imm: u64 = switch (byte_size) {
+                1 => bytes[off_usize],
+                2 => std.mem.readInt(u16, bytes[off_usize..][0..2], endian),
+                4 => std.mem.readInt(u32, bytes[off_usize..][0..4], endian),
+                8 => std.mem.readInt(u64, bytes[off_usize..][0..8], endian),
+                else => continue,
+            };
+            const p = func.instPtr(iid);
+            p.op = .iconst;
+            p.data = .{ .imm64 = imm };
+            folded += 1;
+        }
+    }
+    return folded;
+}
+
 /// Canonical decomposed memory address for intra-block store-to-load forwarding and
 /// contiguous multi-byte load coalescing (`bswap32(load32)`).
 ///
@@ -1711,6 +1792,40 @@ const GvnCtx = struct {
                     inst.data.select.t = f_id;
                     inst.data.select.f = t_id;
                     self.stats.insts_simplified += 1;
+                }
+                // `select(icmp_ne(x, 0), x, 0) -> x` and `select(icmp_eq(x, 0), 0, x) -> x`
+                // (collapses optional-pointer / null-check identity chains to zero insns).
+                if (inst.ty.isInt()) {
+                    const cur_c = self.func.instConst(inst.data.select.cond);
+                    if (cur_c.op == .icmp) {
+                        const cc = cur_c.data.icmp.cond;
+                        const cur_t = inst.data.select.t;
+                        const cur_f = inst.data.select.f;
+                        const ia = cur_c.data.icmp.a;
+                        const ib = cur_c.data.icmp.b;
+                        const isZero = struct {
+                            fn check(f: *const Func, id: InstId, ty: ScalarType) bool {
+                                const ci = f.instConst(id);
+                                if (ci.op != .iconst or ci.ty != ty) return false;
+                                const bits = ty.bitSize(f.target);
+                                const mask: u64 = if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+                                return (ci.data.imm64 & mask) == 0;
+                            }
+                        }.check;
+                        if (cc == .ne and isZero(self.func, cur_f, inst.ty)) {
+                            if ((ia == cur_t and isZero(self.func, ib, inst.ty)) or
+                                (ib == cur_t and isZero(self.func, ia, inst.ty)))
+                            {
+                                return cur_t;
+                            }
+                        } else if (cc == .eq and isZero(self.func, cur_t, inst.ty)) {
+                            if ((ia == cur_f and isZero(self.func, ib, inst.ty)) or
+                                (ib == cur_f and isZero(self.func, ia, inst.ty)))
+                            {
+                                return cur_f;
+                            }
+                        }
+                    }
                 }
                 // `select(c1, c2, false)` on `.i1` is `bit_and(c1, c2)`, exposing
                 // disjoint bitfield conjunctions to `tryFuseDisjointBitfieldAnd`.
