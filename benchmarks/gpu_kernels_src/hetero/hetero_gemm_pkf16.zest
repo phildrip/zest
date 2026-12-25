@@ -70,6 +70,10 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
         @intFromBool(mn > @as(u64, c.length()))) != 0;
     if (bad) return;
 
+    const exp_tiles_m = (m -% 1) / bm +% 1;
+    const exp_tiles_n = (n_pairs -% 1) / bn_pairs +% 1;
+    if (gk.Dispatch.groupIdY() >= exp_tiles_m or gk.Dispatch.groupIdX() >= exp_tiles_n) return;
+
     const tid = gk.Dispatch.localIdX();
     const ty = tid / wg_x;
     const tx = tid % wg_x;
@@ -114,23 +118,21 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
 
         var kk: u32 = 0;
         while (kk < bk) : (kk +%= 1) {
+            // Batch all LDS reads before any pkFmaF16 so ZestSSA emits ONE s_waitcnt lgkmcnt(0).
             const b_row = kk *% stride_b +% tx;
             const b0 = tile_b.load(b_row);
             const b1 = tile_b.load(b_row +% wg_x);
-
             const a0 = tile_a.load(ty *% stride_a +% kk);
+            const a1 = tile_a.load((ty +% wg_y) *% stride_a +% kk);
+            const a2 = tile_a.load((ty +% wg_y *% 2) *% stride_a +% kk);
+            const a3 = tile_a.load((ty +% wg_y *% 3) *% stride_a +% kk);
+
             acc0 = gk.pkFmaF16(a0, b0, acc0);
             acc1 = gk.pkFmaF16(a0, b1, acc1);
-
-            const a1 = tile_a.load((ty +% wg_y) *% stride_a +% kk);
             acc2 = gk.pkFmaF16(a1, b0, acc2);
             acc3 = gk.pkFmaF16(a1, b1, acc3);
-
-            const a2 = tile_a.load((ty +% wg_y *% 2) *% stride_a +% kk);
             acc4 = gk.pkFmaF16(a2, b0, acc4);
             acc5 = gk.pkFmaF16(a2, b1, acc5);
-
-            const a3 = tile_a.load((ty +% wg_y *% 3) *% stride_a +% kk);
             acc6 = gk.pkFmaF16(a3, b0, acc6);
             acc7 = gk.pkFmaF16(a3, b1, acc7);
         }
