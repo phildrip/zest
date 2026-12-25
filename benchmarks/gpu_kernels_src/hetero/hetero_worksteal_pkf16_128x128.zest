@@ -10,9 +10,9 @@
 //! How:
 //! - Launches `W_gpu` persistent workgroups (`256` threads = `16 x 16`).
 //! - Each workgroup claims a tile via `queue.workgroupAtomicAdd(0, 1)` (`global_atomic_add glc slc`
-//!   + 4-byte LDS broadcast), computes it with a single `s_waitcnt lgkmcnt(0)` per `kk` step and
-//!   32 back-to-back `v_pk_fma_f16`, unpacks to `f32`, and closes the writeback diamond with a
-//!   trailing `barrierWorkgroup()` before looping back.
+//!   + 4-byte LDS broadcast), computes it in a split two-burst 2x16 `v_pk_fma_f16` `kk` schedule
+//!   (`a0..a3` + `b0..b3`, then `a4..a7`, keeping VGPRs `<= 128` for 2 waves/SIMD on `gfx90c`),
+//!   unpacks to `f32`, and closes the writeback diamond with a trailing `barrierWorkgroup()` before looping back.
 //! - At exit, thread 0 adds `wg_claimed` once into separate cache line `queue[16]` for exact
 //!   `gpu_tiles + cpu_tiles == total_tiles` accounting.
 //! - Full `u64` overflow-safe bounds checks; zero raw pointers, zero VGPR spills.
@@ -102,6 +102,7 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
         const tile_x = tile_id % tiles_n;
         const base_row = tile_y *% bm;
         const base_col_pair = tile_x *% bn_pairs;
+        const full_mn = (@intFromBool(base_row +% bm <= m) & @intFromBool(base_col_pair +% bn_pairs <= n_pairs)) != 0;
 
         var acc0: u32 = 0;
         var acc1: u32 = 0;
@@ -138,25 +139,82 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
 
         var tk: u32 = 0;
         while (tk < k) : (tk +%= bk) {
-            var la: u32 = 0;
-            while (la < 8) : (la +%= 1) {
-                const idx = tid +% la *% threads;
-                const ar = idx >> 4;
-                const ac = idx & 15;
-                const gr = base_row +% ar;
-                const gc = tk +% ac;
-                const h: u32 = if (gr < m and gc < k) @as(u32, a_f16.load(gr *% k +% gc)) else 0;
-                tile_a.store(idx, h | (h << 16));
-            }
-            var lb: u32 = 0;
-            while (lb < 4) : (lb +%= 1) {
-                const idx = tid +% lb *% threads;
-                const br = idx >> 6;
-                const bc = idx & 63;
-                const gr = tk +% br;
-                const gc_p = base_col_pair +% bc;
-                const val: u32 = if (gr < k and gc_p < n_pairs) b_pk.load(gr *% n_pairs +% gc_p) else 0;
-                tile_b.store(br *% stride_b +% bc, val);
+            if ((@intFromBool(full_mn) & @intFromBool(tk +% bk <= k)) != 0) {
+                // Split A into two 4-load batches to keep VGPRs <= 128 (2 waves/SIMD on gfx90c).
+                const b_br0 = tid >> 6;
+                const b_bc = tid & 63;
+                const b_lds = b_br0 *% stride_b +% b_bc;
+                const k16 = k << 4;
+                const np4 = n_pairs << 2;
+                const a_p0 = (base_row +% ty) *% k +% (tk +% tx);
+                const a_p1 = a_p0 +% k16;
+                const a_p2 = a_p1 +% k16;
+                const a_p3 = a_p2 +% k16;
+
+                const a_g0: u32 = @as(u32, a_f16.load(a_p0));
+                const a_g1: u32 = @as(u32, a_f16.load(a_p1));
+                const a_g2: u32 = @as(u32, a_f16.load(a_p2));
+                const a_g3: u32 = @as(u32, a_f16.load(a_p3));
+                const a_pk0 = a_g0 | (a_g0 << 16);
+                const a_pk1 = a_g1 | (a_g1 << 16);
+                const a_pk2 = a_g2 | (a_g2 << 16);
+                const a_pk3 = a_g3 | (a_g3 << 16);
+                tile_a.store(tid, a_pk0);
+                tile_a.store(tid +% 256, a_pk1);
+                tile_a.store(tid +% 512, a_pk2);
+                tile_a.store(tid +% 768, a_pk3);
+
+                const a_p4 = a_p3 +% k16;
+                const a_p5 = a_p4 +% k16;
+                const a_p6 = a_p5 +% k16;
+                const a_p7 = a_p6 +% k16;
+                const a_g4: u32 = @as(u32, a_f16.load(a_p4));
+                const a_g5: u32 = @as(u32, a_f16.load(a_p5));
+                const a_g6: u32 = @as(u32, a_f16.load(a_p6));
+                const a_g7: u32 = @as(u32, a_f16.load(a_p7));
+                const a_pk4 = a_g4 | (a_g4 << 16);
+                const a_pk5 = a_g5 | (a_g5 << 16);
+                const a_pk6 = a_g6 | (a_g6 << 16);
+                const a_pk7 = a_g7 | (a_g7 << 16);
+                tile_a.store(tid +% 1024, a_pk4);
+                tile_a.store(tid +% 1280, a_pk5);
+                tile_a.store(tid +% 1536, a_pk6);
+                tile_a.store(tid +% 1792, a_pk7);
+
+                const b_p0 = (tk +% b_br0) *% n_pairs +% (base_col_pair +% b_bc);
+                const b_p1 = b_p0 +% np4;
+                const b_p2 = b_p1 +% np4;
+                const b_p3 = b_p2 +% np4;
+                const b_g0: u32 = b_pk.load(b_p0);
+                const b_g1: u32 = b_pk.load(b_p1);
+                const b_g2: u32 = b_pk.load(b_p2);
+                const b_g3: u32 = b_pk.load(b_p3);
+
+                tile_b.store(b_lds, b_g0);
+                tile_b.store(b_lds +% stride_b *% 4, b_g1);
+                tile_b.store(b_lds +% stride_b *% 8, b_g2);
+                tile_b.store(b_lds +% stride_b *% 12, b_g3);
+            } else {
+                var la: u32 = 0;
+                while (la < 8) : (la +%= 1) {
+                    const idx = tid +% la *% threads;
+                    const ar = idx >> 4;
+                    const ac = idx & 15;
+                    const gr = base_row +% ar;
+                    const gc = tk +% ac;
+                    const h: u32 = if (gr < m and gc < k) @as(u32, a_f16.load(gr *% k +% gc)) else 0;
+                    tile_a.store(idx, h | (h << 16));
+                }
+                var lb: u32 = 0;
+                while (lb < 4) : (lb +%= 1) {
+                    const idx = tid +% lb *% threads;
+                    const br = idx >> 6;
+                    const bc = idx & 63;
+                    const gr = tk +% br;
+                    const gc_p = base_col_pair +% bc;
+                    const val: u32 = if (gr < k and gc_p < n_pairs) b_pk.load(gr *% n_pairs +% gc_p) else 0;
+                    tile_b.store(br *% stride_b +% bc, val);
+                }
             }
             gk.Dispatch.barrierWorkgroup();
 
@@ -168,15 +226,12 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
                 const b2 = tile_b.load(b_row +% wg_x *% 2);
                 const b3 = tile_b.load(b_row +% wg_x *% 3);
 
+                // First 4 A rows (8 live LDS VGPRs instead of 12 keeps ws128x128 <= 128 VGPRs = 2 waves/SIMD).
                 const a_base = (ty << 4) +% kk;
                 const a0 = tile_a.load(a_base);
                 const a1 = tile_a.load(a_base +% 256);
                 const a2 = tile_a.load(a_base +% 512);
                 const a3 = tile_a.load(a_base +% 768);
-                const a4 = tile_a.load(a_base +% 1024);
-                const a5 = tile_a.load(a_base +% 1280);
-                const a6 = tile_a.load(a_base +% 1536);
-                const a7 = tile_a.load(a_base +% 1792);
 
                 acc0 = gk.pkFmaF16(a0, b0, acc0);
                 acc1 = gk.pkFmaF16(a0, b1, acc1);
@@ -197,6 +252,11 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
                 acc13 = gk.pkFmaF16(a3, b1, acc13);
                 acc14 = gk.pkFmaF16(a3, b2, acc14);
                 acc15 = gk.pkFmaF16(a3, b3, acc15);
+
+                const a4 = tile_a.load(a_base +% 1024);
+                const a5 = tile_a.load(a_base +% 1280);
+                const a6 = tile_a.load(a_base +% 1536);
+                const a7 = tile_a.load(a_base +% 1792);
 
                 acc16 = gk.pkFmaF16(a4, b0, acc16);
                 acc17 = gk.pkFmaF16(a4, b1, acc17);

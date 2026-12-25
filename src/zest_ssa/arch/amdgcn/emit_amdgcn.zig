@@ -2490,28 +2490,37 @@ const Compiler = struct {
         }
     }
 
-    /// Returns conservative count of known leading zero bits (`0..32`) for a 32-bit SSA value.
-    fn knownLeadingZeros32(self: *const Compiler, iid: InstId, depth: u8) u8 {
+    /// Returns conservative count of known leading zero bits (`0..32`) for a 32-bit SSA value,
+    /// optionally tightening the bound using dominating single-predecessor unsigned branch guards
+    /// in `ctx_bb` (e.g. `kk < 16` in a loop body).
+    fn knownLeadingZeros32(self: *const Compiler, iid: InstId, depth: u8, ctx_bb: ?BlockId) u8 {
         if (iid == .none or depth == 0) return 0;
         const inst = self.func.instConst(iid);
-        return switch (inst.op) {
+        if (inst.ty != .i32) return 0;
+        const guard_lz: u8 = if (ctx_bb) |cbb| self.branchUpperBoundLz32(iid, cbb) else 0;
+        const op_lz: u8 = switch (inst.op) {
             .iconst => @intCast(@clz(@as(u32, @truncate(inst.data.imm64)))),
-            .shr_u => blk: {
-                if (inst.ty != .i32) break :blk 0;
+            .shl => blk: {
                 const b = self.func.instConst(inst.data.bin.b);
                 if (b.op == .iconst and b.data.imm64 < 32) {
                     const sh: u8 = @intCast(b.data.imm64);
-                    break :blk @min(@as(u8, 32), self.knownLeadingZeros32(inst.data.bin.a, depth - 1) + sh);
+                    const la = self.knownLeadingZeros32(inst.data.bin.a, depth - 1, ctx_bb);
+                    break :blk if (la > sh) la - sh else 0;
                 }
                 break :blk 0;
             },
-            .bit_and => blk: {
-                if (inst.ty != .i32) break :blk 0;
-                break :blk @max(
-                    self.knownLeadingZeros32(inst.data.bin.a, depth - 1),
-                    self.knownLeadingZeros32(inst.data.bin.b, depth - 1),
-                );
+            .shr_u => blk: {
+                const b = self.func.instConst(inst.data.bin.b);
+                if (b.op == .iconst and b.data.imm64 < 32) {
+                    const sh: u8 = @intCast(b.data.imm64);
+                    break :blk @min(@as(u8, 32), self.knownLeadingZeros32(inst.data.bin.a, depth - 1, ctx_bb) + sh);
+                }
+                break :blk 0;
             },
+            .bit_and => @max(
+                self.knownLeadingZeros32(inst.data.bin.a, depth - 1, ctx_bb),
+                self.knownLeadingZeros32(inst.data.bin.b, depth - 1, ctx_bb),
+            ),
             .zext => switch (self.func.instConst(inst.data.un.a).ty) {
                 .i1 => 31,
                 .i8 => 24,
@@ -2519,11 +2528,37 @@ const Compiler = struct {
                 else => 0,
             },
             .add => blk: {
-                if (inst.ty != .i32) break :blk 0;
-                const la = self.knownLeadingZeros32(inst.data.bin.a, depth - 1);
-                const lb = self.knownLeadingZeros32(inst.data.bin.b, depth - 1);
+                const la = self.knownLeadingZeros32(inst.data.bin.a, depth - 1, ctx_bb);
+                const lb = self.knownLeadingZeros32(inst.data.bin.b, depth - 1, ctx_bb);
                 const m = @min(la, lb);
                 break :blk if (m > 0) m - 1 else 0;
+            },
+            .mul => blk: {
+                const la = self.knownLeadingZeros32(inst.data.bin.a, depth - 1, ctx_bb);
+                const lb = self.knownLeadingZeros32(inst.data.bin.b, depth - 1, ctx_bb);
+                if (la == 32 or lb == 32) break :blk 32;
+                // a < 2^(32-la), b < 2^(32-lb) => a*b < 2^(64-la-lb).
+                const sum: u16 = @as(u16, la) + @as(u16, lb);
+                break :blk if (sum > 32) @intCast(sum - 32) else 0;
+            },
+            .div_u => blk: {
+                const b = self.func.instConst(inst.data.bin.b);
+                if (b.op == .iconst and b.data.imm64 >= 1 and b.data.imm64 <= std.math.maxInt(u32)) {
+                    const d: u32 = @truncate(b.data.imm64);
+                    const la = self.knownLeadingZeros32(inst.data.bin.a, depth - 1, ctx_bb);
+                    if (la == 32) break :blk 32;
+                    const max_a: u32 = @intCast((@as(u64, 1) << @intCast(32 - la)) - 1);
+                    break :blk @intCast(@clz(max_a / d));
+                }
+                break :blk 0;
+            },
+            .rem_u => blk: {
+                const b = self.func.instConst(inst.data.bin.b);
+                if (b.op == .iconst and b.data.imm64 >= 1 and b.data.imm64 <= std.math.maxInt(u32)) {
+                    const d: u32 = @truncate(b.data.imm64);
+                    break :blk @intCast(@clz(d - 1));
+                }
+                break :blk 0;
             },
             .gpu_builtin => switch (inst.data.gpu_builtin) {
                 // GCN5 hardware guarantees `local_id_x < 1024`, `lane < 64`, `subgroup_id < 16`.
@@ -2534,6 +2569,63 @@ const Compiler = struct {
             },
             else => 0,
         };
+        return @max(op_lz, guard_lz);
+    }
+
+    /// Walks up to 4 strictly dominating single-predecessor CFG edges from `ctx_bb` (stopping
+    /// at entry block `bb0` so implicit-entry backedges are never treated as dominating) to infer
+    /// unsigned upper bounds on `iid` from `icmp` branch guards (`ult`/`ule`/`ugt`/`uge`, both
+    /// true and false edges).
+    fn branchUpperBoundLz32(self: *const Compiler, iid: InstId, ctx_bb: BlockId) u8 {
+        var cur = ctx_bb;
+        var hops: u8 = 0;
+        var best: u8 = 0;
+        while (hops < 4) : (hops += 1) {
+            if (cur.index() == 0) break;
+            const preds = self.cfg.preds(cur);
+            if (preds.len != 1) break;
+            const pred = preds[0];
+            if (pred == cur or !self.cfg.dominates(pred, cur)) break;
+            const term_id = self.func.blockConst(pred).terminator() orelse break;
+            const term = self.func.instConst(term_id);
+            if (term.op == .br_if) {
+                const br = self.func.getBrIf(term.data.br_if.payload);
+                if (br.then_bb != br.else_bb) {
+                    const is_true = (br.then_bb == cur);
+                    const is_false = (br.else_bb == cur);
+                    if (is_true or is_false) {
+                        const cond_inst = self.func.instConst(term.data.br_if.cond);
+                        if (cond_inst.op == .icmp) {
+                            const cmp = cond_inst.data.icmp;
+                            const c = if (is_true) cmp.cond else cmp.cond.invert();
+                            const a_i = self.func.instConst(cmp.a);
+                            const b_i = self.func.instConst(cmp.b);
+                            if (a_i.ty == .i32 and b_i.ty == .i32) {
+                                if (cmp.a == iid and b_i.op == .iconst and b_i.data.imm64 <= std.math.maxInt(u32)) {
+                                    const imm: u32 = @truncate(b_i.data.imm64);
+                                    const lz: u8 = switch (c) {
+                                        .ult => if (imm == 0) 32 else @intCast(@clz(imm - 1)),
+                                        .ule => @intCast(@clz(imm)),
+                                        else => 0,
+                                    };
+                                    best = @max(best, lz);
+                                } else if (cmp.b == iid and a_i.op == .iconst and a_i.data.imm64 <= std.math.maxInt(u32)) {
+                                    const imm: u32 = @truncate(a_i.data.imm64);
+                                    const lz: u8 = switch (c) {
+                                        .ugt => if (imm == 0) 32 else @intCast(@clz(imm - 1)),
+                                        .uge => @intCast(@clz(imm)),
+                                        else => 0,
+                                    };
+                                    best = @max(best, lz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = pred;
+        }
+        return best;
     }
 
     /// Returns conservative count of known trailing zero bits (`0..32`) for a 32-bit SSA value.
@@ -2844,6 +2936,7 @@ const Compiler = struct {
                         total_off += @as(i64, slot_base);
                     }
                     var fuse_add_id: InstId = .none;
+                    var fuse_add_const_id: InstId = .none;
                     if (singleUseInBlock(self, use_cnt, def_bb, idx32_id, bi)) {
                         const idx_inst = self.func.instConst(idx32_id);
                         if (idx_inst.op == .add and idx_inst.ty == .i32) {
@@ -2851,17 +2944,25 @@ const Compiler = struct {
                             const lb = idx_inst.data.bin.b;
                             const la_i = self.func.instConst(la);
                             const lb_i = self.func.instConst(lb);
-                            const ap: ?struct { base: InstId, c: u32 } = if (lb_i.op == .iconst)
-                                .{ .base = la, .c = @truncate(lb_i.data.imm64) }
+                            const ap: ?struct { base: InstId, c_id: InstId, c: u32 } = if (lb_i.op == .iconst)
+                                .{ .base = la, .c_id = lb, .c = @truncate(lb_i.data.imm64) }
                             else if (la_i.op == .iconst)
-                                .{ .base = lb, .c = @truncate(la_i.data.imm64) }
+                                .{ .base = lb, .c_id = la, .c = @truncate(la_i.data.imm64) }
                             else
                                 null;
                             if (ap) |p| {
                                 if (self.val_is_vgpr[p.base.index()] and self.func.instConst(p.base).ty == .i32) {
                                     const tz = self.knownTrailingZeros32(p.base, 4);
-                                    const no_carry = (p.c == 0) or (tz >= 1 and tz < 32 and p.c < (@as(u32, 1) << @intCast(tz))) or (tz >= 32);
-                                    if (no_carry) {
+                                    const no_carry_tz = (p.c == 0) or (tz >= 1 and tz < 32 and p.c < (@as(u32, 1) << @intCast(tz))) or (tz >= 32);
+                                    const no_carry_lz = if (!no_carry_tz) blk: {
+                                        const lz = self.knownLeadingZeros32(p.base, 5, bb);
+                                        if (lz >= 1) {
+                                            const max_base: u64 = (@as(u64, 1) << @intCast(32 - lz)) - 1;
+                                            break :blk (max_base + @as(u64, p.c)) <= std.math.maxInt(u32);
+                                        }
+                                        break :blk false;
+                                    } else false;
+                                    if (no_carry_tz or no_carry_lz) {
                                         const extra_bytes: i64 = @as(i64, p.c) << @intCast(shift_k);
                                         const cand_off = total_off + extra_bytes;
                                         const in_range = if (is_shared)
@@ -2870,6 +2971,7 @@ const Compiler = struct {
                                             (cand_off >= -4096 and cand_off <= 4095);
                                         if (in_range) {
                                             fuse_add_id = idx32_id;
+                                            fuse_add_const_id = p.c_id;
                                             idx32_id = p.base;
                                             total_off = cand_off;
                                         }
@@ -2885,6 +2987,11 @@ const Compiler = struct {
                         if (fuse_scale_id != .none) self.fused_into[fuse_scale_id.index()] = ii;
                         self.fused_into[zext_id.index()] = ii;
                         if (fuse_add_id != .none) self.fused_into[fuse_add_id.index()] = ii;
+                        if (fuse_add_const_id != .none) {
+                            const ci = fuse_add_const_id.index();
+                            if (use_cnt[ci] > 0) use_cnt[ci] -= 1;
+                            if (use_cnt[ci] == 0) self.fused_into[ci] = ii;
+                        }
                         self.fusions[ii] = .{
                             .kind = .shared_addr,
                             .op0 = idx32_id,
@@ -2893,11 +3000,16 @@ const Compiler = struct {
                         };
                     } else {
                         if (total_off < -4096 or total_off > 4095) continue;
-                        const fits_u32: u8 = if (shift_k == 0 or self.knownLeadingZeros32(idx32_id, 4) >= shift_k) 1 else 0;
+                        const fits_u32: u8 = if (shift_k == 0 or self.knownLeadingZeros32(idx32_id, 4, bb) >= shift_k) 1 else 0;
                         self.fused_into[ptr_id.index()] = ii;
                         if (fuse_scale_id != .none) self.fused_into[fuse_scale_id.index()] = ii;
                         self.fused_into[zext_id.index()] = ii;
                         if (fuse_add_id != .none) self.fused_into[fuse_add_id.index()] = ii;
+                        if (fuse_add_const_id != .none) {
+                            const ci = fuse_add_const_id.index();
+                            if (use_cnt[ci] > 0) use_cnt[ci] -= 1;
+                            if (use_cnt[ci] == 0) self.fused_into[ci] = ii;
+                        }
                         self.fusions[ii] = .{
                             .kind = .global_addr,
                             .op0 = base_id,
@@ -3360,6 +3472,7 @@ const Compiler = struct {
                     const cand_bb_idx = def_block[cand];
                     if (cand != none_u32 and cand_bb_idx != none_u32 and
                         self.fused_into[cand] == none_u32 and
+                        self.cfg.block_loop[cand_bb_idx] != .none and
                         self.cfg.block_loop[cand_bb_idx].index() == li and
                         self.val_is_vgpr[cand] and
                         self.func.instConst(InstId.fromIndex(cand)).ty == hp_ty and
@@ -4156,20 +4269,36 @@ const Compiler = struct {
             // Uniform loop exit: test active lanes vs `cond_loc` without touching `exec`.
             try self.code.append(self.gpa, enc.sop2(enc.Sop2.and_b64, self.sc_s0, enc.src_exec_lo, cond_loc.reg));
             const exit_op: u7 = if (then_stays) enc.Sopp.cbranch_scc0 else enc.Sopp.cbranch_scc1;
+            if (exit_args.len == 0) {
+                // Direct conditional branch to loop exit: eliminates `s_branch +1; s_branch exit` trampoline.
+                const to_exit = try self.emitBranchPlaceholder(exit_op);
+                try lc.exit_patches.append(self.gpa, to_exit);
+                if (stay_args.len > 0) {
+                    try self.emitParallelCopies(stay_bb, stay_args);
+                    try self.flushAllWaits();
+                }
+                if (stay_bb == lc.header) {
+                    const back = try self.emitBranchPlaceholder(enc.Sopp.branch);
+                    try self.patchBranch(back, header_off);
+                }
+                return;
+            }
             const to_exit_copy = try self.emitBranchPlaceholder(exit_op);
             if (stay_args.len > 0) try self.emitParallelCopies(stay_bb, stay_args);
             try self.flushAllWaits();
+            var after_stay: ?usize = null;
             if (stay_bb == lc.header) {
                 const back = try self.emitBranchPlaceholder(enc.Sopp.branch);
                 try self.patchBranch(back, header_off);
+            } else {
+                after_stay = try self.emitBranchPlaceholder(enc.Sopp.branch);
             }
-            const after_stay = try self.emitBranchPlaceholder(enc.Sopp.branch);
             try self.patchBranch(to_exit_copy, self.code.items.len);
-            if (exit_args.len > 0) try self.emitParallelCopies(exit_bb, exit_args);
+            try self.emitParallelCopies(exit_bb, exit_args);
             try self.flushAllWaits();
             const jmp_exit = try self.emitBranchPlaceholder(enc.Sopp.branch);
             try lc.exit_patches.append(self.gpa, jmp_exit);
-            try self.patchBranch(after_stay, self.code.items.len);
+            if (after_stay) |p| try self.patchBranch(p, self.code.items.len);
             return;
         }
 
@@ -4360,10 +4489,13 @@ const Compiler = struct {
             const inst = self.func.instConst(iid);
             if (inst.op.isTerminator()) break;
             if (self.fused_into[iid.index()] != std.math.maxInt(u32)) continue;
-            if (self.fusions[iid.index()].kind != .global_addr) {
+            const dst = self.locs[iid.index()];
+            // Zero-emit constants cannot clobber `sc_v2` or cached index VGPRs.
+            if ((inst.op == .iconst or inst.op == .fconst) and (dst.kind == .none or dst.kind == .imm_inline32)) continue;
+            const f_kind = self.fusions[iid.index()].kind;
+            if (f_kind != .global_addr and f_kind != .shared_addr) {
                 self.addr_cache.kind = .none;
             }
-            const dst = self.locs[iid.index()];
             try self.emitInst(iid, inst, dst);
         }
     }
@@ -5618,12 +5750,16 @@ const Compiler = struct {
         try self.code.appendSlice(self.gpa, &w);
         self.markVgprVm(dst.reg, width);
         // Invalidate `addr_cache` if the load destination overwrote its cached index VGPR.
-        if (self.addr_cache.kind != .none) {
-            if ((dst.kind == .vgpr32 and dst.reg == self.addr_cache.idx_reg) or
-                (dst.kind == .vgpr64 and (dst.reg == self.addr_cache.idx_reg or dst.reg + 1 == self.addr_cache.idx_reg)))
-            {
-                self.addr_cache.kind = .none;
-            }
+        self.invalidateAddrCacheForDst(dst);
+    }
+
+    /// Invalidates `addr_cache` whenever a load writes the VGPR holding the cached index register.
+    fn invalidateAddrCacheForDst(self: *Compiler, dst: ValLoc) void {
+        if (self.addr_cache.kind == .none) return;
+        if ((dst.kind == .vgpr32 and dst.reg == self.addr_cache.idx_reg) or
+            (dst.kind == .vgpr64 and (dst.reg == self.addr_cache.idx_reg or dst.reg + 1 == self.addr_cache.idx_reg)))
+        {
+            self.addr_cache.kind = .none;
         }
     }
 
@@ -5747,7 +5883,15 @@ const Compiler = struct {
         if (k == 0) {
             return .{ .vaddr = idx_loc.reg, .imm16 = imm16 };
         }
+        // Reuse the cached `idx_loc.reg << k` sitting in `sc_v2` across consecutive LDS ops.
+        if (self.addr_cache.kind == .saddr_shift32 and
+            self.addr_cache.idx_reg == idx_loc.reg and
+            self.addr_cache.shift_k == k)
+        {
+            return .{ .vaddr = self.sc_v2, .imm16 = imm16 };
+        }
         try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshlrev_b32, self.sc_v2, enc.inlineConst(k).?, idx_loc.reg));
+        self.addr_cache = .{ .kind = .saddr_shift32, .s_base_reg = 0, .idx_reg = idx_loc.reg, .shift_k = k };
         return .{ .vaddr = self.sc_v2, .imm16 = imm16 };
     }
 
@@ -5772,6 +5916,8 @@ const Compiler = struct {
         const w = enc.dsRead(op, dst.reg, addr.vaddr, addr.imm16);
         try self.code.appendSlice(self.gpa, &w);
         self.markVgprLgkm(dst.reg, width);
+        // Invalidate `addr_cache` if the LDS load destination overwrote its cached index VGPR.
+        self.invalidateAddrCacheForDst(dst);
     }
 
     fn emitSharedStore(self: *Compiler, iid: InstId, inst: *const Inst) EmitError!void {

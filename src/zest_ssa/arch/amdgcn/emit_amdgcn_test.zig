@@ -4244,3 +4244,465 @@ test "amdgcn: coalesceLoopAccums does not clobber hp live on internal loop edge"
     }
     try testing.expect(saw_fadd);
 }
+
+test "amdgcn: knownLeadingZeros32 folds shared_addr offsets and reuses addr_cache shift" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("shared_addr_lz_fold", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const out_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const tid = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+    const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+    const c4_64 = try f.addIconst(gpa, bb_entry, .i64, 4);
+    const c16 = try f.addIconst(gpa, bb_entry, .i32, 16);
+    const c32 = try f.addIconst(gpa, bb_entry, .i32, 32);
+    const c48 = try f.addIconst(gpa, bb_entry, .i32, 48);
+    const c65 = try f.addIconst(gpa, bb_entry, .i32, 65);
+    const c4 = try f.addIconst(gpa, bb_entry, .i32, 4);
+
+    const slot_a = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 1024, .alignment = 4 });
+    const slot_b = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 1040, .alignment = 4 });
+    const sa_base = try f.appendInst(gpa, bb_entry, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot_a, .off = 0 } });
+    const sb_base = try f.appendInst(gpa, bb_entry, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot_b, .off = 0 } });
+
+    const ty = try f.appendInst(gpa, bb_entry, .div_u, .i32, .{ .bin = .{ .a = tid, .b = c16 } });
+    const tx = try f.appendInst(gpa, bb_entry, .rem_u, .i32, .{ .bin = .{ .a = tid, .b = c16 } });
+    const ty16 = try f.appendInst(gpa, bb_entry, .shl, .i32, .{ .bin = .{ .a = ty, .b = c4 } });
+
+    const tid64 = try f.appendInst(gpa, bb_entry, .zext, .i64, .{ .un = .{ .a = tid } });
+    const out_off = try f.appendInst(gpa, bb_entry, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_64 } });
+    const out_p = try f.appendInst(gpa, bb_entry, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = out_off } });
+
+    // Initialize LDS slots so they are live and valid.
+    var sh_fl = ir.MemFlags.fromAlign(4);
+    sh_fl.addr_space = .shared;
+    const sa_init = try f.appendInst(gpa, bb_entry, .ptr_add, .ptr, .{ .bin = .{ .a = sa_base, .b = out_off } });
+    const sb_init = try f.appendInst(gpa, bb_entry, .ptr_add, .ptr, .{ .bin = .{ .a = sb_base, .b = out_off } });
+    _ = try f.appendInst(gpa, bb_entry, .store, .void, .{ .store = .{ .ptr = sa_init, .val = tid, .off = 0, .flags = sh_fl } });
+    _ = try f.appendInst(gpa, bb_entry, .store, .void, .{ .store = .{ .ptr = sb_init, .val = tid, .off = 0, .flags = sh_fl } });
+    _ = try f.appendInst(gpa, bb_entry, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+    _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{ c0, c0 });
+
+    const kk = try f.addBlockParam(gpa, bb_hdr, .i32);
+    const acc = try f.addBlockParam(gpa, bb_hdr, .i32);
+    const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = kk, .b = c16 } });
+    _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+    // b_row = kk * 65 + tx (tz == 0, proven no-carry via lz: kk < 16, 65 const, tx = tid % 16)
+    const kk65 = try f.appendInst(gpa, bb_body, .mul, .i32, .{ .bin = .{ .a = kk, .b = c65 } });
+    const b_row = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = kk65, .b = tx } });
+    const b0_idx = b_row;
+    const b1_idx = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = b_row, .b = c16 } });
+    const b2_idx = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = b_row, .b = c32 } });
+    const b3_idx = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = b_row, .b = c48 } });
+
+    const b0_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sb_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = b0_idx } }), .b = c4_64 } }) } });
+    const b1_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sb_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = b1_idx } }), .b = c4_64 } }) } });
+    const b2_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sb_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = b2_idx } }), .b = c4_64 } }) } });
+    const b3_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sb_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = b3_idx } }), .b = c4_64 } }) } });
+
+    const b0 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = b0_p, .off = 0, .flags = sh_fl } });
+    const b1 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = b1_p, .off = 0, .flags = sh_fl } });
+    const b2 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = b2_p, .off = 0, .flags = sh_fl } });
+    const b3 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = b3_p, .off = 0, .flags = sh_fl } });
+
+    // a_base = (ty << 4) + kk (tz == 0, proven no-carry via lz: ty = tid / 16, shl 4, kk < 16)
+    const a_base = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = ty16, .b = kk } });
+    const a0_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sa_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = a_base } }), .b = c4_64 } }) } });
+    const a0 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = a0_p, .off = 0, .flags = sh_fl } });
+    const c256 = try f.addIconst(gpa, bb_body, .i32, 256);
+    const a1_idx = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = a_base, .b = c256 } });
+    const a1_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sa_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = a1_idx } }), .b = c4_64 } }) } });
+    const a1 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = a1_p, .off = 0, .flags = sh_fl } });
+    const c512 = try f.addIconst(gpa, bb_body, .i32, 512);
+    const a2_idx = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = a_base, .b = c512 } });
+    const a2_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sa_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = a2_idx } }), .b = c4_64 } }) } });
+    const a2 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = a2_p, .off = 0, .flags = sh_fl } });
+    const c768 = try f.addIconst(gpa, bb_body, .i32, 768);
+    const a3_idx = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = a_base, .b = c768 } });
+    const a3_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sa_base, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = a3_idx } }), .b = c4_64 } }) } });
+    const a3 = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = a3_p, .off = 0, .flags = sh_fl } });
+
+    var next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = acc, .b = b0 } });
+    next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = next_acc, .b = b1 } });
+    next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = next_acc, .b = b2 } });
+    next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = next_acc, .b = b3 } });
+    next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = next_acc, .b = a0 } });
+    next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = next_acc, .b = a1 } });
+    next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = next_acc, .b = a2 } });
+    next_acc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = next_acc, .b = a3 } });
+
+    const next_kk = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = kk, .b = c1 } });
+    _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_kk, next_acc });
+
+    _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = out_p, .val = acc, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb_exit, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 256, 1, 1 },
+        .push_const_size = 8,
+        .entry_name = "shared_addr_lz_fold",
+    });
+    defer compiled.deinit(gpa);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var ds_reads: u32 = 0;
+    var lshl_in_body: u32 = 0;
+    var saw_b_offsets: u8 = 0;
+    var saw_a_offsets: u8 = 0;
+    var in_ds_burst = false;
+    var saw_cbranch_trampoline = false;
+    var i: usize = 0;
+    while (i < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        // Detect `s_cbranch_scc0 +1; s_branch +1; s_branch <target>` trampoline.
+        if (i + 2 < n_words) {
+            const w1 = std.mem.readInt(u32, text[(i + 1) * 4 ..][0..4], .little);
+            const w2 = std.mem.readInt(u32, text[(i + 2) * 4 ..][0..4], .little);
+            if (w0 == enc.sopp(enc.Sopp.cbranch_scc0, 1) and
+                w1 == enc.sopp(enc.Sopp.branch, 1) and
+                (w2 >> 16) == ((@as(u32, 0b101111111) << 7) | enc.Sopp.branch))
+            {
+                saw_cbranch_trampoline = true;
+            }
+        }
+        // Check DS instructions (64-bit).
+        if ((w0 >> 26) == 0b110110) {
+            const op: u8 = @intCast((w0 >> 17) & 0xff);
+            const off: u16 = @intCast(w0 & 0xffff);
+            if (op == enc.Ds.read_b32) {
+                ds_reads += 1;
+                in_ds_burst = true;
+                switch (off) {
+                    4096 => saw_b_offsets |= 1,
+                    4160 => saw_b_offsets |= 2,
+                    4224 => saw_b_offsets |= 4,
+                    4288 => saw_b_offsets |= 8,
+                    0 => saw_a_offsets |= 1,
+                    1024 => saw_a_offsets |= 2,
+                    2048 => saw_a_offsets |= 4,
+                    3072 => saw_a_offsets |= 8,
+                    else => {},
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (in_ds_burst and (w0 >> 25) == enc.Vop2.lshlrev_b32) {
+            lshl_in_body += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 8), ds_reads);
+    try testing.expectEqual(@as(u8, 0b1111), saw_b_offsets);
+    try testing.expectEqual(@as(u8, 0b1111), saw_a_offsets);
+    // Only 1 shift for `a_base` after the first `b0` read (b0 shifted before `in_ds_burst`, then reused for b1..b3; a0 shifts once, reused for a1..a3).
+    try testing.expectEqual(@as(u32, 1), lshl_in_body);
+    try testing.expect(!saw_cbranch_trampoline);
+}
+
+test "amdgcn: knownLeadingZeros32 does not fold unguarded wrapping add into shared_addr" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("shared_addr_no_fold_wrap", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb0 = try f.addBlock(gpa);
+    const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const raw_idx = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+    const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+    const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 256, .alignment = 4 });
+    const sb = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    var sh_fl = ir.MemFlags.fromAlign(4);
+    sh_fl.addr_space = .shared;
+
+    // `base = raw_idx + tid` has lz == 0 and tz == 0, so `base + 16` can wrap u32 and MUST NOT fold.
+    const base = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = raw_idx, .b = tid } });
+    const idx_p16 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = base, .b = c16 } });
+    const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sb, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = idx_p16 } }), .b = c4_64 } }) } });
+    const v = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = sh_fl } });
+    const out_p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } }) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_p, .val = v, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 12,
+        .entry_name = "shared_addr_no_fold_wrap",
+    });
+    defer compiled.deinit(gpa);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var saw_ds_read = false;
+    var i: usize = 0;
+    while (i + 1 < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 >> 26) == 0b110110) {
+            const op: u8 = @intCast((w0 >> 17) & 0xff);
+            const off: u16 = @intCast(w0 & 0xffff);
+            if (op == enc.Ds.read_b32) {
+                saw_ds_read = true;
+                try testing.expectEqual(@as(u16, 0), off);
+            }
+            i += 1;
+        }
+    }
+    try testing.expect(saw_ds_read);
+}
+
+test "amdgcn: branchUpperBoundLz32 supports flipped ugt and false-edge uge guards" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("shared_addr_branch_guard_variants", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_guard1 = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const out_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const x = try f.appendInst(gpa, bb_entry, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const tid = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c16 = try f.addIconst(gpa, bb_entry, .i32, 16);
+    const c32 = try f.addIconst(gpa, bb_entry, .i32, 32);
+    const c4_64 = try f.addIconst(gpa, bb_entry, .i64, 4);
+    const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 256, .alignment = 4 });
+    const sb = try f.appendInst(gpa, bb_entry, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    var sh_fl = ir.MemFlags.fromAlign(4);
+    sh_fl.addr_space = .shared;
+
+    // Guard 1: false edge of `x >= 16` => `x < 16` (`lz(x) >= 28`).
+    const ge16 = try f.appendInst(gpa, bb_entry, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = x, .b = c16 } });
+    _ = try f.addBrIf(gpa, bb_entry, ge16, bb_exit, &.{}, bb_guard1, &.{});
+
+    // Guard 2: true edge of `32 > tid` => `tid < 32`.
+    const gt_tid = try f.appendInst(gpa, bb_guard1, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = c32, .b = tid } });
+    _ = try f.addBrIf(gpa, bb_guard1, gt_tid, bb_body, &.{}, bb_exit, &.{});
+
+    const base = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = x, .b = tid } });
+    const idx_p16 = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = base, .b = c16 } });
+    const p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = sb, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = idx_p16 } }), .b = c4_64 } }) } });
+    const v = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = sh_fl } });
+    const out_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = try f.appendInst(gpa, bb_body, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_body, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } }) } });
+    _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = out_p, .val = v, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addJmp(gpa, bb_body, bb_exit, &.{});
+    _ = try f.addRet(gpa, bb_exit, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 12,
+        .entry_name = "shared_addr_branch_guard_variants",
+    });
+    defer compiled.deinit(gpa);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var saw_off64 = false;
+    var i: usize = 0;
+    while (i + 1 < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 >> 26) == 0b110110) {
+            const op: u8 = @intCast((w0 >> 17) & 0xff);
+            const off: u16 = @intCast(w0 & 0xffff);
+            if (op == enc.Ds.read_b32 and off == 64) saw_off64 = true;
+            i += 1;
+        }
+    }
+    try testing.expect(saw_off64);
+}
+
+test "amdgcn: shared_addr addr_cache invalidates across intervening ALU op" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("shared_addr_cache_invalidate", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb0 = try f.addBlock(gpa);
+    const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+    const c32 = try f.addIconst(gpa, bb0, .i32, 32);
+    const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+    const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 2048, .alignment = 4 });
+    const sb = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    var sh_fl = ir.MemFlags.fromAlign(4);
+    sh_fl.addr_space = .shared;
+
+    const p0 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sb, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } }) } });
+    const p1 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sb, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = tid, .b = c16 } }) } }), .b = c4_64 } }) } });
+    const p2 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sb, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = tid, .b = c32 } }) } }), .b = c4_64 } }) } });
+
+    const v0 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p0, .off = 0, .flags = sh_fl } });
+    const v1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p1, .off = 0, .flags = sh_fl } });
+    // Intervening non-fused ALU op must invalidate `addr_cache` (could clobber `sc_v2`).
+    const mix = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = v0, .b = v1 } });
+    const v2 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p2, .off = 0, .flags = sh_fl } });
+    const sum = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = mix, .b = v2 } });
+    const out_p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } }) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_p, .val = sum, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 8,
+        .entry_name = "shared_addr_cache_invalidate",
+    });
+    defer compiled.deinit(gpa);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var lshl_before_last_ds: u32 = 0;
+    var ds_read_count: u32 = 0;
+    var lshl_between_1_2: u32 = 0;
+    var lshl_between_2_3: u32 = 0;
+    var i: usize = 0;
+    while (i < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 >> 26) == 0b110110) {
+            if (((w0 >> 17) & 0xff) == enc.Ds.read_b32) ds_read_count += 1;
+            i += 1;
+            continue;
+        }
+        if ((w0 >> 25) == enc.Vop2.lshlrev_b32) {
+            if (ds_read_count < 3) lshl_before_last_ds += 1;
+            if (ds_read_count == 1) lshl_between_1_2 += 1;
+            if (ds_read_count == 2) lshl_between_2_3 += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 3), ds_read_count);
+    // Shift #1 for v0 (reused by v1), invalidated by `mix = v0 + v1`, Shift #2 for v2.
+    try testing.expectEqual(@as(u32, 2), lshl_before_last_ds);
+    try testing.expectEqual(@as(u32, 0), lshl_between_1_2);
+    try testing.expectEqual(@as(u32, 1), lshl_between_2_3);
+}
+
+test "amdgcn: branchUpperBoundLz32 does not walk backedge into entry block bb0" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("branch_guard_no_entry_backedge", gpu_target);
+    defer f.deinit(gpa);
+
+    // Entry block `bb0` is a do-while loop header whose sole explicit predecessor is latch `bb1`.
+    // Wait: `bb0` cannot have block params in ZestSSA entry? Use a single push-const `x` whose
+    // latch `bb1` checks `x < 16` and jumps back to `bb0` (iteration 0 can have ANY `x`!).
+    const bb0 = try f.addBlock(gpa);
+    const bb1 = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const x = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+    const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+    const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 256, .alignment = 4 });
+    const sb = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    var sh_fl = ir.MemFlags.fromAlign(4);
+    sh_fl.addr_space = .shared;
+
+    // `base = x + tid` has lz == 0 and tz == 0 on entry (iteration 0), so `base + 16` may wrap u32.
+    const base = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = x, .b = tid } });
+    const idx_p16 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = base, .b = c16 } });
+    const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sb, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = idx_p16 } }), .b = c4_64 } }) } });
+    const v = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = sh_fl } });
+    const out_p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } }) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_p, .val = v, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addJmp(gpa, bb0, bb1, &.{});
+
+    // Latch `bb1`: branches back to `bb0` on `x < 16` (does NOT dominate iteration 0 of `bb0`!).
+    const lt16 = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = x, .b = c16 } });
+    _ = try f.addBrIf(gpa, bb1, lt16, bb0, &.{}, bb_exit, &.{});
+    _ = try f.addRet(gpa, bb_exit, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 12,
+        .entry_name = "branch_guard_no_entry_backedge",
+    });
+    defer compiled.deinit(gpa);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var saw_ds_read = false;
+    var i: usize = 0;
+    while (i + 1 < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 >> 26) == 0b110110) {
+            const op: u8 = @intCast((w0 >> 17) & 0xff);
+            const off: u16 = @intCast(w0 & 0xffff);
+            if (op == enc.Ds.read_b32) {
+                saw_ds_read = true;
+                try testing.expectEqual(@as(u16, 0), off);
+            }
+            i += 1;
+        }
+    }
+    try testing.expect(saw_ds_read);
+}
+
+test "amdgcn: shared_addr fusion preserves non-inline iconst still used elsewhere" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("shared_addr_keep_live_iconst", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb0 = try f.addBlock(gpa);
+    const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c256 = try f.addIconst(gpa, bb0, .i32, 256);
+    const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+    const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 1024, .alignment = 4 });
+    const sb = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    var sh_fl = ir.MemFlags.fromAlign(4);
+    sh_fl.addr_space = .shared;
+
+    // `c256` is folded into `ds_read_b32 offset:1024` AND still used by `add(v, c256)`.
+    const idx_p256 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = tid, .b = c256 } });
+    const p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sb, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = idx_p256 } }), .b = c4_64 } }) } });
+    const v = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = sh_fl } });
+    const res = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = v, .b = c256 } });
+    const out_p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } }) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_p, .val = res, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 8,
+        .entry_name = "shared_addr_keep_live_iconst",
+    });
+    defer compiled.deinit(gpa);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var saw_off1024 = false;
+    var saw_lit256 = false;
+    var i: usize = 0;
+    while (i < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 >> 26) == 0b110110) {
+            if (((w0 >> 17) & 0xff) == enc.Ds.read_b32 and @as(u16, @intCast(w0 & 0xffff)) == 1024) {
+                saw_off1024 = true;
+            }
+            i += 1;
+            continue;
+        }
+        // `s_mov_b32 sN, lit` (SOP1: 0b101111101, op=0, src0=255) followed by literal 256.
+        if (i + 1 < n_words and (w0 >> 23) == 0b101111101 and ((w0 >> 8) & 0xff) == 0 and (w0 & 0xff) == 0xff) {
+            const lit = std.mem.readInt(u32, text[(i + 1) * 4 ..][0..4], .little);
+            if (lit == 256) saw_lit256 = true;
+            i += 1;
+        }
+    }
+    try testing.expect(saw_off1024);
+    try testing.expect(saw_lit256);
+}

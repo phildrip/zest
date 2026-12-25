@@ -81,6 +81,12 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
     const tx = tid % wg_x;
     const base_row = gk.Dispatch.groupIdY() *% bm;
     const base_col_pair = gk.Dispatch.groupIdX() *% bn_pairs;
+    const full_mn = (@intFromBool(base_row +% bm <= m) & @intFromBool(base_col_pair +% bn_pairs <= n_pairs)) != 0;
+    const b_br0 = tid >> 6;
+    const b_bc = tid & 63;
+    const b_lds = b_br0 *% stride_b +% b_bc;
+    const k16 = k << 4;
+    const np4 = n_pairs << 2;
 
     // 4 rows x 4 packed f16x2 pairs = 16 u32 accumulators (32 FP16 outputs per thread).
     var acc0: u32 = 0;
@@ -102,28 +108,65 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }
 
     var tk: u32 = 0;
     while (tk < k) : (tk +%= bk) {
-        // Cooperative load of A (64 x 16 = 1024 u16 -> 4 loads/thread), pre-broadcast to f16x2.
-        var la: u32 = 0;
-        while (la < 4) : (la +%= 1) {
-            const idx = tid +% la *% threads;
-            const ar = idx >> 4;
-            const ac = idx & 15;
-            const gr = base_row +% ar;
-            const gc = tk +% ac;
-            const h: u32 = if (gr < m and gc < k) @as(u32, a_f16.load(gr *% k +% gc)) else 0;
-            tile_a.store(idx, h | (h << 16));
-        }
+        if ((@intFromBool(full_mn) & @intFromBool(tk +% bk <= k)) != 0) {
+            // Interior-tile fast path: branch-free batched global loads maximize VMEM MLP
+            // and back-to-back LDS stores share cached shifts with a single lgkmcnt(0).
+            const a_p0 = (base_row +% ty) *% k +% (tk +% tx);
+            const a_p1 = a_p0 +% k16;
+            const a_p2 = a_p1 +% k16;
+            const a_p3 = a_p2 +% k16;
+            const b_p0 = (tk +% b_br0) *% n_pairs +% (base_col_pair +% b_bc);
+            const b_p1 = b_p0 +% np4;
+            const b_p2 = b_p1 +% np4;
+            const b_p3 = b_p2 +% np4;
 
-        // Cooperative load of packed B (16 x 64 = 1024 u32 -> 4 loads/thread).
-        var lb: u32 = 0;
-        while (lb < 4) : (lb +%= 1) {
-            const idx = tid +% lb *% threads;
-            const br = idx >> 6;
-            const bc = idx & 63;
-            const gr = tk +% br;
-            const gc_p = base_col_pair +% bc;
-            const val: u32 = if (gr < k and gc_p < n_pairs) b_pk.load(gr *% n_pairs +% gc_p) else 0;
-            tile_b.store(br *% stride_b +% bc, val);
+            const a_g0: u32 = @as(u32, a_f16.load(a_p0));
+            const a_g1: u32 = @as(u32, a_f16.load(a_p1));
+            const a_g2: u32 = @as(u32, a_f16.load(a_p2));
+            const a_g3: u32 = @as(u32, a_f16.load(a_p3));
+            const b_g0: u32 = b_pk.load(b_p0);
+            const b_g1: u32 = b_pk.load(b_p1);
+            const b_g2: u32 = b_pk.load(b_p2);
+            const b_g3: u32 = b_pk.load(b_p3);
+
+            const a_pk0 = a_g0 | (a_g0 << 16);
+            const a_pk1 = a_g1 | (a_g1 << 16);
+            const a_pk2 = a_g2 | (a_g2 << 16);
+            const a_pk3 = a_g3 | (a_g3 << 16);
+
+            tile_a.store(tid, a_pk0);
+            tile_a.store(tid +% 256, a_pk1);
+            tile_a.store(tid +% 512, a_pk2);
+            tile_a.store(tid +% 768, a_pk3);
+
+            tile_b.store(b_lds, b_g0);
+            tile_b.store(b_lds +% stride_b *% 4, b_g1);
+            tile_b.store(b_lds +% stride_b *% 8, b_g2);
+            tile_b.store(b_lds +% stride_b *% 12, b_g3);
+        } else {
+            // Cooperative load of A (64 x 16 = 1024 u16 -> 4 loads/thread), pre-broadcast to f16x2.
+            var la: u32 = 0;
+            while (la < 4) : (la +%= 1) {
+                const idx = tid +% la *% threads;
+                const ar = idx >> 4;
+                const ac = idx & 15;
+                const gr = base_row +% ar;
+                const gc = tk +% ac;
+                const h: u32 = if (gr < m and gc < k) @as(u32, a_f16.load(gr *% k +% gc)) else 0;
+                tile_a.store(idx, h | (h << 16));
+            }
+
+            // Cooperative load of packed B (16 x 64 = 1024 u32 -> 4 loads/thread).
+            var lb: u32 = 0;
+            while (lb < 4) : (lb +%= 1) {
+                const idx = tid +% lb *% threads;
+                const br = idx >> 6;
+                const bc = idx & 63;
+                const gr = tk +% br;
+                const gc_p = base_col_pair +% bc;
+                const val: u32 = if (gr < k and gc_p < n_pairs) b_pk.load(gr *% n_pairs +% gc_p) else 0;
+                tile_b.store(br *% stride_b +% bc, val);
+            }
         }
 
         gk.Dispatch.barrierWorkgroup();
