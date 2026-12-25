@@ -1377,10 +1377,109 @@ const LowerCtx = struct {
         return self.allocTempSlot(size, align_bytes);
     }
 
+    /// Recursively flattens a small aggregate (`ty`) into up to `max_leaves` (16) non-overlapping
+    /// scalar leaf fields at exact byte offsets (`base_off + offset`).
+    ///
+    /// Supported:
+    /// - `.@"struct"` with `.auto` or `.@"extern"` layout (never `.@"packed"`),
+    /// - `.array` with `1..=16` elements (including any sentinel element),
+    /// - scalar leaves (`mapScalarType`) with `abiSize` in `{1, 2, 4, 8}`.
+    /// Returns `false` if depth exceeds 8, leaf count exceeds 16, offset overflows `i32`,
+    /// any non-scalar/wide/vector/packed field is encountered, or any layout is ambiguous.
+    fn flattenCopyLeaves(
+        self: *const LowerCtx,
+        ty: Type,
+        base_off: u64,
+        depth: u8,
+        out: *[16]ir.CopyLeaf,
+        count: *usize,
+        saw_extern_struct: *bool,
+    ) bool {
+        if (depth > 8) return false;
+        const zcu = self.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return true;
+
+        switch (ty.zigTypeTag(zcu)) {
+            .@"struct" => {
+                const layout = ty.containerLayout(zcu);
+                if (layout != .auto and layout != .@"extern") return false;
+                if (layout == .@"extern") saw_extern_struct.* = true;
+                const fcount = ty.structFieldCount(zcu);
+                if (fcount == 0) return true;
+                for (0..fcount) |fi| {
+                    if (ty.structFieldIsComptime(fi, zcu)) continue;
+                    const fty = ty.fieldType(fi, zcu);
+                    if (!fty.hasRuntimeBits(zcu)) continue;
+                    const foff = std.math.add(u64, base_off, ty.structFieldOffset(fi, zcu)) catch return false;
+                    if (!self.flattenCopyLeaves(fty, foff, depth + 1, out, count, saw_extern_struct)) return false;
+                }
+                return true;
+            },
+            .array => {
+                const total_len = ty.arrayLenIncludingSentinel(zcu);
+                if (total_len == 0) return true;
+                if (total_len > 16) return false;
+                const elem_ty = ty.childType(zcu);
+                const elem_sz = elem_ty.abiSize(zcu);
+                if (elem_sz == 0) return true;
+                for (0..@intCast(total_len)) |idx| {
+                    const eoff = std.math.add(u64, base_off, idx * elem_sz) catch return false;
+                    if (!self.flattenCopyLeaves(elem_ty, eoff, depth + 1, out, count, saw_extern_struct)) return false;
+                }
+                return true;
+            },
+            else => {
+                const sty = self.mapScalarType(ty) orelse return false;
+                if (sty == .void or sty == .i128 or sty.isVector()) return false;
+                const sz = ty.abiSize(zcu);
+                if (sz != 1 and sz != 2 and sz != 4 and sz != 8) return false;
+                if (base_off > std.math.maxInt(i32)) return false;
+                if (count.* >= out.len) return false;
+                out[count.*] = .{
+                    .off = @intCast(base_off),
+                    .size = @intCast(sz),
+                    .sty = sty,
+                };
+                count.* += 1;
+                return true;
+            },
+        }
+    }
+
+    /// Attempts to copy `ty` from `src_ptr` to `dst_ptr` using flattened field-exact scalar
+    /// loads/stores via `ir.emitCopyLeaves` (up to 16 leaves, `<= 128` bytes).
+    /// Returns `true` if emitted, `false` if caller should fall back to `emitCopyBytes`/`memmove`.
+    fn tryEmitCopyTypedLeaves(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        src_ptr: InstId,
+        ty: Type,
+        dst_flags: MemFlags,
+        src_flags: MemFlags,
+    ) LowerError!bool {
+        const zcu = self.zcu;
+        if (src_flags.is_volatile or dst_flags.is_volatile or src_flags.is_atomic or dst_flags.is_atomic) return false;
+        const size = ty.abiSize(zcu);
+        if (size == 0 or size > 128) return false;
+        var leaves: [16]ir.CopyLeaf = undefined;
+        var count: usize = 0;
+        var saw_extern = false;
+        if (!self.flattenCopyLeaves(ty, 0, 0, &leaves, &count, &saw_extern)) return false;
+        if (count == 0) return true;
+        const slice = leaves[0..count];
+        if (ir.leavesHaveOverlap(slice)) return false;
+        // Preserve bit-exact padding bytes for `.extern` structs on host targets (e.g. C `memcmp`
+        // or hashing) by falling back unless the leaves cover every byte of the aggregate.
+        if (saw_extern and !self.is_spirv_kernel and ir.leavesHavePadding(slice, size)) return false;
+        try ir.emitCopyLeaves(self.func, self.gpa, self.cur_bb, dst_ptr, src_ptr, slice, dst_flags, src_flags, self.sret_ptr);
+        return true;
+    }
+
     /// Copies a typed aggregate from `src_ptr` to `dst_ptr`, preferring field-exact
-    /// scalar loads/stores for `.error_union` and small non-packed `.auto` structs so:
+    /// scalar loads/stores for `.error_union`, nested `.auto`/`.extern` structs, and small
+    /// fixed scalar arrays (up to 16 leaves, `<= 128` bytes) so:
     /// 1) M5 byte-slice SROA + mem2reg promotes temp aggregate slots to pure SSA regs, and
-    /// 2) x86_64 never suffers store-to-load forwarding stalls across mixed widths (e.g. i16 -> i64).
+    /// 2) x86_64 never suffers store-to-load forwarding stalls across mixed widths (e.g. i8 -> i64).
     fn emitCopyTyped(
         self: *LowerCtx,
         dst_ptr: InstId,
@@ -1409,11 +1508,11 @@ const LowerCtx = struct {
                             const pay_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, pay_sty, .{
                                 .load = .{ .ptr = src_ptr, .off = @intCast(pay_off), .flags = subFlags(src_flags, pay_off) },
                             });
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                .store = .{ .ptr = dst_ptr, .val = pay_v, .off = @intCast(pay_off), .flags = subFlags(dst_flags, pay_off) },
-                            });
                             const err_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, err_sty, .{
                                 .load = .{ .ptr = src_ptr, .off = @intCast(err_off), .flags = subFlags(src_flags, err_off) },
+                            });
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                .store = .{ .ptr = dst_ptr, .val = pay_v, .off = @intCast(pay_off), .flags = subFlags(dst_flags, pay_off) },
                             });
                             _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                                 .store = .{ .ptr = dst_ptr, .val = err_v, .off = @intCast(err_off), .flags = subFlags(dst_flags, err_off) },
@@ -1423,41 +1522,9 @@ const LowerCtx = struct {
                     }
                 }
             },
-            .@"struct" => {
-                // Scalarizing small `.extern` structs on `spirv_kernel` avoids `v128` byte-copy
-                // mismatches so `mem2reg` promotes `GlobalSlice`-style locals to SSA registers
-                // across branches in `-OReleaseSafe` and `-ODebug`.
-                const layout = ty.containerLayout(zcu);
-                if (layout == .auto or (self.is_spirv_kernel and layout == .@"extern")) {
-                    const fcount = ty.structFieldCount(zcu);
-                    if (fcount > 0 and fcount <= 4) {
-                        var all_scalar = true;
-                        for (0..fcount) |fi| {
-                            if (ty.structFieldIsComptime(fi, zcu)) continue;
-                            const fty = ty.fieldType(fi, zcu);
-                            if (!fty.hasRuntimeBits(zcu)) continue;
-                            if (self.mapScalarType(fty) == null or ty.structFieldOffset(fi, zcu) > std.math.maxInt(i32)) {
-                                all_scalar = false;
-                                break;
-                            }
-                        }
-                        if (all_scalar) {
-                            for (0..fcount) |fi| {
-                                if (ty.structFieldIsComptime(fi, zcu)) continue;
-                                const fty = ty.fieldType(fi, zcu);
-                                if (!fty.hasRuntimeBits(zcu)) continue;
-                                const fsty = self.mapScalarType(fty).?;
-                                const foff = ty.structFieldOffset(fi, zcu);
-                                const fv = try self.func.appendInst(self.gpa, self.cur_bb, .load, fsty, .{
-                                    .load = .{ .ptr = src_ptr, .off = @intCast(foff), .flags = subFlags(src_flags, foff) },
-                                });
-                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                    .store = .{ .ptr = dst_ptr, .val = fv, .off = @intCast(foff), .flags = subFlags(dst_flags, foff) },
-                                });
-                            }
-                            return;
-                        }
-                    }
+            .@"struct", .array => {
+                if (try self.tryEmitCopyTypedLeaves(dst_ptr, src_ptr, ty, dst_flags, src_flags)) {
+                    return;
                 }
             },
             else => {},
@@ -1628,10 +1695,294 @@ const LowerCtx = struct {
         }
     }
 
+    /// Attempts to fold a non-volatile, non-atomic scalar or pointer load at a constant byte
+    /// offset from an immutable `.rodata` global (`const`, non-`extern`, non-`threadlocal`, no
+    /// custom `linksection`, generic `addrspace` `.nav`, or `isConstPtr` `.uav`).
+    ///
+    /// Why: `StaticStringMap` metadata (`kvs.len`, `kvs.keys.ptr`, `kvs.values.ptr`) lives in
+    /// immutable `.rodata` globals; folding these loads directly to `iconst`/`sym_addr` eliminates
+    /// redundant `.rodata` loads and spills (e.g. the sole spill in `std.zig.Tokenizer.next`).
+    fn tryFoldImmutableConstLoad(
+        self: *LowerCtx,
+        ptr_id: InstId,
+        base_off: i32,
+        ty: Type,
+        flags: MemFlags,
+    ) LowerError!?LoweredVal {
+        if (flags.is_volatile or flags.is_atomic or base_off < 0) return null;
+        if (self.is_spirv_kernel) return null;
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const sty = self.mapScalarType(ty) orelse return null;
+        if (sty == .void or sty == .i128 or sty.isVector()) return null;
+
+        var cur = ptr_id;
+        var byte_off: u64 = @intCast(base_off);
+        var root_val_ip: InternPool.Index = .none;
+        var steps: usize = 0;
+        while (steps < 8) : (steps += 1) {
+            const inst = self.func.instConst(cur);
+            switch (inst.op) {
+                .ptr_add => {
+                    const off = constIntVal(self.func, inst.data.bin.b, 8) orelse return null;
+                    byte_off = std.math.add(u64, byte_off, off) catch return null;
+                    cur = inst.data.bin.a;
+                },
+                .sym_addr => {
+                    switch (inst.data.sym.kind) {
+                        .nav => {
+                            if (inst.data.sym.is_extern) return null;
+                            const nav: InternPool.Nav.Index = @fromBackingInt(inst.data.sym.id);
+                            const nav_obj = ip.getNav(nav);
+                            const resolved = nav_obj.resolved orelse return null;
+                            if (!resolved.@"const" or
+                                resolved.is_extern_decl or
+                                nav_obj.getExtern(ip) != null or
+                                resolved.@"threadlocal" or
+                                resolved.@"linksection" != .none or
+                                resolved.@"addrspace" != .generic or
+                                resolved.value == .none)
+                            {
+                                return null;
+                            }
+                            root_val_ip = resolved.value;
+                        },
+                        .uav => {
+                            if (inst.data.sym.id >= self.func.uavs.items.len) return null;
+                            const uav = self.func.uavs.items[inst.data.sym.id];
+                            const orig_ty: Type = .fromInterned(@fromBackingInt(@intCast(uav.orig_ty)));
+                            if (!orig_ty.isConstPtr(zcu)) return null;
+                            root_val_ip = @fromBackingInt(@intCast(uav.val));
+                        },
+                        else => return null,
+                    }
+                    break;
+                },
+                else => return null,
+            }
+        }
+        if (root_val_ip == .none) return null;
+
+        // Walk down immutable aggregates/slices to locate the exact scalar or pointer leaf.
+        var cur_val_ip = root_val_ip;
+        var cur_off = byte_off;
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            const cur_val = Value.fromInterned(cur_val_ip);
+            if (cur_val.isUndef(zcu)) return null;
+            const cur_ty = cur_val.typeOf(zcu);
+            if (!cur_ty.hasRuntimeBits(zcu)) return null;
+            const cur_size = cur_ty.abiSize(zcu);
+            if (cur_off >= cur_size) return null;
+
+            // Slice metadata field extraction (`ptr` at 0, `len` at `ptrBytes`).
+            if (self.isSliceRep(cur_ty)) {
+                const key = ip.indexToKey(cur_val_ip);
+                if (key != .slice) return null;
+                if (cur_off == 0 and ty.zigTypeTag(zcu) == .pointer and !self.isSliceRep(ty)) {
+                    const ptr_val = try self.tryLowerConstPtrNoFail(key.slice.ptr, 0);
+                    return if (ptr_val) |p| .{ .scalar = p } else null;
+                }
+                if (cur_off == self.target.ptrBytes() and sty == self.ptrIntTy() and ty.zigTypeTag(zcu) == .int and
+                    ty.intInfo(zcu).bits == self.target.ptr_bits)
+                {
+                    const len_val = Value.fromInterned(key.slice.len);
+                    if (len_val.isUndef(zcu)) return null;
+                    const len_u = len_val.toUnsignedInt(zcu);
+                    const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, len_u);
+                    return .{ .scalar = id };
+                }
+                return null;
+            }
+
+            // Leaf match: exact offset 0 and compatible scalar/pointer type.
+            if (cur_off == 0 and cur_size == ty.abiSize(zcu)) {
+                if (cur_ty.toIntern() == ty.toIntern()) {
+                    switch (ty.zigTypeTag(zcu)) {
+                        .bool => {
+                            const id = try self.func.addIconst(self.gpa, self.cur_bb, .i1, if (cur_val.toBool()) 1 else 0);
+                            return .{ .scalar = id };
+                        },
+                        .int, .@"enum", .error_set => {
+                            const saved_why = if (self.why_out) |out| out.* else null;
+                            const bits = self.intConstBits(cur_val, ty, sty) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.Unsupported => {
+                                    if (self.why_out) |out| out.* = saved_why;
+                                    return null;
+                                },
+                            };
+                            const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, bits);
+                            return .{ .scalar = id };
+                        },
+                        .float => {
+                            const fbits: u64 = switch (sty) {
+                                .f32 => @as(u32, @bitCast(cur_val.toFloat(f32, zcu))),
+                                .f64 => @bitCast(cur_val.toFloat(f64, zcu)),
+                                else => return null,
+                            };
+                            const id = try self.func.addFconst(self.gpa, self.cur_bb, sty, fbits);
+                            return .{ .scalar = id };
+                        },
+                        .pointer => {
+                            if (self.isSliceRep(ty)) return null;
+                            const ptr_val = try self.tryLowerConstPtrNoFail(cur_val_ip, 0);
+                            return if (ptr_val) |p| .{ .scalar = p } else null;
+                        },
+                        .optional => {
+                            if (self.isSupportedPtrLikeOptional(ty)) {
+                                if (cur_val.isNull(zcu)) {
+                                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+                                    const p = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero } });
+                                    return .{ .scalar = p };
+                                }
+                                const ok = ip.indexToKey(cur_val_ip);
+                                if (ok == .opt) {
+                                    const ptr_val = try self.tryLowerConstPtrNoFail(ok.opt.val, 0);
+                                    return if (ptr_val) |p| .{ .scalar = p } else null;
+                                }
+                            }
+                            return null;
+                        },
+                        else => return null,
+                    }
+                }
+                // Compatible pointer load (e.g. `[*]const T` loaded from `*const [N]T`).
+                if (ty.zigTypeTag(zcu) == .pointer and cur_ty.zigTypeTag(zcu) == .pointer and
+                    !self.isSliceRep(ty) and !self.isSliceRep(cur_ty))
+                {
+                    const ptr_val = try self.tryLowerConstPtrNoFail(cur_val_ip, 0);
+                    return if (ptr_val) |p| .{ .scalar = p } else null;
+                }
+            }
+
+            // Descend into aggregate fields or array elements.
+            const key = ip.indexToKey(cur_val_ip);
+            if (key != .aggregate) return null;
+            const agg = key.aggregate;
+            switch (cur_ty.zigTypeTag(zcu)) {
+                .@"struct" => {
+                    if (cur_ty.containerLayout(zcu) == .@"packed") return null;
+                    const fcount = cur_ty.structFieldCount(zcu);
+                    var found = false;
+                    for (0..fcount) |fi| {
+                        if (cur_ty.structFieldIsComptime(fi, zcu)) continue;
+                        const fty = cur_ty.fieldType(fi, zcu);
+                        if (!fty.hasRuntimeBits(zcu)) continue;
+                        const foff = cur_ty.structFieldOffset(fi, zcu);
+                        const fsz = fty.abiSize(zcu);
+                        if (cur_off >= foff and cur_off - foff < fsz) {
+                            cur_val_ip = switch (agg.storage) {
+                                .elems => |elems| elems[fi],
+                                .repeated_elem => |e| e,
+                                .bytes => return null,
+                            };
+                            cur_off -= foff;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return null;
+                },
+                .array => {
+                    const elem_ty = cur_ty.childType(zcu);
+                    const elem_sz = elem_ty.abiSize(zcu);
+                    if (elem_sz == 0) return null;
+                    const total_len = cur_ty.arrayLenIncludingSentinel(zcu);
+                    if (agg.storage == .bytes) {
+                        if (elem_ty.toIntern() != .u8_type) return null;
+                        const sz = ty.abiSize(zcu);
+                        if (ty.zigTypeTag(zcu) != .int or (sz != 1 and sz != 2 and sz != 4 and sz != 8) or
+                            ty.intInfo(zcu).bits != sz * 8) return null;
+                        const bytes = agg.storage.bytes.toSlice(@intCast(total_len), ip);
+                        if (cur_off > bytes.len or bytes.len - cur_off < sz) return null;
+                        const slice = bytes[@intCast(cur_off)..][0..@intCast(sz)];
+                        const end = self.target.endian;
+                        const val: u64 = switch (sz) {
+                            1 => slice[0],
+                            2 => std.mem.readInt(u16, slice[0..2], end),
+                            4 => std.mem.readInt(u32, slice[0..4], end),
+                            8 => std.mem.readInt(u64, slice[0..8], end),
+                            else => return null,
+                        };
+                        const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, val);
+                        return .{ .scalar = id };
+                    }
+                    const idx = cur_off / elem_sz;
+                    if (idx >= total_len) return null;
+                    cur_val_ip = switch (agg.storage) {
+                        .elems => |elems| elems[@intCast(idx)],
+                        .repeated_elem => |e| e,
+                        .bytes => unreachable,
+                    };
+                    cur_off -= idx * elem_sz;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Best-effort constant pointer lowering that returns `null` without recording `fail_reason`.
+    fn tryLowerConstPtrNoFail(self: *LowerCtx, val_ip: InternPool.Index, extra_offset: u64) LowerError!?InstId {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const val = Value.fromInterned(val_ip);
+        if (val.isUndef(zcu)) return null;
+        const key = ip.indexToKey(val_ip);
+        if (key != .ptr) return null;
+        const p = key.ptr;
+        const total_off = std.math.add(u64, p.byte_offset, extra_offset) catch return null;
+        switch (p.base_addr) {
+            .int => {
+                if (self.target.ptr_bits == 32 and total_off > std.math.maxInt(u32)) return null;
+                const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), total_off);
+                return try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
+            },
+            .nav => |nav| {
+                const nav_obj = ip.getNav(nav);
+                const resolved = nav_obj.resolved orelse return null;
+                if (resolved.@"threadlocal") return null;
+                const is_extern = nav_obj.getExtern(ip) != null;
+                const nav_ty: Type = .fromInterned(resolved.type);
+                if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and !is_extern) return null;
+                const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                    .sym = .{ .kind = .nav, .id = @backingInt(nav), .is_extern = is_extern },
+                });
+                return try self.emitPtrAddConst(base_id, total_off);
+            },
+            .uav => |uav| {
+                const uav_ty = Value.fromInterned(uav.val).typeOf(zcu);
+                if (!uav_ty.isRuntimeFnOrHasRuntimeBits(zcu)) return null;
+                const uav_idx = try self.func.addUav(self.gpa, @backingInt(uav.val), @backingInt(uav.orig_ty));
+                const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                    .sym = .{ .kind = .uav, .id = uav_idx },
+                });
+                return try self.emitPtrAddConst(base_id, total_off);
+            },
+            .opt_payload => |opt_ptr| return self.tryLowerConstPtrNoFail(opt_ptr, total_off),
+            .eu_payload => |eu_ptr| {
+                const eu_ty = Value.fromInterned(eu_ptr).typeOf(zcu).childType(zcu);
+                const pay_off = codegen.errUnionPayloadOffset(eu_ty.errorUnionPayload(zcu), zcu);
+                return self.tryLowerConstPtrNoFail(eu_ptr, std.math.add(u64, total_off, pay_off) catch return null);
+            },
+            .arr_elem => |arr_elem| {
+                const base_ty = Value.fromInterned(arr_elem.base).typeOf(zcu).childType(zcu);
+                const elem_size = base_ty.childType(zcu).abiSize(zcu);
+                const elem_off = std.math.mul(u64, arr_elem.index, elem_size) catch return null;
+                return self.tryLowerConstPtrNoFail(arr_elem.base, std.math.add(u64, total_off, elem_off) catch return null);
+            },
+            else => return null,
+        }
+    }
+
     /// Loads a value of type `ty` from `ptr_id + base_off`.
     fn emitLoadVal(self: *LowerCtx, ptr_id: InstId, base_off: i32, ty: Type, flags: MemFlags) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (!ty.hasRuntimeBits(zcu)) return .void;
+        if (try self.tryFoldImmutableConstLoad(ptr_id, base_off, ty, flags)) |folded| {
+            return folded;
+        }
         if (self.isSliceRep(ty)) {
             const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
                 .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
@@ -7800,18 +8151,20 @@ const LowerCtx = struct {
                         const size = ret_ty.abiSize(zcu);
                         const dst_flags = memFlagsForAlign(al, false);
                         const src_flags = try self.memFlagsForPtr(ptr_ty);
-                        if (size > 64) {
-                            const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .memmove, .void, .{
-                                .mem_op = .{
-                                    .dst = self.sret_ptr,
-                                    .src_or_byte = ptr_id,
-                                    .len = len_c,
-                                    .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
-                                },
-                            });
-                        } else {
-                            try self.emitCopyBytes(self.sret_ptr, ptr_id, size, dst_flags, src_flags);
+                        if (!try self.tryEmitCopyTypedLeaves(self.sret_ptr, ptr_id, ret_ty, dst_flags, src_flags)) {
+                            if (size > 64) {
+                                const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .memmove, .void, .{
+                                    .mem_op = .{
+                                        .dst = self.sret_ptr,
+                                        .src_or_byte = ptr_id,
+                                        .len = len_c,
+                                        .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
+                                    },
+                                });
+                            } else {
+                                try self.emitCopyTyped(self.sret_ptr, ptr_id, ret_ty, dst_flags, src_flags);
+                            }
                         }
                     }
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});

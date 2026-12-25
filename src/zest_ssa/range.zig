@@ -1234,6 +1234,29 @@ const Ctx = struct {
                         self.stats.branches_folded += 1;
                     }
                 },
+                .br_table => {
+                    // Fold `br_table(val)` when `val` has a proven singleton range (e.g.
+                    // dominated by `br_if(icmp(.eq, val, K))` in `consumeCrlf`).
+                    const vr = self.getRange(inst.data.br_table.val);
+                    if (vr.isValid() and vr.u_lo == vr.u_hi) {
+                        const v = vr.u_lo;
+                        const view = self.func.getBrTable(inst.data.br_table.payload);
+                        var dst_bb = view.default_bb;
+                        var dst_args = view.default_args;
+                        for (0..view.case_count) |ci| {
+                            const c = view.caseAt(self.func, @intCast(ci));
+                            if (v >= c.lo and v <= c.hi) {
+                                dst_bb = c.target;
+                                dst_args = c.args;
+                                break;
+                            }
+                        }
+                        const p = self.func.instPtr(iid);
+                        p.op = .jmp;
+                        p.data = .{ .jmp = .{ .target = dst_bb, .args = dst_args } };
+                        self.stats.branches_folded += 1;
+                    }
+                },
                 .int_to_float_u => {
                     const src_id = inst.data.un.a;
                     const src_r = self.getRange(src_id);

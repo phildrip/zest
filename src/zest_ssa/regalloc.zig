@@ -3880,9 +3880,31 @@ fn runForwardSpillCachePass(
                             self.markOriginUnfoldable(ci, s.src, out);
                             continue;
                         }
+                        // Also drop immediate `load_spill(r, s, w) -> store_spill(s, r, w)` pairs
+                        // within the same edit range even when `r == scratch` or `w < 4` (e.g.
+                        // narrow `u8`/`bool` spilled loop phis in `parseHeaders`).
+                        if (out.items.len > out_start) {
+                            const prev_idx = out.items.len - 1;
+                            if (out.items[prev_idx] == .load_spill) {
+                                const pl = out.items[prev_idx].load_spill;
+                                if (pl.class == s.class and pl.dst == s.src and pl.slot == s.slot and pl.byte_size == s.byte_size) {
+                                    out.items[prev_idx].load_spill.foldable = false;
+                                    continue;
+                                }
+                            }
+                        }
                         try out.append(alloc, ed);
                         self.invalidateSlot(s.slot);
-                        if (cacheable) {
+                        // Do NOT cache `scratch_gp` after `remat(scratch_gp) + store_spill(s, scratch_gp)`:
+                        // x86_64 `emitEditsSkipping` may fuse that pair into `mov $imm32, [disp]` without
+                        // materializing `scratch_gp`, so a later `load_spill` rewritten to `move_reg(dst, r10)`
+                        // would read stale garbage.
+                        const prev_was_scratch_remat = s.class == .gp and s.src == target.scratch_gp and
+                            out.items.len >= 2 + out_start and
+                            out.items[out.items.len - 2] == .remat and
+                            out.items[out.items.len - 2].remat.class == .gp and
+                            out.items[out.items.len - 2].remat.dst == target.scratch_gp;
+                        if (cacheable and !prev_was_scratch_remat) {
                             self.slot[ci][s.src.index()] = s.slot;
                             self.size[ci][s.src.index()] = s.byte_size;
                             self.origin_edit[ci][s.src.index()] = NO_ORIGIN;
@@ -3974,21 +3996,66 @@ fn runForwardSpillCachePass(
             try cache.processRange(gpa, vfunc.target, inst_preserves_scratch_gp, old_edits, &after_inst[iid.index()], &new_edits);
         }
 
-        // Copy edge edits verbatim into `new_edits` and update their ranges.
+        // Eliminate redundant `store_spill` / `load_spill` pairs on outgoing edge edits
+        // (e.g. spilled loop-carried phis copying `slot X -> reg -> slot X` on backedges).
+        // Snapshot `cache` per sibling edge so mutations on edge 0 never leak into edge 1!
+        // For `.before_terminator` single-successor blocks, edge edits execute BEFORE the
+        // terminator's `before_inst` edits, so start from a clean cache conservatively.
+        const edge_base_cache: Cache = if (blk.succs.items.len == 1 and AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
+            .{}
+        else
+            cache;
         for (0..blk.succs.items.len) |si| {
             const er = &edge_edits[block_edge_base[bi] + si];
             if (er.len == 0) {
                 er.* = .{};
                 continue;
             }
-            const out_start: u32 = @intCast(new_edits.items.len);
-            try new_edits.appendSlice(gpa, old_edits[er.start .. er.start + er.len]);
-            er.start = out_start;
+            var edge_cache = edge_base_cache;
+            try edge_cache.processRange(gpa, vfunc.target, false, old_edits, er, &new_edits);
         }
     }
 
     edits.deinit(gpa);
     edits.* = new_edits;
+}
+
+/// Test entrypoint exposing `runForwardSpillCachePass` without requiring a full `SplitState`.
+pub fn runForwardSpillCachePassForTest(
+    gpa: Allocator,
+    vfunc: *const VFunc,
+    rpo_blocks: []const MBlockId,
+    operand_regs: []const PhysReg,
+    before_inst: []ExtraRange,
+    after_inst: []ExtraRange,
+    edge_edits: []ExtraRange,
+    block_edge_base: []const u32,
+    edits: *std.ArrayListUnmanaged(Edit),
+) Allocator.Error!void {
+    const empty_homes = try gpa.alloc(Location, vfunc.vregs.items.len);
+    defer gpa.free(empty_homes);
+    @memset(empty_homes, .none);
+    const dummy: SplitState = .{
+        .vreg_homes = empty_homes,
+        .is_split = &.{},
+        .vreg_span_ranges = &.{},
+        .all_spans = &.{},
+        .block_rpo_idx = &.{},
+        .is_split_call_inst = &.{},
+        .any_split = false,
+    };
+    try runForwardSpillCachePass(
+        gpa,
+        vfunc,
+        rpo_blocks,
+        &dummy,
+        operand_regs,
+        before_inst,
+        after_inst,
+        edge_edits,
+        block_edge_base,
+        edits,
+    );
 }
 
 /// Backward intra-block pass that deletes dead `load_spill`, `move_reg`, and `remat` edits

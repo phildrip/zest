@@ -93,6 +93,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         var round_changed = false;
 
         if (try foldConstantAndUnreachBranches(gpa, func, &stats)) round_changed = true;
+        if (try propagateDominatedEqualities(gpa, func, &stats)) round_changed = true;
         if (try removeUnusedBlockParams(gpa, func, &stats)) round_changed = true;
         if (try localizeBrTableEscapingParams(gpa, func)) round_changed = true;
         if (try threadConstantBlockParams(gpa, func, &stats)) round_changed = true;
@@ -104,6 +105,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try foldOrChainToBitmaskBranches(gpa, func, &stats)) round_changed = true;
         if (try foldTwoTargetBrTableToBitmask(gpa, func, &stats)) round_changed = true;
         if (try foldValueRangeAndBitmask(gpa, func, &stats)) round_changed = true;
+        if (try subsumeDisjointGuards(gpa, func, &stats)) round_changed = true;
         if (try tailMergeIdenticalReturnBlocks(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
         if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
@@ -308,6 +310,24 @@ fn foldConstantAndUnreachBranches(gpa: Allocator, func: *Func, stats: *Stats) Al
                     mut_t.data = .{ .jmp = .{ .target = view.default_bb, .args = view.default_args } };
                     stats.branches_folded += 1;
                     changed = true;
+                } else {
+                    // Collapse `br_table` when every case targets the exact same `(target, args)`
+                    // as `default_bb` (e.g. exposed after threading/merging identical arms).
+                    var all_same = true;
+                    for (0..view.case_count) |ci| {
+                        const c = view.caseAt(func, @intCast(ci));
+                        if (c.target != view.default_bb or !extraArgsEqual(func, c.args, view.default_args)) {
+                            all_same = false;
+                            break;
+                        }
+                    }
+                    if (all_same) {
+                        const mut_t = func.instPtr(term_id);
+                        mut_t.op = .jmp;
+                        mut_t.data = .{ .jmp = .{ .target = view.default_bb, .args = view.default_args } };
+                        stats.branches_folded += 1;
+                        changed = true;
+                    }
                 }
             },
             else => {},
@@ -1698,6 +1718,340 @@ fn foldRangeCheckBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
     return changed;
 }
 
+/// Propagates constant equality facts `x == K` along single-predecessor `br_if` edges into
+/// `eq_bb` and every block strictly dominated by `eq_bb` (e.g. `consumeCrlf` switching on `x`
+/// right after proving `x == K`).
+///
+/// Soundness:
+/// - Tracks exact incoming edge count (NOT deduplicated predecessor count) and requires
+///   `edge_count[eq_bb] == 1` and `eq_bb != bb`, ensuring `eq_bb` is reachable ONLY via the
+///   edge where `x == K` holds (never from `else_bb` or a loop backedge).
+/// - Substitutes strictly while recursing into `eq_bb`'s dominator-tree subtree, popping on
+///   exit so siblings (e.g. `else_bb` or merge blocks whose `idom` is `bb`) are never touched.
+/// - Reuses the existing dominating `iconst` `K_id` (zero new instructions allocated).
+fn propagateDominatedEqualities(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks < 2 or func.insts.items.len == 0) return false;
+
+    var cfg = try Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+
+    const edge_count = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(edge_count);
+    @memset(edge_count, 0);
+    for (0..num_blocks) |bi| {
+        const blk = func.blockConst(BlockId.fromIndex(@intCast(bi)));
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        switch (term.op) {
+            .jmp => edge_count[term.data.jmp.target.index()] +|= 1,
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                edge_count[br.then_bb.index()] +|= 1;
+                edge_count[br.else_bb.index()] +|= 1;
+            },
+            .br_table => {
+                const view = func.getBrTable(term.data.br_table.payload);
+                edge_count[view.default_bb.index()] +|= 1;
+                for (0..view.case_count) |ci| {
+                    edge_count[view.caseAt(func, @intCast(ci)).target.index()] +|= 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    const subst = try gpa.alloc(InstId, func.insts.items.len);
+    defer gpa.free(subst);
+    @memset(subst, .none);
+
+    var changed = false;
+    var active_count: u32 = 0;
+
+    const Dfs = struct {
+        func: *Func,
+        cfg: *const Cfg,
+        edge_count: []const u32,
+        subst: []InstId,
+        active_count: *u32,
+        changed: *bool,
+        stats: *Stats,
+
+        fn visit(self: *@This(), bb: BlockId) void {
+            if (self.active_count.* > 0) {
+                for (self.func.blockConst(bb).insts.items) |iid| {
+                    // Check whether any operand of `iid` actually hits `subst` before mutating.
+                    const Checker = struct {
+                        map: []const InstId,
+                        hit: bool = false,
+                        fn cb(s: *@This(), ref: InstId) error{}!void {
+                            if (ref != .none and ref.index() < s.map.len and s.map[ref.index()] != .none) {
+                                s.hit = true;
+                            }
+                        }
+                    };
+                    var chk: Checker = .{ .map = self.subst };
+                    self.func.forEachOperand(self.func.instConst(iid), &chk, error{}, Checker.cb) catch unreachable;
+                    if (chk.hit) {
+                        rewriteOperands(self.func, iid, self.subst);
+                        self.changed.* = true;
+                        self.stats.branches_folded += 1;
+                    }
+                }
+            }
+
+            // Detect equality fact `x == K_id` emitted by `bb`'s terminating `br_if`.
+            var eq_bb: BlockId = .none;
+            var eq_var: InstId = .none;
+            var eq_const: InstId = .none;
+            if (self.func.blockConst(bb).terminator()) |tid| {
+                const term = self.func.instConst(tid);
+                if (term.op == .br_if) {
+                    const ci = self.func.instConst(term.data.br_if.cond);
+                    if (ci.op == .icmp and (ci.data.icmp.cond == .eq or ci.data.icmp.cond == .ne)) {
+                        const a = ci.data.icmp.a;
+                        const b = ci.data.icmp.b;
+                        const ai = self.func.instConst(a);
+                        const bi_inst = self.func.instConst(b);
+                        const pair: ?struct { v: InstId, k: InstId } =
+                            if (bi_inst.op == .iconst and ai.op != .iconst and ai.ty.isInt() and ai.ty == bi_inst.ty)
+                                .{ .v = a, .k = b }
+                            else if (ai.op == .iconst and bi_inst.op != .iconst and bi_inst.ty.isInt() and ai.ty == bi_inst.ty)
+                                .{ .v = b, .k = a }
+                            else
+                                null;
+                        if (pair) |pk| {
+                            const br = self.func.getBrIf(term.data.br_if.payload);
+                            const cand_bb = if (ci.data.icmp.cond == .eq) br.then_bb else br.else_bb;
+                            if (cand_bb != bb and
+                                cand_bb.index() != 0 and
+                                self.edge_count[cand_bb.index()] == 1 and
+                                self.subst[pk.v.index()] == .none)
+                            {
+                                eq_bb = cand_bb;
+                                eq_var = pk.v;
+                                eq_const = pk.k;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recurse into dominator-tree children, pushing `eq_var -> eq_const` strictly
+            // for `eq_bb`'s subtree so siblings (`else_bb`, merge blocks) stay untouched.
+            for (self.cfg.domChildren(bb)) |child| {
+                if (child == eq_bb) {
+                    self.subst[eq_var.index()] = eq_const;
+                    self.active_count.* += 1;
+                    self.visit(child);
+                    self.active_count.* -= 1;
+                    self.subst[eq_var.index()] = .none;
+                } else {
+                    self.visit(child);
+                }
+            }
+        }
+    };
+
+    var dfs: Dfs = .{
+        .func = func,
+        .cfg = &cfg,
+        .edge_count = edge_count,
+        .subst = subst,
+        .active_count = &active_count,
+        .changed = &changed,
+        .stats = stats,
+    };
+    dfs.visit(BlockId.fromIndex(0));
+    return changed;
+}
+
+/// Evaluates a pure, non-trapping integer/boolean SSA DAG rooted at `id` under the single
+/// assumption that `bound_var == bound_val`. Returns `null` if evaluation encounters any
+/// unknown variable, side-effecting op, division/remainder, exceeds `depth >= 16`, or
+/// exhausts the bounded `steps_left` node budget (preventing exponential diamond-DAG walks).
+fn evalPureDagWithBinding(func: *const Func, id: InstId, bound_var: InstId, bound_val: u64, depth: u32, steps_left: *u32) ?u64 {
+    if (depth >= 16 or steps_left.* == 0) return null;
+    steps_left.* -= 1;
+    const inst = func.instConst(id);
+    const info_bits: u16, const info_mask: u64 = if (inst.ty == .i1)
+        .{ 1, 1 }
+    else if (scalarIntMask(inst.ty)) |m|
+        .{ m.bits, m.mask }
+    else
+        return null;
+    const info = .{ .bits = info_bits, .mask = info_mask };
+    if (id == bound_var) return bound_val & info.mask;
+    return switch (inst.op) {
+        .iconst => inst.data.imm64 & info.mask,
+        .zext => blk: {
+            const v = evalPureDagWithBinding(func, inst.data.un.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk v & info.mask;
+        },
+        .sext => blk: {
+            const src_info = scalarIntMask(func.instConst(inst.data.un.a).ty) orelse return null;
+            const v = evalPureDagWithBinding(func, inst.data.un.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk @as(u64, @bitCast(signExtendToI64(v & src_info.mask, src_info.bits))) & info.mask;
+        },
+        .trunc => blk: {
+            const v = evalPureDagWithBinding(func, inst.data.un.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk v & info.mask;
+        },
+        .add => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a +% b) & info.mask;
+        },
+        .sub => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a -% b) & info.mask;
+        },
+        .mul => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a *% b) & info.mask;
+        },
+        .bit_and => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a & b) & info.mask;
+        },
+        .bit_or => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a | b) & info.mask;
+        },
+        .bit_xor => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a ^ b) & info.mask;
+        },
+        .shl => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            if (b >= info.bits) return null;
+            break :blk (a << @intCast(b)) & info.mask;
+        },
+        .shr_u => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            if (b >= info.bits) return null;
+            break :blk ((a & info.mask) >> @intCast(b)) & info.mask;
+        },
+        .shr_s => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            if (b >= info.bits) return null;
+            const sa = signExtendToI64(a & info.mask, info.bits);
+            break :blk @as(u64, @bitCast(sa >> @intCast(b))) & info.mask;
+        },
+        .icmp => blk: {
+            const cmp_ty = func.instConst(inst.data.icmp.a).ty;
+            const a = evalPureDagWithBinding(func, inst.data.icmp.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.icmp.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const res = evalICmpConst(inst.data.icmp.cond, a, b, cmp_ty, func.target) orelse return null;
+            break :blk @intFromBool(res);
+        },
+        .select => blk: {
+            const c = evalPureDagWithBinding(func, inst.data.select.cond, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const arm = if (c != 0) inst.data.select.t else inst.data.select.f;
+            break :blk evalPureDagWithBinding(func, arm, bound_var, bound_val, depth + 1, steps_left);
+        },
+        else => null,
+    };
+}
+
+/// Subsumes redundant/disjoint guards feeding the exact same error block as a subsequent
+/// equality check:
+///   `B1: br_if(cond1(x), ERR(err_args), B2)`
+///   `B2: [pure local insts]; br_if(x != C, ERR(err_args), ok_bb)`
+/// (or dual polarity `B1: br_if(cond1(x), B2, ERR)` / `B2: br_if(x == C, ok_bb, ERR)`).
+///
+/// Proof:
+/// - If `x == C` and `cond1(C) == false` (resp. `true` on dual polarity), `B1` always goes
+///   to `B2`, which takes `ok_bb`.
+/// - If `x != C`, `B1` goes either to `ERR(err_args)` directly or to `B2`, which goes to
+///   `ERR(err_args)`. Bypassing `B1` straight to `B2` preserves observable behavior for ALL `x`.
+/// Collapses multi-branch character-class checks before a final `x == ':'` check (e.g.
+/// `http1.zest:stepHeaderNameByte`) down to a single compare + branch.
+fn subsumeDisjointGuards(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks < 3) return false;
+
+    const total_uses = try computeUseCounts(gpa, func);
+    defer gpa.free(total_uses);
+
+    var changed = false;
+    for (0..num_blocks) |bi| {
+        const bb1 = BlockId.fromIndex(@intCast(bi));
+        const blk1 = func.blockConst(bb1);
+        const tid1 = blk1.terminator() orelse continue;
+        const term1 = func.instConst(tid1);
+        if (term1.op != .br_if) continue;
+
+        const br1 = func.getBrIf(term1.data.br_if.payload);
+        const sides = [2]struct {
+            bb2: BlockId,
+            bb2_args: ExtraRange,
+            err_bb: BlockId,
+            err_args: ExtraRange,
+            want_cond1_at_c: bool,
+        }{
+            .{ .bb2 = br1.else_bb, .bb2_args = br1.else_args, .err_bb = br1.then_bb, .err_args = br1.then_args, .want_cond1_at_c = false },
+            .{ .bb2 = br1.then_bb, .bb2_args = br1.then_args, .err_bb = br1.else_bb, .err_args = br1.else_args, .want_cond1_at_c = true },
+        };
+
+        for (sides) |side| {
+            if (side.bb2 == bb1 or side.bb2 == side.err_bb or side.bb2.index() == 0) continue;
+            if (side.bb2_args.len != 0) continue;
+            const blk2 = func.blockConst(side.bb2);
+            if (blk2.params.items.len != 0) continue;
+            if (blk2.insts.items.len == 0 or blk2.insts.items.len > 8) continue;
+            const tid2 = blk2.insts.items[blk2.insts.items.len - 1];
+            const term2 = func.instConst(tid2);
+            if (term2.op != .br_if) continue;
+            if (!blockInstsArePureAndLocal(func, side.bb2, total_uses)) continue;
+
+            const br2 = func.getBrIf(term2.data.br_if.payload);
+            const c2 = func.instConst(term2.data.br_if.cond);
+            if (c2.op != .icmp) continue;
+
+            const matches_ne_err = c2.data.icmp.cond == .ne and
+                br2.then_bb == side.err_bb and
+                extraArgsEqual(func, br2.then_args, side.err_args);
+            const matches_eq_err = c2.data.icmp.cond == .eq and
+                br2.else_bb == side.err_bb and
+                extraArgsEqual(func, br2.else_args, side.err_args);
+            if (!matches_ne_err and !matches_eq_err) continue;
+
+            const a = c2.data.icmp.a;
+            const b = c2.data.icmp.b;
+            const ai = func.instConst(a);
+            const bi_inst = func.instConst(b);
+            const bound_x: InstId, const bound_c: u64 =
+                if (bi_inst.op == .iconst and ai.op != .iconst and scalarIntMask(ai.ty) != null)
+                    .{ a, bi_inst.data.imm64 }
+                else if (ai.op == .iconst and bi_inst.op != .iconst and scalarIntMask(bi_inst.ty) != null)
+                    .{ b, ai.data.imm64 }
+                else
+                    continue;
+
+            var steps_left: u32 = 64;
+            const eval_res = evalPureDagWithBinding(func, term1.data.br_if.cond, bound_x, bound_c, 0, &steps_left) orelse continue;
+            if ((eval_res != 0) != side.want_cond1_at_c) continue;
+
+            const mut_t1 = func.instPtr(tid1);
+            mut_t1.op = .jmp;
+            mut_t1.data = .{ .jmp = .{ .target = side.bb2, .args = .{} } };
+            stats.branches_folded += 1;
+            changed = true;
+            break;
+        }
+    }
+    return changed;
+}
+
 /// Folds short-circuiting multi-constant `or`-chains (or dual `and` of `!=` chains) of `>= 3`
 /// equality/range tests on the same integer `x` whose `[min_c, max_c]` span is `< 64` into a
 /// single branch testing a 64-bit bitmask (`(x - min_c) <=u span && ((mask >> ((x - min_c) & 63)) & 1) != 0`).
@@ -2687,8 +3041,12 @@ fn tryThreadEdge(
     return next_bb;
 }
 
-/// Forwards edges targeting trivial empty jump blocks (`B: jmp T(args)`) straight
-/// to `T`, substituting any `B.params` safely (only when `B.params` never escape `B`).
+/// Forwards edges targeting trivial empty jump blocks (`B: [dead pure insts]; jmp T(args)`)
+/// straight to `T`, substituting any `B.params` safely (only when `B.params` never escape `B`).
+///
+/// Allowing dead pure non-terminator instructions lets chains like `StartTransactionCommand`
+/// (`cmp $k, x; je T` collapsing to `icmp; jmp T` before DCE runs) forward and collapse in a
+/// single `simplify_cfg` fixpoint instead of stalling on stale `icmp`/`iconst` instructions.
 fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
     const num_blocks = func.blocks.items.len;
     const total_uses = try computeUseCounts(gpa, func);
@@ -2702,10 +3060,59 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
     for (1..num_blocks) |bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
         const blk = func.blockConst(bb);
-        if (blk.insts.items.len != 1) continue;
-        const term = func.instConst(blk.insts.items[0]);
+        if (blk.insts.items.len == 0) continue;
+        const term = func.instConst(blk.insts.items[blk.insts.items.len - 1]);
         if (term.op != .jmp) continue;
         if (term.data.jmp.target == bb) continue; // self-loop!
+        var only_dead_pure = true;
+        const n_non_term = blk.insts.items.len - 1;
+        // Walk backwards so dead local chains (e.g. `k = iconst; eq = icmp(x, k); jmp T`
+        // left behind after collapsing `br_if`) are recognized as wholly dead even before
+        // DCE runs. Any instruction used by `jmp.args` or outside `bb` stops forwarding.
+        if (n_non_term > 0) {
+            const jmp_args = func.extraInsts(term.data.jmp.args);
+            for (blk.insts.items[0..n_non_term]) |iid| {
+                if (!func.instConst(iid).op.isPure()) {
+                    only_dead_pure = false;
+                    break;
+                }
+                for (jmp_args) |arg| {
+                    if (arg == iid) {
+                        only_dead_pure = false;
+                        break;
+                    }
+                }
+                if (!only_dead_pure) break;
+            }
+            if (only_dead_pure) {
+                var dead_set = try gpa.alloc(bool, n_non_term);
+                defer gpa.free(dead_set);
+                @memset(dead_set, false);
+                var ri = n_non_term;
+                while (ri > 0) {
+                    ri -= 1;
+                    const iid = blk.insts.items[ri];
+                    const DeadUseCounter = struct {
+                        target: InstId,
+                        count: u32 = 0,
+                        fn visit(s: *@This(), ref: InstId) error{}!void {
+                            if (ref == s.target) s.count +|= 1;
+                        }
+                    };
+                    var cnt: DeadUseCounter = .{ .target = iid };
+                    for (ri + 1..n_non_term) |later| {
+                        if (!dead_set[later]) continue;
+                        func.forEachOperand(func.instConst(blk.insts.items[later]), &cnt, error{}, DeadUseCounter.visit) catch unreachable;
+                    }
+                    if (total_uses[iid.index()] != cnt.count) {
+                        only_dead_pure = false;
+                        break;
+                    }
+                    dead_set[ri] = true;
+                }
+            }
+        }
+        if (!only_dead_pure) continue;
         if (!blockParamsStayLocal(func, bb, total_uses)) continue;
         is_empty_jmp[bi] = true;
         any_empty = true;
@@ -2728,7 +3135,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
             .jmp => {
                 const tgt = term.data.jmp.target;
                 if (tgt != cur_bb and is_empty_jmp[tgt.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(tgt).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(tgt);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, tgt, term.data.jmp.args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.instPtr(term_id).data.jmp = .{ .target = t_jmp.target, .args = new_range };
@@ -2740,7 +3148,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                 const payload = term.data.br_if.payload;
                 const br = func.getBrIf(payload);
                 if (br.then_bb != cur_bb and is_empty_jmp[br.then_bb.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(br.then_bb).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(br.then_bb);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, br.then_bb, br.then_args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 0] = @backingInt(t_jmp.target);
@@ -2750,7 +3159,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                     changed = true;
                 }
                 if (br.else_bb != cur_bb and is_empty_jmp[br.else_bb.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(br.else_bb).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(br.else_bb);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, br.else_bb, br.else_args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 3] = @backingInt(t_jmp.target);
@@ -2764,7 +3174,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                 const payload = term.data.br_table.payload;
                 const view = func.getBrTable(payload);
                 if (view.default_bb != cur_bb and is_empty_jmp[view.default_bb.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(view.default_bb).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(view.default_bb);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, view.default_bb, view.default_args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 0] = @backingInt(t_jmp.target);
@@ -2776,7 +3187,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                 for (0..view.case_count) |ci| {
                     const c = view.caseAt(func, @intCast(ci));
                     if (c.target != cur_bb and is_empty_jmp[c.target.index()]) {
-                        const t_jmp = func.instConst(func.blockConst(c.target).insts.items[0]).data.jmp;
+                        const t_blk = func.blockConst(c.target);
+                        const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                         try substituteEdgeArgs(gpa, func, c.target, c.args, t_jmp.args, &sub_args);
                         const new_range = try func.addInstList(gpa, sub_args.items);
                         const off = view.cases_base + @as(u32, @intCast(ci)) * 7;

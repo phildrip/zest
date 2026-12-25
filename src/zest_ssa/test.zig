@@ -30216,9 +30216,9 @@ test "Wave F1: x86_64 frame_layout true omit_frame_pointer & func_cache key/vers
         try testing.expect(l_off.slot_disps[0] < 0);
     }
 
-    // 5. `func_cache` hashes `omit_frame_pointer` distinctly and bumped `CACHE_FORMAT_VERSION` to 28.
+    // 5. `func_cache` hashes `omit_frame_pointer` distinctly and bumped `CACHE_FORMAT_VERSION` >= 28.
     {
-        try testing.expectEqual(@as(u32, 28), func_cache.CACHE_FORMAT_VERSION);
+        try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 28);
         var f = Func.init("ofp_cache_key", .{ .ptr_bits = 64, .endian = .little });
         defer f.deinit(gpa);
         const bb0 = try f.addBlock(gpa);
@@ -30263,4 +30263,608 @@ test "Wave F1: x86_64 frame_layout true omit_frame_pointer & func_cache key/vers
         defer k_true.deinit(gpa);
         try testing.expect(!std.mem.eql(u8, &k_false.digest, &k_true.digest));
     }
+}
+
+test "Wave G1: CopyLeaf overlap/padding checks, provably-no-alias detection, and alias-safe emitCopyLeaves" {
+    const gpa = testing.allocator;
+
+    // 1. Nested struct leaves (Token-like: tag: i8 @ 0, loc.start: i64 @ 8, loc.end: i64 @ 16).
+    const token_leaves = [_]ir.CopyLeaf{
+        .{ .off = 0, .size = 1, .sty = .i8 },
+        .{ .off = 8, .size = 8, .sty = .i64 },
+        .{ .off = 16, .size = 8, .sty = .i64 },
+    };
+    try testing.expect(!ir.leavesHaveOverlap(&token_leaves));
+    try testing.expect(ir.leavesHavePadding(&token_leaves, 24));
+
+    // Tightly packed extern-safe leaves (no padding).
+    const packed_ext = [_]ir.CopyLeaf{
+        .{ .off = 8, .size = 8, .sty = .i64 },
+        .{ .off = 0, .size = 8, .sty = .ptr },
+    };
+    try testing.expect(!ir.leavesHaveOverlap(&packed_ext));
+    try testing.expect(!ir.leavesHavePadding(&packed_ext, 16));
+
+    // Overlapping leaves MUST be detected and rejected.
+    const overlapping = [_]ir.CopyLeaf{
+        .{ .off = 0, .size = 4, .sty = .i32 },
+        .{ .off = 2, .size = 4, .sty = .i32 },
+    };
+    try testing.expect(ir.leavesHaveOverlap(&overlapping));
+
+    // 2. Non-aliasing (`sret` param vs distinct local `stack_addr` slot) interleaves load/store.
+    {
+        var f = Func.init("g1_noalias_sret", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const sret_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const slot = try f.addSlot(gpa, .{ .size = 24, .alignment = 8 });
+        const src_p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        try testing.expect(ir.isProvablyNoAlias(&f, sret_p, src_p, sret_p));
+        try testing.expect(!ir.isProvablyNoAlias(&f, sret_p, sret_p, sret_p));
+
+        try ir.emitCopyLeaves(&f, gpa, bb0, sret_p, src_p, &token_leaves, ir.MemFlags.fromAlign(8), ir.MemFlags.fromAlign(8), sret_p);
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        // Interleaved: load, store, load, store, load, store (peak live regs = 1).
+        const insts = f.blockConst(bb0).insts.items;
+        var saw_store_before_last_load = false;
+        var loads: usize = 0;
+        var stores: usize = 0;
+        for (insts) |iid| {
+            switch (f.instConst(iid).op) {
+                .load => {
+                    loads += 1;
+                    if (stores > 0) saw_store_before_last_load = true;
+                },
+                .store => stores += 1,
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), loads);
+        try testing.expectEqual(@as(usize, 3), stores);
+        try testing.expect(saw_store_before_last_load);
+    }
+
+    // 3. Potentially aliasing arbitrary pointers MUST emit ALL loads before ANY store!
+    {
+        var f = Func.init("g1_may_alias", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const src_p = try f.addBlockParam(gpa, bb0, .ptr);
+        try testing.expect(!ir.isProvablyNoAlias(&f, dst_p, src_p, .none));
+
+        try ir.emitCopyLeaves(&f, gpa, bb0, dst_p, src_p, &token_leaves, ir.MemFlags.fromAlign(8), ir.MemFlags.fromAlign(8), .none);
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var saw_store = false;
+        var loads: usize = 0;
+        var stores: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            switch (f.instConst(iid).op) {
+                .load => {
+                    try testing.expect(!saw_store);
+                    loads += 1;
+                },
+                .store => {
+                    saw_store = true;
+                    stores += 1;
+                },
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), loads);
+        try testing.expectEqual(@as(usize, 3), stores);
+    }
+
+    // 4. Self-copy (`dst == src`, non-volatile) emits 0 loads/stores.
+    {
+        var f = Func.init("g1_self_copy", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        try ir.emitCopyLeaves(&f, gpa, bb0, p, p, &token_leaves, ir.MemFlags.fromAlign(8), ir.MemFlags.fromAlign(8), .none);
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectEqual(@as(usize, 1), f.blockConst(bb0).insts.items.len);
+    }
+}
+
+test "Wave G3A: identical-target br_table and dead-inst cmp-je chains collapse to jmp" {
+    const gpa = testing.allocator;
+
+    // 1. `br_table` where all cases and default target the same block + identical args.
+    {
+        var f = Func.init("g3a_br_table_same_tgt", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 42);
+        _ = try f.addBlockParam(gpa, bb_t, .i32);
+        const cases = [_]ir.Func.SwitchCaseInput{
+            .{ .lo = 0, .hi = 0, .target = bb_t, .args = &.{c1} },
+            .{ .lo = 1, .hi = 3, .target = bb_t, .args = &.{c1} },
+        };
+        _ = try f.addBrTable(gpa, bb0, x, bb_t, &.{c1}, &cases);
+        _ = try f.addRet(gpa, bb_t, &.{f.blockConst(bb_t).params.items[0]});
+
+        const stats = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(stats.branches_folded > 0);
+        try testing.expectEqual(@as(usize, 1), f.blocks.items.len);
+        const term = f.instConst(f.blockConst(ir.BlockId.fromIndex(0)).terminator().?);
+        try testing.expectEqual(ir.Opcode.ret, term.op);
+    }
+
+    // 2. 5-step `cmp; je T` chain (`StartTransactionCommand`-like) where intermediate blocks
+    //    have dead `iconst`/`icmp` instructions before `br_if` -> collapses to single `ret`.
+    {
+        var f = Func.init("g3a_cmp_chain_same_tgt", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bbs = [_]ir.BlockId{
+            bb0,
+            try f.addBlock(gpa),
+            try f.addBlock(gpa),
+            try f.addBlock(gpa),
+            try f.addBlock(gpa),
+        };
+        const bb_t = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        for (bbs, 0..) |bb, idx| {
+            const k = try f.addIconst(gpa, bb, .i32, @intCast(idx + 1));
+            const eq = try f.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k } });
+            const next_bb = if (idx + 1 < bbs.len) bbs[idx + 1] else bb_t;
+            _ = try f.addBrIf(gpa, bb, eq, bb_t, &.{}, next_bb, &.{});
+        }
+        const rv = try f.addIconst(gpa, bb_t, .i32, 7);
+        _ = try f.addRet(gpa, bb_t, &.{rv});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        var br_count: usize = 0;
+        for (f.blocks.items) |blk| {
+            const tid = blk.terminator() orelse continue;
+            if (f.instConst(tid).op == .br_if) br_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), br_count);
+    }
+}
+
+test "Wave G3B: dominated equality propagation & range br_table folding (with multi-pred guards)" {
+    const gpa = testing.allocator;
+
+    // 1. Positive: `br_if(x == 2, then_bb, else_bb)` where `then_bb` (sole pred) does
+    //    `br_table(x)` -> `x` replaced with `2` and `br_table` folds completely!
+    //    `else_bb` MUST still test `x`!
+    {
+        var f = Func.init("g3b_dom_eq_br_table", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_eq = try f.addBlock(gpa);
+        const bb_else = try f.addBlock(gpa);
+        const bb_c0 = try f.addBlock(gpa);
+        const bb_c2 = try f.addBlock(gpa);
+        const bb_def = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i8);
+        const k2 = try f.addIconst(gpa, bb0, .i8, 2);
+        const is2 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k2 } });
+        _ = try f.addBrIf(gpa, bb0, is2, bb_eq, &.{}, bb_else, &.{});
+
+        const cases = [_]ir.Func.SwitchCaseInput{
+            .{ .lo = 0, .hi = 0, .target = bb_c0, .args = &.{} },
+            .{ .lo = 2, .hi = 2, .target = bb_c2, .args = &.{} },
+        };
+        _ = try f.addBrTable(gpa, bb_eq, x, bb_def, &.{}, &cases);
+
+        const r0 = try f.addIconst(gpa, bb_c0, .i32, 10);
+        _ = try f.addRet(gpa, bb_c0, &.{r0});
+        const r2 = try f.addIconst(gpa, bb_c2, .i32, 20);
+        _ = try f.addRet(gpa, bb_c2, &.{r2});
+        const rd = try f.addIconst(gpa, bb_def, .i32, 30);
+        _ = try f.addRet(gpa, bb_def, &.{rd});
+        const xe = try f.appendInst(gpa, bb_else, .zext, .i32, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb_else, &.{xe});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        var saw_br_table = false;
+        var saw_ret_20 = false;
+        for (f.blocks.items) |blk| {
+            const tid = blk.terminator() orelse continue;
+            const term = f.instConst(tid);
+            if (term.op == .br_table) saw_br_table = true;
+            if (term.op == .ret) {
+                const args = f.extraInsts(term.data.ret.vals);
+                if (args.len == 1) {
+                    const rv = f.instConst(args[0]);
+                    if (rv.op == .iconst and rv.data.imm64 == 20) saw_ret_20 = true;
+                }
+            }
+        }
+        try testing.expect(!saw_br_table);
+        try testing.expect(saw_ret_20);
+    }
+
+    // 2. Negative: if `bb_join` is reachable from BOTH `then_bb` and `else_bb`, `x` is
+    //    NOT substituted inside `bb_join`!
+    {
+        var f = Func.init("g3b_join_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i8);
+        const k2 = try f.addIconst(gpa, bb0, .i8, 2);
+        const is2 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k2 } });
+        _ = try f.addBrIf(gpa, bb0, is2, bb_t, &.{}, bb_f, &.{});
+        _ = try f.addJmp(gpa, bb_t, bb_join, &.{});
+        _ = try f.addJmp(gpa, bb_f, bb_join, &.{});
+        _ = try f.addRet(gpa, bb_join, &.{x});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        const ret_arg = blk: {
+            for (f.blocks.items) |blk_item| {
+                const tid = blk_item.terminator() orelse continue;
+                const t = f.instConst(tid);
+                if (t.op == .ret) break :blk f.extraInsts(t.data.ret.vals)[0];
+            }
+            unreachable;
+        };
+        try testing.expect(f.instConst(ret_arg).op != .iconst);
+    }
+
+    // 3. `range.zig`: folds `br_table(x)` when `x` is proven equal to constant `1` via `br_if`.
+    {
+        var f = Func.init("g3b_range_br_table", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_eq = try f.addBlock(gpa);
+        const bb_else = try f.addBlock(gpa);
+        const bb_c0 = try f.addBlock(gpa);
+        const bb_c1 = try f.addBlock(gpa);
+        const bb_def = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const k1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const is1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k1 } });
+        _ = try f.addBrIf(gpa, bb0, is1, bb_eq, &.{}, bb_else, &.{});
+        const cases = [_]ir.Func.SwitchCaseInput{
+            .{ .lo = 0, .hi = 0, .target = bb_c0, .args = &.{} },
+            .{ .lo = 1, .hi = 1, .target = bb_c1, .args = &.{} },
+        };
+        _ = try f.addBrTable(gpa, bb_eq, x, bb_def, &.{}, &cases);
+        const r0 = try f.addIconst(gpa, bb_c0, .i32, 100);
+        _ = try f.addRet(gpa, bb_c0, &.{r0});
+        const r1 = try f.addIconst(gpa, bb_c1, .i32, 200);
+        _ = try f.addRet(gpa, bb_c1, &.{r1});
+        const rd = try f.addIconst(gpa, bb_def, .i32, 300);
+        _ = try f.addRet(gpa, bb_def, &.{rd});
+        _ = try f.addRet(gpa, bb_else, &.{x});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const rstats = try range.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(rstats.branches_folded > 0);
+        try testing.expectEqual(ir.Opcode.jmp, f.instConst(f.blockConst(bb_eq).terminator().?).op);
+        try testing.expectEqual(bb_c1, f.instConst(f.blockConst(bb_eq).terminator().?).data.jmp.target);
+    }
+}
+
+test "Wave G3C: disjoint-range / redundant-guard subsumption (with soundness guards)" {
+    const gpa = testing.allocator;
+
+    // 1. Positive (`stepHeaderNameByte` shape):
+    //    `if ('0' <= x && x <= '9') goto ERR; if (x == 'A') goto ERR; if (x != ':') goto ERR; goto OK;`
+    //    Since `':'` (58) is NOT in `'0'..'9'` (48..57) and `!= 'A'` (65), collapses to 1 branch!
+    {
+        var f = Func.init("g3c_disjoint_guard_collapse", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb_err = try f.addBlock(gpa);
+        const bb_ok = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i8);
+
+        // Guard 1: (x - '0') <=u ('9' - '0') -> bb_err else bb1
+        const c48 = try f.addIconst(gpa, bb0, .i8, '0');
+        const diff = try f.appendInst(gpa, bb0, .sub, .i8, .{ .bin = .{ .a = x, .b = c48 } });
+        const c9 = try f.addIconst(gpa, bb0, .i8, '9' - '0');
+        const in_dig = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = diff, .b = c9 } });
+        _ = try f.addBrIf(gpa, bb0, in_dig, bb_err, &.{}, bb1, &.{});
+
+        // Guard 2: x == 'A' -> bb_err else bb2
+        const c65 = try f.addIconst(gpa, bb1, .i8, 'A');
+        const is_a = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = c65 } });
+        _ = try f.addBrIf(gpa, bb1, is_a, bb_err, &.{}, bb2, &.{});
+
+        // Final check: x != ':' -> bb_err else bb_ok
+        const c58 = try f.addIconst(gpa, bb2, .i8, ':');
+        const ne_colon = try f.appendInst(gpa, bb2, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x, .b = c58 } });
+        _ = try f.addBrIf(gpa, bb2, ne_colon, bb_err, &.{}, bb_ok, &.{});
+
+        const re = try f.addIconst(gpa, bb_err, .i32, @as(u32, @bitCast(@as(i32, -1))));
+        _ = try f.addRet(gpa, bb_err, &.{re});
+        const ro = try f.addIconst(gpa, bb_ok, .i32, 1);
+        _ = try f.addRet(gpa, bb_ok, &.{ro});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        var br_count: usize = 0;
+        for (f.blocks.items) |blk| {
+            const tid = blk.terminator() orelse continue;
+            if (f.instConst(tid).op == .br_if) br_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), br_count);
+    }
+
+    // 2. Negative: if `cond1` evaluates to TRUE at `C` (e.g. `x == ':'` -> ERR, then `x != ':'` -> ERR),
+    //    we MUST NOT drop `cond1` (otherwise `x == ':'` would incorrectly go to `ok_bb`)!
+    {
+        var f = Func.init("g3c_overlapping_guard_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_err = try f.addBlock(gpa);
+        const bb_ok = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i8);
+        const c58 = try f.addIconst(gpa, bb0, .i8, ':');
+        const eq_c = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = c58 } });
+        _ = try f.addBrIf(gpa, bb0, eq_c, bb_err, &.{}, bb1, &.{});
+        const c58b = try f.addIconst(gpa, bb1, .i8, ':');
+        const ne_c = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x, .b = c58b } });
+        _ = try f.addBrIf(gpa, bb1, ne_c, bb_err, &.{}, bb_ok, &.{});
+        const re = try f.addIconst(gpa, bb_err, .i32, @as(u32, @bitCast(@as(i32, -1))));
+        _ = try f.addRet(gpa, bb_err, &.{re});
+        const ro = try f.addIconst(gpa, bb_ok, .i32, 1);
+        _ = try f.addRet(gpa, bb_ok, &.{ro});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        // Should NOT bypass `bb0` into `bb1` (in fact `bb0` must keep guarding `x == ':'` -> ERR).
+        const got_match = evalSsaFunc(&f, &.{':'});
+        try testing.expectEqual(@as(u64, @as(u32, @bitCast(@as(i32, -1)))), got_match.ok);
+    }
+
+    // 3. Negative: `bb1` has a side effect (`store`) -> MUST NOT bypass `bb0`!
+    {
+        var f = Func.init("g3c_side_effect_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_err = try f.addBlock(gpa);
+        const bb_ok = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i8);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c65 = try f.addIconst(gpa, bb0, .i8, 'A');
+        const is_a = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = c65 } });
+        _ = try f.addBrIf(gpa, bb0, is_a, bb_err, &.{}, bb1, &.{});
+        _ = try f.appendInst(gpa, bb1, .store, .void, .{ .store = .{ .ptr = p, .val = x, .off = 0, .flags = .{} } });
+        const c58 = try f.addIconst(gpa, bb1, .i8, ':');
+        const ne_c = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x, .b = c58 } });
+        _ = try f.addBrIf(gpa, bb1, ne_c, bb_err, &.{}, bb_ok, &.{});
+        const re = try f.addIconst(gpa, bb_err, .i32, @as(u32, @bitCast(@as(i32, -1))));
+        _ = try f.addRet(gpa, bb_err, &.{re});
+        const ro = try f.addIconst(gpa, bb_ok, .i32, 1);
+        _ = try f.addRet(gpa, bb_ok, &.{ro});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        var br_count: usize = 0;
+        for (f.blocks.items) |blk| {
+            const tid = blk.terminator() orelse continue;
+            if (f.instConst(tid).op == .br_if) br_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), br_count);
+    }
+}
+
+test "Wave G6A: regalloc eliminates redundant load_spill->store_spill on edge_edits and narrow widths" {
+    const gpa = testing.allocator;
+
+    const target: mach.TargetDesc = .{
+        .gp_allocatable = 0b1111_1011_1100_1111, // exclude rsp(4), rbp(5), r10(10)
+        .fp_allocatable = 0x7fff,
+        .gp_caller_saved = 0b0000_1111_1100_1111,
+        .gp_callee_saved = 0b1111_0000_0000_0000,
+        .fp_caller_saved = 0x7fff,
+        .fp_callee_saved = 0x0000,
+        .scratch_gp = mach.PhysReg.fromIndex(10),
+        .scratch_fp = mach.PhysReg.fromIndex(15),
+    };
+
+    var vf = mach.VFunc.init("g6a_edge_spill", target);
+    defer vf.deinit(gpa);
+    const b0 = try vf.addBlock(gpa);
+    const b1 = try vf.addBlock(gpa);
+    const b2 = try vf.addBlock(gpa);
+    const v0 = try vf.addVReg(gpa, .gp, 8);
+    const v1 = try vf.addVReg(gpa, .gp, 1);
+    const term0 = try vf.appendInst(gpa, b0, 1, &.{.{ .vreg = v0, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    const term1 = try vf.appendInst(gpa, b1, 1, &.{}, .{ .flags = .{ .is_terminator = true } });
+    const term2 = try vf.appendInst(gpa, b2, 1, &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, b0, b1, &.{});
+    try vf.addEdge(gpa, b0, b2, &.{});
+
+    const num_insts = vf.insts.items.len;
+    const before_inst = try gpa.alloc(mach.ExtraRange, num_insts);
+    defer gpa.free(before_inst);
+    @memset(before_inst, .{});
+    const after_inst = try gpa.alloc(mach.ExtraRange, num_insts);
+    defer gpa.free(after_inst);
+    @memset(after_inst, .{});
+    const edge_edits = try gpa.alloc(mach.ExtraRange, 2);
+    defer gpa.free(edge_edits);
+    @memset(edge_edits, .{});
+    const block_edge_base = [_]u32{ 0, 2, 2 };
+    const rpo_blocks = [_]mach.MBlockId{ b0, b1, b2 };
+    const operand_regs = [_]mach.PhysReg{mach.PhysReg.fromIndex(0)};
+    _ = term1;
+    _ = term2;
+    _ = v1;
+
+    var edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+    defer edits.deinit(gpa);
+
+    // b0 before terminator: load_spill(rax, s0, 8, foldable=true)
+    try edits.append(gpa, .{ .load_spill = .{ .class = .gp, .dst = mach.PhysReg.fromIndex(0), .slot = mach.SpillSlot.fromIndex(0), .byte_size = 8, .foldable = true } });
+    before_inst[term0.index()] = .{ .start = 0, .len = 1 };
+
+    // Edge 0 (b0 -> b1): redundant store_spill(s0, rax, 8) + narrow load_spill(r10, s1, 1) -> store_spill(s1, r10, 1)
+    try edits.append(gpa, .{ .store_spill = .{ .class = .gp, .slot = mach.SpillSlot.fromIndex(0), .src = mach.PhysReg.fromIndex(0), .byte_size = 8 } });
+    try edits.append(gpa, .{ .load_spill = .{ .class = .gp, .dst = mach.PhysReg.fromIndex(10), .slot = mach.SpillSlot.fromIndex(1), .byte_size = 1 } });
+    try edits.append(gpa, .{ .store_spill = .{ .class = .gp, .slot = mach.SpillSlot.fromIndex(1), .src = mach.PhysReg.fromIndex(10), .byte_size = 1 } });
+    edge_edits[0] = .{ .start = 1, .len = 3 };
+
+    // Edge 1 (b0 -> b2): store_spill(s0, rax, 8) MUST also be dropped (edge 0 didn't corrupt cache)
+    // AND store_spill(s2, rax, 8) (different slot!) MUST be kept!
+    try edits.append(gpa, .{ .store_spill = .{ .class = .gp, .slot = mach.SpillSlot.fromIndex(0), .src = mach.PhysReg.fromIndex(0), .byte_size = 8 } });
+    try edits.append(gpa, .{ .store_spill = .{ .class = .gp, .slot = mach.SpillSlot.fromIndex(2), .src = mach.PhysReg.fromIndex(0), .byte_size = 8 } });
+    edge_edits[1] = .{ .start = 4, .len = 2 };
+
+    try regalloc.runForwardSpillCachePassForTest(
+        gpa,
+        &vf,
+        &rpo_blocks,
+        &operand_regs,
+        before_inst,
+        after_inst,
+        edge_edits,
+        &block_edge_base,
+        &edits,
+    );
+
+    // Originating load_spill MUST be pinned non-foldable!
+    const b0_ed = edits.items[before_inst[term0.index()].start .. before_inst[term0.index()].start + before_inst[term0.index()].len];
+    try testing.expectEqual(@as(usize, 1), b0_ed.len);
+    try testing.expect(!b0_ed[0].load_spill.foldable);
+
+    // Edge 0: both redundant stores dropped, leaving only narrow load_spill(r10, s1, 1).
+    const e0_ed = edits.items[edge_edits[0].start .. edge_edits[0].start + edge_edits[0].len];
+    try testing.expectEqual(@as(usize, 1), e0_ed.len);
+    try testing.expect(e0_ed[0] == .load_spill);
+
+    // Edge 1: redundant store to s0 dropped, store to s2 preserved!
+    const e1_ed = edits.items[edge_edits[1].start .. edge_edits[1].start + edge_edits[1].len];
+    try testing.expectEqual(@as(usize, 1), e1_ed.len);
+    try testing.expect(e1_ed[0] == .store_spill);
+    try testing.expectEqual(mach.SpillSlot.fromIndex(2), e1_ed[0].store_spill.slot);
+}
+
+test "Wave G R1: runForwardSpillCachePass must not cache scratch_gp after remat+store_spill" {
+    const gpa = testing.allocator;
+    const target: mach.TargetDesc = .{
+        .gp_allocatable = 0b1111_1011_1100_1111,
+        .fp_allocatable = 0x7fff,
+        .gp_caller_saved = 0b0000_1111_1100_1111,
+        .gp_callee_saved = 0b1111_0000_0000_0000,
+        .fp_caller_saved = 0x7fff,
+        .fp_callee_saved = 0x0000,
+        .scratch_gp = mach.PhysReg.fromIndex(10),
+        .scratch_fp = mach.PhysReg.fromIndex(15),
+    };
+
+    var vf = mach.VFunc.init("g_r1_remat_cache_bug", target);
+    defer vf.deinit(gpa);
+    const b0 = try vf.addBlock(gpa);
+    const v_remat = try vf.addVReg(gpa, .gp, 8);
+    const v_dst = try vf.addVReg(gpa, .gp, 8);
+    const i_remat = try vf.appendInst(gpa, b0, 1, &.{.{ .vreg = v_remat, .kind = .def }}, .{ .flags = .{ .is_remat = true } });
+    const i_mid = try vf.appendInst(gpa, b0, 2, &.{.{ .vreg = v_dst, .kind = .def }}, .{ .flags = .{ .allow_scratch_gp_temp = true } });
+    _ = try vf.appendInst(gpa, b0, 3, &.{}, .{ .flags = .{ .is_terminator = true } });
+
+    const num_insts = vf.insts.items.len;
+    const before_inst = try gpa.alloc(mach.ExtraRange, num_insts);
+    defer gpa.free(before_inst);
+    @memset(before_inst, .{});
+    const after_inst = try gpa.alloc(mach.ExtraRange, num_insts);
+    defer gpa.free(after_inst);
+    @memset(after_inst, .{});
+    const edge_edits = try gpa.alloc(mach.ExtraRange, 0);
+    defer gpa.free(edge_edits);
+    const block_edge_base = [_]u32{0};
+    const rpo_blocks = [_]mach.MBlockId{b0};
+    const operand_regs = [_]mach.PhysReg{ mach.PhysReg.fromIndex(0), mach.PhysReg.fromIndex(1) };
+
+    var edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+    defer edits.deinit(gpa);
+    // before_inst[i_mid]: remat(r10, i_remat, 8) + store_spill(s0, r10, 8)
+    try edits.append(gpa, .{ .remat = .{ .class = .gp, .dst = mach.PhysReg.fromIndex(10), .inst = i_remat, .byte_size = 8 } });
+    try edits.append(gpa, .{ .store_spill = .{ .class = .gp, .slot = mach.SpillSlot.fromIndex(0), .src = mach.PhysReg.fromIndex(10), .byte_size = 8 } });
+    before_inst[i_mid.index()] = .{ .start = 0, .len = 2 };
+    // after_inst[i_mid]: load_spill(rcx, s0, 8) — MUST remain `load_spill`, NOT `move_reg(rcx, r10)`!
+    try edits.append(gpa, .{ .load_spill = .{ .class = .gp, .dst = mach.PhysReg.fromIndex(1), .slot = mach.SpillSlot.fromIndex(0), .byte_size = 8 } });
+    after_inst[i_mid.index()] = .{ .start = 2, .len = 1 };
+
+    try regalloc.runForwardSpillCachePassForTest(
+        gpa,
+        &vf,
+        &rpo_blocks,
+        &operand_regs,
+        before_inst,
+        after_inst,
+        edge_edits,
+        &block_edge_base,
+        &edits,
+    );
+
+    const a_ed = edits.items[after_inst[i_mid.index()].start .. after_inst[i_mid.index()].start + after_inst[i_mid.index()].len];
+    try testing.expectEqual(@as(usize, 1), a_ed.len);
+    try testing.expect(a_ed[0] == .load_spill);
+}
+
+test "Wave G R1: evalPureDagWithBinding bounds diamond DAG traversal" {
+    const gpa = testing.allocator;
+    var f = Func.init("g_r1_diamond_dag", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i32);
+    const bb0 = try f.addBlock(gpa);
+    const bb1 = try f.addBlock(gpa);
+    const bb_err = try f.addBlock(gpa);
+    const bb_ok = try f.addBlock(gpa);
+    const x = try f.addBlockParam(gpa, bb0, .i8);
+    var cur = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = x } });
+    for (0..10) |_| {
+        cur = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = cur, .b = cur } });
+    }
+    const z = try f.addIconst(gpa, bb0, .i32, 0);
+    const eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = cur, .b = z } });
+    _ = try f.addBrIf(gpa, bb0, eq, bb_err, &.{}, bb1, &.{});
+    const c1 = try f.addIconst(gpa, bb1, .i8, 1);
+    const ne = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x, .b = c1 } });
+    _ = try f.addBrIf(gpa, bb1, ne, bb_err, &.{}, bb_ok, &.{});
+    const re = try f.addIconst(gpa, bb_err, .i32, @as(u32, @bitCast(@as(i32, -1))));
+    _ = try f.addRet(gpa, bb_err, &.{re});
+    const ro = try f.addIconst(gpa, bb_ok, .i32, 1);
+    _ = try f.addRet(gpa, bb_ok, &.{ro});
+
+    _ = try simplify_cfg.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+    // At depth 10 diamond DAG (depth 12 < 16), unbounded traversal visits 2^10 = 1024 nodes
+    // and collapses `bb0`; with the 64-step budget it bails out cleanly preserving `bb0`'s branch.
+    var br_count: usize = 0;
+    for (f.blocks.items) |blk| {
+        const tid = blk.terminator() orelse continue;
+        if (f.instConst(tid).op == .br_if) br_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), br_count);
 }

@@ -45,9 +45,11 @@ pub const X86Op = enum(u16) {
     store, // [use0 + disp] = use1 (mem_ops[payload], reg base)
     store_slot, // [rbp - slot + disp] = use0 (mem_ops[payload], slot base)
     store_sib, // [use0 + use1*scale + disp] = use2 (mem_ops[payload], SIB)
+    store_rip, // [rip + nav + disp] = use0 (mem_ops[payload], direct non-extern global store)
     store_imm, // [use0 + disp] = imm32 (store_imm_ops[payload], reg base)
     store_slot_imm, // [rbp - slot + disp] = imm32 (store_imm_ops[payload], slot base)
     store_sib_imm, // [use0 + use1*scale + disp] = imm32 (store_imm_ops[payload], SIB)
+    store_imm_rip, // [rip + nav + disp] = imm32 (store_imm_ops[payload], direct non-extern global imm store)
     rep_movsb, // rdi=dst, rsi=src, rcx=len; clobbers rdi|rsi|rcx
     rep_stosb, // rdi=dst, rax=byte, rcx=len; clobbers rdi|rax|rcx
     call_memmove, // C ABI call to extern `memmove(dst, src, len)` (SysV rdi/rsi/rdx, Win64 rcx/rdx/r8)
@@ -180,6 +182,7 @@ pub const X86Op = enum(u16) {
     br_if_icmp_sib, // cmp(use0, [use1 + use2*scale + disp]) -> succ[0] else succ[1]
     br_if_icmp_mem_imm, // cmp([use0 + disp] or [rbp - slot + disp], imm32) -> succ[0] else succ[1]
     br_if_icmp_sib_imm, // cmp([use0 + use1*scale + disp] or [rbp - slot + use0*scale + disp], imm32) -> succ[0] else succ[1]
+    br_if_cmp_rip_imm, // cmp([rip + nav/uav + disp], imm32) -> succ[0] else succ[1]
     br_if_test_mem_imm, // test([use0 + disp] or [rbp - slot + disp], imm) jz/jnz -> succ[0] else succ[1]
     br_if_test_sib_imm, // test([use0 + use1*scale + disp] or [rbp - slot + use0*scale + disp], imm) jz/jnz -> succ[0] else succ[1]
     br_if_test_imm, // test(use0, use0) jns/js (sign bit) or test(use0, imm) jz/jnz -> succ[0] else succ[1]
@@ -224,6 +227,10 @@ pub const CmpOp = struct {
     scale: u8 = 1,
     disp: i32 = 0,
     imm32: i32 = 0,
+    /// When `!= NONE_UAV`, `br_if_cmp_rip_imm` compares against `ssa_func.uavs[uav_id] + disp`.
+    uav_id: u32 = NONE_UAV,
+    /// When `!= NONE_UAV`, `br_if_cmp_rip_imm` compares against non-extern `.nav` symbol + disp.
+    nav_id: u32 = NONE_UAV,
 };
 
 pub const CastOp = struct {
@@ -1466,7 +1473,7 @@ pub fn select(
                 .load => {
                     const bs = scalarByteSize(inst.ty) orelse 8;
                     if (!inst.ty.isFloat() and !inst.ty.isVector() and
-                        matchDirectSymLoad(func, inst.data.load.ptr, inst.data.load.off, bs) != null)
+                        matchDirectSymLoad(func, inst.data.load.ptr, inst.data.load.off, bs, opts.allow_abs_sym_sib) != null)
                     {
                         // Direct RIP-relative global load (`mov sym(%rip), dst`) needs no base reg.
                     } else {
@@ -1476,8 +1483,15 @@ pub fn select(
                 },
                 .vload_ext => try dh.markAddr(func, inst.data.vload_ext.ptr, inst.data.vload_ext.off),
                 .store => {
-                    try dh.markAddr(func, inst.data.store.ptr, inst.data.store.off);
                     const rmw = rmw_store_match[iid.index()];
+                    const store_val_ty = func.instConst(inst.data.store.val).ty;
+                    const store_bs = scalarByteSize(store_val_ty) orelse 8;
+                    const is_direct_rip_store = rmw.alu == .none and
+                        !store_val_ty.isFloat() and !store_val_ty.isVector() and
+                        matchDirectSymStore(func, inst.data.store.ptr, inst.data.store.off, store_bs) != null;
+                    if (!is_direct_rip_store) {
+                        try dh.markAddr(func, inst.data.store.ptr, inst.data.store.off);
+                    }
                     if (rmw.alu != .none) {
                         const alu_ty = func.instConst(rmw.alu).ty;
                         const bs = scalarByteSize(alu_ty) orelse 8;
@@ -1528,7 +1542,7 @@ pub fn select(
                     if (fused_zext_load[src_id.index()]) {
                         const ld = func.instConst(src_id);
                         const bs = scalarByteSize(ld.ty) orelse 8;
-                        if (matchDirectSymLoad(func, ld.data.load.ptr, ld.data.load.off, bs) == null) {
+                        if (matchDirectSymLoad(func, ld.data.load.ptr, ld.data.load.off, bs, opts.allow_abs_sym_sib) == null) {
                             try dh.markReadAddr(func, ld.data.load.ptr, ld.data.load.off, opts.allow_abs_sym_sib);
                         }
                     } else {
@@ -1626,7 +1640,9 @@ pub fn select(
                         const bmi = br_if_mem_imm[cond_id.index()];
                         if (bmi.ld != .none) {
                             const ld = func.instConst(bmi.ld);
-                            try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                            if (bmi.is_bit_test or matchDirectSymCmpImm(func, ld.data.load.ptr, ld.data.load.off, bmi.byte_size) == null) {
+                                try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                            }
                         } else {
                             const ci = func.instConst(cond_id);
                             if (ci.op == .icmp) {
@@ -1874,9 +1890,11 @@ fn x86OpAllowsScratchGpTemp(xop: X86Op) bool {
         .store,
         .store_slot,
         .store_sib,
+        .store_rip,
         .store_imm,
         .store_slot_imm,
         .store_sib_imm,
+        .store_imm_rip,
         .lea_add,
         .lea_add_imm,
         .lea_scale,
@@ -2217,11 +2235,13 @@ const DirectSymLoad = struct {
 /// Soundness against `src/codegen/x86_64/Emit.zig`:
 /// - For non-extern `.nav` and `.uav`: safe for all GP scalar widths `bs in {1,2,4,8}` and
 ///   signed displacements within `[-16 MiB, +16 MiB]`.
-/// - For `is_extern` `.nav` (e.g. `extern var CurrentMemoryContext`): under ELF PIC, Mach-O,
-///   and COFF DLL-import, `Emit.zig` lowers `mov dst, [nav]` to `mov dst, [rip+nav@GOTPCREL];
-///   mov dst, [dst]`, which requires `dst` to be 64-bit (`bs == 8`) and ignores `disp`, so we
-///   restrict extern symbols strictly to `bs == 8` and `disp == 0`.
-fn matchDirectSymLoad(func: *const Func, ptr_id: InstId, base_off: i32, bs: u8) ?DirectSymLoad {
+/// - For `is_extern` `.nav`:
+///   - When `allow_extern_narrow` is `true` (non-PIC small-model ELF, where `Emit.zig` emits
+///     direct `R_X86_64_32S` without GOT indirection), all widths `bs in {1,2,4,8}` and
+///     displacements within `[-16 MiB, +16 MiB]` are valid.
+///   - Otherwise (ELF PIC, Mach-O, COFF DLL-import), `Emit.zig` expands `mov dst, [nav]` to
+///     `mov dst, [rip+nav@GOTPCREL]; mov dst, [dst]`, which requires `bs == 8` and `disp == 0`.
+fn matchDirectSymLoad(func: *const Func, ptr_id: InstId, base_off: i32, bs: u8, allow_extern_narrow: bool) ?DirectSymLoad {
     if (bs != 1 and bs != 2 and bs != 4 and bs != 8) return null;
     const max_disp: i32 = 1 << 24;
     var cur = func.instConst(ptr_id);
@@ -2238,13 +2258,60 @@ fn matchDirectSymLoad(func: *const Func, ptr_id: InstId, base_off: i32, bs: u8) 
     switch (cur.data.sym.kind) {
         .uav => return .{ .sym_kind = .uav, .sym_id = cur.data.sym.id, .disp = total_disp },
         .nav => {
-            if (cur.data.sym.is_extern) {
+            if (cur.data.sym.is_extern and !allow_extern_narrow) {
                 if (bs != 8 or total_disp != 0) return null;
             }
             return .{ .sym_kind = .nav, .sym_id = cur.data.sym.id, .disp = total_disp };
         },
         else => return null,
     }
+}
+
+/// Matches a direct GP store to a non-extern static `.nav` global (`store(sym_addr, v)` or
+/// `store(ptr_add(sym_addr, disp32), v)`). Rejects `.uav` (immutable) and `is_extern` symbols
+/// (under PIC, `mov ..., sym@GOTPCREL(%rip)` would overwrite the GOT slot!).
+fn matchDirectSymStore(func: *const Func, ptr_id: InstId, base_off: i32, bs: u8) ?DirectSymLoad {
+    if (bs != 1 and bs != 2 and bs != 4 and bs != 8) return null;
+    const max_disp: i32 = 1 << 24;
+    var cur = func.instConst(ptr_id);
+    var total_disp: i32 = base_off;
+    if (cur.op == .ptr_add) {
+        const off_i = func.instConst(cur.data.bin.b);
+        if (off_i.op != .iconst) return null;
+        const d = fitsI32(off_i.data.imm64, 8) orelse return null;
+        total_disp = std.math.add(i32, total_disp, d) catch return null;
+        cur = func.instConst(cur.data.bin.a);
+    }
+    if (cur.op != .sym_addr) return null;
+    if (total_disp < -max_disp or total_disp > max_disp) return null;
+    if (cur.data.sym.kind != .nav or cur.data.sym.is_extern) return null;
+    return .{ .sym_kind = .nav, .sym_id = cur.data.sym.id, .disp = total_disp };
+}
+
+/// Matches a direct `cmp $imm, sym(%rip)` target (non-extern `.nav` or `.uav`).
+/// Rejects `is_extern` because PIC `Emit.zig` only expands `.mov` through the GOT, not `.cmp`.
+fn matchDirectSymCmpImm(func: *const Func, ptr_id: InstId, base_off: i32, bs: u8) ?DirectSymLoad {
+    if (bs != 1 and bs != 2 and bs != 4 and bs != 8) return null;
+    const max_disp: i32 = 1 << 24;
+    var cur = func.instConst(ptr_id);
+    var total_disp: i32 = base_off;
+    if (cur.op == .ptr_add) {
+        const off_i = func.instConst(cur.data.bin.b);
+        if (off_i.op != .iconst) return null;
+        const d = fitsI32(off_i.data.imm64, 8) orelse return null;
+        total_disp = std.math.add(i32, total_disp, d) catch return null;
+        cur = func.instConst(cur.data.bin.a);
+    }
+    if (cur.op != .sym_addr) return null;
+    if (total_disp < -max_disp or total_disp > max_disp) return null;
+    return switch (cur.data.sym.kind) {
+        .uav => .{ .sym_kind = .uav, .sym_id = cur.data.sym.id, .disp = total_disp },
+        .nav => if (!cur.data.sym.is_extern)
+            .{ .sym_kind = .nav, .sym_id = cur.data.sym.id, .disp = total_disp }
+        else
+            null,
+        else => null,
+    };
 }
 
 /// Returns `true` iff `ld` will lower via `load_rip` as an unextended `movb`/`movw`
@@ -2254,7 +2321,7 @@ fn isUnextLoadRip(func: *const Func, ld: *const ir.Inst, opts: IselOptions) bool
     if (ld.op != .load) return false;
     const bs = scalarByteSize(ld.ty) orelse return false;
     if (bs >= 4 or opts.allow_abs_sym_sib) return false;
-    return matchDirectSymLoad(func, ld.data.load.ptr, ld.data.load.off, bs) != null;
+    return matchDirectSymLoad(func, ld.data.load.ptr, ld.data.load.off, bs, opts.allow_abs_sym_sib) != null;
 }
 
 /// Matches `icmp(.eq/.ne, bit_and(load [mem] | zext(load [mem]), iconst mask), 0)`
@@ -2834,7 +2901,7 @@ fn forEachEffectiveOperand(
         .load => {
             const bs = scalarByteSize(inst.ty) orelse 8;
             if (!inst.ty.isFloat() and !inst.ty.isVector() and
-                matchDirectSymLoad(func, inst.data.load.ptr, inst.data.load.off, bs) != null)
+                matchDirectSymLoad(func, inst.data.load.ptr, inst.data.load.off, bs, fusion.opts.allow_abs_sym_sib) != null)
             {
                 // Direct RIP-relative global load reads no GP base register.
             } else {
@@ -2844,8 +2911,15 @@ fn forEachEffectiveOperand(
         },
         .vload_ext => visitMemAddr(func, inst.data.vload_ext.ptr, inst.data.vload_ext.off, fusion.use_counts, ctx, visitFn),
         .store => {
-            visitMemAddr(func, inst.data.store.ptr, inst.data.store.off, fusion.use_counts, ctx, visitFn);
             const rmw = fusion.rmw_store_alu[iid.index()];
+            const store_val_ty = func.instConst(inst.data.store.val).ty;
+            const store_bs = scalarByteSize(store_val_ty) orelse 8;
+            const is_direct_rip_store = rmw.alu == .none and
+                !store_val_ty.isFloat() and !store_val_ty.isVector() and
+                matchDirectSymStore(func, inst.data.store.ptr, inst.data.store.off, store_bs) != null;
+            if (!is_direct_rip_store) {
+                visitMemAddr(func, inst.data.store.ptr, inst.data.store.off, fusion.use_counts, ctx, visitFn);
+            }
             if (rmw.alu != .none) {
                 const alu_ty = func.instConst(rmw.alu).ty;
                 const bs = scalarByteSize(alu_ty) orelse 8;
@@ -2894,7 +2968,7 @@ fn forEachEffectiveOperand(
             if (fusion.fused_zext_load[src_id.index()]) {
                 const ld = func.instConst(src_id);
                 const bs = scalarByteSize(ld.ty) orelse 8;
-                if (matchDirectSymLoad(func, ld.data.load.ptr, ld.data.load.off, bs) == null) {
+                if (matchDirectSymLoad(func, ld.data.load.ptr, ld.data.load.off, bs, fusion.opts.allow_abs_sym_sib) == null) {
                     visitReadMemAddr(func, ld.data.load.ptr, ld.data.load.off, fusion.use_counts, fusion.opts.allow_abs_sym_sib, ctx, visitFn);
                 }
             } else {
@@ -2989,7 +3063,9 @@ fn forEachEffectiveOperand(
                 const bmi = fusion.br_if_mem_imm[cond_id.index()];
                 if (bmi.ld != .none) {
                     const ld = func.instConst(bmi.ld);
-                    visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, fusion.use_counts, ctx, visitFn);
+                    if (bmi.is_bit_test or matchDirectSymCmpImm(func, ld.data.load.ptr, ld.data.load.off, bmi.byte_size) == null) {
+                        visitMemAddr(func, ld.data.load.ptr, ld.data.load.off, fusion.use_counts, ctx, visitFn);
+                    }
                 } else {
                     const ci = func.instConst(cond_id);
                     if (ci.op == .icmp) {
@@ -3930,7 +4006,7 @@ const Ctx = struct {
         const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
         const is_fp = inst.ty.isFloat() or inst.ty.isVector();
         if (!is_fp) {
-            if (matchDirectSymLoad(self.func, inst.data.load.ptr, inst.data.load.off, bs)) |ds| {
+            if (matchDirectSymLoad(self.func, inst.data.load.ptr, inst.data.load.off, bs, self.opts.allow_abs_sym_sib)) |ds| {
                 const payload = try self.addMemOp(.{
                     .disp = ds.disp,
                     .byte_size = bs,
@@ -4760,6 +4836,18 @@ const Ctx = struct {
                 const is_fp = val_ty.isFloat() or val_ty.isVector();
                 if (!is_fp) {
                     if (storeImm32(self.func, inst.data.store.val)) |imm32| {
+                        if (matchDirectSymStore(self.func, inst.data.store.ptr, inst.data.store.off, bs)) |ds| {
+                            const payload = try self.addStoreImmOp(.{
+                                .mem = .{
+                                    .disp = ds.disp,
+                                    .byte_size = bs,
+                                    .nav_id = ds.sym_id,
+                                },
+                                .imm32 = imm32,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store_imm_rip), &.{}, .{ .payload = payload });
+                            return;
+                        }
                         switch (matchMemAddr(self.func, inst.data.store.ptr, inst.data.store.off, self.use_counts)) {
                             .stack => |st| {
                                 const payload = try self.addStoreImmOp(.{
@@ -4810,6 +4898,19 @@ const Ctx = struct {
                     }
                 }
                 const val_v = self.vregOf(inst.data.store.val);
+                if (!is_fp) {
+                    if (matchDirectSymStore(self.func, inst.data.store.ptr, inst.data.store.off, bs)) |ds| {
+                        const payload = try self.addMemOp(.{
+                            .disp = ds.disp,
+                            .byte_size = bs,
+                            .nav_id = ds.sym_id,
+                        });
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store_rip), &.{
+                            .{ .vreg = val_v, .kind = .use },
+                        }, .{ .payload = payload });
+                        return;
+                    }
+                }
                 switch (matchMemAddr(self.func, inst.data.store.ptr, inst.data.store.off, self.use_counts)) {
                     .stack => |st| {
                         const payload = try self.addMemOp(.{
@@ -5546,7 +5647,7 @@ const Ctx = struct {
                 const elidable_zext32 = inst.op == .zext and src_bs == 4 and dst_bs == 8 and
                     isGuaranteedZeroExt32(self.func, inst.data.un.a, self.opts);
                 const elidable_zext_narrow = inst.op == .zext and (src_ty == .i8 or src_ty == .i16) and
-                    isGuaranteedZeroExt64Single(self.func, inst.data.un.a, self.opts);
+                    isGuaranteedZeroExt64(self.func, self.cfg, inst.data.un.a, self.opts);
                 const payload = try self.addCastOp(.{
                     .src_bytes = src_bs,
                     .dst_bytes = dst_bs,
@@ -6064,89 +6165,109 @@ const Ctx = struct {
                     const bmi = self.br_if_mem_imm[cond_id.index()];
                     if (bmi.ld != .none) {
                         const ld = self.func.instConst(bmi.ld);
-                        const mem_op: X86Op = if (bmi.is_bit_test) .br_if_test_mem_imm else .br_if_icmp_mem_imm;
-                        const sib_op: X86Op = if (bmi.is_bit_test) .br_if_test_sib_imm else .br_if_icmp_sib_imm;
-                        // Explicitly use `matchMemAddr` (NEVER static `.uav`/`.nav` SIB) because
-                        // `cmp`/`test $imm, [mem]` has trailing immediate byte(s) after disp32.
-                        switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
-                            .stack => |st| {
-                                const payload = try self.addCmpOp(.{
-                                    .slot = st.slot,
-                                    .is_fp = false,
-                                    .icond = bmi.cond,
-                                    .byte_size = bmi.byte_size,
-                                    .disp = st.disp,
-                                    .imm32 = bmi.imm32,
-                                });
-                                _ = try vf.appendInst(self.gpa, mb, @backingInt(mem_op), &.{}, .{
-                                    .flags = .{ .is_terminator = true },
-                                    .payload = payload,
-                                });
-                            },
-                            .stack_sib => |s| {
-                                const payload = try self.addCmpOp(.{
-                                    .slot = s.slot,
-                                    .is_fp = false,
-                                    .icond = bmi.cond,
-                                    .byte_size = bmi.byte_size,
-                                    .scale = s.scale,
-                                    .disp = s.disp,
-                                    .imm32 = bmi.imm32,
-                                });
-                                _ = try vf.appendInst(self.gpa, mb, @backingInt(sib_op), &.{
-                                    .{ .vreg = self.vregOf(s.index), .kind = .use },
-                                }, .{
-                                    .flags = .{ .is_terminator = true },
-                                    .payload = payload,
-                                });
-                            },
-                            .sib => |s| {
-                                const payload = try self.addCmpOp(.{
-                                    .is_fp = false,
-                                    .icond = bmi.cond,
-                                    .byte_size = bmi.byte_size,
-                                    .scale = s.scale,
-                                    .disp = s.disp,
-                                    .imm32 = bmi.imm32,
-                                });
-                                _ = try vf.appendInst(self.gpa, mb, @backingInt(sib_op), &.{
-                                    .{ .vreg = self.vregOf(s.base), .kind = .use },
-                                    .{ .vreg = self.vregOf(s.index), .kind = .use },
-                                }, .{
-                                    .flags = .{ .is_terminator = true },
-                                    .payload = payload,
-                                });
-                            },
-                            .reg_disp => |rd| {
-                                const payload = try self.addCmpOp(.{
-                                    .is_fp = false,
-                                    .icond = bmi.cond,
-                                    .byte_size = bmi.byte_size,
-                                    .disp = rd.disp,
-                                    .imm32 = bmi.imm32,
-                                });
-                                _ = try vf.appendInst(self.gpa, mb, @backingInt(mem_op), &.{
-                                    .{ .vreg = self.vregOf(rd.base), .kind = .use },
-                                }, .{
-                                    .flags = .{ .is_terminator = true },
-                                    .payload = payload,
-                                });
-                            },
-                            .reg => |r| {
-                                const payload = try self.addCmpOp(.{
-                                    .is_fp = false,
-                                    .icond = bmi.cond,
-                                    .byte_size = bmi.byte_size,
-                                    .disp = ld.data.load.off,
-                                    .imm32 = bmi.imm32,
-                                });
-                                _ = try vf.appendInst(self.gpa, mb, @backingInt(mem_op), &.{
-                                    .{ .vreg = self.vregOf(r), .kind = .use },
-                                }, .{
-                                    .flags = .{ .is_terminator = true },
-                                    .payload = payload,
-                                });
-                            },
+                        const direct_sym_cmp = if (!bmi.is_bit_test)
+                            matchDirectSymCmpImm(self.func, ld.data.load.ptr, ld.data.load.off, bmi.byte_size)
+                        else
+                            null;
+                        if (direct_sym_cmp) |ds| {
+                            const payload = try self.addCmpOp(.{
+                                .is_fp = false,
+                                .icond = bmi.cond,
+                                .byte_size = bmi.byte_size,
+                                .disp = ds.disp,
+                                .imm32 = bmi.imm32,
+                                .uav_id = if (ds.sym_kind == .uav) ds.sym_id else NONE_UAV,
+                                .nav_id = if (ds.sym_kind == .nav) ds.sym_id else NONE_UAV,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_cmp_rip_imm), &.{}, .{
+                                .flags = .{ .is_terminator = true },
+                                .payload = payload,
+                            });
+                        } else {
+                            const mem_op: X86Op = if (bmi.is_bit_test) .br_if_test_mem_imm else .br_if_icmp_mem_imm;
+                            const sib_op: X86Op = if (bmi.is_bit_test) .br_if_test_sib_imm else .br_if_icmp_sib_imm;
+                            // Explicitly use `matchMemAddr` (NEVER static `.uav`/`.nav` SIB) because
+                            // `cmp`/`test $imm, [mem]` has trailing immediate byte(s) after disp32.
+                            switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off, self.use_counts)) {
+                                .stack => |st| {
+                                    const payload = try self.addCmpOp(.{
+                                        .slot = st.slot,
+                                        .is_fp = false,
+                                        .icond = bmi.cond,
+                                        .byte_size = bmi.byte_size,
+                                        .disp = st.disp,
+                                        .imm32 = bmi.imm32,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(mem_op), &.{}, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                                .stack_sib => |s| {
+                                    const payload = try self.addCmpOp(.{
+                                        .slot = s.slot,
+                                        .is_fp = false,
+                                        .icond = bmi.cond,
+                                        .byte_size = bmi.byte_size,
+                                        .scale = s.scale,
+                                        .disp = s.disp,
+                                        .imm32 = bmi.imm32,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(sib_op), &.{
+                                        .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                                .sib => |s| {
+                                    const payload = try self.addCmpOp(.{
+                                        .is_fp = false,
+                                        .icond = bmi.cond,
+                                        .byte_size = bmi.byte_size,
+                                        .scale = s.scale,
+                                        .disp = s.disp,
+                                        .imm32 = bmi.imm32,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(sib_op), &.{
+                                        .{ .vreg = self.vregOf(s.base), .kind = .use },
+                                        .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                                .reg_disp => |rd| {
+                                    const payload = try self.addCmpOp(.{
+                                        .is_fp = false,
+                                        .icond = bmi.cond,
+                                        .byte_size = bmi.byte_size,
+                                        .disp = rd.disp,
+                                        .imm32 = bmi.imm32,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(mem_op), &.{
+                                        .{ .vreg = self.vregOf(rd.base), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                                .reg => |r| {
+                                    const payload = try self.addCmpOp(.{
+                                        .is_fp = false,
+                                        .icond = bmi.cond,
+                                        .byte_size = bmi.byte_size,
+                                        .disp = ld.data.load.off,
+                                        .imm32 = bmi.imm32,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(mem_op), &.{
+                                        .{ .vreg = self.vregOf(r), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                            }
                         }
                     } else {
                         const ci = self.func.instConst(cond_id);
