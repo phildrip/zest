@@ -244,11 +244,20 @@ const CpuWorkStealPkF16Ctx = struct {
     tile_n: u32,
     total_tiles: u32,
     tiles_n: u32,
+    /// When non-zero, CPU workers stop claiming once `total_tiles - queue[0] <= cpu_tail_guard`
+    /// so slower CPU tiles never become the straggler blocking the tail of a GPU-dominant dispatch.
+    /// Set to `0` whenever `w_gpu == 0` (CPU-only) so the CPU always drains the entire queue.
+    cpu_tail_guard: u32 = 0,
     cpu_tiles_claimed: u32 = 0,
 
     fn run(self: *CpuWorkStealPkF16Ctx, _: u32, _: u32) void {
         var claimed: u32 = 0;
+        const tail_guard = self.cpu_tail_guard;
         while (true) {
+            if (tail_guard != 0) {
+                const cur = @atomicLoad(u32, &self.queue[0], .monotonic);
+                if (cur >= self.total_tiles or self.total_tiles - cur <= tail_guard) break;
+            }
             const tile_id = @atomicRmw(u32, &self.queue[0], .Add, 1, .acq_rel);
             if (tile_id >= self.total_tiles) break;
             claimed += 1;
@@ -653,6 +662,9 @@ fn dispatchWorkstealPkF16(
     }
     @atomicStore(u32, &queue_slice[0], 0, .seq_cst);
     @atomicStore(u32, &queue_slice[16], 0, .seq_cst);
+    // Heuristic: leave the final ~12.5% (small grids) or 16 tiles (large grids) for the faster GPU;
+    // disabled when `w_gpu == 0` so CPU-only dispatches drain every tile without deadlocking.
+    const tail_guard: u32 = if (w_gpu == 0) 0 else if (total_tiles <= 128) total_tiles / 8 else 16;
     var ws_ctx: CpuWorkStealPkF16Ctx = .{
         .a_f16 = a_slice,
         .b_pk = b_slice,
@@ -666,6 +678,7 @@ fn dispatchWorkstealPkF16(
         .tile_n = bn,
         .total_tiles = total_tiles,
         .tiles_n = tiles_n,
+        .cpu_tail_guard = tail_guard,
     };
 
     const sig = try dev.allocSignal();
