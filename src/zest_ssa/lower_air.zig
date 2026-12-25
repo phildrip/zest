@@ -12598,7 +12598,11 @@ const LowerCtx = struct {
         // Darwin ARM64 passes all variadic arguments on the stack in 8-byte aligned slots
         // (matching `Select.zig`'s `CallAbiIterator.nonSysvVarArg`).
         const is_aapcs64_darwin_varargs = fn_info.is_var_args and fn_info.cc == .aarch64_aapcs_darwin and !self.any_error_tracing and self.isAarch64();
-        if ((fn_info.is_var_args and !is_aapcs64_darwin_varargs) or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
+        // System V AMD64 C variadic calls pass fixed and variadic scalar arguments using the
+        // exact same GP (`rdi..r9`) / SSE (`xmm0..xmm7`) / 8-byte stack-slot rules, and pass
+        // the exact count (`0..8`) of SSE register arguments in `%al`.
+        const is_sysv_varargs = fn_info.is_var_args and is_sysv_call;
+        if ((fn_info.is_var_args and !is_aapcs64_darwin_varargs and !is_sysv_varargs) or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_abi");
@@ -12636,7 +12640,8 @@ const LowerCtx = struct {
             ty: Type,
             val: LoweredVal,
             ref: Air.Inst.Ref,
-            is_vararg: bool,
+            is_a64_darwin_vararg: bool,
+            is_sysv_vararg: bool,
         };
         var eval_args: std.ArrayListUnmanaged(LoweredArg) = .empty;
         defer eval_args.deinit(self.gpa);
@@ -12655,9 +12660,10 @@ const LowerCtx = struct {
                     return self.fail("call_arg_vec");
                 }
             }
-            const is_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
+            const is_a64_darwin_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
+            const is_sysv_vararg = is_sysv_varargs and raw_idx >= fn_info.param_types.len;
             if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null and !(is_aapcs64_call and self.is128Int(arg_ty))) return self.fail("call_cc");
-            if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
+            if (is_a64_darwin_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
             if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and
                 !self.isAarch64F128PairHfa(arg_ty) and
                 !(fn_info.cc == .auto and self.a64AutoHfa(arg_ty) != null))
@@ -12665,7 +12671,13 @@ const LowerCtx = struct {
                 return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);
-            try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref, .is_vararg = is_vararg });
+            try eval_args.append(self.gpa, .{
+                .ty = arg_ty,
+                .val = v,
+                .ref = arg_ref,
+                .is_a64_darwin_vararg = is_a64_darwin_vararg,
+                .is_sysv_vararg = is_sysv_vararg,
+            });
         }
 
         // Inline small constant-length `std.mem.eqlBytes(a, b)` calls (0..16B) directly in SSA
@@ -12722,7 +12734,7 @@ const LowerCtx = struct {
         for (eval_args.items, 0..) |ea, arg_idx| {
             const is_nc = zest_call_all_nc or (arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(arg_idx))) != 0));
             const arg_ty = ea.ty;
-            if (ea.is_vararg) {
+            if (ea.is_a64_darwin_vararg) {
                 // Apple ARM64 varargs ABI places each variadic scalar in an 8-byte aligned 8-byte stack slot.
                 if (ea.val != .scalar) return self.fail("call_a64_darwin_vararg_ty");
                 stack_off = std.mem.alignForward(u64, stack_off, 8);
@@ -12836,7 +12848,14 @@ const LowerCtx = struct {
                 } else if (fp_left >= 1) {
                     fp_left -= 1;
                     if (ea.val != .scalar) return self.fail("call_fp_val");
-                    try reg_args.append(self.gpa, ea.val.scalar);
+                    // C default argument promotion: ensure any variadic `f32` is promoted to `f64`.
+                    const fp_val = if (ea.is_sysv_vararg and self.func.instConst(ea.val.scalar).ty == .f32)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .float_cast, .f64, .{
+                            .un = .{ .a = ea.val.scalar },
+                        })
+                    else
+                        ea.val.scalar;
+                    try reg_args.append(self.gpa, fp_val);
                     continue;
                 }
             } else if (self.isSliceRep(arg_ty)) {
@@ -12882,8 +12901,19 @@ const LowerCtx = struct {
                     }
                     const passed_val = if (fn_info.cc == .aarch64_aapcs_darwin and self.isSub32IntScalar(arg_ty))
                         try self.extendDarwinSub32(ea.val.scalar, arg_ty)
-                    else
-                        ea.val.scalar;
+                    else if (ea.is_sysv_vararg) blk_va_gp: {
+                        const sty = self.mapScalarType(arg_ty) orelse return self.fail("call_cc");
+                        if (sty == .i1 or sty == .i8 or sty == .i16) {
+                            const canon = try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                            break :blk_va_gp try self.func.appendInst(self.gpa, self.cur_bb, if (self.isSignedIntType(arg_ty)) .sext else .zext, .i32, .{
+                                .un = .{ .a = canon },
+                            });
+                        }
+                        if (sty == .i32 or sty == .i64) {
+                            break :blk_va_gp try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                        }
+                        break :blk_va_gp ea.val.scalar;
+                    } else ea.val.scalar;
                     try reg_args.append(self.gpa, passed_val);
                     continue;
                 }
@@ -13014,7 +13044,40 @@ const LowerCtx = struct {
                 }
             }
 
-            if (is_sysv_call) return self.fail("call_cc");
+            if (is_sysv_call) {
+                // System V AMD64 ABI places every register-overflow scalar argument (GP or SSE,
+                // fixed or variadic) in an 8-byte aligned 8-byte stack slot at `[rsp + stack_off]`.
+                if (ea.val != .scalar) return self.fail("call_cc");
+                const sty = self.mapScalarType(arg_ty) orelse return self.fail("call_cc");
+                if (sty.isVector() or sty == .void or sty == .i128) return self.fail("call_cc");
+                stack_off = std.mem.alignForward(u64, stack_off, 8);
+                max_stack_align = @max(max_stack_align, 8);
+                if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                    .param_index = @intCast(stack_off),
+                });
+                const store_val: InstId = if (sty == .f32)
+                    if (ea.is_sysv_vararg)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .float_cast, .f64, .{ .un = .{ .a = ea.val.scalar } })
+                    else
+                        ea.val.scalar
+                else if (sty == .f64 or sty == .ptr)
+                    ea.val.scalar
+                else if (sty == .i64)
+                    try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty)
+                else blk_ext: {
+                    const canon = try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                    break :blk_ext try self.func.appendInst(self.gpa, self.cur_bb, if (self.isSignedIntType(arg_ty)) .sext else .zext, .i64, .{
+                        .un = .{ .a = canon },
+                    });
+                };
+                const store_align: u64 = if (self.func.instConst(store_val).ty == .f32) 4 else 8;
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = store_val, .off = 0, .flags = memFlagsForAlign(store_align, false) },
+                });
+                stack_off = std.math.add(u64, stack_off, 8) catch return self.fail("call_stack_end_ovf");
+                continue;
+            }
             if (fn_info.cc == .aarch64_aapcs_darwin and arg_ty.abiSize(zcu) < 8) return self.fail("call_a64_darwin_stack");
             // Stack-passed argument (large aggregate, u128, or reg overflow)!
             const natural_align: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
@@ -13055,16 +13118,32 @@ const LowerCtx = struct {
         };
 
         const cc_u8: u8 = @intCast(@backingInt(fn_info.cc));
+        // Under x86_64 SysV varargs ABI, `%al` carries the exact count (`0..8`) of SSE
+        // register arguments passed in `xmm0..xmm7` (never counting stack-spilled floats).
+        const sysv_varargs_fp_count: ir.SysVVarArgsFpCount = if (is_sysv_varargs)
+            ir.SysVVarArgsFpCount.fromCount(@intCast(8 - fp_left))
+        else
+            .none;
         const call_id = if (direct_nav) |nav| blk: {
             const cid = try self.func.addCall(self.gpa, self.cur_bb, call_ret_sty, .nav, @backingInt(nav), cc_u8, reg_args.items);
             self.func.instPtr(cid).data.call.nocapture_mask = ssa_nc_mask;
-            self.func.instPtr(cid).data.call.is_std_eql_bytes = is_std_eql_bytes;
-            self.func.instPtr(cid).data.call.is_a64_sret = is_a64_sret_call;
+            self.func.instPtr(cid).data.call.flags = .{
+                .is_std_eql_bytes = is_std_eql_bytes,
+                .is_a64_sret = is_a64_sret_call,
+            };
+            self.func.instPtr(cid).data.call.sysv_varargs_fp_count = sysv_varargs_fp_count;
             break :blk cid;
         } else blk: {
             const range = try self.func.addInstList(self.gpa, reg_args.items);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .call_indirect, call_ret_sty, .{
-                .call = .{ .sym_kind = .nav, .sym_id = 0, .args = range, .cc = cc_u8, .is_a64_sret = is_a64_sret_call },
+                .call = .{
+                    .sym_kind = .nav,
+                    .sym_id = 0,
+                    .args = range,
+                    .cc = cc_u8,
+                    .flags = .{ .is_a64_sret = is_a64_sret_call },
+                    .sysv_varargs_fp_count = sysv_varargs_fp_count,
+                },
             });
         };
 

@@ -470,11 +470,17 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });
             try writeArgList(w, func.extraInsts(inst.data.call.args));
             if (inst.data.call.cc != 0) try w.print(" cc={d}", .{inst.data.call.cc});
+            if (inst.data.call.sysv_varargs_fp_count.count()) |fp_n| {
+                try w.print(" sysv_varargs_fp={d}", .{fp_n});
+            }
         },
         .call_indirect => {
             try w.writeAll(" ");
             try writeArgList(w, func.extraInsts(inst.data.call.args));
             if (inst.data.call.cc != 0) try w.print(" cc={d}", .{inst.data.call.cc});
+            if (inst.data.call.sysv_varargs_fp_count.count()) |fp_n| {
+                try w.print(" sysv_varargs_fp={d}", .{fp_n});
+            }
         },
         .jmp => {
             try w.writeAll(" ");

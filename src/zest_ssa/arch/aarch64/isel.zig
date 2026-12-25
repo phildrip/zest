@@ -1369,6 +1369,7 @@ const Ctx = struct {
             },
 
             .call, .call_indirect => {
+                if (inst.data.call.sysv_varargs_fp_count != .none) return error.Unsupported;
                 self.out.has_calls = true;
                 const is_indirect = (inst.op == .call_indirect);
                 if (!is_indirect and inst.data.call.sym_kind != .nav and inst.data.call.sym_kind != .extern_sym) return error.Unsupported;
@@ -1386,7 +1387,7 @@ const Ctx = struct {
                     start_arg = 1;
                 }
 
-                const is_a64_sret = inst.data.call.is_a64_sret;
+                const is_a64_sret = inst.data.call.flags.is_a64_sret;
                 var gp_i: usize = 0;
                 var fp_i: usize = 0;
                 for (arg_ids[start_arg..], 0..) |aid, ai| {

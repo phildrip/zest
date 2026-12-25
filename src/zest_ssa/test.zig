@@ -10786,7 +10786,7 @@ test "zest-68t: emitConstEqlBytes lowers 0..16B to overlapping unaligned loads a
         const cfg_base = defaultTestCacheConfig();
         var k_plain = try func_cache.computeKey(gpa, &f, cfg_base);
         defer k_plain.deinit(gpa);
-        f.instPtr(cid).data.call.is_std_eql_bytes = true;
+        f.instPtr(cid).data.call.flags.is_std_eql_bytes = true;
         var k_eql = try func_cache.computeKey(gpa, &f, cfg_base);
         defer k_eql.deinit(gpa);
         try testing.expect(!std.mem.eql(u8, &k_plain.digest, &k_eql.digest));
@@ -14860,7 +14860,7 @@ test "AArch64 Phase 1: x8 indirect sret entry/call and x0:x1 double_integer retu
         const arg0 = try f.addBlockParam(gpa, bb0, .i64);
         const sret_slot_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
         const cid = try f.addCall(gpa, bb0, .void, .nav, 88, 0, &.{ sret_slot_ptr, arg0 });
-        f.instPtr(cid).data.call.is_a64_sret = true;
+        f.instPtr(cid).data.call.flags.is_a64_sret = true;
         _ = try f.addRet(gpa, bb0, &.{});
 
         try verify_mod.verify(gpa, &f);
@@ -14934,7 +14934,7 @@ test "AArch64 Phase 1: x8 indirect sret entry/call and x0:x1 double_integer retu
         const sret_slot_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
         const args = try f.addInstList(gpa, &.{ callee, sret_slot_ptr, arg0 });
         const cid = try f.appendInst(gpa, bb0, .call_indirect, .void, .{
-            .call = .{ .sym_kind = .nav, .sym_id = 0, .args = args, .cc = 0, .is_a64_sret = true },
+            .call = .{ .sym_kind = .nav, .sym_id = 0, .args = args, .cc = 0, .flags = .{ .is_a64_sret = true } },
         });
         _ = cid;
         _ = try f.addRet(gpa, bb0, &.{});
@@ -14992,7 +14992,7 @@ test "AArch64 Phase 1: x8 indirect sret entry/call and x0:x1 double_integer retu
         _ = try f_call.addRet(gpa, cbb, &.{});
         var k_c0 = try func_cache.computeKey(gpa, &f_call, cfg_base);
         defer k_c0.deinit(gpa);
-        f_call.instPtr(cid).data.call.is_a64_sret = true;
+        f_call.instPtr(cid).data.call.flags.is_a64_sret = true;
         var k_c1 = try func_cache.computeKey(gpa, &f_call, cfg_base);
         defer k_c1.deinit(gpa);
         try testing.expect(!std.mem.eql(u8, &k_c0.digest, &k_c1.digest));
@@ -15010,7 +15010,7 @@ test "AArch64 Phase 1: x8 indirect sret entry/call and x0:x1 double_integer retu
         _ = try f_ind.addRet(gpa, ibb, &.{});
         var k_i0 = try func_cache.computeKey(gpa, &f_ind, cfg_base);
         defer k_i0.deinit(gpa);
-        f_ind.instPtr(icid).data.call.is_a64_sret = true;
+        f_ind.instPtr(icid).data.call.flags.is_a64_sret = true;
         var k_i1 = try func_cache.computeKey(gpa, &f_ind, cfg_base);
         defer k_i1.deinit(gpa);
         try testing.expect(!std.mem.eql(u8, &k_i0.digest, &k_i1.digest));
@@ -27804,7 +27804,7 @@ test "f16_to_f32: verify type rejections, eval edge cases, licm header rotation,
     const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
 
     // 1. func_cache version bump & distinct opcode key vs float_cast/ptr_to_int.
-    try testing.expectEqual(@as(u32, 23), func_cache.CACHE_FORMAT_VERSION);
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 23);
     {
         var f_h = Func.init("fc_f16_to_f32", t64);
         defer f_h.deinit(gpa);
@@ -27966,7 +27966,7 @@ test "gpu_mma & gpu_mma_extract: verify, uniformity, func_cache, eval, and licm 
     const gpa = testing.allocator;
     const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
 
-    try testing.expectEqual(@as(u32, 23), func_cache.CACHE_FORMAT_VERSION);
+    try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 23);
 
     const appendMma = struct {
         fn go(
@@ -28350,7 +28350,7 @@ test "gpu_pack_f16x2: verify, non-commutative GVN, func_cache v23, eval trap, an
 
     // 2. func_cache v23 hash sensitivity to operand order of `.gpu_pack_f16x2`.
     {
-        try testing.expectEqual(@as(u32, 23), func_cache.CACHE_FORMAT_VERSION);
+        try testing.expect(func_cache.CACHE_FORMAT_VERSION >= 23);
         const cache_cfg = defaultTestCacheConfig();
         var f1 = Func.init("pack_hash", gpu_target);
         defer f1.deinit(gpa);
@@ -28417,5 +28417,393 @@ test "gpu_pack_f16x2: verify, non-commutative GVN, func_cache v23, eval trap, an
         try testing.expectEqual(@as(u32, 1), rotated);
         _ = try simplify_cfg.run(gpa, &f);
         try verify_mod.verify(gpa, &f);
+    }
+}
+
+test "Wave A Rank 1: SysV varargs IR, verify, print, func_cache, and aarch64 rejection" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const sysv_cc: u8 = @intCast(@backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv));
+
+    // 1. Version bump check.
+    try testing.expectEqual(@as(u32, 24), func_cache.CACHE_FORMAT_VERSION);
+
+    // 2. Valid counts 0, 2, 8 pass verify; print emits `sysv_varargs_fp=N`; count 9 fails verify.
+    {
+        var f = Func.init("sysv_va_verify", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, .ptr);
+        const d0 = try f.addBlockParam(gpa, bb0, .f64);
+        const d1 = try f.addBlockParam(gpa, bb0, .f64);
+
+        const c0 = try f.addCall(gpa, bb0, .void, .nav, 10, sysv_cc, &.{p0});
+        f.instPtr(c0).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(0);
+
+        const c2 = try f.addCall(gpa, bb0, .void, .nav, 11, sysv_cc, &.{ p0, d0, d1 });
+        f.instPtr(c2).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(2);
+
+        const ind_args = try f.addInstList(gpa, &.{ p0, d0, d1 });
+        const ci = try f.appendInst(gpa, bb0, .call_indirect, .void, .{
+            .call = .{
+                .sym_kind = .nav,
+                .sym_id = 0,
+                .args = ind_args,
+                .cc = sysv_cc,
+                .sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(8),
+            },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try print_mod.writeFunc(&out.writer, &f, null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "sysv_varargs_fp=0") != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "sysv_varargs_fp=2") != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "sysv_varargs_fp=8") != null);
+
+        // Invalid count 9 (> 8) MUST be rejected by verify for both `.call` and `.call_indirect`.
+        f.instPtr(c2).data.call.sysv_varargs_fp_count = @fromBackingInt(9);
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+        f.instPtr(c2).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(2);
+
+        f.instPtr(ci).data.call.sysv_varargs_fp_count = @fromBackingInt(9);
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+        f.instPtr(ci).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(8);
+
+        // Under-counted `fp_count < fp_reg_args` (2 FP args with fp_count = 1) MUST fail verify!
+        f.instPtr(c2).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(1);
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+        f.instPtr(c2).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(2);
+
+        f.instPtr(ci).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(0);
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+        f.instPtr(ci).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(2);
+
+        // Non-SysV cc (`cc == 0` / `.auto`) with `sysv_varargs_fp_count != .none` MUST fail verify!
+        f.instPtr(c0).data.call.cc = 0;
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+        f.instPtr(c0).data.call.cc = sysv_cc;
+
+        f.instPtr(ci).data.call.cc = 0;
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+    }
+
+    // 3. func_cache key sensitivity for direct & indirect SysV varargs fp_count + blob round-trip.
+    {
+        const cache_cfg = defaultTestCacheConfig();
+        var f = Func.init("sysv_va_cache", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, .ptr);
+        const c = try f.addCall(gpa, bb0, .void, .nav, 1, sysv_cc, &.{p0});
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var k_none = try func_cache.computeKey(gpa, &f, cache_cfg);
+        defer k_none.deinit(gpa);
+
+        f.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(0);
+        var k_zero = try func_cache.computeKey(gpa, &f, cache_cfg);
+        defer k_zero.deinit(gpa);
+
+        f.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(2);
+        var k_two = try func_cache.computeKey(gpa, &f, cache_cfg);
+        defer k_two.deinit(gpa);
+
+        try testing.expect(!std.mem.eql(u8, &k_none.digest, &k_zero.digest));
+        try testing.expect(!std.mem.eql(u8, &k_zero.digest, &k_two.digest));
+        try testing.expect(!std.mem.eql(u8, &k_none.digest, &k_two.digest));
+
+        // Indirect call key sensitivity.
+        var fi = Func.init("sysv_va_cache_ind", t64);
+        defer fi.deinit(gpa);
+        const ibb = try fi.addBlock(gpa);
+        const fn_p = try fi.addBlockParam(gpa, ibb, .ptr);
+        const iargs = try fi.addInstList(gpa, &.{fn_p});
+        const ic = try fi.appendInst(gpa, ibb, .call_indirect, .void, .{
+            .call = .{ .sym_kind = .nav, .sym_id = 0, .args = iargs, .cc = sysv_cc },
+        });
+        _ = try fi.addRet(gpa, ibb, &.{});
+
+        var ki_none = try func_cache.computeKey(gpa, &fi, cache_cfg);
+        defer ki_none.deinit(gpa);
+        fi.instPtr(ic).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(0);
+        var ki_zero = try func_cache.computeKey(gpa, &fi, cache_cfg);
+        defer ki_zero.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &ki_none.digest, &ki_zero.digest));
+
+        // Serialize / deserialize round-trip at version 24.
+        var tags = [_]u8{1};
+        var ops = [_]u8{2};
+        var data = [_][func_cache.INST_DATA_WIRE_SIZE]u8{.{ 0, 1, 2, 3, 4, 5, 6, 7 }};
+        const blob: func_cache.CachedMirBlob = .{
+            .total_stack_bytes = 16,
+            .tags = &tags,
+            .ops = &ops,
+            .data = &data,
+            .extra = &.{},
+            .table = &.{},
+            .patches = &.{},
+        };
+        const bytes = try func_cache.serialize(gpa, &blob);
+        defer gpa.free(bytes);
+        var decoded = (try func_cache.deserialize(gpa, bytes, 0, 0)) orelse return error.TestUnexpectedResult;
+        defer decoded.deinit(gpa);
+        try testing.expectEqual(@as(u32, 16), decoded.total_stack_bytes);
+        try testing.expectEqualSlices(u8, &tags, decoded.tags);
+    }
+
+    // 4. AArch64 ISel cleanly rejects SysV varargs metadata.
+    {
+        var fa = Func.init("a64_reject_sysv_va", t64);
+        defer fa.deinit(gpa);
+        const bb0 = try fa.addBlock(gpa);
+        const p0 = try fa.addBlockParam(gpa, bb0, .ptr);
+        const c = try fa.addCall(gpa, bb0, .void, .nav, 1, sysv_cc, &.{p0});
+        fa.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(0);
+        _ = try fa.addRet(gpa, bb0, &.{});
+
+        var cfg = try Cfg.compute(gpa, &fa);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &fa, &cfg, .{}));
+    }
+}
+
+test "Wave A Rank 3 (GVN): boolean zext & select icmp folding and clz/ctz/popcnt knownPossibleOneBits" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Boolean zext chains: `icmp(ne, zext(x: i1), 0) -> x`, `eq 1 -> x`, `eq 0 -> !x`,
+    //    transitive `zext(zext(x: i1))`, constant-on-LHS, and unsigned/signed comparisons.
+    {
+        var f = Func.init("gvn_bool_zext_icmp", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const z0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const z1_32 = try f.addIconst(gpa, bb0, .i32, 1);
+        const z2_32 = try f.addIconst(gpa, bb0, .i32, 2);
+
+        const cmp = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+        const zx1 = try f.appendInst(gpa, bb0, .zext, .i8, .{ .un = .{ .a = cmp } });
+        const zx2 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = zx1 } });
+
+        // `0 != zext(zext(cmp))` -> `cmp`
+        const r_ne0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = z0_32, .b = zx2 } });
+        // `zext(zext(cmp)) == 1` -> `cmp`
+        const r_eq1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = zx2, .b = z1_32 } });
+        // `zext(zext(cmp)) >s 0` -> `cmp`
+        const r_sgt0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .sgt, .a = zx2, .b = z0_32 } });
+        // `zext(zext(cmp)) <u 2` -> `1`
+        const r_ult2 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = zx2, .b = z2_32 } });
+        // `zext(zext(cmp)) == 0` -> `!cmp` -> `icmp(uge, a, b)`
+        const r_eq0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = zx2, .b = z0_32 } });
+        // `zext(zext(cmp)) <=u 0` -> `!cmp` -> `icmp(uge, a, b)`
+        const r_ule0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = zx2, .b = z0_32 } });
+
+        // Combine: `(r_ne0 & r_eq1 & r_sgt0 & r_ult2) ^ (r_eq0 & r_ule0)` -> `cmp ^ !cmp`
+        const t1 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = r_ne0, .b = r_eq1 } });
+        const t2 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = t1, .b = r_sgt0 } });
+        const t3 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = t2, .b = r_ult2 } });
+        const t4 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = r_eq0, .b = r_ule0 } });
+        const out = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = t3, .b = t4 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // Zero `.zext` instructions should survive after GVN + pure DCE!
+        for (f.blockConst(bb0).insts.items) |iid| {
+            try testing.expect(f.instConst(iid).op != .zext);
+        }
+        // Evaluate across (a < b), (a == b), (a > b): `cmp | !cmp` must always be 1!
+        for ([_][2]u64{ .{ 3, 7 }, .{ 5, 5 }, .{ 9, 2 } }) |pair| {
+            const rv = eval_mod.evalSsaFunc(&f, &.{ pair[0], pair[1] });
+            try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 1 }, rv));
+        }
+    }
+
+    // 2. `icmp(cond, select(c, C1, C2), K)` for `eq`, `ne`, `ult`, `sgt`.
+    {
+        var f = Func.init("gvn_select_const_icmp", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const c = try f.addBlockParam(gpa, bb0, .i1);
+        const c3 = try f.addIconst(gpa, bb0, .i32, 3);
+        const c5 = try f.addIconst(gpa, bb0, .i32, 5);
+        const c10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const neg1 = try f.addIconst(gpa, bb0, .i32, @as(u32, @bitCast(@as(i32, -1))));
+        const z0 = try f.addIconst(gpa, bb0, .i32, 0);
+
+        const s_3_10 = try f.appendInst(gpa, bb0, .select, .i32, .{ .select = .{ .cond = c, .t = c3, .f = c10 } });
+        const s_n1_5 = try f.appendInst(gpa, bb0, .select, .i32, .{ .select = .{ .cond = c, .t = neg1, .f = c5 } });
+
+        // `select(c, 3, 10) == 3` -> `c`
+        const k1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = s_3_10, .b = c3 } });
+        // `select(c, 3, 10) != 10` -> `c`
+        const k2 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = s_3_10, .b = c10 } });
+        // `select(c, 3, 10) <u 5` -> `c`
+        const k3 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s_3_10, .b = c5 } });
+        // `select(c, -1, 5) >s 0` -> `!c`
+        const k4 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .sgt, .a = s_n1_5, .b = z0 } });
+        // `select(c, 3, 10) == 5` -> `0`
+        const k5 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = s_3_10, .b = c5 } });
+
+        const a1 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = k1, .b = k2 } });
+        const a2 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = a1, .b = k3 } });
+        const not_k4 = try f.appendInst(gpa, bb0, .bit_not, .i1, .{ .un = .{ .a = k4 } });
+        const a3 = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = a2, .b = not_k4 } });
+        const res = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = a3, .b = k5 } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // Every `select` and `icmp` must fold away, leaving `ret(c)` directly!
+        for (f.blockConst(bb0).insts.items) |iid| {
+            const op = f.instConst(iid).op;
+            try testing.expect(op != .select and op != .icmp);
+        }
+        const term = f.instConst(f.blockConst(bb0).terminator().?);
+        try testing.expectEqual(c, f.extraInsts(term.data.ret.vals)[0]);
+    }
+
+    // 3. `clz`/`ctz`/`popcnt` `knownPossibleOneBits`:
+    //    - `clz32(x) & 0x3f -> clz32(x)`, `ctz32(x) & 0x3f -> ctz32(x)`, `popcnt32(x) & 0x3f -> popcnt32(x)`
+    //    - `clz64(x) & 0x7f -> clz64(x)`
+    //    - `clz64(x) & 0x3f` MUST NOT fold (`clz64(0) == 64` has bit 6 set!)
+    //    - `clz32(x) & 0x1f` MUST NOT fold (`clz32(0) == 32` has bit 5 set!)
+    {
+        var f = Func.init("gvn_bitcount_mask_fold", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const m3f = try f.addIconst(gpa, bb0, .i32, 0x3f);
+
+        const c1 = try f.appendInst(gpa, bb0, .clz, .i32, .{ .un = .{ .a = x } });
+        const a1 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = c1, .b = m3f } });
+        const c2 = try f.appendInst(gpa, bb0, .ctz, .i32, .{ .un = .{ .a = x } });
+        const a2 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = c2, .b = m3f } });
+        const c3 = try f.appendInst(gpa, bb0, .popcnt, .i32, .{ .un = .{ .a = x } });
+        const a3 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = c3, .b = m3f } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = a1, .b = a2 } });
+        const s2 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s1, .b = a3 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        for (f.blockConst(bb0).insts.items) |iid| {
+            try testing.expect(f.instConst(iid).op != .bit_and);
+        }
+    }
+    {
+        // Negative safety check: `clz64(0) == 64 = 0x40`, so `& 0x3f` MUST NOT be folded!
+        var f = Func.init("gvn_clz64_mask_3f_keep", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const m3f = try f.addIconst(gpa, bb0, .i64, 0x3f);
+        const m7f = try f.addIconst(gpa, bb0, .i64, 0x7f);
+        const c64 = try f.appendInst(gpa, bb0, .clz, .i64, .{ .un = .{ .a = x } });
+        const kept = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = c64, .b = m3f } });
+        const folded = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = c64, .b = m7f } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = kept, .b = folded } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var and_count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .bit_and) and_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), and_count);
+        // At x = 0: `(64 & 0x3f) + (64 & 0x7f) == 0 + 64 == 64`.
+        const rv = eval_mod.evalSsaFunc(&f, &.{0});
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 64 }, rv));
+    }
+}
+
+test "Wave A Rank 3 (simplify_cfg): constant icmp and zext-wrapped icmp on br_if" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `br_if(icmp(eq, iconst(1), iconst(1)))` folds directly without GVN.
+    {
+        var f = Func.init("cfg_br_if_const_icmp", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+
+        const c1a = try f.addIconst(gpa, bb0, .i8, 1);
+        const c1b = try f.addIconst(gpa, bb0, .i8, 1);
+        const cmp = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c1a, .b = c1b } });
+        _ = try f.addBrIf(gpa, bb0, cmp, bb_t, &.{}, bb_e, &.{});
+
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 42);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const r2 = try f.addIconst(gpa, bb_e, .i64, 99);
+        _ = try f.addRet(gpa, bb_e, &.{r2});
+
+        try verify_mod.verify(gpa, &f);
+        const stats = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(stats.branches_folded >= 1);
+        try testing.expectEqual(@as(usize, 1), f.blocks.items.len);
+        const rv = eval_mod.evalSsaFunc(&f, &.{});
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 42 }, rv));
+    }
+
+    // 2. `br_if(icmp(ne, zext(x: i1), 0))` and `br_if(icmp(eq, zext(x: i1), 0))` strip to `br_if(x)`.
+    {
+        var f = Func.init("cfg_br_if_zext_bool", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+
+        const flag = try f.addBlockParam(gpa, bb0, .i1);
+        const zx = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = flag } });
+        const z0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const cmp = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = zx, .b = z0 } });
+        _ = try f.addBrIf(gpa, bb0, cmp, bb_t, &.{}, bb_e, &.{});
+
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 10);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const r2 = try f.addIconst(gpa, bb_e, .i64, 20);
+        _ = try f.addRet(gpa, bb_e, &.{r2});
+
+        try verify_mod.verify(gpa, &f);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        const term = f.instConst(f.blockConst(bb0).terminator().?);
+        try testing.expectEqual(ir.Opcode.br_if, term.op);
+        try testing.expectEqual(flag, term.data.br_if.cond);
+
+        // `flag == 0` -> `cmp == true` -> 10; `flag == 1` -> `cmp == false` -> 20.
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 10 }, eval_mod.evalSsaFunc(&f, &.{0})));
+        try testing.expect(eval_mod.EvalResult.eql(.{ .ok = 20 }, eval_mod.evalSsaFunc(&f, &.{1})));
     }
 }

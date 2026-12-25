@@ -141,8 +141,10 @@ fn foldConstantAndUnreachBranches(gpa: Allocator, func: *Func, stats: *Stats) Al
 
         switch (term.op) {
             .br_if => {
-                const br = func.getBrIf(term.data.br_if.payload);
-                const cond_inst = func.instConst(term.data.br_if.cond);
+                const payload = term.data.br_if.payload;
+                const br = func.getBrIf(payload);
+                const cond_id = term.data.br_if.cond;
+                const cond_inst = func.instConst(cond_id);
 
                 // 1. Constant condition `br_if(iconst)`
                 if (cond_inst.op == .iconst) {
@@ -155,6 +157,95 @@ fn foldConstantAndUnreachBranches(gpa: Allocator, func: *Func, stats: *Stats) Al
                     stats.branches_folded += 1;
                     changed = true;
                     continue;
+                }
+
+                // 1b. Strip `trunc(zext*(x: i1))` wrapper on `br_if` condition.
+                if (cond_inst.op == .trunc) {
+                    var src_id = cond_inst.data.un.a;
+                    var steps: usize = 0;
+                    while (steps < 8) : (steps += 1) {
+                        const si = func.instConst(src_id);
+                        if (si.op != .zext) break;
+                        src_id = si.data.un.a;
+                    }
+                    if (func.instConst(src_id).ty == .i1) {
+                        func.instPtr(term_id).data.br_if.cond = src_id;
+                        changed = true;
+                        continue;
+                    }
+                }
+
+                // 1c. Constant `br_if(icmp(iconst, iconst))`, self-compare `icmp(x, x)`,
+                //     and `br_if(icmp(cond, zext*(x: i1), iconst))` (e.g. exposed after CFG
+                //     block-param substitution when GVN has already run).
+                if (cond_inst.op == .icmp) {
+                    const cmp = cond_inst.data.icmp;
+                    const a_i = func.instConst(cmp.a);
+                    const b_i = func.instConst(cmp.b);
+                    const maybe_const: ?bool = if (cmp.a == cmp.b)
+                        switch (cmp.cond) {
+                            .eq, .sle, .sge, .ule, .uge => true,
+                            .ne, .slt, .sgt, .ult, .ugt => false,
+                        }
+                    else if (a_i.op == .iconst and b_i.op == .iconst)
+                        evalICmpConst(cmp.cond, a_i.data.imm64, b_i.data.imm64, a_i.ty, func.target)
+                    else
+                        null;
+
+                    if (maybe_const) |take_then| {
+                        const dst_bb = if (take_then) br.then_bb else br.else_bb;
+                        const dst_args = if (take_then) br.then_args else br.else_args;
+                        const mut_t = func.instPtr(term_id);
+                        mut_t.op = .jmp;
+                        mut_t.data = .{ .jmp = .{ .target = dst_bb, .args = dst_args } };
+                        stats.branches_folded += 1;
+                        changed = true;
+                        continue;
+                    }
+
+                    // Strip `icmp(cond, zext*(x: i1), iconst)` (or constant on LHS) directly on `br_if`.
+                    const norm: ?struct { cond: ICmpCond, lhs: InstId, rhs_k: u64, cmp_ty: ScalarType } =
+                        if (b_i.op == .iconst)
+                            .{ .cond = cmp.cond, .lhs = cmp.a, .rhs_k = b_i.data.imm64, .cmp_ty = a_i.ty }
+                        else if (a_i.op == .iconst)
+                            .{ .cond = cmp.cond.swap(), .lhs = cmp.b, .rhs_k = a_i.data.imm64, .cmp_ty = b_i.ty }
+                        else
+                            null;
+                    if (norm) |n| {
+                        var base_id = n.lhs;
+                        var steps: usize = 0;
+                        while (steps < 8) : (steps += 1) {
+                            const bi_inst = func.instConst(base_id);
+                            if (bi_inst.op != .zext) break;
+                            base_id = bi_inst.data.un.a;
+                        }
+                        if (func.instConst(base_id).ty == .i1) {
+                            const wf = evalICmpConst(n.cond, 0, n.rhs_k, n.cmp_ty, func.target);
+                            const wt = evalICmpConst(n.cond, 1, n.rhs_k, n.cmp_ty, func.target);
+                            if (wf != null and wt != null) {
+                                if (wt.? == wf.?) {
+                                    const dst_bb = if (wt.?) br.then_bb else br.else_bb;
+                                    const dst_args = if (wt.?) br.then_args else br.else_args;
+                                    const mut_t = func.instPtr(term_id);
+                                    mut_t.op = .jmp;
+                                    mut_t.data = .{ .jmp = .{ .target = dst_bb, .args = dst_args } };
+                                    stats.branches_folded += 1;
+                                    changed = true;
+                                    continue;
+                                }
+                                func.instPtr(term_id).data.br_if.cond = base_id;
+                                if (!wt.?) {
+                                    // Negated sense: swap `(then_bb, then_args) <-> (else_bb, else_args)`.
+                                    const s = func.extra.items[payload..][0..6];
+                                    std.mem.swap(u32, &s[0], &s[3]);
+                                    std.mem.swap(u32, &s[1], &s[4]);
+                                    std.mem.swap(u32, &s[2], &s[5]);
+                                }
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
                 }
 
                 // 2. Identical target & identical args
@@ -3620,7 +3711,7 @@ pub fn lowerConstEqlBytesCalls(gpa: Allocator, func: *Func) Allocator.Error!usiz
         while (pos < blk.insts.items.len) {
             const cid = blk.insts.items[pos];
             const cinst = func.instConst(cid);
-            if (cinst.op != .call or !cinst.data.call.is_std_eql_bytes or cinst.ty != .i1) {
+            if (cinst.op != .call or !cinst.data.call.flags.is_std_eql_bytes or cinst.ty != .i1) {
                 pos += 1;
                 continue;
             }

@@ -350,6 +350,29 @@ pub const IselOptions = struct {
     has_sse2: bool = true,
 };
 
+/// Payload for direct `X86Op.call_nav` machine instructions.
+///
+/// Why: Bundles the target `Nav` ID alongside optional x86_64 SysV C variadic SSE-register
+/// count (`%al`) in one flat 8-byte entry with zero extra side-table allocations.
+pub const CallNavOp = struct {
+    nav_id: u32,
+    sysv_varargs_fp_count: ir.SysVVarArgsFpCount = .none,
+};
+
+/// Encodes optional SysV C variadic SSE-register count into `VInst.payload` for
+/// `X86Op.call_indirect` (`0` = non-varargs so default payload stays non-varargs;
+/// `1..9` = varargs with `payload - 1` SSE register arguments in `xmm0..xmm7`).
+pub inline fn encodeCallIndirectVarArgs(fp: ir.SysVVarArgsFpCount) u32 {
+    return if (fp.count()) |n| @as(u32, n) + 1 else 0;
+}
+
+/// Decodes `X86Op.call_indirect`'s `VInst.payload` back into `ir.SysVVarArgsFpCount`.
+pub inline fn decodeCallIndirectVarArgs(payload: u32) ir.SysVVarArgsFpCount {
+    if (payload == 0) return .none;
+    assert(payload <= 9);
+    return ir.SysVVarArgsFpCount.fromCount(@intCast(payload - 1));
+}
+
 pub const IselResult = struct {
     vfunc: mach.VFunc,
     imms64: std.ArrayListUnmanaged(u64) = .empty,
@@ -362,7 +385,7 @@ pub const IselResult = struct {
     cast_ops: std.ArrayListUnmanaged(CastOp) = .empty,
     br_tables: std.ArrayListUnmanaged(BrTableData) = .empty,
     br_table_cases: std.ArrayListUnmanaged(BrTableCase) = .empty,
-    call_navs: std.ArrayListUnmanaged(u32) = .empty,
+    call_navs: std.ArrayListUnmanaged(CallNavOp) = .empty,
     sym_navs: std.ArrayListUnmanaged(u32) = .empty,
     has_calls: bool = false,
     has_arg_addr: bool = false,
@@ -1149,6 +1172,23 @@ pub fn select(
             }
         };
         var dh: DemandHelper = .{ .needed = needed, .use_counts = use_counts, .work = &work, .gpa = gpa };
+        const fusion_pre: FusionInfo = .{
+            .cfg = cfg,
+            .fused_cmp = fused_cmp,
+            .fused_zext_load = fused_zext_load,
+            .fused_cmp_load = fused_cmp_load,
+            .fused_cmp_ext = fused_cmp_ext,
+            .br_if_mem_imm = br_if_mem_imm,
+            .fused_vbin_load = fused_vbin_load,
+            .fused_gp_alu_load = fused_gp_alu_load,
+            .fused_rmw_load = fused_rmw_load,
+            .fused_rmw_alu = fused_rmw_alu,
+            .rmw_store_alu = rmw_store_match,
+            .vbin_fused_mem = vbin_fused_mem,
+            .gp_alu_fused_mem = gp_alu_fused_mem,
+            .use_counts = use_counts,
+            .opts = opts,
+        };
 
         // Seed block params and all side-effecting / root instructions in reachable blocks.
         for (cfg.rpo) |bid| {
@@ -1313,7 +1353,7 @@ pub fn select(
                 .shl, .shr_u, .shr_s, .rotl, .rotr => {
                     try dh.mark(inst.data.bin.a);
                     if (func.instConst(inst.data.bin.b).op != .iconst) {
-                        try dh.mark(inst.data.bin.b);
+                        try dh.mark(stripRedundantShiftCount(func, inst, fusion_pre));
                     }
                 },
                 .int_to_ptr => {
@@ -2233,6 +2273,76 @@ const FusionInfo = struct {
     }
 };
 
+/// Strips hardware-redundant masking (`bit_and`) and width-conversion (`zext`/`trunc`)
+/// chains from a 32-bit or 64-bit variable shift count (`shl`/`shr_u`/`shr_s`).
+///
+/// Why: x86_64 32-bit shifts (`shl/shr/sar/shlx/shrx/sarx`) mask the shift count by `0x1f`
+/// in hardware, and 64-bit shifts mask by `0x3f`. Zig's shift-count types (`u5`/`u6`) routinely
+/// leave `and $0x3f` or `movzbl` instructions before every shift even though the CPU already
+/// masks the low 5/6 bits of the count register.
+///
+/// How: Shared by `DemandHelper`, `forEachEffectiveOperand`, and `Ctx.lowerInst` so stripped
+/// masks with no other users become dead and are never emitted. Strictly restricted to `.i32`
+/// (`req_mask = 0x1f`) and `.i64` (`req_mask = 0x3f`) variable shifts (NEVER `.i8`/`.i16`, where
+/// x86_64 masks by `0x1f` instead of `7`/`15`); never strips a mask clearing any required count
+/// bit, never strips `trunc` to `.i1`, never strips `sext`, never peels into a load/op skipped
+/// by an earlier fusion pass, and never peels down to an `.iconst`.
+fn stripRedundantShiftCount(func: *const Func, shift_inst: *const ir.Inst, fusion: FusionInfo) InstId {
+    const orig_b = shift_inst.data.bin.b;
+    switch (shift_inst.op) {
+        .shl, .shr_u, .shr_s => {},
+        else => return orig_b,
+    }
+    const req_mask: u64 = switch (shift_inst.ty) {
+        .i32 => 0x1f,
+        .i64 => 0x3f,
+        else => return orig_b,
+    };
+    var cur = orig_b;
+    var steps: usize = 0;
+    while (steps < 8) : (steps += 1) {
+        const ci = func.instConst(cur);
+        if (ci.op == .iconst) return orig_b;
+        switch (ci.op) {
+            .bit_and => {
+                if (fusion.gp_alu_fused_mem[cur.index()] != .none) break;
+                const a_id = ci.data.bin.a;
+                const b_id = ci.data.bin.b;
+                const a_i = func.instConst(a_id);
+                const b_i = func.instConst(b_id);
+                const next_id: InstId = if (b_i.op == .iconst and (b_i.data.imm64 & req_mask) == req_mask and a_i.op != .iconst)
+                    a_id
+                else if (a_i.op == .iconst and (a_i.data.imm64 & req_mask) == req_mask and b_i.op != .iconst)
+                    b_id
+                else
+                    break;
+                if (fusion.isSkipped(next_id)) break;
+                cur = next_id;
+            },
+            .zext => {
+                const next_id = ci.data.un.a;
+                if (fusion.isSkipped(next_id)) break;
+                const next_i = func.instConst(next_id);
+                if (next_i.op == .iconst or !next_i.ty.isInt() or scalarRegClass(next_i.ty) != .gp) break;
+                cur = next_id;
+                // Stop once we reach `.i1` so we never peel an inner `trunc -> i1`.
+                if (next_i.ty == .i1) break;
+            },
+            .trunc => {
+                const dst_bits = ci.ty.bitSize(func.target);
+                if (dst_bits < 8) break;
+                const next_id = ci.data.un.a;
+                if (fusion.isSkipped(next_id)) break;
+                const next_i = func.instConst(next_id);
+                if (next_i.op == .iconst or !next_i.ty.isInt() or scalarRegClass(next_i.ty) != .gp) break;
+                cur = next_id;
+            },
+            else => break,
+        }
+    }
+    return cur;
+}
+
 fn visitReadMemAddr(
     func: *const Func,
     ptr_id: InstId,
@@ -2365,7 +2475,7 @@ fn forEachEffectiveOperand(
         .shl, .shr_u, .shr_s, .rotl, .rotr => {
             visitFn(ctx, inst.data.bin.a);
             if (func.instConst(inst.data.bin.b).op != .iconst) {
-                visitFn(ctx, inst.data.bin.b);
+                visitFn(ctx, stripRedundantShiftCount(func, inst, fusion));
             }
         },
         .int_to_ptr => {
@@ -4518,7 +4628,8 @@ const Ctx = struct {
                         .{ .vreg = a_v, .kind = .use },
                     }, .{ .payload = shift_amt });
                 } else {
-                    const b_v = self.vregOf(inst.data.bin.b);
+                    const eff_b = stripRedundantShiftCount(self.func, inst, self.fusion);
+                    const b_v = self.vregOf(eff_b);
                     if (self.opts.has_bmi2 and (inst.op == .shl or inst.op == .shr_u or inst.op == .shr_s) and (inst.ty == .i32 or inst.ty == .i64)) {
                         // BMI2 3-address non-destructive flag-free variable shift:
                         // shift count can live in ANY GP register (no `rcx` pinning!).
@@ -5033,6 +5144,10 @@ const Ctx = struct {
                 }
                 const is_sysv_call = inst.data.call.cc == @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv);
                 const is_win64_call = inst.data.call.cc == @backingInt(std.builtin.CallingConvention.Tag.x86_64_win);
+                const sysv_varargs = inst.data.call.sysv_varargs_fp_count;
+                if (sysv_varargs != .none) {
+                    if (!is_sysv_call or sysv_varargs.count().? > 8) return error.Unsupported;
+                }
                 const call_args = if (is_indirect) raw_args[1..] else raw_args;
                 const call_int_regs: []const mach.PhysReg = if (is_sysv_call)
                     &xtarget.sysv_int_param_regs
@@ -5078,6 +5193,11 @@ const Ctx = struct {
                         .constraint = .{ .fixed = preg },
                     });
                 }
+                // Under SysV AMD64 ABI §3.5.7, `%al` must be an upper bound (`fp_i <= fp_n <= 8`)
+                // on the SSE vector registers passed; under-counting would drop variadic FP args.
+                if (sysv_varargs.count()) |fp_n| {
+                    if (fp_n < fp_i) return error.Unsupported;
+                }
 
                 const clobbers_gp = if (is_sysv_call)
                     xtarget.sysv_call_clobbers_gp
@@ -5098,12 +5218,16 @@ const Ctx = struct {
                 if (is_indirect) {
                     _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_indirect), ops.items, .{
                         .flags = .{ .is_call = true },
+                        .payload = encodeCallIndirectVarArgs(sysv_varargs),
                         .clobbers_gp = clobbers_gp,
                         .clobbers_fp = clobbers_fp,
                     });
                 } else {
                     const nav_idx: u32 = @intCast(self.out.call_navs.items.len);
-                    try self.out.call_navs.append(self.gpa, inst.data.call.sym_id);
+                    try self.out.call_navs.append(self.gpa, .{
+                        .nav_id = inst.data.call.sym_id,
+                        .sysv_varargs_fp_count = sysv_varargs,
+                    });
                     _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_nav), ops.items, .{
                         .flags = .{ .is_call = true },
                         .payload = nav_idx,

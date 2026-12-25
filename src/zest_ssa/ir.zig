@@ -389,6 +389,35 @@ pub const SymKind = enum(u8) {
     lazy_sym,
 };
 
+/// Compact per-call metadata flags packed into 1 byte so `InstData.call` remains 20 bytes
+/// and `ir.Inst` stays within its 32-byte budget (even with Debug union safety tags).
+pub const CallFlags = packed struct(u8) {
+    is_std_eql_bytes: bool = false,
+    is_a64_sret: bool = false,
+    _pad: u6 = 0,
+};
+
+/// System V AMD64 C variadic call SSE register-argument count (`%al` ABI contract).
+///
+/// Why: Under the x86_64 SysV ABI (§3.5.7), callers of C variadic functions must pass the
+/// exact number of SSE vector registers (`xmm0..xmm7`, i.e. `0..8`) used for arguments in
+/// `%al` (excluding stack-spilled floats). A dedicated `enum(u8)` with sentinel `.none = 0xff`
+/// avoids boolean soup, keeps `ir.Inst` within 32 bytes, and lets `verify.zig` reject counts > 8.
+pub const SysVVarArgsFpCount = enum(u8) {
+    none = 0xff,
+    _,
+
+    pub inline fn fromCount(n: u8) SysVVarArgsFpCount {
+        assert(n <= 8);
+        return @fromBackingInt(n);
+    }
+
+    pub inline fn count(self: SysVVarArgsFpCount) ?u8 {
+        if (self == .none) return null;
+        return @backingInt(self);
+    }
+};
+
 pub const VecElem = enum(u8) {
     i8,
     i16,
@@ -750,7 +779,7 @@ pub const InstData = union {
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
-    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false, is_a64_sret: bool = false },
+    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, flags: CallFlags = .{}, sysv_varargs_fp_count: SysVVarArgsFpCount = .none },
     gpu_builtin: GpuBuiltin,
     gpu_push_const: u32,
     gpu_barrier: GpuBarrierKind,

@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 23;
+pub const CACHE_FORMAT_VERSION: u32 = 24;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -707,8 +707,8 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
-                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
-                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
+                hashU8(&h, @bitCast(inst.data.call.flags));
+                hashU8(&h, @backingInt(inst.data.call.sysv_varargs_fp_count));
             },
             .call_indirect => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
@@ -717,8 +717,8 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
-                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
-                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
+                hashU8(&h, @bitCast(inst.data.call.flags));
+                hashU8(&h, @backingInt(inst.data.call.sysv_varargs_fp_count));
             },
             .jmp => {
                 hashU32(&h, @backingInt(inst.data.jmp.target));

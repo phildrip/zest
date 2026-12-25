@@ -1479,13 +1479,55 @@ const GvnCtx = struct {
                 const cur_cond = inst.data.icmp.cond;
                 const ca_i = self.func.instConst(cur_a);
                 const cb_i = self.func.instConst(cur_b);
-                if (ca_i.ty == .i1 and cb_i.op == .iconst) {
-                    if ((cur_cond == .eq and cb_i.data.imm64 == 1) or (cur_cond == .ne and cb_i.data.imm64 == 0)) {
-                        return cur_a;
+                // Fold comparisons against constants where the LHS is either:
+                // 1) a boolean `.i1` (possibly wrapped in a chain of `.zext`s, e.g. C/Zig bool->int->bool
+                //    round-trips such as `icmp ne (zext(x: i1), 0) -> x`), or
+                // 2) a `select(c, C1, C2)` (possibly zero-extended) with constant arms `C1, C2`.
+                // Evaluating the exact 2-way truth table `(when_true, when_false)` via `evalICmpConst`
+                // handles all 10 signed/unsigned predicates uniformly with zero special-casing.
+                if (cb_i.op == .iconst) {
+                    var base_id = cur_a;
+                    var peel_steps: usize = 0;
+                    while (peel_steps < 8) : (peel_steps += 1) {
+                        const bi_inst = self.func.instConst(base_id);
+                        if (bi_inst.op != .zext) break;
+                        base_id = bi_inst.data.un.a;
                     }
-                    if ((cur_cond == .eq and cb_i.data.imm64 == 0) or (cur_cond == .ne and cb_i.data.imm64 == 1)) {
+                    const base_i = self.func.instConst(base_id);
+                    const rhs_k = cb_i.data.imm64;
+
+                    const BoolFold = struct {
+                        cond_id: InstId,
+                        when_true: bool,
+                        when_false: bool,
+                    };
+                    const maybe_fold: ?BoolFold = if (base_i.ty == .i1) blk_b: {
+                        const wf = simplify_cfg.evalICmpConst(cur_cond, 0, rhs_k, ca_i.ty, target) orelse break :blk_b null;
+                        const wt = simplify_cfg.evalICmpConst(cur_cond, 1, rhs_k, ca_i.ty, target) orelse break :blk_b null;
+                        break :blk_b .{ .cond_id = base_id, .when_true = wt, .when_false = wf };
+                    } else if (base_i.op == .select) blk_s: {
+                        const t_i = self.func.instConst(base_i.data.select.t);
+                        const f_i = self.func.instConst(base_i.data.select.f);
+                        if (t_i.op != .iconst or f_i.op != .iconst) break :blk_s null;
+                        const base_mask = typeMask(base_i.ty, target) orelse break :blk_s null;
+                        const wt = simplify_cfg.evalICmpConst(cur_cond, t_i.data.imm64 & base_mask, rhs_k, ca_i.ty, target) orelse break :blk_s null;
+                        const wf = simplify_cfg.evalICmpConst(cur_cond, f_i.data.imm64 & base_mask, rhs_k, ca_i.ty, target) orelse break :blk_s null;
+                        break :blk_s .{ .cond_id = base_i.data.select.cond, .when_true = wt, .when_false = wf };
+                    } else null;
+
+                    if (maybe_fold) |bf| {
+                        if (bf.when_true == bf.when_false) {
+                            self.foldToIconst(iid, if (bf.when_true) 1 else 0);
+                            return null;
+                        }
+                        if (bf.when_true) {
+                            return bf.cond_id;
+                        }
                         inst.op = .bit_not;
-                        inst.data = .{ .un = .{ .a = cur_a } };
+                        inst.data = .{ .un = .{ .a = bf.cond_id } };
+                        if (try self.trySimplify(bb, idx, iid)) |rep| {
+                            return rep;
+                        }
                         self.stats.insts_simplified += 1;
                         return null;
                     }
@@ -1960,6 +2002,16 @@ fn knownPossibleOneBits(func: *const Func, id: InstId, target: ir.TargetConfig, 
             if (bits == 0 or bits > 64 or b_i.data.imm64 >= bits) break :blk full;
             const sh: u6 = @intCast(b_i.data.imm64);
             break :blk (knownPossibleOneBits(func, inst.data.bin.a, target, depth - 1) >> sh) & full;
+        },
+        // `clz`/`ctz`/`popcnt` on an N-bit integer produces a count in `0..=N`.
+        // The tightest bitmask covering `0..=N` is `(1 << (64 - @clz(N))) - 1`
+        // (e.g. `0x0f` for 8-bit, `0x1f` for 16-bit, `0x3f` for 32-bit, `0x7f` for 64-bit),
+        // eliminating redundant post-`lzcnt`/`tzcnt`/`popcnt` masks while preserving bit 6 for i64.
+        .clz, .ctz, .popcnt => blk: {
+            const bits = inst.ty.bitSize(target);
+            if (bits == 0 or bits > 64) break :blk full;
+            const width: u6 = @intCast(64 - @clz(@as(u64, bits)));
+            break :blk ((@as(u64, 1) << width) - 1) & full;
         },
         else => full,
     };

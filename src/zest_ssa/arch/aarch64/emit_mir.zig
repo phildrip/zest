@@ -3998,7 +3998,7 @@ test "AArch64 emitMir: x8 indirect sret preserved across inner call and passed o
         const arg0 = try f.addBlockParam(gpa, bb0, .i64);
         const sret_slot_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
         const cid = try f.addCall(gpa, bb0, .void, .nav, 20, 0, &.{ sret_slot_ptr, arg0 });
-        f.instPtr(cid).data.call.is_a64_sret = true;
+        f.instPtr(cid).data.call.flags.is_a64_sret = true;
         _ = try f.addRet(gpa, bb0, &.{});
 
         var e = try emitTestFunc(gpa, &f);

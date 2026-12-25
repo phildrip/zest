@@ -3426,8 +3426,11 @@ const Emitter = struct {
             },
             .call_nav => {
                 try self.emitVzeroupperBeforeCall(vfunc, ops);
-                const nav_id = self.isel_res.call_navs.items[inst.payload];
-                const nav: InternPool.Nav.Index = @fromBackingInt(nav_id);
+                const call_op = self.isel_res.call_navs.items[inst.payload];
+                if (call_op.sysv_varargs_fp_count.count()) |fp_n| {
+                    try self.emitSysVVarArgsAl(fp_n);
+                }
+                const nav: InternPool.Nav.Index = @fromBackingInt(call_op.nav_id);
                 _ = try self.addInst(.{
                     .tag = .call,
                     .ops = .nav,
@@ -3440,7 +3443,17 @@ const Emitter = struct {
                 for (ops) |op| {
                     if (op.kind == .def or op.kind == .early_def) def_count += 1;
                 }
-                const callee_reg = xtarget.gpReg64(regs[def_count]);
+                var callee_reg = xtarget.gpReg64(regs[def_count]);
+                if (isel.decodeCallIndirectVarArgs(inst.payload).count()) |fp_n| {
+                    // System V variadic calls must pass `fp_n` in `%al` (`%eax`); evacuate
+                    // callee pointer to the reserved caller-saved RA scratch register `%r10`
+                    // if register allocation placed the indirect callee in `%rax`.
+                    if (callee_reg == .rax) {
+                        try self.asmRR(.{ ._, .mov }, .r10, .rax);
+                        callee_reg = .r10;
+                    }
+                    try self.emitSysVVarArgsAl(fp_n);
+                }
                 if (self.use_retpoline_calls) {
                     try self.emitIndirectThunk(.call, callee_reg);
                 } else {
@@ -3996,6 +4009,22 @@ const Emitter = struct {
         }
         try self.asmNone(.{ .v_, .zeroupper });
         self.ymm_dirty = false;
+    }
+
+    /// Emits the x86_64 System V AMD64 C variadic ABI SSE-argument register count into `%eax`
+    /// (`%al`) strictly before a `call` instruction.
+    ///
+    /// Why: SysV variadic callees inspect `%al` (`0..8`) to know how many `xmm0..xmm7`
+    /// registers to spill into the `va_list` register save area. Using 32-bit `xor %eax, %eax`
+    /// (for 0) or `mov $N, %eax` (for 1..8) avoids partial-register stalls on `%al` and keeps
+    /// code size minimal (2 bytes for 0, 5 bytes for 1..8).
+    fn emitSysVVarArgsAl(self: *Emitter, fp_count: u8) Allocator.Error!void {
+        assert(fp_count <= 8);
+        if (fp_count == 0) {
+            try self.asmRR(.{ ._, .xor }, .eax, .eax);
+        } else {
+            try self.asmRI_u(.{ ._, .mov }, .eax, fp_count);
+        }
     }
 
     fn emitUcomi(self: *Emitter, byte_size: u8, fcond: FCmpCond, a_pr: PhysReg, b_pr: PhysReg) Allocator.Error!Condition {
@@ -7365,7 +7394,7 @@ test "Phase 3C R1 Defect 2: tryMatchFoldRmw does not panic on 0-operand call_nav
 
     var isel_res: isel.IselResult = .{ .vfunc = mach.VFunc.init("r1_defect2_zero_op_call_nav", xtarget.auto_target_desc) };
     defer isel_res.deinit(gpa);
-    try isel_res.call_navs.append(gpa, 0);
+    try isel_res.call_navs.append(gpa, .{ .nav_id = 0 });
     const mb0 = try isel_res.vfunc.addBlock(gpa);
 
     // 0-operand `void` `call_nav` with non-empty `before_edits` and `after_edits`.
@@ -7996,5 +8025,438 @@ test "vshift_imm: emitMir encodes SSE2 psll/psrl/psra and AVX/AVX2 vpsll/vpsrl/v
         var cfg = try cfg_mod.Cfg.compute(gpa, &f_sra64);
         defer cfg.deinit(gpa);
         try testing.expectError(error.Unsupported, isel.select(gpa, &f_sra64, &cfg, .{ .has_avx = true, .has_avx2 = true }));
+    }
+}
+
+test "Wave A Rank 1 (x86_64 emit_mir): SysV varargs calls set exact %eax count before direct and indirect calls" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+    const sysv_cc: u8 = @intCast(@backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv));
+
+    // 1. Direct SysV varargs call with 0 FP args -> `xor %eax, %eax` immediately before `call nav`.
+    {
+        var f = ir.Func.init("sysv_va_0fp", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const fmt = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c = try f.addCall(gpa, bb0, .void, .nav, 42, sysv_cc, &.{ fmt, n });
+        f.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(0);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_slice = emit_res.mir.instructions.items(.ops);
+        const data_slice = emit_res.mir.instructions.items(.data);
+        var call_idx: ?usize = null;
+        for (tags, ops_slice, 0..) |t, o, i| {
+            if (t == .call and o == .nav) {
+                call_idx = i;
+                break;
+            }
+        }
+        try testing.expect(call_idx != null and call_idx.? > 0);
+        const prev = call_idx.? - 1;
+        try testing.expectEqual(Mir.Inst.Tag.xor, tags[prev]);
+        try testing.expectEqual(Mir.Inst.Ops.rr, ops_slice[prev]);
+        try testing.expectEqual(Register.eax, data_slice[prev].rr.r1);
+        try testing.expectEqual(Register.eax, data_slice[prev].rr.r2);
+    }
+
+    // 2. Direct SysV varargs call with 2 FP args -> `mov $2, %eax` immediately before `call nav`.
+    {
+        var f = ir.Func.init("sysv_va_2fp", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const fmt = try f.addBlockParam(gpa, bb0, .ptr);
+        const d0 = try f.addBlockParam(gpa, bb0, .f64);
+        const d1 = try f.addBlockParam(gpa, bb0, .f64);
+        const c = try f.addCall(gpa, bb0, .void, .nav, 43, sysv_cc, &.{ fmt, d0, d1 });
+        f.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(2);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_slice = emit_res.mir.instructions.items(.ops);
+        const data_slice = emit_res.mir.instructions.items(.data);
+        var call_idx: ?usize = null;
+        for (tags, ops_slice, 0..) |t, o, i| {
+            if (t == .call and o == .nav) {
+                call_idx = i;
+                break;
+            }
+        }
+        try testing.expect(call_idx != null and call_idx.? > 0);
+        const prev = call_idx.? - 1;
+        try testing.expectEqual(Mir.Inst.Tag.mov, tags[prev]);
+        try testing.expectEqual(Mir.Inst.Ops.ri_u, ops_slice[prev]);
+        try testing.expectEqual(Register.eax, data_slice[prev].ri.r1);
+        try testing.expectEqual(@as(u32, 2), data_slice[prev].ri.i);
+    }
+
+    // 3. Direct SysV varargs call with 10 FP args (8 in xmm0..xmm7 + 2 on stack) -> `mov $8, %eax` (NOT 10!).
+    {
+        var f = ir.Func.init("sysv_va_10fp", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.call_stack_bytes = 16;
+        f.call_stack_align = 16;
+        const bb0 = try f.addBlock(gpa);
+        const fmt = try f.addBlockParam(gpa, bb0, .ptr);
+        const d0 = try f.addBlockParam(gpa, bb0, .f64);
+        const d1 = try f.addBlockParam(gpa, bb0, .f64);
+        const d2 = try f.addBlockParam(gpa, bb0, .f64);
+        const d3 = try f.addBlockParam(gpa, bb0, .f64);
+        const d4 = try f.addBlockParam(gpa, bb0, .f64);
+        const d5 = try f.addBlockParam(gpa, bb0, .f64);
+        const d6 = try f.addBlockParam(gpa, bb0, .f64);
+        const d7 = try f.addBlockParam(gpa, bb0, .f64);
+        const d8 = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = d0, .b = d1 } });
+        const d9 = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = d2, .b = d3 } });
+
+        const sp0 = try f.appendInst(gpa, bb0, .call_arg_addr, .ptr, .{ .param_index = 0 });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sp0, .val = d8, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const sp1 = try f.appendInst(gpa, bb0, .call_arg_addr, .ptr, .{ .param_index = 8 });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sp1, .val = d9, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+
+        const c = try f.addCall(gpa, bb0, .void, .nav, 44, sysv_cc, &.{ fmt, d0, d1, d2, d3, d4, d5, d6, d7 });
+        f.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(8);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_slice = emit_res.mir.instructions.items(.ops);
+        const data_slice = emit_res.mir.instructions.items(.data);
+        var call_idx: ?usize = null;
+        for (tags, ops_slice, 0..) |t, o, i| {
+            if (t == .call and o == .nav) {
+                call_idx = i;
+                break;
+            }
+        }
+        try testing.expect(call_idx != null and call_idx.? > 0);
+        const prev = call_idx.? - 1;
+        try testing.expectEqual(Mir.Inst.Tag.mov, tags[prev]);
+        try testing.expectEqual(Mir.Inst.Ops.ri_u, ops_slice[prev]);
+        try testing.expectEqual(Register.eax, data_slice[prev].ri.r1);
+        try testing.expectEqual(@as(u32, 8), data_slice[prev].ri.i);
+    }
+
+    // 4. Indirect SysV varargs call where callee function pointer enters in `%rax` (param 0 of `.auto`):
+    //    `call *%reg` MUST NOT use `%rax`, and `mov $2, %eax` MUST sit immediately before `call`.
+    {
+        var f = ir.Func.init("sysv_va_indirect_rax", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const callee = try f.addBlockParam(gpa, bb0, .ptr); // arrives in %rax under .auto!
+        const fmt = try f.addBlockParam(gpa, bb0, .ptr);
+        const d0 = try f.addBlockParam(gpa, bb0, .f64);
+        const d1 = try f.addBlockParam(gpa, bb0, .f64);
+        const args = try f.addInstList(gpa, &.{ callee, fmt, d0, d1 });
+        _ = try f.appendInst(gpa, bb0, .call_indirect, .void, .{
+            .call = .{
+                .sym_kind = .nav,
+                .sym_id = 0,
+                .args = args,
+                .cc = sysv_cc,
+                .sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(2),
+            },
+        });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_slice = emit_res.mir.instructions.items(.ops);
+        const data_slice = emit_res.mir.instructions.items(.data);
+        var call_idx: ?usize = null;
+        for (tags, ops_slice, 0..) |t, o, i| {
+            if (t == .call and o == .r) {
+                call_idx = i;
+                break;
+            }
+        }
+        try testing.expect(call_idx != null and call_idx.? > 0);
+        const callee_reg = data_slice[call_idx.?].r.r1;
+        try testing.expect(callee_reg != .rax);
+        const prev = call_idx.? - 1;
+        try testing.expectEqual(Mir.Inst.Tag.mov, tags[prev]);
+        try testing.expectEqual(Mir.Inst.Ops.ri_u, ops_slice[prev]);
+        try testing.expectEqual(Register.eax, data_slice[prev].ri.r1);
+        try testing.expectEqual(@as(u32, 2), data_slice[prev].ri.i);
+
+        // Retpoline mode: `mov $2, %eax` immediately before `call __x86_indirect_thunk_*` (not rax!).
+        var emit_retp = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .use_retpoline_calls = true });
+        defer emit_retp.mir.deinit(gpa);
+        const rtags = emit_retp.mir.instructions.items(.tag);
+        const rops = emit_retp.mir.instructions.items(.ops);
+        const rdata = emit_retp.mir.instructions.items(.data);
+        var rcall_idx: ?usize = null;
+        for (rtags, rops, 0..) |t, o, i| {
+            if (t == .call and o == .extern_func) {
+                rcall_idx = i;
+                break;
+            }
+        }
+        try testing.expect(rcall_idx != null and rcall_idx.? > 0);
+        const thunk_name = std.mem.sliceTo(emit_retp.mir.string_bytes[@backingInt(rdata[rcall_idx.?].extern_func)..], 0);
+        try testing.expect(!std.mem.eql(u8, thunk_name, "__x86_indirect_thunk_rax"));
+        const rprev = rcall_idx.? - 1;
+        try testing.expectEqual(Mir.Inst.Tag.mov, rtags[rprev]);
+        try testing.expectEqual(Mir.Inst.Ops.ri_u, rops[rprev]);
+        try testing.expectEqual(Register.eax, rdata[rprev].ri.r1);
+        try testing.expectEqual(@as(u32, 2), rdata[rprev].ri.i);
+    }
+
+    // 5. ISel rejects `sysv_varargs_fp_count != .none` on non-SysV calls and when `fp_count < fp_i`.
+    {
+        var f = ir.Func.init("reject_auto_va", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, .ptr);
+        const c = try f.addCall(gpa, bb0, .void, .nav, 1, 0, &.{p0});
+        f.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(0);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, isel.select(gpa, &f, &cfg, .{}));
+    }
+    {
+        var f = ir.Func.init("reject_sysv_va_undercount", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, .ptr);
+        const d0 = try f.addBlockParam(gpa, bb0, .f64);
+        const d1 = try f.addBlockParam(gpa, bb0, .f64);
+        const c = try f.addCall(gpa, bb0, .void, .nav, 1, sysv_cc, &.{ p0, d0, d1 });
+        f.instPtr(c).data.call.sysv_varargs_fp_count = ir.SysVVarArgsFpCount.fromCount(1);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, isel.select(gpa, &f, &cfg, .{}));
+    }
+}
+
+test "Wave A Rank 3 (x86_64 isel + emit_mir): AllocSetAlloc zext chain lowers to cmp+jb and 32/64-bit shifts strip redundant masks" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+    const gvn = @import("../../gvn.zig");
+
+    // 1. AllocSetAlloc 8-instruction chain collapses to `cmp` + `jb` (zero `setcc`, zero `movzx`, zero `test`).
+    {
+        var f = ir.Func.init("allocset_cmp_jb", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const z0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const z0_8 = try f.addIconst(gpa, bb0, .i8, 0);
+        const c1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+        const z1 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = c1 } });
+        const c2 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = z1, .b = z0_32 } });
+        const z2 = try f.appendInst(gpa, bb0, .zext, .i8, .{ .un = .{ .a = c2 } });
+        const c3 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = z2, .b = z0_8 } });
+        _ = try f.addBrIf(gpa, bb0, c3, bb_t, &.{}, bb_e, &.{});
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 1);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const r2 = try f.addIconst(gpa, bb_e, .i64, 2);
+        _ = try f.addRet(gpa, bb_e, &.{r2});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_cmp = false;
+        var saw_jcc = false;
+        for (emit_res.mir.instructions.items(.tag)) |tag| {
+            try testing.expect(tag != .set);
+            try testing.expect(tag != .movzx);
+            try testing.expect(tag != .@"test");
+            if (tag == .cmp) saw_cmp = true;
+            if (tag == .j) saw_jcc = true;
+        }
+        try testing.expect(saw_cmp and saw_jcc);
+    }
+
+    // 2. 64-bit `shl(v, bit_and(cnt, 0x3f))` and 32-bit `shr_u(v, bit_and(cnt, 0x1f))` strip `and` (BMI2 & legacy).
+    for ([_]bool{ false, true }) |has_bmi2| {
+        var f = ir.Func.init("shift_strip_64_32", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const v64 = try f.addBlockParam(gpa, bb0, .i64);
+        const cnt64 = try f.addBlockParam(gpa, bb0, .i64);
+        const v32 = try f.addBlockParam(gpa, bb0, .i32);
+        const cnt32 = try f.addBlockParam(gpa, bb0, .i32);
+
+        const m3f = try f.addIconst(gpa, bb0, .i64, 0x3f);
+        const masked64 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = cnt64, .b = m3f } });
+        const s64 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = v64, .b = masked64 } });
+
+        // Chain: `zext(bit_and(trunc(cnt64 -> i8), 0x3f) -> i64)`
+        const tr8 = try f.appendInst(gpa, bb0, .trunc, .i8, .{ .un = .{ .a = cnt64 } });
+        const m3f_8 = try f.addIconst(gpa, bb0, .i8, 0x3f);
+        const masked8 = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = tr8, .b = m3f_8 } });
+        const zx64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = masked8 } });
+        const s64b = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = s64, .b = zx64 } });
+
+        const m1f = try f.addIconst(gpa, bb0, .i32, 0x1f);
+        const masked32 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = cnt32, .b = m1f } });
+        const s32 = try f.appendInst(gpa, bb0, .shr_s, .i32, .{ .bin = .{ .a = v32, .b = masked32 } });
+        const s32_ext = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = s32 } });
+        const res = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = s64b, .b = s32_ext } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_bmi2 = has_bmi2 });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        for (emit_res.mir.instructions.items(.tag)) |tag| {
+            try testing.expect(tag != .@"and");
+            try testing.expect(tag != .movzx);
+        }
+    }
+
+    // 3. Negative safety checks: 64-bit `& 0x1f`, 8-bit `& 0x7`, 16-bit `& 0xf`, and `trunc -> i1` MUST NOT strip!
+    {
+        // 3a. 64-bit `shl(v, cnt & 0x1f)` clears bit 5 -> MUST keep `and`!
+        var f = ir.Func.init("shift_keep_64_1f", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .i64);
+        const cnt = try f.addBlockParam(gpa, bb0, .i64);
+        const m1f = try f.addIconst(gpa, bb0, .i64, 0x1f);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = cnt, .b = m1f } });
+        const s = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = v, .b = masked } });
+        _ = try f.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_and = false;
+        for (emit_res.mir.instructions.items(.tag)) |tag| {
+            if (tag == .@"and") saw_and = true;
+        }
+        try testing.expect(saw_and);
+    }
+    {
+        // 3b. 8-bit `shl(v, cnt & 0x7)` MUST keep `and` (x86_64 masks 8-bit shifts by 31, not 7!).
+        var f = ir.Func.init("shift_keep_8_7", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .i8);
+        const cnt = try f.addBlockParam(gpa, bb0, .i8);
+        const m7 = try f.addIconst(gpa, bb0, .i8, 0x7);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = cnt, .b = m7 } });
+        const s = try f.appendInst(gpa, bb0, .shl, .i8, .{ .bin = .{ .a = v, .b = masked } });
+        _ = try f.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_and = false;
+        for (emit_res.mir.instructions.items(.tag)) |tag| {
+            if (tag == .@"and") saw_and = true;
+        }
+        try testing.expect(saw_and);
+    }
+    {
+        // 3c. 64-bit `shl(v, zext(trunc(cnt -> i1) -> i64))` MUST keep `and $1` (trunc_i1)!
+        var f = ir.Func.init("shift_keep_trunc_i1", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .i64);
+        const cnt = try f.addBlockParam(gpa, bb0, .i64);
+        const t1 = try f.appendInst(gpa, bb0, .trunc, .i1, .{ .un = .{ .a = cnt } });
+        const z64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = t1 } });
+        const s = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = v, .b = z64 } });
+        _ = try f.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_and = false;
+        for (emit_res.mir.instructions.items(.tag)) |tag| {
+            if (tag == .@"and") saw_and = true;
+        }
+        try testing.expect(saw_and);
     }
 }
