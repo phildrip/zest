@@ -1721,6 +1721,9 @@ const Emitter = struct {
     }
 
     fn emitGpuAtomic(self: *Emitter, w: *std.Io.Writer, indent: []const u8, iid: InstId, ty: ScalarType, at: anytype) InternalError!void {
+        if (at.flags.is_wg_uniform) {
+            return failWhy(self.opts, error.Unsupported, "workgroup-uniform gpu_atomic is AMDGCN-only");
+        }
         // Fail closed on float and 64-bit atomics for MSL 2.4 compatibility.
         if (ty != .i32) {
             return failWhy(self.opts, error.Unsupported, "MSL 2.4 atomics only support i32 (float/i64 atomics rejected)");

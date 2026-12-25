@@ -1830,6 +1830,7 @@ const Ctx = struct {
             .fexp,
             .f16_to_f32,
             .gpu_pack_f16x2,
+            .gpu_pk_fma_f16,
             => return error.Unsupported,
         }
     }
@@ -1867,7 +1868,7 @@ fn countInstUses(func: *const Func, iid: InstId, counts: []u32) void {
         .clz, .ctz, .popcnt, .bswap, .bit_reverse, .neg, .bit_not, .asm_barrier, .a64_xpaclri, .a64_capture_context, .a64_aesmc, .a64_aesimc, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp, .f16_to_f32, .zext, .sext, .trunc, .bitcast, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .float_cast, .ptr_to_int, .int_to_ptr => {
             counts[inst.data.un.a.index()] += 1;
         },
-        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+        .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             counts[inst.data.fma.a.index()] += 1;
             counts[inst.data.fma.b.index()] += 1;
             counts[inst.data.fma.c.index()] += 1;

@@ -552,7 +552,7 @@ pub fn computeKey(
             => {
                 hashU32(&h, @backingInt(inst.data.un.a));
             },
-            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+            .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 hashU32(&h, @backingInt(inst.data.fma.a));
                 hashU32(&h, @backingInt(inst.data.fma.b));
                 hashU32(&h, @backingInt(inst.data.fma.c));

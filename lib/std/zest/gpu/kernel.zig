@@ -25,6 +25,7 @@
 //!   fallback. `-OReleaseFast` compiles away the guards completely (zero overhead).
 
 const std = @import("../../std.zig");
+const builtin = @import("builtin");
 const pod = @import("../../zest.zig").pod;
 const intrinsics = @import("intrinsics.zig");
 
@@ -222,6 +223,28 @@ pub fn GlobalSlice(comptime T: type) type {
             }
             const base: [*]addrspace(.physical_storage_buffer) T = @ptrFromInt(self.addr);
             return @atomicRmw(T, &base[idx], .Add, val, .monotonic);
+        }
+
+        /// Workgroup-uniform global `u32` atomic add: thread 0 claims from global memory and
+        /// broadcasts the previous value to every thread in the workgroup (returning a
+        /// `.group_uniform` value safe to guard persistent-workgroup loops and barriers).
+        pub inline fn workgroupAtomicAdd(self: Self, idx: u32, val: u32) u32 {
+            comptime {
+                if (T != u32) @compileError("workgroupAtomicAdd requires GlobalSlice(u32)");
+            }
+            if (comptime builtin.cpu.arch == .spirv64) {
+                if (runtime_safety) {
+                    if (isValidGlobalAccess(T, self.addr, self.elem_count, idx)) {
+                        @setRuntimeSafety(false);
+                        const base: [*]addrspace(.physical_storage_buffer) u32 = @ptrFromInt(self.addr);
+                        return intrinsics.wgAtomicAdd(&base[idx], val);
+                    }
+                    return 0;
+                }
+                const base: [*]addrspace(.physical_storage_buffer) u32 = @ptrFromInt(self.addr);
+                return intrinsics.wgAtomicAdd(&base[idx], val);
+            }
+            return self.atomicAdd(idx, val);
         }
 
         /// Atomically computes `slot = @max(slot, val)` on global memory and returns the previous value.
@@ -738,6 +761,13 @@ pub const Dispatch = struct {
         return intrinsics.packF16x2(lo, hi);
     }
 
+    /// Packed 2×FP16 fused multiply-add (`lo = a_lo*b_lo + c_lo`, `hi = a_hi*b_hi + c_hi`).
+    /// Lowers to GFX9 `v_pk_fma_f16` on AMDGCN (`spirv64` kernel target); falls back to
+    /// exact IEEE-754 binary16 FMA in software on CPU/SimGpu.
+    pub inline fn pkFmaF16(a: u32, b: u32, c: u32) u32 {
+        return pkFmaF16Top(a, b, c);
+    }
+
     /// Executes one warp-synchronous Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
     /// step (`D = A * B + C`), returning the updated 4-lane FP32 accumulator fragment.
     ///
@@ -796,3 +826,48 @@ pub const Dispatch = struct {
         c3.* = intrinsics.mmaExtractF32(tok, 3);
     }
 };
+
+/// Packed 2×FP16 fused multiply-add (`lo = a_lo*b_lo + c_lo`, `hi = a_hi*b_hi + c_hi`)
+/// exposed at `std.zest.gpu.kernel.pkFmaF16`. Lowers directly to GFX9 `v_pk_fma_f16` on
+/// AMDGCN (`spirv64` kernel target) with an exact software fallback on CPU/SimGpu.
+pub inline fn pkFmaF16(a: u32, b: u32, c: u32) u32 {
+    return pkFmaF16Top(a, b, c);
+}
+
+inline fn fmaF16Exact(a: f16, b: f16, c: f16) u16 {
+    // Exact binary16 FMA via Boldo-Melquiond round-to-odd in f64 (zero double rounding):
+    // `p = f64(a) * f64(b)` is exact (<= 22 significand bits); Knuth TwoSum produces
+    // `s + e == p + c` exactly; nudging even `s` toward `sign(e)` makes `f16(s)` exact.
+    const af: f64 = @floatCast(a);
+    const bf: f64 = @floatCast(b);
+    const cf: f64 = @floatCast(c);
+    const p: f64 = af * bf;
+    const s: f64 = p + cf;
+    if (!std.math.isFinite(s)) return @bitCast(@as(f16, @floatCast(s)));
+    const v: f64 = s - p;
+    const e: f64 = (p - (s - v)) + (cf - v);
+    var bits: u64 = @bitCast(s);
+    if (e != 0.0 and s != 0.0 and (bits & 1) == 0) {
+        if ((e > 0.0) == (s > 0.0)) {
+            bits +%= 1;
+        } else {
+            bits -%= 1;
+        }
+    }
+    return @bitCast(@as(f16, @floatCast(@as(f64, @bitCast(bits)))));
+}
+
+inline fn pkFmaF16Top(a: u32, b: u32, c: u32) u32 {
+    if (comptime builtin.cpu.arch == .spirv64) {
+        return intrinsics.pkFmaF16(a, b, c);
+    }
+    const a_lo: f16 = @bitCast(@as(u16, @truncate(a)));
+    const a_hi: f16 = @bitCast(@as(u16, @truncate(a >> 16)));
+    const b_lo: f16 = @bitCast(@as(u16, @truncate(b)));
+    const b_hi: f16 = @bitCast(@as(u16, @truncate(b >> 16)));
+    const c_lo: f16 = @bitCast(@as(u16, @truncate(c)));
+    const c_hi: f16 = @bitCast(@as(u16, @truncate(c >> 16)));
+    const d_lo: u16 = fmaF16Exact(a_lo, b_lo, c_lo);
+    const d_hi: u16 = fmaF16Exact(a_hi, b_hi, c_hi);
+    return @as(u32, d_lo) | (@as(u32, d_hi) << 16);
+}

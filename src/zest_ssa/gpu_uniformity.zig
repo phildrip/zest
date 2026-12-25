@@ -82,6 +82,7 @@ pub const UniformityResult = struct {
                     .gpu_mma => if (cu == .divergent) return error.DivergentSubgroupOp,
                     .gpu_ldmatrix => if (cu == .divergent) return error.DivergentSubgroupOp,
                     .gpu_cp_async_ctl => if (cu == .divergent) return error.DivergentSubgroupOp,
+                    .gpu_atomic => if (inst.data.gpu_atomic.flags.is_wg_uniform) return error.DivergentWorkgroupBarrier,
                     else => {},
                 }
             }
@@ -135,7 +136,8 @@ fn intrinsicUniformity(inst: *const Inst) Uniformity {
             else => .subgroup_uniform,
         },
         // Warp MMA/ldmatrix outputs are per-lane matrix fragments, so tokens and extracted lanes are divergent.
-        .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
+        .gpu_atomic => if (inst.data.gpu_atomic.flags.is_wg_uniform) .group_uniform else .divergent,
+        .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .atomic_rmw, .atomic_cmpxchg, .vload_ext, .call, .call_indirect, .call_ret2 => .divergent,
         .load => switch (inst.data.load.flags.addr_space) {
             .push_constant => .grid_uniform,
             .global, .shared, .generic, .private => .divergent,

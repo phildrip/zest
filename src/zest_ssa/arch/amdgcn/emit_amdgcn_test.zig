@@ -456,16 +456,46 @@ test "amdgcn: ELF64 .hsaco format, kernel descriptor, and negative guard tests" 
         }));
     }
 
-    // 5. Reject unsupported op (`gpu_atomic`).
+    // 5. Reject unsupported `gpu_atomic` variants (`.xchg`, `.i64`, `.shared`).
     {
-        var f = Func.init("bad_atomic", gpu_target);
+        var f = Func.init("bad_atomic_op", gpu_target);
         defer f.deinit(gpa);
         const bb0 = try f.addBlock(gpa);
         const p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
         const one = try f.addIconst(gpa, bb0, .i32, 1);
         var fl = globalMemFlags(4);
         fl.is_atomic = true;
-        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = p, .val = one } });
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .xchg, .flags = fl, .ptr = p, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+    {
+        var f = Func.init("bad_atomic_i64", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        var fl = globalMemFlags(8);
+        fl.is_atomic = true;
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i64, .{ .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = p, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+    {
+        var f = Func.init("bad_atomic_shared", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const fl: ir.MemFlags = .{ .align_log2 = 2, .addr_space = .shared, .is_atomic = true };
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = sp, .val = one } });
         _ = try f.addRet(gpa, bb0, &.{});
         try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
             .workgroup_size = .{ 64, 1, 1 },
@@ -3864,4 +3894,353 @@ test "amdgcn: v_cvt_f32_f16 encoding matches gfx90c" {
     const enc = emit_amdgcn.enc;
     try testing.expectEqual(@as(u32, 0x7e02_1700), enc.vop1(enc.Vop1.cvt_f32_f16, 1, enc.vgpr(0)));
     try testing.expectEqual(@as(u32, 0x7e02_1600), enc.vop1(enc.Vop1.cvt_f32_f16, 1, enc.sgpr(0)));
+}
+
+test "amdgcn: global_atomic_add encoding and hsaco emission match gfx90c" {
+    const enc = emit_amdgcn.enc;
+    // Verified against `llvm-mc -triple=amdgcn -mcpu=gfx90c -show-encoding`.
+    try testing.expectEqual([2]u32{ 0xdd0b8000, 0x027f0300 }, enc.globalAtomic(enc.Global.atomic_add, 2, 0, 3, 0x7f, 0, true, true));
+    try testing.expectEqual([2]u32{ 0xdd0b8000, 0x02040300 }, enc.globalAtomic(enc.Global.atomic_add, 2, 0, 3, 4, 0, true, true));
+    try testing.expectEqual([2]u32{ 0xdd0b8010, 0x02040300 }, enc.globalAtomic(enc.Global.atomic_add, 2, 0, 3, 4, 16, true, true));
+    try testing.expectEqual([2]u32{ 0xdd0b9ffc, 0x02040300 }, enc.globalAtomic(enc.Global.atomic_add, 2, 0, 3, 4, -4, true, true));
+    try testing.expectEqual([2]u32{ 0xdd098000, 0x02040300 }, enc.globalAtomic(enc.Global.atomic_add, 2, 0, 3, 4, 0, true, false));
+
+    // Full SSA -> .hsaco compile check: both returned old value AND discarded return value.
+    const gpa = testing.allocator;
+    var f = Func.init("atomic_add_u32", gpu_target);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    const bb_then = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const q_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+    const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+    const is0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = c0 } });
+    _ = try f.addBrIf(gpa, bb0, is0, bb_then, &.{}, bb_exit, &.{});
+
+    var fl = globalMemFlags(4);
+    fl.is_atomic = true;
+    const old = try f.appendInst(gpa, bb_then, .gpu_atomic, .i32, .{
+        .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = q_ptr, .val = c1 },
+    });
+    _ = try f.appendInst(gpa, bb_then, .store, .void, .{
+        .store = .{ .ptr = out_ptr, .val = old, .off = 0, .flags = globalMemFlags(4) },
+    });
+    // Also exercise discarded return value (dst.kind == .none).
+    _ = try f.appendInst(gpa, bb_then, .gpu_atomic, .i32, .{
+        .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = q_ptr, .val = c1 },
+    });
+    _ = try f.addJmp(gpa, bb_then, bb_exit, &.{});
+    _ = try f.addRet(gpa, bb_exit, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 16,
+        .entry_name = "atomic_add_u32",
+    });
+    defer compiled.deinit(gpa);
+    var parsed = try kfd.parseHsaco(gpa, compiled.hsaco);
+    defer parsed.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), parsed.kernels[0].kernel.private_segment_size);
+
+    // Inspect emitted words: must contain 2 `global_atomic_add ... glc slc`
+    // immediately followed by `s_waitcnt vmcnt(0)`.
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    const wait_vm0 = enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0, 7, 0xf));
+    var found_atomics: usize = 0;
+    var i: usize = 0;
+    while (i + 2 < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 & 0xffff_e000) == 0xdd0b_8000) {
+            const w_wait = std.mem.readInt(u32, text[(i + 2) * 4 ..][0..4], .little);
+            try testing.expectEqual(wait_vm0, w_wait);
+            found_atomics += 1;
+            i += 2;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), found_atomics);
+}
+
+test "amdgcn: v_pk_fma_f16 encoding and hsaco emission match gfx90c" {
+    const enc = emit_amdgcn.enc;
+    // Verified against `llvm-mc -triple=amdgcn -mcpu=gfx90c -show-encoding`.
+    try testing.expectEqual([2]u32{ 0xd38e4002, 0x1c0e0300 }, enc.vop3pPkFmaF16(2, enc.vgpr(0), enc.vgpr(1), enc.vgpr(3)));
+    try testing.expectEqual([2]u32{ 0xd38e4002, 0x18120300 }, enc.vop3pPkFmaF16(2, enc.vgpr(0), enc.vgpr(1), enc.sgpr(4)));
+    try testing.expectEqual([2]u32{ 0xd38e4002, 0x1c0e0204 }, enc.vop3pPkFmaF16(2, enc.sgpr(4), enc.vgpr(1), enc.vgpr(3)));
+    try testing.expectEqual([2]u32{ 0xd38e4002, 0x1c0e0280 }, enc.vop3pPkFmaF16(2, enc.src_zero, enc.vgpr(1), enc.vgpr(3)));
+    try testing.expectEqual([2]u32{ 0xd38e4002, 0x1a020300 }, enc.vop3pPkFmaF16(2, enc.vgpr(0), enc.vgpr(1), enc.src_zero));
+
+    // Full SSA -> .hsaco compile check with `gpu_pk_fma_f16` inside a loop and with 0xf0..0xf7 const.
+    const gpa = testing.allocator;
+    var f = Func.init("pk_fma_f16_kern", gpu_target);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const a_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const b_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const c_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 16 });
+    const n_val = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 24 });
+    const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+    const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+    const c_fp32_one = try f.addIconst(gpa, bb0, .i32, 0x3f80_0000);
+    const tid64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } });
+    const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+    const off = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_64 } });
+    const ap = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = a_ptr, .b = off } });
+    const bp = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = b_ptr, .b = off } });
+    const cp = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = c_ptr, .b = off } });
+    const av = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = ap, .off = 0, .flags = globalMemFlags(4) } });
+    const bv = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = bp, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+    const iv = try f.addBlockParam(gpa, bb_hdr, .i32);
+    const acc = try f.addBlockParam(gpa, bb_hdr, .i32);
+    const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n_val } });
+    _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+    const acc1 = try f.appendInst(gpa, bb_body, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = av, .b = bv, .c = acc } });
+    // Also exercise raw 0x3f80_0000 (inline code 242 / 0xf2) operand safety.
+    const acc2 = try f.appendInst(gpa, bb_body, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = c_fp32_one, .b = bv, .c = acc1 } });
+    const next_i = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = iv, .b = c1 } });
+    _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_i, acc2 });
+
+    _ = try f.appendInst(gpa, bb_exit, .store, .void, .{
+        .store = .{ .ptr = cp, .val = acc, .off = 0, .flags = globalMemFlags(4) },
+    });
+    _ = try f.addRet(gpa, bb_exit, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 28,
+        .entry_name = "pk_fma_f16_kern",
+    });
+    defer compiled.deinit(gpa);
+    var parsed = try kfd.parseHsaco(gpa, compiled.hsaco);
+    defer parsed.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), parsed.kernels[0].kernel.private_segment_size);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var pk_fma_count: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 & 0xffff_ff00) == 0xd38e_4000) {
+            pk_fma_count += 1;
+            i += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), pk_fma_count);
+}
+
+test "amdgcn: workgroupAtomicAdd reserves LDS broadcast slot, stays group_uniform, and rejects 2D wg" {
+    const gpa = testing.allocator;
+    var f = Func.init("wg_atomic_loop", gpu_target);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const q_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const limit = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+    _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+    var fl = globalMemFlags(4);
+    fl.is_atomic = true;
+    fl.is_wg_uniform = true;
+    const tile_id = try f.appendInst(gpa, bb_hdr, .gpu_atomic, .i32, .{
+        .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = q_ptr, .val = c1 },
+    });
+    const cont = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tile_id, .b = limit } });
+    _ = try f.addBrIf(gpa, bb_hdr, cont, bb_body, &.{}, bb_exit, &.{});
+
+    // A workgroup barrier inside the loop MUST pass uniformity verification.
+    _ = try f.appendInst(gpa, bb_body, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+    _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{});
+    _ = try f.addRet(gpa, bb_exit, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 256, 1, 1 },
+        .push_const_size = 12,
+        .entry_name = "wg_atomic_loop",
+    });
+    defer compiled.deinit(gpa);
+    try testing.expectEqual(@as(u32, 4), compiled.group_segment_size);
+
+    // 2D workgroup must be rejected because `local_id_x == 0` is not unique per workgroup.
+    try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+        .workgroup_size = .{ 16, 16, 1 },
+        .push_const_size = 12,
+        .entry_name = "wg_atomic_loop",
+    }));
+
+    // Calling workgroupAtomicAdd inside a divergent branch must be rejected.
+    var f_div = Func.init("wg_atomic_div", gpu_target);
+    defer f_div.deinit(gpa);
+    const d0 = try f_div.addBlock(gpa);
+    const d_then = try f_div.addBlock(gpa);
+    const d_exit = try f_div.addBlock(gpa);
+    const dq = try f_div.appendInst(gpa, d0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const dtid = try f_div.appendInst(gpa, d0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const dc0 = try f_div.addIconst(gpa, d0, .i32, 0);
+    const dc1 = try f_div.addIconst(gpa, d0, .i32, 1);
+    const dis0 = try f_div.appendInst(gpa, d0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = dtid, .b = dc0 } });
+    _ = try f_div.addBrIf(gpa, d0, dis0, d_then, &.{}, d_exit, &.{});
+    _ = try f_div.appendInst(gpa, d_then, .gpu_atomic, .i32, .{
+        .gpu_atomic = .{ .op = .add, .flags = fl, .ptr = dq, .val = dc1 },
+    });
+    _ = try f_div.addJmp(gpa, d_then, d_exit, &.{});
+    _ = try f_div.addRet(gpa, d_exit, &.{});
+    try testing.expectError(error.DivergentWorkgroupBarrier, emit_amdgcn.emitHsaco(gpa, &f_div, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 8,
+    }));
+}
+
+test "amdgcn: scheduleBlockLoads treats gpu_atomic as barrier (does not hoist later load)" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("atomic_load_barrier", gpu_target);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+
+    const p1 = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const p2 = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const out = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 16 });
+    const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const tid64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } });
+    const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+    const off = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4 } });
+    const q1 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p1, .b = off } });
+    const q2 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p2, .b = off } });
+    const qo = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out, .b = off } });
+    const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+
+    const v1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = q1, .off = 0, .flags = globalMemFlags(4) } });
+    var afl = globalMemFlags(4);
+    afl.is_atomic = true;
+    const old = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = afl, .ptr = q2, .val = c1 } });
+    const v2 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = q2, .off = 0, .flags = globalMemFlags(4) } });
+    const s1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = v1, .b = old } });
+    const s2 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s1, .b = v2 } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = qo, .val = s2, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 24,
+        .entry_name = "atomic_load_barrier",
+    });
+    defer compiled.deinit(gpa);
+
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var first_load_idx: ?usize = null;
+    var atomic_idx: ?usize = null;
+    var second_load_idx: ?usize = null;
+    var i: usize = 0;
+    while (i + 1 < n_words) : (i += 1) {
+        const w0 = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w0 & 0xffff_e000) == 0xdd0b_8000) {
+            if (atomic_idx == null) atomic_idx = i;
+            i += 1;
+        } else if (((w0 >> 26) == 0b110111) and (((w0 >> 18) & 0xff) == enc.Global.load_dword)) {
+            if (first_load_idx == null) first_load_idx = i else if (second_load_idx == null) second_load_idx = i;
+            i += 1;
+        }
+    }
+    try testing.expect(first_load_idx != null);
+    try testing.expect(atomic_idx != null);
+    try testing.expect(second_load_idx != null);
+    try testing.expect(first_load_idx.? < atomic_idx.?);
+    try testing.expect(atomic_idx.? < second_load_idx.?);
+}
+
+test "amdgcn: coalesceLoopAccums does not clobber hp live on internal loop edge" {
+    const gpa = testing.allocator;
+    const enc = emit_amdgcn.enc;
+    var f = Func.init("no_coalesce_internal_edge", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_arm_a = try f.addBlock(gpa);
+    const bb_arm_b = try f.addBlock(gpa);
+    const bb_merge = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+    const bb_after = try f.addBlock(gpa);
+
+    const out_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const n_val = try f.appendInst(gpa, bb_entry, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const tid = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+    const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+    const c1f = try f.addFconst(gpa, bb_entry, .f32, 1.0);
+    const c0f = try f.addFconst(gpa, bb_entry, .f32, 0.0);
+    const tid64 = try f.appendInst(gpa, bb_entry, .zext, .i64, .{ .un = .{ .a = tid } });
+    const c4 = try f.addIconst(gpa, bb_entry, .i64, 4);
+    const off = try f.appendInst(gpa, bb_entry, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4 } });
+    const op = try f.appendInst(gpa, bb_entry, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = off } });
+    _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{ c0, c0f });
+
+    const iv = try f.addBlockParam(gpa, bb_hdr, .i32);
+    const hp = try f.addBlockParam(gpa, bb_hdr, .f32);
+    const loop_cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n_val } });
+    _ = try f.addBrIf(gpa, bb_hdr, loop_cond, bb_body, &.{}, bb_exit, &.{});
+
+    const cand = try f.appendInst(gpa, bb_body, .fadd, .f32, .{ .bin = .{ .a = hp, .b = c1f } });
+    const cond2 = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = iv, .b = c0 } });
+    _ = try f.addBrIf(gpa, bb_body, cond2, bb_arm_a, &.{}, bb_arm_b, &.{});
+
+    // `arm_a` passes the OLD `hp` to an internal merge block AFTER `cand` has already executed!
+    // `arm_b` falls through to `bb_merge` which loops back passing `cand`, so without the
+    // internal-edge guard in `coalesceLoopAccums`, `cand` would overwrite `hp` in place.
+    _ = try f.addJmp(gpa, bb_arm_a, bb_merge, &.{hp});
+    _ = try f.addJmp(gpa, bb_arm_b, bb_merge, &.{c0f});
+
+    const merged = try f.addBlockParam(gpa, bb_merge, .f32);
+    _ = try f.appendInst(gpa, bb_merge, .store, .void, .{ .store = .{ .ptr = op, .val = merged, .off = 0, .flags = globalMemFlags(4) } });
+    const next_iv = try f.appendInst(gpa, bb_merge, .add, .i32, .{ .bin = .{ .a = iv, .b = c1 } });
+    _ = try f.addJmp(gpa, bb_merge, bb_hdr, &.{ next_iv, cand });
+
+    _ = try f.addJmp(gpa, bb_exit, bb_after, &.{hp});
+    const final_v = try f.addBlockParam(gpa, bb_after, .f32);
+    _ = try f.appendInst(gpa, bb_after, .store, .void, .{ .store = .{ .ptr = op, .val = final_v, .off = 0, .flags = globalMemFlags(4) } });
+    _ = try f.addRet(gpa, bb_after, &.{});
+
+    var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+        .workgroup_size = .{ 64, 1, 1 },
+        .push_const_size = 12,
+        .entry_name = "no_coalesce_internal_edge",
+    });
+    defer compiled.deinit(gpa);
+
+    // Every emitted `v_add_f32` (cand = hp + 1.0) must NOT write directly into its source VGPR `hp`.
+    const text = compiled.hsaco[0x200 .. 0x200 + compiled.code_bytes];
+    const n_words = text.len / 4;
+    var saw_fadd = false;
+    var i: usize = 0;
+    while (i < n_words) : (i += 1) {
+        const w = std.mem.readInt(u32, text[i * 4 ..][0..4], .little);
+        if ((w >> 25) == enc.Vop2.add_f32) {
+            const vdst: u8 = @intCast((w >> 17) & 0xff);
+            const vsrc1: u8 = @intCast((w >> 9) & 0xff);
+            const src0: u9 = @intCast(w & 0x1ff);
+            saw_fadd = true;
+            try testing.expect(vdst != vsrc1);
+            if (src0 >= 256) try testing.expect(vdst != @as(u8, @intCast(src0 - 256)));
+        }
+    }
+    try testing.expect(saw_fadd);
 }

@@ -107,6 +107,7 @@ fn isPureForGvn(op: Opcode) bool {
         .fexp,
         .f16_to_f32,
         .gpu_pack_f16x2,
+        .gpu_pk_fma_f16,
         .fmin,
         .fmax,
         .icmp,
@@ -354,8 +355,8 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .b = inst.data.select.t.index(),
             .c = inst.data.select.f.index(),
         },
-        .fma => .{
-            .op = .fma,
+        .fma, .gpu_pk_fma_f16 => .{
+            .op = inst.op,
             .ty = inst.ty,
             .a = inst.data.fma.a.index(),
             .b = inst.data.fma.b.index(),

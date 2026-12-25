@@ -346,6 +346,13 @@ pub const enc = struct {
         pub const store_dword: u8 = 0x1c;
         pub const store_dwordx2: u8 = 0x1d;
         pub const store_dwordx4: u8 = 0x1f;
+        pub const atomic_add: u8 = 0x42;
+    };
+
+    /// VOP3P packed-math opcodes (`bits 22..16` of word 0, verified against `llvm-mc -mcpu=gfx90c`).
+    pub const Vop3p = struct {
+        pub const pk_fma_f16: u7 = 0x0e;
+        pub const pk_add_f16: u7 = 0x0f;
     };
 
     /// DS (LDS) opcodes (`bits 24..17` of word 0, `gds = 0`, verified against `llvm-mc -mcpu=gfx90c`).
@@ -530,6 +537,67 @@ pub const enc = struct {
         return .{ w0, w1 };
     }
 
+    /// Encodes a 64-bit `FLAT_GLOBAL` atomic RMW instruction (`seg = 0b10`, signed 13-bit offset).
+    ///
+    /// On GFX9 (`gfx90c`), `glc=true` returns the pre-op value in `vdst` and bypasses L1 to
+    /// coherent L2; `slc=true` forces system-level coherence for CPU `lock xadd` <-> GPU
+    /// `global_atomic_add` visibility across `/dev/kfd` coherent userptr mappings.
+    pub inline fn globalAtomic(
+        op: u8,
+        vdst: u8,
+        vaddr: u8,
+        vdata: u8,
+        saddr: u7,
+        offset: i13,
+        glc: bool,
+        slc: bool,
+    ) [2]u32 {
+        const off_u13: u13 = @bitCast(offset);
+        const w0: u32 = (0b110111 << 26) |
+            (@as(u32, op) << 18) |
+            (@as(u32, @intFromBool(slc)) << 17) |
+            (@as(u32, @intFromBool(glc)) << 16) |
+            (0b10 << 14) |
+            @as(u32, off_u13);
+        const w1: u32 = (@as(u32, vdst) << 24) |
+            (@as(u32, saddr) << 16) |
+            (@as(u32, vdata) << 8) |
+            @as(u32, vaddr);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit GFX9 VOP3P packed-math instruction (`prefix = 0b110100111`, no literals).
+    ///
+    /// `op_sel[2:0]` selects low/high 16-bit half for the low output lane; `op_sel_hi[2:0]`
+    /// selects low/high 16-bit half for the high output lane (split across `w0[14]` and `w1[28:27]`).
+    pub inline fn vop3p(
+        op: u7,
+        vdst: u8,
+        src0: u9,
+        src1: u9,
+        src2: u9,
+        op_sel: u3,
+        op_sel_hi: u3,
+    ) [2]u32 {
+        assert(src0 != src_literal and src1 != src_literal and src2 != src_literal);
+        const w0: u32 = (0b110100111 << 23) |
+            (@as(u32, op) << 16) |
+            (@as(u32, (op_sel_hi >> 2) & 1) << 14) |
+            (@as(u32, op_sel) << 11) |
+            @as(u32, vdst);
+        const w1: u32 = (@as(u32, (op_sel_hi >> 1) & 1) << 28) |
+            (@as(u32, op_sel_hi & 1) << 27) |
+            (@as(u32, src2) << 18) |
+            (@as(u32, src1) << 9) |
+            @as(u32, src0);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes GFX9 `v_pk_fma_f16 vdst, src0, src1, src2` with default `(lo*lo+lo, hi*hi+hi)` lane select.
+    pub inline fn vop3pPkFmaF16(vdst: u8, src0: u9, src1: u9, src2: u9) [2]u32 {
+        return vop3p(Vop3p.pk_fma_f16, vdst, src0, src1, src2, 0b000, 0b111);
+    }
+
     /// Encodes a 64-bit GCN5 DS (LDS) read instruction (`gds = 0`, unsigned 16-bit byte offset).
     ///
     /// Why: On `gfx90c` (GCN5), DS instructions address the flat 64 KiB workgroup LDS byte
@@ -632,6 +700,7 @@ pub fn emitHsaco(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError
 const SharedLayout = struct {
     slot_offsets: []u32,
     total_bytes: u32,
+    wg_bcast_off: u32 = 0,
 
     fn deinit(self: *SharedLayout, gpa: Allocator) void {
         gpa.free(self.slot_offsets);
@@ -670,13 +739,26 @@ fn layoutSharedSlots(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitE
         offsets[i] = @intCast(base);
         cursor = end;
     }
-    const total = std.mem.alignForward(u64, cursor, 4);
+    var need_wg_bcast = false;
+    for (func.insts.items) |inst| {
+        if (inst.op == .gpu_atomic and inst.data.gpu_atomic.flags.is_wg_uniform) {
+            need_wg_bcast = true;
+            break;
+        }
+    }
+    var total = std.mem.alignForward(u64, cursor, 4);
+    var wg_bcast_off: u32 = 0;
+    if (need_wg_bcast) {
+        wg_bcast_off = @intCast(total);
+        total += 4;
+    }
     if (total > max_lds_bytes) {
         return failWhy(opts, error.Unsupported, "LDS exceeds 65536 bytes");
     }
     return .{
         .slot_offsets = offsets,
         .total_bytes = @intCast(total),
+        .wg_bcast_off = wg_bcast_off,
     };
 }
 
@@ -982,6 +1064,15 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, ptr_is_shared: []cons
                         return failWhy(opts, error.Unsupported, "f16_to_f32 requires i16/i32 -> f32");
                     }
                 },
+                .gpu_pk_fma_f16 => {
+                    if (inst.ty != .i32 or
+                        func.instConst(inst.data.fma.a).ty != .i32 or
+                        func.instConst(inst.data.fma.b).ty != .i32 or
+                        func.instConst(inst.data.fma.c).ty != .i32)
+                    {
+                        return failWhy(opts, error.Unsupported, "gpu_pk_fma_f16 requires i32 operands and result");
+                    }
+                },
                 .float_to_int_s, .float_to_int_u => {
                     const a_ty = func.instConst(inst.data.un.a).ty;
                     if (a_ty != .f32 or inst.ty != .i32) {
@@ -1045,6 +1136,15 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, ptr_is_shared: []cons
                 .gpu_subgroup => {
                     if (inst.ty != .f32 or (inst.data.gpu_subgroup.op != .fadd and inst.data.gpu_subgroup.op != .fmax and inst.data.gpu_subgroup.op != .fmin)) {
                         return failWhy(opts, error.Unsupported, "only gpu_subgroup(.fadd/.fmax/.fmin) f32 supported");
+                    }
+                },
+                .gpu_atomic => {
+                    const at = inst.data.gpu_atomic;
+                    if (at.op != .add or inst.ty != .i32 or at.flags.addr_space != .global or ptr_is_shared[at.ptr.index()]) {
+                        return failWhy(opts, error.Unsupported, "gfx90c gpu_atomic supports only global i32 .add");
+                    }
+                    if (at.flags.is_wg_uniform and !is_1d_wg) {
+                        return failWhy(opts, error.Unsupported, "workgroupAtomicAdd requires 1D workgroup_size");
                     }
                 },
                 .ret => {
@@ -1124,6 +1224,7 @@ const Compiler = struct {
     uni: *const gpu_uniformity.UniformityResult,
     shared_slot_offsets: []const u32,
     group_segment_size: u32,
+    wg_bcast_lds_off: u32,
     ptr_is_shared: []const bool,
     opts: EmitOptions,
 
@@ -1340,6 +1441,7 @@ const Compiler = struct {
             .uni = uni,
             .shared_slot_offsets = shared_layout.slot_offsets,
             .group_segment_size = shared_layout.total_bytes,
+            .wg_bcast_lds_off = shared_layout.wg_bcast_off,
             .ptr_is_shared = ptr_is_shared,
             .opts = opts,
             .num_insts = num_insts,
@@ -1578,6 +1680,7 @@ const Compiler = struct {
                         else => true,
                     },
                     .gpu_subgroup => true,
+                    .gpu_atomic => !inst.data.gpu_atomic.flags.is_wg_uniform,
                     .load => self.ptr_is_shared[inst.data.load.ptr.index()] or
                         inst.data.load.flags.is_atomic or
                         inst.data.load.flags.is_volatile,
@@ -1838,7 +1941,8 @@ const Compiler = struct {
                 }
                 const force_vgpr = self.val_wave_div[iid.index()] or
                     switch (inst.op) {
-                        .gpu_subgroup, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u, .fsqrt, .fexp, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fmin, .fmax, .div_u, .rem_u => true,
+                        .gpu_subgroup, .gpu_pk_fma_f16, .int_to_float_s, .int_to_float_u, .f16_to_f32, .float_to_int_s, .float_to_int_u, .fsqrt, .fexp, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fmin, .fmax, .div_u, .rem_u => true,
+                        .gpu_atomic => !inst.data.gpu_atomic.flags.is_wg_uniform,
                         .mul => inst.ty == .i64,
                         .gpu_builtin => switch (inst.data.gpu_builtin) {
                             .global_id_x, .local_id_x, .subgroup_lane_id, .subgroup_id => true,
@@ -1944,10 +2048,10 @@ const Compiler = struct {
     /// each `global_load` with its immediate consumer (`load x0; sum += x0; load x1; ...`),
     /// serializing DRAM fetches into 1-to-1 `s_waitcnt vmcnt(0)` stalls. Partitioning each
     /// basic block at memory/control barriers (`store`, `gpu_barrier`, `gpu_subgroup`,
-    /// `.shared` loads, uniform SGPR loads) and hoisting up to `max_hoist_window` independent
-    /// vector `global_load`s (along with their pure address chains) ahead of consumers unlocks
-    /// hardware memory-level parallelism and deferred `s_waitcnt vmcnt(N)` without blowing up
-    /// VGPR pressure.
+    /// `gpu_atomic`, `.shared` loads, uniform SGPR loads) and hoisting up to `max_hoist_window`
+    /// independent vector `global_load`s (along with their pure address chains) ahead of
+    /// consumers unlocks hardware memory-level parallelism and deferred `s_waitcnt vmcnt(N)`
+    /// without blowing up VGPR pressure.
     fn scheduleBlockLoads(self: *Compiler) Allocator.Error!void {
         const max_hoist_window: u32 = 8;
         const max_addr_chain_ops: usize = 24;
@@ -1988,14 +2092,14 @@ const Compiler = struct {
 
             var seg_start: usize = 0;
             while (seg_start < non_term_len) {
-                // Find end of pure segment (stop at any store, barrier, subgroup, shared/uniform load, or trap).
+                // Find end of pure segment (stop at any store, barrier, subgroup, atomic, shared/uniform load, or trap).
                 var seg_end: usize = seg_start;
                 var vload_count: usize = 0;
                 while (seg_end < non_term_len) : (seg_end += 1) {
                     const iid = orig[seg_end];
                     const inst = self.func.instConst(iid);
                     const is_barrier = switch (inst.op) {
-                        .store, .gpu_barrier, .gpu_subgroup, .trap, .unreach => true,
+                        .store, .gpu_barrier, .gpu_subgroup, .gpu_atomic, .trap, .unreach => true,
                         .load => self.ptr_is_shared[inst.data.load.ptr.index()] or
                             !self.val_is_vgpr[iid.index()] or
                             inst.data.load.flags.is_atomic or
@@ -3150,7 +3254,7 @@ const Compiler = struct {
     /// is hardware-safe in place (no multi-instruction read-after-write hazard).
     fn isInPlaceVgpr32Alu(op: ir.Opcode) bool {
         return switch (op) {
-            .fadd, .fsub, .fmul, .fmin, .fmax, .fma, .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s => true,
+            .fadd, .fsub, .fmul, .fmin, .fmax, .fma, .gpu_pk_fma_f16, .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s => true,
             else => false,
         };
     }
@@ -3247,7 +3351,7 @@ const Compiler = struct {
                 const hp_ty = self.func.instConst(hdr_id).ty;
                 if (!self.val_is_vgpr[hp] or hp_ty == .i64 or hp_ty == .ptr or hp_ty == .i1) continue;
                 if (claimed_hdr[hp] or coalesce_target[hp] != none_u32) continue;
-                if (testBit(exit_live_in, hp)) continue;
+                const hp_exit_live = testBit(exit_live_in, hp);
 
                 // Candidate A: single non-terminator ALU update `next_p = op(hdr_p, ...)` in loop `li`.
                 var next_p_opt: ?u32 = null;
@@ -3281,6 +3385,7 @@ const Compiler = struct {
                             hp_slot: usize,
                             hp: u32,
                             cand: u32,
+                            hp_exit_live: bool,
                             ok: *bool,
                             saw_cand: *bool,
                             acc_hp: *u32,
@@ -3295,6 +3400,7 @@ const Compiler = struct {
                             .hp_slot = hp_idx,
                             .hp = hp,
                             .cand = cand,
+                            .hp_exit_live = hp_exit_live,
                             .ok = &back_ok,
                             .saw_cand = &saw_back_cand,
                             .acc_hp = &accounted_hp_edges,
@@ -3327,16 +3433,31 @@ const Compiler = struct {
                                             }
                                         }
                                     } else if (tgt == x.exit_b) {
+                                        // If `hp` is live-in to `exit_bb` implicitly, any exit
+                                        // edge reached after `cand` overwrote `hp` would observe
+                                        // the clobbered next-iteration value.
+                                        if (x.hp_exit_live and x.src_term_pos >= x.cand_pos) {
+                                            x.ok.* = false;
+                                        }
                                         for (args) |aid| {
                                             if (aid.index() == x.hp) x.acc_hp.* += 1;
                                             if (aid.index() == x.cand) x.acc_cand.* += 1;
+                                        }
+                                    } else {
+                                        // Any internal loop edge carrying old `hp` or `cand` (e.g.
+                                        // `arm_a -> inner_merge(hp)` after `cand` executes) would
+                                        // observe the clobbered register if `cand` overwrote `hp`.
+                                        for (args) |aid| {
+                                            if (aid.index() == x.hp or aid.index() == x.cand) {
+                                                x.ok.* = false;
+                                            }
                                         }
                                     }
                                 }
                             }.cb);
                         }
                         if (back_ok and saw_back_cand and
-                            accounted_hp_edges == edge_use_count[hp] and
+                            (hp_exit_live or accounted_hp_edges == edge_use_count[hp]) and
                             accounted_cand_edges == edge_use_count[cand])
                         {
                             next_p_opt = cand;
@@ -3349,7 +3470,8 @@ const Compiler = struct {
                 var exit_conflict = false;
                 const next_pos: u32 = if (next_p_opt) |np| self.inst_pos[np] else std.math.maxInt(u32);
 
-                for (exit_params, 0..) |ep_id, ep_idx| {
+                if (!hp_exit_live) {
+                    for (exit_params, 0..) |ep_id, ep_idx| {
                     const ep = ep_id.index();
                     var ep_uses_pair = false;
                     var ep_all_valid = true;
@@ -3418,6 +3540,7 @@ const Compiler = struct {
                             }
                         }
                     }
+                }
                 }
 
                 if (exit_conflict) continue;
@@ -4314,6 +4437,21 @@ const Compiler = struct {
                 const w = enc.vop3a(enc.Vop3.fma_f32, dst.reg, av, bv, cv);
                 try self.code.appendSlice(self.gpa, &w);
             },
+            .gpu_pk_fma_f16 => {
+                // Move all three operands into VGPRs so VOP3P never hits constant-bus limits
+                // or GFX9 FP16 inline-constant reinterpretation on raw 32-bit bit patterns.
+                const a = self.locs[inst.data.fma.a.index()];
+                const b = self.locs[inst.data.fma.b.index()];
+                const c = self.locs[inst.data.fma.c.index()];
+                try self.waitLoc(a);
+                try self.waitLoc(b);
+                try self.waitLoc(c);
+                const av = try self.toVgpr32(a, self.sc_v0);
+                const bv = try self.toVgpr32(b, self.sc_v0 + 1);
+                const cv = try self.toVgpr32(c, self.sc_v1);
+                const w = enc.vop3pPkFmaF16(dst.reg, av, bv, cv);
+                try self.code.appendSlice(self.gpa, &w);
+            },
             .fsqrt => {
                 const a = self.locs[inst.data.un.a.index()];
                 try self.waitLoc(a);
@@ -4345,6 +4483,7 @@ const Compiler = struct {
                 }
             },
             .gpu_subgroup => try self.emitSubgroupReduce(inst.data.gpu_subgroup.op, inst.data.gpu_subgroup.a, dst),
+            .gpu_atomic => try self.emitGlobalAtomic(inst, dst),
             else => return failWhy(self.opts, error.Unsupported, "unhandled opcode during emission"),
         }
     }
@@ -5512,6 +5651,72 @@ const Compiler = struct {
         const w = enc.globalStore(op, addr.vaddr, data_v, addr.saddr, addr.imm13);
         try self.code.appendSlice(self.gpa, &w);
         self.markStoreVm();
+    }
+
+    /// Emits a GFX9 coherent `global_atomic_add` (`glc=1, slc=1`) followed immediately by
+    /// `s_waitcnt vmcnt(0)` so the returned old value is ready and system-wide CPU<->GPU
+    /// ordering on `/dev/kfd` coherent userptr counters is visible before any consumer.
+    ///
+    /// When `at.flags.is_wg_uniform` is set, only thread 0 (`local_id_x == 0`) executes the
+    /// global atomic and broadcasts the result through `self.wg_bcast_lds_off` wrapped in
+    /// leading and trailing `s_barrier`s so every wave receives the identical value.
+    fn emitGlobalAtomic(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        const at = inst.data.gpu_atomic;
+        if (at.flags.is_wg_uniform) {
+            try self.flushAllWaits();
+            // Leading barrier ensures no wave is still reading the prior broadcast value.
+            try self.code.append(self.gpa, enc.sopp(enc.Sopp.barrier, 0));
+            const val_loc = self.locs[at.val.index()];
+            const vdata: u8 = @intCast((try self.toVgpr32(val_loc, self.sc_v0)) - 256);
+            const addr = try self.prepareGlobalAddr(self.locs[at.ptr.index()], 0);
+            const cmp_w = enc.vopcE64(enc.vopcICmp32(.eq), self.sc_s0, enc.vgpr(0), enc.src_zero);
+            try self.code.appendSlice(self.gpa, &cmp_w);
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.and_saveexec_b64, self.sc_s1, self.sc_s0));
+            const skip_br = try self.emitBranchPlaceholder(enc.Sopp.cbranch_execz);
+            const atomic_w = enc.globalAtomic(enc.Global.atomic_add, self.sc_v0, addr.vaddr, vdata, addr.saddr, addr.imm13, true, true);
+            try self.code.appendSlice(self.gpa, &atomic_w);
+            try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0, 7, 0xf)));
+            try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, self.sc_v1, enc.src_zero));
+            const dsw = enc.dsWrite(enc.Ds.write_b32, self.sc_v1, self.sc_v0, @intCast(self.wg_bcast_lds_off));
+            try self.code.appendSlice(self.gpa, &dsw);
+            try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0x3f, 7, 0)));
+            try self.patchBranch(skip_br, self.code.items.len);
+            try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, self.sc_s1));
+            try self.code.append(self.gpa, enc.sopp(enc.Sopp.barrier, 0));
+            try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, self.sc_v1, enc.src_zero));
+            const dsr = enc.dsRead(enc.Ds.read_b32, self.sc_v0, self.sc_v1, @intCast(self.wg_bcast_lds_off));
+            try self.code.appendSlice(self.gpa, &dsr);
+            try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0x3f, 7, 0)));
+            switch (dst.kind) {
+                .sgpr32 => try self.code.append(self.gpa, enc.vop1ReadFirstLane(@intCast(dst.reg), self.sc_v0)),
+                .vgpr32 => try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.vgpr(self.sc_v0))),
+                .none => {},
+                else => return failWhy(self.opts, error.Unsupported, "unexpected dst reg kind for workgroupAtomicAdd"),
+            }
+            self.vmem_seq += 1;
+            self.vmem_min_completed_seq = self.vmem_seq;
+            self.vmem_store_seq = self.vmem_seq;
+            self.addr_cache.kind = .none;
+            return;
+        }
+        // Strictly order prior global stores/loads before crossing into coherent system atomic.
+        if (self.vmem_seq > self.vmem_min_completed_seq) {
+            try self.waitVmemSeq(self.vmem_seq);
+        }
+        const val_loc = self.locs[at.val.index()];
+        try self.waitLoc(val_loc);
+        // Materialize `vdata` into `sc_v0` before `prepareGlobalAddr` (which uses `sc_v2`).
+        const vdata: u8 = @intCast((try self.toVgpr32(val_loc, self.sc_v0)) - 256);
+        const addr = try self.prepareGlobalAddr(self.locs[at.ptr.index()], 0);
+        // With `glc=1`, GFX9 always writes the old value to `vdst`, so use `sc_v0` if dead.
+        const vdst: u8 = if (dst.kind == .none) self.sc_v0 else dst.reg;
+        const w = enc.globalAtomic(enc.Global.atomic_add, vdst, addr.vaddr, vdata, addr.saddr, addr.imm13, true, true);
+        try self.code.appendSlice(self.gpa, &w);
+        try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0, 7, 0xf)));
+        self.vmem_seq += 1;
+        self.vmem_min_completed_seq = self.vmem_seq;
+        self.vmem_store_seq = self.vmem_seq;
+        self.addr_cache.kind = .none;
     }
 
     const SharedAddr = struct { vaddr: u8, imm16: u16 };

@@ -1194,7 +1194,7 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.select.t = replaceId(map, inst.data.select.t);
             inst.data.select.f = replaceId(map, inst.data.select.f);
         },
-        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+        .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             inst.data.fma.a = replaceId(map, inst.data.fma.a);
             inst.data.fma.b = replaceId(map, inst.data.fma.b);
             inst.data.fma.c = replaceId(map, inst.data.fma.c);

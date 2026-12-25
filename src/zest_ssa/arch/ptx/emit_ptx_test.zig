@@ -1209,6 +1209,23 @@ test "ptx: neon round 1 regressions (pred select, volatile order, i1 const, narr
         try testing.expect(std.mem.indexOf(u8, ptx, "atom.global.exch.b64 ") != null);
     }
 
+    // `is_wg_uniform` atomics are AMDGCN-only; PTX must fail closed.
+    {
+        var f = Func.init("atomic_wg_uniform_reject", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const flags: MemFlags = .{ .align_log2 = 2, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true };
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ptr, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "atomic_wg_uniform_reject",
+        }));
+    }
+
     // 6. sm_75 .reqntid bounds and single-character "_" / "$" identifiers rejected.
     {
         var f = Func.init("limits", gpu_target);

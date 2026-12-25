@@ -1656,6 +1656,9 @@ const Emitter = struct {
     }
 
     fn emitGpuAtomic(self: *Emitter, w: *std.Io.Writer, dst: VReg, ty: ScalarType, at: anytype) InternalError!void {
+        if (at.flags.is_wg_uniform) {
+            return failWhy(self.opts, error.Unsupported, "workgroup-uniform gpu_atomic is AMDGCN-only");
+        }
         const ptr_reg = self.regOf(at.ptr);
         const val_reg = self.regOf(at.val);
         const is_sh = at.flags.addr_space == .shared or self.is_shared[at.ptr.index()];

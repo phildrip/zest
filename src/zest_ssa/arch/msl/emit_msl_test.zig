@@ -789,6 +789,17 @@ test "MSL R1 regressions: entry params, self-loop, provenance holes, signed ptr 
         _ = try f.addRet(gpa, bb0, &.{});
         try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
     }
+    {
+        // `is_wg_uniform` atomics are AMDGCN-only; MSL must fail closed.
+        var f = Func.init("atomic_wg_uniform_reject", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const gp = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = .{ .align_log2 = 2, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true }, .ptr = gp, .val = c1 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
+    }
 
     // Finding 5c: storing a shared pointer value fails closed.
     {

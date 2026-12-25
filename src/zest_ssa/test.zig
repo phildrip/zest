@@ -28727,3 +28727,133 @@ test "gpu_cost.estimateKernelThreadCost analyzes streaming, cosine loop, shared-
         try testing.expectEqual(@as(u64, 4), cost.shared_bytes_per_thread);
     }
 }
+
+test "gpu_pk_fma_f16: verify, GVN dedup, func_cache sensitivity, eval trap, and LICM rotation" {
+    const gpa = testing.allocator;
+    const gpu_target: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Verifier rejects non-i32 result or operands.
+    {
+        var f_bad = Func.init("pk_fma_bad_ty", gpu_target);
+        defer f_bad.deinit(gpa);
+        try f_bad.ret_types.append(gpa, .i32);
+        const b = try f_bad.addBlock(gpa);
+        const a = try f_bad.addIconst(gpa, b, .i32, 1);
+        const c = try f_bad.addFconst(gpa, b, .f32, 0.0);
+        const r = try f_bad.appendInst(gpa, b, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = a, .c = c } });
+        _ = try f_bad.addRet(gpa, b, &.{r});
+        try testing.expectError(error.TypeMismatch, verify_mod.verify(gpa, &f_bad));
+    }
+
+    // 2. GVN deduplicates identical `(a, b, c)` and preserves distinct operand orders.
+    {
+        var f = Func.init("pk_fma_gvn", gpu_target);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i32);
+        const b = try f.addBlockParam(gpa, bb0, .i32);
+        const c = try f.addBlockParam(gpa, bb0, .i32);
+        const p1 = try f.appendInst(gpa, bb0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = b, .c = c } });
+        const p2 = try f.appendInst(gpa, bb0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = b, .c = c } });
+        const p3 = try f.appendInst(gpa, bb0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = c, .c = b } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = p1, .b = p2 } });
+        const s2 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s1, .b = p3 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+        try verify_mod.verify(gpa, &f);
+
+        // Eval must trap cleanly on GPU-only opcode.
+        const ev = eval_mod.evalSsaFunc(&f, &.{ 0x3c00_3c00, 0x3c00_3c00, 0x3c00_3c00 });
+        try testing.expect(ev == .trapped);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        var count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .gpu_pk_fma_f16) count += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), count);
+    }
+
+    // 3. func_cache hash sensitivity to operand order.
+    {
+        const cache_cfg = defaultTestCacheConfig();
+        var f1 = Func.init("pk_fma_fc", gpu_target);
+        defer f1.deinit(gpa);
+        try f1.ret_types.append(gpa, .i32);
+        const b1 = try f1.addBlock(gpa);
+        const a1 = try f1.addBlockParam(gpa, b1, .i32);
+        const c1 = try f1.addBlockParam(gpa, b1, .i32);
+        const r1 = try f1.appendInst(gpa, b1, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a1, .b = c1, .c = a1 } });
+        _ = try f1.addRet(gpa, b1, &.{r1});
+
+        var f2 = Func.init("pk_fma_fc", gpu_target);
+        defer f2.deinit(gpa);
+        try f2.ret_types.append(gpa, .i32);
+        const b2 = try f2.addBlock(gpa);
+        const a2 = try f2.addBlockParam(gpa, b2, .i32);
+        const c2 = try f2.addBlockParam(gpa, b2, .i32);
+        const r2 = try f2.appendInst(gpa, b2, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = c2, .b = a2, .c = a2 } });
+        _ = try f2.addRet(gpa, b2, &.{r2});
+
+        var k1 = try func_cache.computeKey(gpa, &f1, cache_cfg);
+        defer k1.deinit(gpa);
+        var k2 = try func_cache.computeKey(gpa, &f2, cache_cfg);
+        defer k2.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k1.digest, &k2.digest));
+    }
+
+    // 4. LICM loop-header rotation handles `.gpu_pk_fma_f16` cleanly.
+    {
+        var f = Func.init("pk_fma_licm_rotate", gpu_target);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb_entry = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb_entry, .i32);
+        const k = try f.addBlockParam(gpa, bb_entry, .i32);
+        const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+        _ = try f.addJmp(gpa, bb_entry, bb_hdr, &.{ c0, c0 });
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const pk = try f.appendInst(gpa, bb_hdr, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = iv, .b = k, .c = acc } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc});
+
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_i, pk });
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i32);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 5. gpu_cost counts 4 FLOPs per `.gpu_pk_fma_f16` (2 packed FP16 FMAs).
+    {
+        var f = Func.init("pk_fma_cost", gpu_target);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i32);
+        const b = try f.addBlockParam(gpa, bb0, .i32);
+        const c = try f.addBlockParam(gpa, bb0, .i32);
+        const r = try f.appendInst(gpa, bb0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = b, .c = c } });
+        _ = try f.addRet(gpa, bb0, &.{r});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const cost = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u64, 4), cost.flops_per_thread);
+    }
+}

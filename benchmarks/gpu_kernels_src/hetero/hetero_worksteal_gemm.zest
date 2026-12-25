@@ -1,0 +1,205 @@
+//! Spike 1 Core Zest (`-fzest`-verified) Coherent UMA Atomic Work-Stealing FP32 GEMM.
+//!
+//! Why: Eliminates static row-split imbalance and power-throttle drift on unified-memory
+//! APUs (Ryzen 7 5700G: Zen 3 AVX2 + Vega 8 `/dev/kfd`) by having persistent GPU
+//! workgroups and persistent CPU workers dynamically steal `64 x 64` output tiles from a
+//! single coherent cache-line counter (`queue[0]`).
+//!
+//! How:
+//! - Launches `W_gpu` persistent workgroups (`256` threads = `16 x 16`, `tm=4, tn=4, bk=16`).
+//! - Each workgroup claims the next `tile_id` via `queue.workgroupAtomicAdd(0, 1)`, where
+//!   thread 0 executes GFX9 `global_atomic_add glc slc` and broadcasts the old tile ID
+//!   through a compiler-reserved 4-byte LDS slot guarded by leading/trailing `s_barrier`s.
+//!   The loop exits once `tile_id >= total_tiles`, keeping the result `.group_uniform`.
+//! - A trailing `barrierWorkgroup()` keeps the divergent writeback diamond cleanly closed
+//!   before looping back; at exit, lane 0 adds `wg_claimed` once into separate cache line
+//!   `queue[16]` for exact `gpu_tiles + cpu_tiles == total_tiles` accounting.
+//! - Zero raw pointers, zero `@ptrFromInt`, zero `@extern`, zero VGPR spills.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant root (96 bytes exact, zero implicit padding).
+pub const WorkstealGemmPush = extern struct {
+    a: gk.ConstGlobalSlice(f32),
+    b: gk.ConstGlobalSlice(f32),
+    c: gk.GlobalSlice(f32),
+    queue: gk.GlobalSlice(u32),
+    m: u32,
+    n: u32,
+    k: u32,
+    total_tiles: u32,
+    tiles_n: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(WorkstealGemmPush) != 96) @compileError("WorkstealGemmPush must be 96 bytes");
+}
+
+const bm: u32 = 64;
+const bn: u32 = 64;
+const bk: u32 = 16;
+const wg_x: u32 = 16;
+const wg_y: u32 = 16;
+const threads: u32 = 256;
+const stride_a: u32 = bk + 1;
+const stride_b: u32 = bn + 1;
+
+const pc = gk.PushRoot(WorkstealGemmPush, "pc");
+const tile_a = gk.SharedBuf(f32, bm * stride_a, "tile_a");
+const tile_b = gk.SharedBuf(f32, bk * stride_b, "tile_b");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }) void {
+    const a = pc.field("a");
+    const b = pc.field("b");
+    const c = pc.field("c");
+    const queue = pc.field("queue");
+    const m = pc.field("m");
+    const n = pc.field("n");
+    const k = pc.field("k");
+    const total_tiles = pc.field("total_tiles");
+    const tiles_n = pc.field("tiles_n");
+
+    const mk: u64 = @as(u64, m) *% @as(u64, k);
+    const kn: u64 = @as(u64, k) *% @as(u64, n);
+    const mn: u64 = @as(u64, m) *% @as(u64, n);
+    const exp_tiles_m: u64 = if (m == 0) 0 else @as(u64, (m -% 1) / bm) +% 1;
+    const exp_tiles_n: u64 = if (n == 0) 0 else @as(u64, (n -% 1) / bn) +% 1;
+    const max_tiles: u64 = exp_tiles_m *% exp_tiles_n;
+    const bad = (@intFromBool(m == 0) |
+        @intFromBool(n == 0) |
+        @intFromBool(k == 0) |
+        @intFromBool(total_tiles == 0) |
+        @intFromBool(tiles_n == 0) |
+        @intFromBool(m > std.math.maxInt(u32) - bm) |
+        @intFromBool(n > std.math.maxInt(u32) - bn) |
+        @intFromBool(k > std.math.maxInt(u32) - bk) |
+        @intFromBool(@as(u64, tiles_n) != exp_tiles_n) |
+        @intFromBool(@as(u64, total_tiles) > max_tiles) |
+        @intFromBool(mk > @as(u64, a.length())) |
+        @intFromBool(kn > @as(u64, b.length())) |
+        @intFromBool(mn > @as(u64, c.length())) |
+        @intFromBool(queue.length() < 17)) != 0;
+    if (bad) return;
+
+    const tid = gk.Dispatch.localIdX();
+    const ty = tid / wg_x;
+    const tx = tid % wg_x;
+
+    var wg_claimed: u32 = 0;
+    while (true) {
+        // Workgroup-uniform atomic claim: thread 0 executes `global_atomic_add glc slc`
+        // and broadcasts the previous tile ID through a compiler-reserved LDS slot.
+        const tile_id = queue.workgroupAtomicAdd(0, 1);
+        if (tile_id >= total_tiles) break;
+
+        wg_claimed +%= 1;
+        const tile_y = tile_id / tiles_n;
+        const tile_x = tile_id % tiles_n;
+        const base_row = tile_y *% bm;
+        const base_col = tile_x *% bn;
+
+        // 4 x 4 = 16 scalar accumulators so ZestSSA SROAs every accumulator into VGPRs.
+        var c0: f32 = 0.0;
+        var c1: f32 = 0.0;
+        var c2: f32 = 0.0;
+        var c3: f32 = 0.0;
+        var c4: f32 = 0.0;
+        var c5: f32 = 0.0;
+        var c6: f32 = 0.0;
+        var c7: f32 = 0.0;
+        var c8: f32 = 0.0;
+        var c9: f32 = 0.0;
+        var c10: f32 = 0.0;
+        var c11: f32 = 0.0;
+        var c12: f32 = 0.0;
+        var c13: f32 = 0.0;
+        var c14: f32 = 0.0;
+        var c15: f32 = 0.0;
+
+        var tk: u32 = 0;
+        while (tk < k) : (tk +%= bk) {
+            inline for (0..4) |la| {
+                const idx = tid +% @as(u32, la) *% threads;
+                const ar = idx / bk;
+                const ac = idx % bk;
+                const gr = base_row +% ar;
+                const gc = tk +% ac;
+                const val: f32 = if (gr < m and gc < k) a.load(gr *% k +% gc) else 0.0;
+                tile_a.store(ar *% stride_a +% ac, val);
+            }
+            inline for (0..4) |lb| {
+                const idx = tid +% @as(u32, lb) *% threads;
+                const br = idx / bn;
+                const bc = idx % bn;
+                const gr = tk +% br;
+                const gc = base_col +% bc;
+                const val: f32 = if (gr < k and gc < n) b.load(gr *% n +% gc) else 0.0;
+                tile_b.store(br *% stride_b +% bc, val);
+            }
+            gk.Dispatch.barrierWorkgroup();
+
+            var kk: u32 = 0;
+            while (kk < bk) : (kk +%= 1) {
+                const b_row = kk *% stride_b +% tx;
+                const b0 = tile_b.load(b_row);
+                const b1 = tile_b.load(b_row +% wg_x);
+                const b2 = tile_b.load(b_row +% wg_x *% 2);
+                const b3 = tile_b.load(b_row +% wg_x *% 3);
+
+                const a0 = tile_a.load(ty *% stride_a +% kk);
+                c0 += a0 * b0;
+                c1 += a0 * b1;
+                c2 += a0 * b2;
+                c3 += a0 * b3;
+
+                const a1 = tile_a.load((ty +% wg_y) *% stride_a +% kk);
+                c4 += a1 * b0;
+                c5 += a1 * b1;
+                c6 += a1 * b2;
+                c7 += a1 * b3;
+
+                const a2 = tile_a.load((ty +% wg_y *% 2) *% stride_a +% kk);
+                c8 += a2 * b0;
+                c9 += a2 * b1;
+                c10 += a2 * b2;
+                c11 += a2 * b3;
+
+                const a3 = tile_a.load((ty +% wg_y *% 3) *% stride_a +% kk);
+                c12 += a3 * b0;
+                c13 += a3 * b1;
+                c14 += a3 * b2;
+                c15 += a3 * b3;
+            }
+            gk.Dispatch.barrierWorkgroup();
+            if (k -% tk <= bk) break;
+        }
+
+        const acc = .{
+            c0,  c1,  c2,  c3,
+            c4,  c5,  c6,  c7,
+            c8,  c9,  c10, c11,
+            c12, c13, c14, c15,
+        };
+        inline for (0..4) |mi| {
+            const gr = base_row +% ty +% @as(u32, mi) *% wg_y;
+            if (gr < m) {
+                inline for (0..4) |ni| {
+                    const gc = base_col +% tx +% @as(u32, ni) *% wg_x;
+                    if (gc < n) {
+                        c.store(gr *% n +% gc, acc[mi * 4 + ni]);
+                    }
+                }
+            }
+        }
+        // Keep the divergent writeback diamond cleanly closed before looping back.
+        gk.Dispatch.barrierWorkgroup();
+    }
+
+    if (tid == 0 and wg_claimed != 0) {
+        _ = queue.atomicAdd(16, wg_claimed);
+    }
+}

@@ -386,7 +386,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.select.f);
         },
-        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+        .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.fma.a);
             try w.writeAll(", ");
