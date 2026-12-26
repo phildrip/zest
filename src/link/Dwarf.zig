@@ -1430,8 +1430,19 @@ pub const Cfa = union(enum) {
                 try dfw.writeByte(DW.CFA.same_value);
                 try dfw.writeUleb128(regs[0]);
             },
-            .remember_state => try dfw.writeByte(DW.CFA.remember_state),
-            .restore_state => try dfw.writeByte(DW.CFA.restore_state),
+            .remember_state => {
+                // Track `wip_nav.cfi.cfa` across `remember_state`/`restore_state` so sibling
+                // shrink-wrap stubs (`cold_entry_stub`/`cold_exit_stub`) reset CFA offset
+                // accurately instead of accumulating or underflowing below 0!
+                try wip_nav.cfi_cfa_stack.append(wip_nav.dwarf.gpa, wip_nav.cfi.cfa);
+                try dfw.writeByte(DW.CFA.remember_state);
+            },
+            .restore_state => {
+                if (wip_nav.cfi_cfa_stack.pop()) |saved_cfa| {
+                    wip_nav.cfi.cfa = saved_cfa;
+                }
+                try dfw.writeByte(DW.CFA.restore_state);
+            },
             .def_cfa, .def_cfa_register, .def_cfa_offset, .adjust_cfa_offset => {
                 const reg_off: RegOff = switch (cfa) {
                     else => unreachable,
@@ -1511,6 +1522,9 @@ pub const WipNav = struct {
         loc: u32,
         cfa: Cfa.RegOff,
     },
+    /// Saved `cfi.cfa` stack paired with `DW.CFA.remember_state`/`restore_state`
+    /// (kept on `WipNav` so all existing `.cfi = undefined` initializers remain clean).
+    cfi_cfa_stack: std.ArrayList(Cfa.RegOff) = .empty,
     debug_frame: Writer.Allocating,
     debug_info: Writer.Allocating,
     debug_line: Writer.Allocating,
@@ -1519,6 +1533,7 @@ pub const WipNav = struct {
     pub fn deinit(wip_nav: *WipNav) void {
         const gpa = wip_nav.dwarf.gpa;
         if (wip_nav.func != .none) wip_nav.blocks.deinit(gpa);
+        wip_nav.cfi_cfa_stack.deinit(gpa);
         wip_nav.debug_frame.deinit();
         wip_nav.debug_info.deinit();
         wip_nav.debug_line.deinit();
@@ -2715,10 +2730,13 @@ fn initWipNavInner(
             wip_nav.func = nav_val.toIntern();
             wip_nav.func_sym_index = sym_index;
             wip_nav.blocks = .empty;
-            if (dwarf.debug_frame.header.format != .none) wip_nav.cfi = .{
-                .loc = 0,
-                .cfa = dwarf.debug_frame.header.initial_instructions[0].def_cfa,
-            };
+            if (dwarf.debug_frame.header.format != .none) {
+                wip_nav.cfi = .{
+                    .loc = 0,
+                    .cfa = dwarf.debug_frame.header.initial_instructions[0].def_cfa,
+                };
+                wip_nav.cfi_cfa_stack.clearRetainingCapacity();
+            }
 
             switch (dwarf.debug_frame.header.format) {
                 .none => {},
@@ -2772,7 +2790,7 @@ fn initWipNavInner(
             try diw.writeInt(u32, 0, dwarf.endian);
             const target = &mod.resolved_target.result;
             try diw.writeUleb128(switch (nav.resolved.?.@"align") {
-                .none => target_info.defaultFunctionAlignment(target),
+                .none => target_info.functionAlignment(target, mod.optimize_mode),
                 else => |a| a.maxStrict(target_info.minFunctionAlignment(target)),
             }.toByteUnits().?);
             try diw.writeByte(@intFromBool(decl.linkage != .normal));
@@ -6391,4 +6409,63 @@ fn sleb128Bytes(value: anytype) u32 {
 const force_incremental = false;
 inline fn incremental(dwarf: Dwarf) bool {
     return force_incremental or dwarf.bin_file.comp.config.incremental;
+}
+
+test "Dwarf CFI: remember_state/restore_state preserves cfa across multiple shrink-wrap stubs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var dwarf: Dwarf = undefined;
+    dwarf.gpa = gpa;
+    dwarf.format = .@"32";
+    dwarf.endian = .little;
+    dwarf.debug_frame.header = .{
+        .format = .eh_frame,
+        .code_alignment_factor = 1,
+        .data_alignment_factor = -8,
+        .initial_instructions = &.{},
+    };
+
+    var wip_nav: WipNav = .{
+        .dwarf = &dwarf,
+        .unit = undefined,
+        .entry = undefined,
+        .any_children = false,
+        .func = @fromBackingInt(1),
+        .func_sym_index = undefined,
+        .func_high_pc = 0,
+        .blocks = .empty,
+        .cfi = .{ .loc = 0, .cfa = .{ .reg = 7, .off = 8 } },
+        .debug_frame = .init(gpa),
+        .debug_info = .init(gpa),
+        .debug_line = .init(gpa),
+        .debug_loclists = .init(gpa),
+    };
+    defer wip_nav.deinit();
+
+    // Simulate 2 cold_entry_stubs (8 -> 24, restored to 8, then 8 -> 24).
+    try wip_nav.genDebugFrame(0, .remember_state);
+    try wip_nav.genDebugFrame(1, .{ .adjust_cfa_offset = 8 });
+    try wip_nav.genDebugFrame(2, .{ .adjust_cfa_offset = 8 });
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(3, .restore_state);
+    try testing.expectEqual(@as(i64, 8), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(4, .{ .adjust_cfa_offset = 8 });
+    try wip_nav.genDebugFrame(5, .{ .adjust_cfa_offset = 8 });
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+
+    // Simulate 2 cold_exit_stubs (24 -> 8, restored to 24, then 24 -> 8 — NEVER underflows to -8!).
+    try wip_nav.genDebugFrame(6, .remember_state);
+    try wip_nav.genDebugFrame(7, .{ .adjust_cfa_offset = -8 });
+    try wip_nav.genDebugFrame(8, .{ .adjust_cfa_offset = -8 });
+    try testing.expectEqual(@as(i64, 8), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(9, .restore_state);
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(10, .remember_state);
+    try wip_nav.genDebugFrame(11, .{ .adjust_cfa_offset = -8 });
+    try wip_nav.genDebugFrame(12, .{ .adjust_cfa_offset = -8 });
+    try testing.expectEqual(@as(i64, 8), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(13, .restore_state);
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+    try testing.expectEqual(@as(usize, 0), wip_nav.cfi_cfa_stack.items.len);
 }

@@ -926,10 +926,7 @@ fn updateNavCode(
     // type's ABI alignment (e.g. `std.heap.SafeAllocator` has `align(128)` on AArch64),
     // not `defaultFunctionAlignment`.
     const required_alignment = if (nav_ty.zigTypeTag(zcu) == .@"fn") switch (nav.resolved.?.@"align") {
-        .none => switch (mod.optimize_mode) {
-            .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
-            .small => target_util.minFunctionAlignment(target),
-        },
+        .none => target_util.functionAlignment(target, mod.optimize_mode),
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     } else switch (nav.resolved.?.@"align") {
         .none => nav_ty.abiAlignment(zcu),

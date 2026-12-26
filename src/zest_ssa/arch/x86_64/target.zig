@@ -13,7 +13,9 @@ const RegClass = mach.RegClass;
 const PhysReg = mach.PhysReg;
 const TargetDesc = mach.TargetDesc;
 
-/// GP physical register indices (`0..13`), matching `abi.zig:gp_regs` order.
+/// GP physical register indices (`0..14`), matching `abi.zig:gp_regs` order plus `rbp`
+/// at index 14 (unlocked only under `-fomit-frame-pointer` when `frame_layout.canOmitFramePointer`
+/// guarantees `has_frame == false`).
 pub const gp = struct {
     pub const rax = PhysReg.fromIndex(0);
     pub const rdx = PhysReg.fromIndex(1);
@@ -26,12 +28,14 @@ pub const gp = struct {
     /// Reserved RA scratch register under `.auto` (caller-saved, not in `int_param_regs`).
     pub const r10 = PhysReg.fromIndex(8);
     /// Callee-saved GP registers ordered so zero-penalty `r11, r14, r15` are allocated
-    /// before `r12` (forces SIB on `[r12]`) and `r13` (forces disp8=0 / slow 3-comp LEA).
+    /// before `r12` (forces SIB on `[r12]`), `r13`, and `rbp` (both require disp8=0 on `[r]`).
     pub const r11 = PhysReg.fromIndex(9);
     pub const r14 = PhysReg.fromIndex(10);
     pub const r15 = PhysReg.fromIndex(11);
     pub const r12 = PhysReg.fromIndex(12);
     pub const r13 = PhysReg.fromIndex(13);
+    /// 6th callee-saved GP register under `-fomit-frame-pointer` (SysV / Win64 / `.auto`).
+    pub const rbp = PhysReg.fromIndex(14);
 };
 
 /// FP/XMM physical register indices (`0..15`), matching `xmm0..xmm15`.
@@ -55,9 +59,10 @@ pub const fp = struct {
     pub const xmm15 = PhysReg.fromIndex(15);
 };
 
-pub const gp_to_bits = [14]Register{
+pub const gp_to_bits = [15]Register{
     .rax, .rdx, .rbx, .rcx, .rsi, .rdi, .r8,
     .r9,  .r10, .r11, .r14, .r15, .r12, .r13,
+    .rbp,
 };
 
 pub const fp_to_bits = [16]Register{
@@ -165,6 +170,26 @@ pub const win64_int_param_regs = [4]PhysReg{
 pub const win64_fp_param_regs = [4]PhysReg{
     fp.xmm0, fp.xmm1, fp.xmm2, fp.xmm3,
 };
+
+/// Unlocks `%rbp` (index 14) as an additional callee-saved GP register on any x86_64
+/// calling convention when the frame pointer is guaranteed to be omitted.
+///
+/// Why: Under SysV, Win64, and Zig `.auto`, `rbp` is callee-saved, so exposing it increases
+/// the call-crossing GP budget from 5 (`rbx, r12..r15`) to 6 — eliminating register spills
+/// in loop-heavy / call-heavy functions to match GCC/Clang.
+pub fn withOmitFramePointer(desc: TargetDesc) TargetDesc {
+    var out = desc;
+    out.gp_allocatable |= gp.rbp.mask();
+    out.gp_callee_saved |= gp.rbp.mask();
+    return out;
+}
+
+pub const auto_target_desc_omit_fp: TargetDesc = withOmitFramePointer(auto_target_desc);
+pub const auto_target_desc_err_trace_omit_fp: TargetDesc = withOmitFramePointer(auto_target_desc_err_trace);
+pub const auto_target_desc_kernel_omit_fp: TargetDesc = withOmitFramePointer(auto_target_desc_kernel);
+pub const auto_target_desc_kernel_err_trace_omit_fp: TargetDesc = withOmitFramePointer(auto_target_desc_kernel_err_trace);
+pub const sysv_target_desc_omit_fp: TargetDesc = withOmitFramePointer(sysv_target_desc);
+pub const win64_target_desc_omit_fp: TargetDesc = withOmitFramePointer(win64_target_desc);
 
 /// Full clobber mask for a `.auto`, `.x86_64_sysv`, or `.x86_64_win` call (caller-saved + scratch).
 pub const auto_call_clobbers_gp: u64 = auto_target_desc.gp_caller_saved | gp.r10.mask();

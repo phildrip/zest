@@ -709,11 +709,14 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (!cx.flags.is_atomic) return error.TypeMismatch;
             if (cx.flags.alignment() < inst.ty.byteSize(func.target)) return error.TypeMismatch;
         },
-        .call => {},
+        .call => {
+            try verifySysVVarArgs(func, inst, false);
+        },
         .call_indirect => {
             const args = func.extraInsts(inst.data.call.args);
             if (args.len == 0) return error.TypeMismatch;
             if (func.instConst(args[0]).ty != .ptr) return error.TypeMismatch;
+            try verifySysVVarArgs(func, inst, true);
         },
         .call_ret2 => {
             if (inst.ty == .void) return error.TypeMismatch;
@@ -767,4 +770,26 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (inst.ty != .void) return error.TypeMismatch;
         },
     }
+}
+
+/// Validates x86_64 System V AMD64 C variadic call metadata (`sysv_varargs_fp_count`).
+///
+/// Why: Under SysV AMD64 ABI §3.5.7, `%al` must be an upper bound (`fp_reg_args <= fp_n <= 8`)
+/// on the number of SSE vector register arguments passed in `xmm0..xmm7`, and is only valid on
+/// `.x86_64_sysv` calls. Under-counting silently drops variadic FP arguments in the callee.
+fn verifySysVVarArgs(func: *const Func, inst: *const Inst, is_indirect: bool) VerifyError!void {
+    const fp_n = inst.data.call.sysv_varargs_fp_count.count() orelse return;
+    if (fp_n > 8) return error.InvalidImmediate;
+    if (inst.data.call.cc != @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv)) {
+        return error.InvalidImmediate;
+    }
+    const raw_args = func.extraInsts(inst.data.call.args);
+    const call_args = if (is_indirect) raw_args[1..] else raw_args;
+    var fp_reg_args: u8 = 0;
+    for (call_args) |arg_id| {
+        if (func.instConst(arg_id).ty.isFloat()) {
+            fp_reg_args +|= 1;
+        }
+    }
+    if (fp_n < fp_reg_args) return error.InvalidImmediate;
 }

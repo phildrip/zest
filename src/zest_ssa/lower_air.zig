@@ -30,6 +30,7 @@ const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 const ZestCommon = @import("../zest_common.zig");
 const codegen = @import("../codegen.zig");
+const x86_64_abi = @import("../codegen/x86_64/abi.zig");
 
 const ir = @import("ir.zig");
 const a64_target = @import("arch/aarch64/target.zig");
@@ -1051,7 +1052,102 @@ const LowerCtx = struct {
         return .{ .sty = sty, .elem_bytes = @intCast(hfa.elem_bytes), .count = hfa.count };
     }
 
-    fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type, is_c_abi: bool) ?RetAbi {
+    const SysVIntAggClass = enum {
+        /// 1..8 bytes, single INTEGER eightbyte (`rdi..r9` or 8B stack slot, returns in `%rax`).
+        one_gp,
+        /// 9..16 bytes, two INTEGER eightbytes (2 GP regs iff `gp_left >= 2` else 16B stack slot
+        /// leaving `gp_left` unchanged; returns in `%rax` + `%rdx`).
+        two_gp,
+    };
+
+    /// Recursively verifies that every runtime leaf of `ty` placed at `base_off` satisfies
+    /// AMD64 SysV ABI §3.2.3 pure-INTEGER classification with natural alignment and no
+    /// eightbyte-boundary crossing (failing closed on floats, vectors, unaligned fields,
+    /// slices, error unions, non-payload optionals, `.auto` aggregates, and >64-bit ints).
+    fn sysVIntFieldsOk(self: *const LowerCtx, ty: Type, base_off: u64, depth: u8) bool {
+        if (depth > 16) return false;
+        const zcu = self.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return true;
+        const sz = ty.abiSize(zcu);
+        const nat_al = ty.abiAlignment(zcu).toByteUnits() orelse return false;
+        if (nat_al == 0 or (base_off % nat_al) != 0) return false;
+
+        return switch (ty.zigTypeTag(zcu)) {
+            .bool, .@"enum", .error_set => sz >= 1 and sz <= 8 and (base_off / 8) == ((base_off + sz - 1) / 8),
+            .pointer => ty.ptrSize(zcu) != .slice and sz >= 1 and sz <= 8 and (base_off / 8) == ((base_off + sz - 1) / 8),
+            .int => ty.intInfo(zcu).bits <= 64 and sz >= 1 and sz <= 8 and (base_off / 8) == ((base_off + sz - 1) / 8),
+            .optional => if (ty.optionalReprIsPayload(zcu))
+                self.sysVIntFieldsOk(ty.optionalChild(zcu), base_off, depth + 1)
+            else
+                false,
+            .@"struct" => switch (ty.containerLayout(zcu)) {
+                .@"packed" => sz >= 1 and sz <= 8 and (base_off / 8) == ((base_off + sz - 1) / 8),
+                .@"extern" => blk_s: {
+                    const count = ty.structFieldCount(zcu);
+                    for (0..count) |fi| {
+                        if (ty.structFieldIsComptime(fi, zcu)) continue;
+                        const ft = ty.fieldType(fi, zcu);
+                        if (!ft.hasRuntimeBits(zcu)) continue;
+                        const foff = base_off + ty.structFieldOffset(fi, zcu);
+                        if (!self.sysVIntFieldsOk(ft, foff, depth + 1)) break :blk_s false;
+                    }
+                    break :blk_s true;
+                },
+                .auto => false,
+            },
+            .@"union" => switch (ty.containerLayout(zcu)) {
+                .@"packed" => sz >= 1 and sz <= 8 and (base_off / 8) == ((base_off + sz - 1) / 8),
+                .@"extern" => blk_u: {
+                    const loaded = zcu.typeToUnion(ty) orelse break :blk_u false;
+                    for (loaded.field_types.get(self.ip)) |ft| {
+                        if (!self.sysVIntFieldsOk(.fromInterned(ft), base_off, depth + 1)) break :blk_u false;
+                    }
+                    break :blk_u true;
+                },
+                .auto => false,
+            },
+            .array => blk_a: {
+                if (ty.sentinel(zcu) != null) break :blk_a false;
+                const elem_ty = ty.childType(zcu);
+                const elem_sz = elem_ty.abiSize(zcu);
+                const len = ty.arrayLen(zcu);
+                if (len > 16) break :blk_a false;
+                for (0..@intCast(len)) |i| {
+                    if (!self.sysVIntFieldsOk(elem_ty, base_off + @as(u64, i) * elem_sz, depth + 1)) break :blk_a false;
+                }
+                break :blk_a true;
+            },
+            else => false,
+        };
+    }
+
+    /// Classifies a `1..16`-byte x86_64 SysV C-ABI aggregate whose every eightbyte is purely
+    /// `INTEGER` (cross-checked against `codegen/x86_64/abi.zig:classifySystemV`).
+    /// Returns `null` (fail closed to fallback) for any float/SSE/X87/MEMORY/unaligned/complex type.
+    fn classifySysVIntAgg(self: *const LowerCtx, ty: Type, ctx: x86_64_abi.Context) ?SysVIntAggClass {
+        const zcu = self.zcu;
+        if (zcu.getTarget().cpu.arch != .x86_64) return null;
+        if (!self.isSupportedMemType(ty)) return null;
+        if (self.mapScalarType(ty) != null or self.isSliceRep(ty)) return null;
+        switch (ty.zigTypeTag(zcu)) {
+            .@"struct", .@"union" => if (ty.containerLayout(zcu) != .@"extern") return null,
+            .array => {},
+            else => return null,
+        }
+        const abi_size = ty.abiSize(zcu);
+        if (abi_size == 0 or abi_size > 16) return null;
+        if (!self.sysVIntFieldsOk(ty, 0, 0)) return null;
+
+        const classes = x86_64_abi.classifySystemV(ty, zcu, zcu.getTarget(), ctx);
+        if (abi_size <= 8) {
+            if (classes[0] == .integer and classes[1] == .none) return .one_gp;
+            return null;
+        }
+        if (classes[0] == .integer and classes[1] == .integer and classes[2] == .none) return .two_gp;
+        return null;
+    }
+
+    fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type, is_c_abi: bool, is_sysv_c_abi: bool) ?RetAbi {
         const zcu = self.zcu;
         if (!ret_ty.hasRuntimeBits(zcu)) return .none;
         if (ret_ty.isVector(zcu)) {
@@ -1082,6 +1178,14 @@ const LowerCtx = struct {
             if (abi_size <= self.target.ptrBytes() * 2) return .gp_pair;
             // Non-HFA >16B aggregate returns indirectly via `x8` (`sret`).
             return .sret;
+        }
+        if (is_sysv_c_abi) {
+            if (self.classifySysVIntAgg(ret_ty, .ret)) |sysv_cls| {
+                return switch (sysv_cls) {
+                    .one_gp => .gp_agg,
+                    .two_gp => .gp_pair,
+                };
+            }
         }
         if (abi_size <= self.target.ptrBytes()) return .gp_agg;
         return .sret;
@@ -1273,10 +1377,109 @@ const LowerCtx = struct {
         return self.allocTempSlot(size, align_bytes);
     }
 
+    /// Recursively flattens a small aggregate (`ty`) into up to `max_leaves` (16) non-overlapping
+    /// scalar leaf fields at exact byte offsets (`base_off + offset`).
+    ///
+    /// Supported:
+    /// - `.@"struct"` with `.auto` or `.@"extern"` layout (never `.@"packed"`),
+    /// - `.array` with `1..=16` elements (including any sentinel element),
+    /// - scalar leaves (`mapScalarType`) with `abiSize` in `{1, 2, 4, 8}`.
+    /// Returns `false` if depth exceeds 8, leaf count exceeds 16, offset overflows `i32`,
+    /// any non-scalar/wide/vector/packed field is encountered, or any layout is ambiguous.
+    fn flattenCopyLeaves(
+        self: *const LowerCtx,
+        ty: Type,
+        base_off: u64,
+        depth: u8,
+        out: *[16]ir.CopyLeaf,
+        count: *usize,
+        saw_extern_struct: *bool,
+    ) bool {
+        if (depth > 8) return false;
+        const zcu = self.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return true;
+
+        switch (ty.zigTypeTag(zcu)) {
+            .@"struct" => {
+                const layout = ty.containerLayout(zcu);
+                if (layout != .auto and layout != .@"extern") return false;
+                if (layout == .@"extern") saw_extern_struct.* = true;
+                const fcount = ty.structFieldCount(zcu);
+                if (fcount == 0) return true;
+                for (0..fcount) |fi| {
+                    if (ty.structFieldIsComptime(fi, zcu)) continue;
+                    const fty = ty.fieldType(fi, zcu);
+                    if (!fty.hasRuntimeBits(zcu)) continue;
+                    const foff = std.math.add(u64, base_off, ty.structFieldOffset(fi, zcu)) catch return false;
+                    if (!self.flattenCopyLeaves(fty, foff, depth + 1, out, count, saw_extern_struct)) return false;
+                }
+                return true;
+            },
+            .array => {
+                const total_len = ty.arrayLenIncludingSentinel(zcu);
+                if (total_len == 0) return true;
+                if (total_len > 16) return false;
+                const elem_ty = ty.childType(zcu);
+                const elem_sz = elem_ty.abiSize(zcu);
+                if (elem_sz == 0) return true;
+                for (0..@intCast(total_len)) |idx| {
+                    const eoff = std.math.add(u64, base_off, idx * elem_sz) catch return false;
+                    if (!self.flattenCopyLeaves(elem_ty, eoff, depth + 1, out, count, saw_extern_struct)) return false;
+                }
+                return true;
+            },
+            else => {
+                const sty = self.mapScalarType(ty) orelse return false;
+                if (sty == .void or sty == .i128 or sty.isVector()) return false;
+                const sz = ty.abiSize(zcu);
+                if (sz != 1 and sz != 2 and sz != 4 and sz != 8) return false;
+                if (base_off > std.math.maxInt(i32)) return false;
+                if (count.* >= out.len) return false;
+                out[count.*] = .{
+                    .off = @intCast(base_off),
+                    .size = @intCast(sz),
+                    .sty = sty,
+                };
+                count.* += 1;
+                return true;
+            },
+        }
+    }
+
+    /// Attempts to copy `ty` from `src_ptr` to `dst_ptr` using flattened field-exact scalar
+    /// loads/stores via `ir.emitCopyLeaves` (up to 16 leaves, `<= 128` bytes).
+    /// Returns `true` if emitted, `false` if caller should fall back to `emitCopyBytes`/`memmove`.
+    fn tryEmitCopyTypedLeaves(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        src_ptr: InstId,
+        ty: Type,
+        dst_flags: MemFlags,
+        src_flags: MemFlags,
+    ) LowerError!bool {
+        const zcu = self.zcu;
+        if (src_flags.is_volatile or dst_flags.is_volatile or src_flags.is_atomic or dst_flags.is_atomic) return false;
+        const size = ty.abiSize(zcu);
+        if (size == 0 or size > 128) return false;
+        var leaves: [16]ir.CopyLeaf = undefined;
+        var count: usize = 0;
+        var saw_extern = false;
+        if (!self.flattenCopyLeaves(ty, 0, 0, &leaves, &count, &saw_extern)) return false;
+        if (count == 0) return true;
+        const slice = leaves[0..count];
+        if (ir.leavesHaveOverlap(slice)) return false;
+        // Preserve bit-exact padding bytes for `.extern` structs on host targets (e.g. C `memcmp`
+        // or hashing) by falling back unless the leaves cover every byte of the aggregate.
+        if (saw_extern and !self.is_spirv_kernel and ir.leavesHavePadding(slice, size)) return false;
+        try ir.emitCopyLeaves(self.func, self.gpa, self.cur_bb, dst_ptr, src_ptr, slice, dst_flags, src_flags, self.sret_ptr);
+        return true;
+    }
+
     /// Copies a typed aggregate from `src_ptr` to `dst_ptr`, preferring field-exact
-    /// scalar loads/stores for `.error_union` and small non-packed `.auto` structs so:
+    /// scalar loads/stores for `.error_union`, nested `.auto`/`.extern` structs, and small
+    /// fixed scalar arrays (up to 16 leaves, `<= 128` bytes) so:
     /// 1) M5 byte-slice SROA + mem2reg promotes temp aggregate slots to pure SSA regs, and
-    /// 2) x86_64 never suffers store-to-load forwarding stalls across mixed widths (e.g. i16 -> i64).
+    /// 2) x86_64 never suffers store-to-load forwarding stalls across mixed widths (e.g. i8 -> i64).
     fn emitCopyTyped(
         self: *LowerCtx,
         dst_ptr: InstId,
@@ -1305,11 +1508,11 @@ const LowerCtx = struct {
                             const pay_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, pay_sty, .{
                                 .load = .{ .ptr = src_ptr, .off = @intCast(pay_off), .flags = subFlags(src_flags, pay_off) },
                             });
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                .store = .{ .ptr = dst_ptr, .val = pay_v, .off = @intCast(pay_off), .flags = subFlags(dst_flags, pay_off) },
-                            });
                             const err_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, err_sty, .{
                                 .load = .{ .ptr = src_ptr, .off = @intCast(err_off), .flags = subFlags(src_flags, err_off) },
+                            });
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                .store = .{ .ptr = dst_ptr, .val = pay_v, .off = @intCast(pay_off), .flags = subFlags(dst_flags, pay_off) },
                             });
                             _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                                 .store = .{ .ptr = dst_ptr, .val = err_v, .off = @intCast(err_off), .flags = subFlags(dst_flags, err_off) },
@@ -1319,41 +1522,9 @@ const LowerCtx = struct {
                     }
                 }
             },
-            .@"struct" => {
-                // Scalarizing small `.extern` structs on `spirv_kernel` avoids `v128` byte-copy
-                // mismatches so `mem2reg` promotes `GlobalSlice`-style locals to SSA registers
-                // across branches in `-OReleaseSafe` and `-ODebug`.
-                const layout = ty.containerLayout(zcu);
-                if (layout == .auto or (self.is_spirv_kernel and layout == .@"extern")) {
-                    const fcount = ty.structFieldCount(zcu);
-                    if (fcount > 0 and fcount <= 4) {
-                        var all_scalar = true;
-                        for (0..fcount) |fi| {
-                            if (ty.structFieldIsComptime(fi, zcu)) continue;
-                            const fty = ty.fieldType(fi, zcu);
-                            if (!fty.hasRuntimeBits(zcu)) continue;
-                            if (self.mapScalarType(fty) == null or ty.structFieldOffset(fi, zcu) > std.math.maxInt(i32)) {
-                                all_scalar = false;
-                                break;
-                            }
-                        }
-                        if (all_scalar) {
-                            for (0..fcount) |fi| {
-                                if (ty.structFieldIsComptime(fi, zcu)) continue;
-                                const fty = ty.fieldType(fi, zcu);
-                                if (!fty.hasRuntimeBits(zcu)) continue;
-                                const fsty = self.mapScalarType(fty).?;
-                                const foff = ty.structFieldOffset(fi, zcu);
-                                const fv = try self.func.appendInst(self.gpa, self.cur_bb, .load, fsty, .{
-                                    .load = .{ .ptr = src_ptr, .off = @intCast(foff), .flags = subFlags(src_flags, foff) },
-                                });
-                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                    .store = .{ .ptr = dst_ptr, .val = fv, .off = @intCast(foff), .flags = subFlags(dst_flags, foff) },
-                                });
-                            }
-                            return;
-                        }
-                    }
+            .@"struct", .array => {
+                if (try self.tryEmitCopyTypedLeaves(dst_ptr, src_ptr, ty, dst_flags, src_flags)) {
+                    return;
                 }
             },
             else => {},
@@ -1439,6 +1610,7 @@ const LowerCtx = struct {
             }
             return;
         }
+        if (self.is_spirv_kernel) return self.fail("gpu_memset");
         const bv = try self.func.addIconst(self.gpa, self.cur_bb, .i8, byte_val);
         const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
         _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
@@ -1523,10 +1695,294 @@ const LowerCtx = struct {
         }
     }
 
+    /// Attempts to fold a non-volatile, non-atomic scalar or pointer load at a constant byte
+    /// offset from an immutable `.rodata` global (`const`, non-`extern`, non-`threadlocal`, no
+    /// custom `linksection`, generic `addrspace` `.nav`, or `isConstPtr` `.uav`).
+    ///
+    /// Why: `StaticStringMap` metadata (`kvs.len`, `kvs.keys.ptr`, `kvs.values.ptr`) lives in
+    /// immutable `.rodata` globals; folding these loads directly to `iconst`/`sym_addr` eliminates
+    /// redundant `.rodata` loads and spills (e.g. the sole spill in `std.zig.Tokenizer.next`).
+    fn tryFoldImmutableConstLoad(
+        self: *LowerCtx,
+        ptr_id: InstId,
+        base_off: i32,
+        ty: Type,
+        flags: MemFlags,
+    ) LowerError!?LoweredVal {
+        if (flags.is_volatile or flags.is_atomic or base_off < 0) return null;
+        if (self.is_spirv_kernel) return null;
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const sty = self.mapScalarType(ty) orelse return null;
+        if (sty == .void or sty == .i128 or sty.isVector()) return null;
+
+        var cur = ptr_id;
+        var byte_off: u64 = @intCast(base_off);
+        var root_val_ip: InternPool.Index = .none;
+        var steps: usize = 0;
+        while (steps < 8) : (steps += 1) {
+            const inst = self.func.instConst(cur);
+            switch (inst.op) {
+                .ptr_add => {
+                    const off = constIntVal(self.func, inst.data.bin.b, 8) orelse return null;
+                    byte_off = std.math.add(u64, byte_off, off) catch return null;
+                    cur = inst.data.bin.a;
+                },
+                .sym_addr => {
+                    switch (inst.data.sym.kind) {
+                        .nav => {
+                            if (inst.data.sym.is_extern) return null;
+                            const nav: InternPool.Nav.Index = @fromBackingInt(inst.data.sym.id);
+                            const nav_obj = ip.getNav(nav);
+                            const resolved = nav_obj.resolved orelse return null;
+                            if (!resolved.@"const" or
+                                resolved.is_extern_decl or
+                                nav_obj.getExtern(ip) != null or
+                                resolved.@"threadlocal" or
+                                resolved.@"linksection" != .none or
+                                resolved.@"addrspace" != .generic or
+                                resolved.value == .none)
+                            {
+                                return null;
+                            }
+                            root_val_ip = resolved.value;
+                        },
+                        .uav => {
+                            if (inst.data.sym.id >= self.func.uavs.items.len) return null;
+                            const uav = self.func.uavs.items[inst.data.sym.id];
+                            const orig_ty: Type = .fromInterned(@fromBackingInt(@intCast(uav.orig_ty)));
+                            if (!orig_ty.isConstPtr(zcu)) return null;
+                            root_val_ip = @fromBackingInt(@intCast(uav.val));
+                        },
+                        else => return null,
+                    }
+                    break;
+                },
+                else => return null,
+            }
+        }
+        if (root_val_ip == .none) return null;
+
+        // Walk down immutable aggregates/slices to locate the exact scalar or pointer leaf.
+        var cur_val_ip = root_val_ip;
+        var cur_off = byte_off;
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            const cur_val = Value.fromInterned(cur_val_ip);
+            if (cur_val.isUndef(zcu)) return null;
+            const cur_ty = cur_val.typeOf(zcu);
+            if (!cur_ty.hasRuntimeBits(zcu)) return null;
+            const cur_size = cur_ty.abiSize(zcu);
+            if (cur_off >= cur_size) return null;
+
+            // Slice metadata field extraction (`ptr` at 0, `len` at `ptrBytes`).
+            if (self.isSliceRep(cur_ty)) {
+                const key = ip.indexToKey(cur_val_ip);
+                if (key != .slice) return null;
+                if (cur_off == 0 and ty.zigTypeTag(zcu) == .pointer and !self.isSliceRep(ty)) {
+                    const ptr_val = try self.tryLowerConstPtrNoFail(key.slice.ptr, 0);
+                    return if (ptr_val) |p| .{ .scalar = p } else null;
+                }
+                if (cur_off == self.target.ptrBytes() and sty == self.ptrIntTy() and ty.zigTypeTag(zcu) == .int and
+                    ty.intInfo(zcu).bits == self.target.ptr_bits)
+                {
+                    const len_val = Value.fromInterned(key.slice.len);
+                    if (len_val.isUndef(zcu)) return null;
+                    const len_u = len_val.toUnsignedInt(zcu);
+                    const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, len_u);
+                    return .{ .scalar = id };
+                }
+                return null;
+            }
+
+            // Leaf match: exact offset 0 and compatible scalar/pointer type.
+            if (cur_off == 0 and cur_size == ty.abiSize(zcu)) {
+                if (cur_ty.toIntern() == ty.toIntern()) {
+                    switch (ty.zigTypeTag(zcu)) {
+                        .bool => {
+                            const id = try self.func.addIconst(self.gpa, self.cur_bb, .i1, if (cur_val.toBool()) 1 else 0);
+                            return .{ .scalar = id };
+                        },
+                        .int, .@"enum", .error_set => {
+                            const saved_why = if (self.why_out) |out| out.* else null;
+                            const bits = self.intConstBits(cur_val, ty, sty) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.Unsupported => {
+                                    if (self.why_out) |out| out.* = saved_why;
+                                    return null;
+                                },
+                            };
+                            const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, bits);
+                            return .{ .scalar = id };
+                        },
+                        .float => {
+                            const fbits: u64 = switch (sty) {
+                                .f32 => @as(u32, @bitCast(cur_val.toFloat(f32, zcu))),
+                                .f64 => @bitCast(cur_val.toFloat(f64, zcu)),
+                                else => return null,
+                            };
+                            const id = try self.func.addFconst(self.gpa, self.cur_bb, sty, fbits);
+                            return .{ .scalar = id };
+                        },
+                        .pointer => {
+                            if (self.isSliceRep(ty)) return null;
+                            const ptr_val = try self.tryLowerConstPtrNoFail(cur_val_ip, 0);
+                            return if (ptr_val) |p| .{ .scalar = p } else null;
+                        },
+                        .optional => {
+                            if (self.isSupportedPtrLikeOptional(ty)) {
+                                if (cur_val.isNull(zcu)) {
+                                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+                                    const p = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero } });
+                                    return .{ .scalar = p };
+                                }
+                                const ok = ip.indexToKey(cur_val_ip);
+                                if (ok == .opt) {
+                                    const ptr_val = try self.tryLowerConstPtrNoFail(ok.opt.val, 0);
+                                    return if (ptr_val) |p| .{ .scalar = p } else null;
+                                }
+                            }
+                            return null;
+                        },
+                        else => return null,
+                    }
+                }
+                // Compatible pointer load (e.g. `[*]const T` loaded from `*const [N]T`).
+                if (ty.zigTypeTag(zcu) == .pointer and cur_ty.zigTypeTag(zcu) == .pointer and
+                    !self.isSliceRep(ty) and !self.isSliceRep(cur_ty))
+                {
+                    const ptr_val = try self.tryLowerConstPtrNoFail(cur_val_ip, 0);
+                    return if (ptr_val) |p| .{ .scalar = p } else null;
+                }
+            }
+
+            // Descend into aggregate fields or array elements.
+            const key = ip.indexToKey(cur_val_ip);
+            if (key != .aggregate) return null;
+            const agg = key.aggregate;
+            switch (cur_ty.zigTypeTag(zcu)) {
+                .@"struct" => {
+                    if (cur_ty.containerLayout(zcu) == .@"packed") return null;
+                    const fcount = cur_ty.structFieldCount(zcu);
+                    var found = false;
+                    for (0..fcount) |fi| {
+                        if (cur_ty.structFieldIsComptime(fi, zcu)) continue;
+                        const fty = cur_ty.fieldType(fi, zcu);
+                        if (!fty.hasRuntimeBits(zcu)) continue;
+                        const foff = cur_ty.structFieldOffset(fi, zcu);
+                        const fsz = fty.abiSize(zcu);
+                        if (cur_off >= foff and cur_off - foff < fsz) {
+                            cur_val_ip = switch (agg.storage) {
+                                .elems => |elems| elems[fi],
+                                .repeated_elem => |e| e,
+                                .bytes => return null,
+                            };
+                            cur_off -= foff;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return null;
+                },
+                .array => {
+                    const elem_ty = cur_ty.childType(zcu);
+                    const elem_sz = elem_ty.abiSize(zcu);
+                    if (elem_sz == 0) return null;
+                    const total_len = cur_ty.arrayLenIncludingSentinel(zcu);
+                    if (agg.storage == .bytes) {
+                        if (elem_ty.toIntern() != .u8_type) return null;
+                        const sz = ty.abiSize(zcu);
+                        if (ty.zigTypeTag(zcu) != .int or (sz != 1 and sz != 2 and sz != 4 and sz != 8) or
+                            ty.intInfo(zcu).bits != sz * 8) return null;
+                        const bytes = agg.storage.bytes.toSlice(@intCast(total_len), ip);
+                        if (cur_off > bytes.len or bytes.len - cur_off < sz) return null;
+                        const slice = bytes[@intCast(cur_off)..][0..@intCast(sz)];
+                        const end = self.target.endian;
+                        const val: u64 = switch (sz) {
+                            1 => slice[0],
+                            2 => std.mem.readInt(u16, slice[0..2], end),
+                            4 => std.mem.readInt(u32, slice[0..4], end),
+                            8 => std.mem.readInt(u64, slice[0..8], end),
+                            else => return null,
+                        };
+                        const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, val);
+                        return .{ .scalar = id };
+                    }
+                    const idx = cur_off / elem_sz;
+                    if (idx >= total_len) return null;
+                    cur_val_ip = switch (agg.storage) {
+                        .elems => |elems| elems[@intCast(idx)],
+                        .repeated_elem => |e| e,
+                        .bytes => unreachable,
+                    };
+                    cur_off -= idx * elem_sz;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Best-effort constant pointer lowering that returns `null` without recording `fail_reason`.
+    fn tryLowerConstPtrNoFail(self: *LowerCtx, val_ip: InternPool.Index, extra_offset: u64) LowerError!?InstId {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const val = Value.fromInterned(val_ip);
+        if (val.isUndef(zcu)) return null;
+        const key = ip.indexToKey(val_ip);
+        if (key != .ptr) return null;
+        const p = key.ptr;
+        const total_off = std.math.add(u64, p.byte_offset, extra_offset) catch return null;
+        switch (p.base_addr) {
+            .int => {
+                if (self.target.ptr_bits == 32 and total_off > std.math.maxInt(u32)) return null;
+                const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), total_off);
+                return try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
+            },
+            .nav => |nav| {
+                const nav_obj = ip.getNav(nav);
+                const resolved = nav_obj.resolved orelse return null;
+                if (resolved.@"threadlocal") return null;
+                const is_extern = nav_obj.getExtern(ip) != null;
+                const nav_ty: Type = .fromInterned(resolved.type);
+                if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and !is_extern) return null;
+                const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                    .sym = .{ .kind = .nav, .id = @backingInt(nav), .is_extern = is_extern },
+                });
+                return try self.emitPtrAddConst(base_id, total_off);
+            },
+            .uav => |uav| {
+                const uav_ty = Value.fromInterned(uav.val).typeOf(zcu);
+                if (!uav_ty.isRuntimeFnOrHasRuntimeBits(zcu)) return null;
+                const uav_idx = try self.func.addUav(self.gpa, @backingInt(uav.val), @backingInt(uav.orig_ty));
+                const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                    .sym = .{ .kind = .uav, .id = uav_idx },
+                });
+                return try self.emitPtrAddConst(base_id, total_off);
+            },
+            .opt_payload => |opt_ptr| return self.tryLowerConstPtrNoFail(opt_ptr, total_off),
+            .eu_payload => |eu_ptr| {
+                const eu_ty = Value.fromInterned(eu_ptr).typeOf(zcu).childType(zcu);
+                const pay_off = codegen.errUnionPayloadOffset(eu_ty.errorUnionPayload(zcu), zcu);
+                return self.tryLowerConstPtrNoFail(eu_ptr, std.math.add(u64, total_off, pay_off) catch return null);
+            },
+            .arr_elem => |arr_elem| {
+                const base_ty = Value.fromInterned(arr_elem.base).typeOf(zcu).childType(zcu);
+                const elem_size = base_ty.childType(zcu).abiSize(zcu);
+                const elem_off = std.math.mul(u64, arr_elem.index, elem_size) catch return null;
+                return self.tryLowerConstPtrNoFail(arr_elem.base, std.math.add(u64, total_off, elem_off) catch return null);
+            },
+            else => return null,
+        }
+    }
+
     /// Loads a value of type `ty` from `ptr_id + base_off`.
     fn emitLoadVal(self: *LowerCtx, ptr_id: InstId, base_off: i32, ty: Type, flags: MemFlags) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (!ty.hasRuntimeBits(zcu)) return .void;
+        if (try self.tryFoldImmutableConstLoad(ptr_id, base_off, ty, flags)) |folded| {
+            return folded;
+        }
         if (self.isSliceRep(ty)) {
             const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
                 .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
@@ -1838,6 +2294,160 @@ const LowerCtx = struct {
         };
     }
 
+    /// Returns `b` iff every one of the low `byte_len` (1..8) little-endian bytes of `bits`
+    /// equals `b` (e.g. `0` for all-zero scalars, `0xaa` for `u8`/`u32` `0xaaaa_aaaa`).
+    fn uniformBytesOfU64(bits: u64, byte_len: u64) ?u8 {
+        if (byte_len == 0 or byte_len > 8) return null;
+        const b: u8 = @truncate(bits);
+        var i: u64 = 1;
+        while (i < byte_len) : (i += 1) {
+            if (@as(u8, @truncate(bits >> @intCast(i * 8))) != b) return null;
+        }
+        return b;
+    }
+
+    /// Recursively detects whether compile-time constant `val_ip` has a uniform repeated byte
+    /// pattern across all of its runtime bytes (e.g. all-zero `0`/`+0.0`/`null`/zero-struct/
+    /// zero-array or uniform byte `0xaa`), enabling single-call `memset` lowering for `@splat`
+    /// and large constant array initializers without `.rodata` UAV bloat.
+    ///
+    /// Respects instruction-level `is_safe` (e.g. `.store_safe` / `@setRuntimeSafety(true)`):
+    /// when `is_safe` is true, optionals with undefined payload/len bytes (`?[]T = null`,
+    /// non-payload `?T = null`) return `null` so safe-mode `0xaa` fill is preserved.
+    fn uniformSplatByte(self: *const LowerCtx, val_ip: InternPool.Index, depth: u8, is_safe: bool) ?u8 {
+        if (depth > 16) return null;
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const val = Value.fromInterned(val_ip);
+        const ty = val.typeOf(zcu);
+        if (!ty.hasRuntimeBits(zcu)) return null;
+        if (val.isUndef(zcu)) return null;
+
+        return switch (ty.zigTypeTag(zcu)) {
+            .bool => if (val.toBool()) @as(u8, 1) else @as(u8, 0),
+            .int, .@"enum", .error_set => blk_i: {
+                const sz = ty.abiSize(zcu);
+                if (sz >= 1 and sz <= 8) {
+                    const sty = self.mapScalarType(ty) orelse break :blk_i null;
+                    const bits = self.intConstBits(val, ty, sty) catch break :blk_i null;
+                    break :blk_i uniformBytesOfU64(bits, sz);
+                }
+                if (sz == 16 and self.is128Int(ty)) {
+                    const raw_val = switch (ip.indexToKey(val.toIntern())) {
+                        .enum_tag => val.backingInt(zcu),
+                        .bitpack => |bp| Value.fromInterned(bp.backing_int_val),
+                        else => val,
+                    };
+                    if (raw_val.isUndef(zcu)) break :blk_i null;
+                    var space: Value.BigIntSpace = undefined;
+                    const bi_val = raw_val.toBigInt(&space, zcu);
+                    var bytes: [16]u8 = @splat(0);
+                    bi_val.writeTwosComplement(&bytes, .little);
+                    const b0 = bytes[0];
+                    for (bytes[1..]) |b| if (b != b0) break :blk_i null;
+                    break :blk_i b0;
+                }
+                break :blk_i null;
+            },
+            .float => switch (ty.floatBits(zcu.getTarget())) {
+                32 => uniformBytesOfU64(@as(u32, @bitCast(val.toFloat(f32, zcu))), 4),
+                64 => uniformBytesOfU64(@bitCast(val.toFloat(f64, zcu)), 8),
+                else => null,
+            },
+            .optional => blk_o: {
+                if (val.isNull(zcu)) {
+                    const child_ty = ty.optionalChild(zcu);
+                    if (ty.isPtrLikeOptional(zcu) or child_ty.zigTypeTag(zcu) == .error_set or !child_ty.hasRuntimeBits(zcu)) {
+                        break :blk_o @as(u8, 0);
+                    }
+                    // Optional slices (`?[]T = null`, where `.len` is undefined) and non-payload
+                    // optionals (`{ payload, flag: u8 }`) only allow all-zero fill when `!is_safe`.
+                    break :blk_o if (!is_safe) @as(u8, 0) else null;
+                }
+                if (ty.optionalReprIsPayload(zcu)) {
+                    const opt = switch (ip.indexToKey(val_ip)) {
+                        .opt => |o| o,
+                        else => break :blk_o null,
+                    };
+                    break :blk_o self.uniformSplatByte(opt.val, depth + 1, is_safe);
+                }
+                break :blk_o null;
+            },
+            .@"struct" => blk_s: {
+                if (ty.containerLayout(zcu) == .@"packed") {
+                    const sz = ty.abiSize(zcu);
+                    if (sz >= 1 and sz <= 8) {
+                        const sty = self.mapScalarType(ty) orelse break :blk_s null;
+                        const bits = self.intConstBits(val, ty, sty) catch break :blk_s null;
+                        break :blk_s uniformBytesOfU64(bits, sz);
+                    }
+                    break :blk_s null;
+                }
+                const agg = switch (ip.indexToKey(val_ip)) {
+                    .aggregate => |a| a,
+                    else => break :blk_s null,
+                };
+                var common: ?u8 = null;
+                const field_count = ty.structFieldCount(zcu);
+                for (0..field_count) |fi| {
+                    if (ty.structFieldIsComptime(fi, zcu)) continue;
+                    const ft = ty.fieldType(fi, zcu);
+                    if (!ft.hasRuntimeBits(zcu)) continue;
+                    const elem_ip: InternPool.Index = switch (agg.storage) {
+                        .elems => |elems| elems[fi],
+                        .repeated_elem => |elem| elem,
+                        .bytes => break :blk_s null,
+                    };
+                    const fb = self.uniformSplatByte(elem_ip, depth + 1, is_safe) orelse break :blk_s null;
+                    if (common) |prev| {
+                        if (prev != fb) break :blk_s null;
+                    } else {
+                        common = fb;
+                    }
+                }
+                break :blk_s common;
+            },
+            .array => blk_a: {
+                const agg = switch (ip.indexToKey(val_ip)) {
+                    .aggregate => |a| a,
+                    else => break :blk_a null,
+                };
+                const total_len = ty.arrayLenIncludingSentinel(zcu);
+                if (total_len == 0) break :blk_a null;
+                switch (agg.storage) {
+                    .bytes => |bytes| {
+                        const slice = bytes.toSlice(total_len, ip);
+                        if (slice.len == 0) break :blk_a null;
+                        const b0 = slice[0];
+                        for (slice[1..]) |b| if (b != b0) break :blk_a null;
+                        break :blk_a b0;
+                    },
+                    .repeated_elem => |elem| {
+                        const b0 = self.uniformSplatByte(elem, depth + 1, is_safe) orelse break :blk_a null;
+                        if (ty.sentinel(zcu)) |sent_val| {
+                            const bs = self.uniformSplatByte(sent_val.toIntern(), depth + 1, is_safe) orelse break :blk_a null;
+                            if (bs != b0) break :blk_a null;
+                        }
+                        break :blk_a b0;
+                    },
+                    .elems => |elems| {
+                        var common: ?u8 = null;
+                        for (0..@intCast(total_len)) |idx| {
+                            const eb = self.uniformSplatByte(elems[idx], depth + 1, is_safe) orelse break :blk_a null;
+                            if (common) |prev| {
+                                if (prev != eb) break :blk_a null;
+                            } else {
+                                common = eb;
+                            }
+                        }
+                        break :blk_a common;
+                    },
+                }
+            },
+            else => null,
+        };
+    }
+
     /// Stores an interned compile-time constant directly into `dst_ptr + base_off`.
     fn storeInternedConstInto(
         self: *LowerCtx,
@@ -1951,6 +2561,14 @@ const LowerCtx = struct {
                     const elem_ty: Type = .fromInterned(arr.child);
                     const elem_size = elem_ty.abiSize(zcu);
                     if (total_len > 64) {
+                        // Uniform-byte constant arrays (e.g. `[8192]u8 = @splat(0)` or zero-inited
+                        // struct arrays like `[291]itemIdCompactData`) lower directly to `.memset`
+                        // without materializing an 8 KiB `.rodata` UAV!
+                        if (self.uniformSplatByte(val_ip, 0, is_safe)) |b| {
+                            const dst = try self.emitPtrAddConst(dst_ptr, base_off);
+                            try self.emitFillConstBytes(dst, b, ty.abiSize(zcu), subFlags(dst_flags, base_off));
+                            return;
+                        }
                         // Large constant array: materialize as a UAV and memcpy from it!
                         const orig_ptr_ty = try self.pt.singleConstPtrType(ty);
                         const uav_idx = try self.func.addUav(self.gpa, @backingInt(val_ip), @backingInt(orig_ptr_ty.toIntern()));
@@ -5349,6 +5967,19 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = ty_op.ty } };
                         continue;
                     }
+                    if (ty_op.ty.zigTypeTag(zcu) == .array) {
+                        const arr_ty = ty_op.ty;
+                        if (!arr_ty.hasRuntimeBits(zcu)) {
+                            self.vals[bi] = .void;
+                            continue;
+                        }
+                        if (!self.isSupportedMemType(arr_ty)) return self.fail("splat_ty");
+                        const dst_ptr = try self.allocSlotForType(arr_ty);
+                        const al = arr_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        try self.lowerArraySplatInto(dst_ptr, arr_ty, ty_op.operand, memFlagsForAlign(al, false), self.is_safe_mode);
+                        self.vals[bi] = .{ .mem = .{ .ptr = dst_ptr, .ty = arr_ty } };
+                        continue;
+                    }
                     const vt = self.mapVectorType(ty_op.ty) orelse return self.fail("splat_ty");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, vt.sty, .{
@@ -6836,20 +7467,74 @@ const LowerCtx = struct {
             return self.fail("arg_vec");
         }
 
-        // Under System V AMD64 C ABI, only support scalar GP/FP parameters that fit in registers
-        // (avoids SysV aggregate eightbyte classification and stack-arg ABI edge cases).
+        // Under System V AMD64 C ABI, support scalar GP/FP parameters (registers + 8B stack slots)
+        // and <= 16B pure-INTEGER aggregates (1 GP reg / 2 GP regs / 8B or 16B stack slot,
+        // strictly never splitting a 2-eightbyte struct across `%r9` + stack).
         if (self.func.abi_cc == .sysv) {
             if (arg_ty.zigTypeTag(zcu) == .float) {
                 const sty = self.mapScalarType(arg_ty) orelse return self.fail("sysv_arg");
-                if (self.arg_fp_left == 0) return self.fail("sysv_arg");
-                self.arg_fp_left -= 1;
-                return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
+                if (self.arg_fp_left >= 1) {
+                    self.arg_fp_left -= 1;
+                    return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
+                }
+                const off = self.arg_stack_off;
+                self.arg_stack_off = std.math.add(u32, off, 8) catch return self.fail("sysv_arg_ovf");
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
             }
-            const sty = self.mapScalarType(arg_ty) orelse return self.fail("sysv_arg");
-            if (sty.isFloat() or sty.isVector() or self.arg_gp_left == 0) return self.fail("sysv_arg");
-            self.arg_gp_left -= 1;
-            const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
-            return .{ .scalar = p };
+            if (self.mapScalarType(arg_ty)) |sty| {
+                if (sty.isFloat() or sty.isVector()) return self.fail("sysv_arg");
+                if (self.arg_gp_left >= 1) {
+                    self.arg_gp_left -= 1;
+                    const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
+                    return .{ .scalar = p };
+                }
+                const off = self.arg_stack_off;
+                self.arg_stack_off = std.math.add(u32, off, 8) catch return self.fail("sysv_arg_ovf");
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+            }
+            if (self.classifySysVIntAgg(arg_ty, .arg)) |sysv_cls| {
+                const nat_align = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                const param_align: u64 = @max(@as(u64, 8), nat_align);
+                if (!std.math.isPowerOfTwo(param_align) or param_align > 64) return self.fail("sysv_arg_align");
+                switch (sysv_cls) {
+                    .one_gp => {
+                        if (self.arg_gp_left >= 1) {
+                            self.arg_gp_left -= 1;
+                            const reg_sty = intTyForBytes(arg_ty.abiSize(zcu)) orelse return self.fail("sysv_arg");
+                            const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), reg_sty);
+                            return self.unpackGpRegToMem(p, arg_ty);
+                        }
+                        const off_u64 = std.mem.alignForward(u64, self.arg_stack_off, param_align);
+                        const next_u64 = std.math.add(u64, off_u64, 8) catch return self.fail("sysv_arg_ovf");
+                        if (next_u64 > std.math.maxInt(u32)) return self.fail("sysv_arg_ovf");
+                        self.arg_stack_off = @intCast(next_u64);
+                        const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = @intCast(off_u64) });
+                        return .{ .mem = .{ .ptr = ptr_id, .ty = arg_ty } };
+                    },
+                    .two_gp => {
+                        if (self.arg_gp_left >= 2) {
+                            self.arg_gp_left -= 2;
+                            const lo = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                            const hi = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .i64);
+                            return self.unpackGpPairToMem(lo, hi, arg_ty);
+                        }
+                        // AMD64 SysV ABI §3.2.3: never split a 2-eightbyte struct across `%r9` + stack;
+                        // place all 16 bytes on the stack (aligned to `max(8, abiAlignment)`) and
+                        // leave `arg_gp_left` unchanged.
+                        const off_u64 = std.mem.alignForward(u64, self.arg_stack_off, param_align);
+                        const next_u64 = std.math.add(u64, off_u64, 16) catch return self.fail("sysv_arg_ovf");
+                        if (next_u64 > std.math.maxInt(u32)) return self.fail("sysv_arg_ovf");
+                        self.arg_stack_off = @intCast(next_u64);
+                        const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = @intCast(off_u64) });
+                        return .{ .mem = .{ .ptr = ptr_id, .ty = arg_ty } };
+                    },
+                }
+            }
+            return self.fail("sysv_arg");
         }
 
         // Under Win64 C ABI (`callconv(.c)` / `.x86_64_win`), parameters use strict positional
@@ -7466,18 +8151,20 @@ const LowerCtx = struct {
                         const size = ret_ty.abiSize(zcu);
                         const dst_flags = memFlagsForAlign(al, false);
                         const src_flags = try self.memFlagsForPtr(ptr_ty);
-                        if (size > 64) {
-                            const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .memmove, .void, .{
-                                .mem_op = .{
-                                    .dst = self.sret_ptr,
-                                    .src_or_byte = ptr_id,
-                                    .len = len_c,
-                                    .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
-                                },
-                            });
-                        } else {
-                            try self.emitCopyBytes(self.sret_ptr, ptr_id, size, dst_flags, src_flags);
+                        if (!try self.tryEmitCopyTypedLeaves(self.sret_ptr, ptr_id, ret_ty, dst_flags, src_flags)) {
+                            if (size > 64) {
+                                const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .memmove, .void, .{
+                                    .mem_op = .{
+                                        .dst = self.sret_ptr,
+                                        .src_or_byte = ptr_id,
+                                        .len = len_c,
+                                        .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
+                                    },
+                                });
+                            } else {
+                                try self.emitCopyTyped(self.sret_ptr, ptr_id, ret_ty, dst_flags, src_flags);
+                            }
                         }
                     }
                     _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
@@ -7883,6 +8570,7 @@ const LowerCtx = struct {
                 return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
             },
             .array => {
+                if (!agg_ty.hasRuntimeBits(zcu)) return .void;
                 const arr_len: usize = @intCast(agg_ty.arrayLen(zcu));
                 const elem_ty = agg_ty.childType(zcu);
                 const elem_size = elem_ty.abiSize(zcu);
@@ -7890,19 +8578,289 @@ const LowerCtx = struct {
                 const slot_ptr = try self.allocSlotForType(agg_ty);
                 const al = agg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
                 const flags = memFlagsForAlign(al, false);
+
+                // `Air/Legalize.zig` expands x86_64 runtime array `@splat(elem)` into an
+                // `.aggregate_init` whose `elems` slice repeats `elem` `arr_len` times.
+                // Recognize repeated-ref initializers (e.g. `zestDefaultInit([8192]u8)` or
+                // `[291]itemIdCompactData`) and lower via `lowerArraySplatInto` (single `.memset`
+                // for uniform/1B fills, or a compact counted loop for large non-uniform elements)
+                // instead of emitting `arr_len` unrolled scalar stores.
+                if (arr_len > 0) {
+                    const first = elems[0];
+                    var all_same_ref = true;
+                    for (elems[1..]) |e| {
+                        if (e != first) {
+                            all_same_ref = false;
+                            break;
+                        }
+                    }
+                    if (all_same_ref) {
+                        try self.lowerArraySplatInto(slot_ptr, agg_ty, first, flags, self.is_safe_mode);
+                        return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
+                    }
+                    // Distinct interned constants that all share one uniform byte pattern
+                    // (e.g. `[1024]u8{ 0, 0, ... }` with non-deduplicated refs) also fold to `.memset`
+                    // on CPU targets (GPU backends do not implement `.memset`).
+                    if (!self.is_spirv_kernel and arr_len > 16 and elem_size > 0) {
+                        var common_byte: ?u8 = null;
+                        var all_uniform = true;
+                        for (elems) |elem_ref| {
+                            const e_ip = elem_ref.toInterned() orelse {
+                                all_uniform = false;
+                                break;
+                            };
+                            const eb = self.uniformSplatByte(e_ip, 0, self.is_safe_mode) orelse {
+                                all_uniform = false;
+                                break;
+                            };
+                            if (common_byte) |prev| {
+                                if (prev != eb) {
+                                    all_uniform = false;
+                                    break;
+                                }
+                            } else {
+                                common_byte = eb;
+                            }
+                        }
+                        if (all_uniform) {
+                            if (common_byte) |b| {
+                                const data_bytes = std.math.mul(u64, arr_len, elem_size) catch return self.fail("arr_init_off");
+                                try self.emitFillConstBytes(slot_ptr, b, data_bytes, flags);
+                                if (agg_ty.sentinel(zcu)) |sent| {
+                                    try self.storeInternedConstInto(slot_ptr, data_bytes, sent.toIntern(), flags, self.is_safe_mode);
+                                }
+                                return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
+                            }
+                        }
+                    }
+                }
+
                 for (elems, 0..) |elem_ref, idx| {
                     const off = idx * elem_size;
                     if (off > std.math.maxInt(i32)) return self.fail("arr_init_off");
+                    if (elem_ref.toInterned()) |e_ip| {
+                        if (self.mapScalarType(elem_ty) == null and self.isSupportedMemType(elem_ty)) {
+                            try self.storeInternedConstInto(slot_ptr, off, e_ip, flags, self.is_safe_mode);
+                            continue;
+                        }
+                    }
                     const ev = try self.lowerRef(elem_ref);
-                    try self.emitStoreVal(slot_ptr, @intCast(off), elem_ty, ev, subFlags(flags, off), false);
+                    try self.emitStoreVal(slot_ptr, @intCast(off), elem_ty, ev, subFlags(flags, off), self.is_safe_mode);
                 }
                 if (agg_ty.sentinel(zcu)) |sent| {
                     const sent_off = arr_len * elem_size;
-                    try self.storeInternedConstInto(slot_ptr, sent_off, sent.toIntern(), flags, false);
+                    try self.storeInternedConstInto(slot_ptr, sent_off, sent.toIntern(), flags, self.is_safe_mode);
                 }
                 return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
             },
             else => return self.fail("agg_init_ty"),
+        }
+    }
+
+    /// Emits a compact counted loop storing `elem_val` into `dst_ptr[0..data_bytes)` in steps of
+    /// `elem_size`, using `subFlags(dst_flags, elem_size)` so alignment, `is_volatile`, and
+    /// `addr_space` are all preserved accurately across every iteration.
+    fn emitArraySplatLoop(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        elem_ty: Type,
+        elem_size: u64,
+        data_bytes: u64,
+        elem_val: LoweredVal,
+        dst_flags: MemFlags,
+        is_safe: bool,
+    ) LowerError!void {
+        const loop_bb = try self.func.addBlock(self.gpa);
+        const done_bb = try self.func.addBlock(self.gpa);
+        const ptr_ty = self.ptrIntTy();
+        const zero_idx = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, 0);
+        const end_off = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, data_bytes);
+        const step_c = try self.func.addIconst(self.gpa, self.cur_bb, ptr_ty, elem_size);
+        _ = try self.func.addJmp(self.gpa, self.cur_bb, loop_bb, &.{zero_idx});
+
+        self.cur_bb = loop_bb;
+        const cur_off = try self.func.addBlockParam(self.gpa, loop_bb, ptr_ty);
+        const elem_ptr = try self.func.appendInst(self.gpa, loop_bb, .ptr_add, .ptr, .{
+            .bin = .{ .a = dst_ptr, .b = cur_off },
+        });
+        try self.emitStoreVal(elem_ptr, 0, elem_ty, elem_val, subFlags(dst_flags, elem_size), is_safe);
+        const next_off = try self.func.appendInst(self.gpa, self.cur_bb, .add, ptr_ty, .{
+            .bin = .{ .a = cur_off, .b = step_c },
+        });
+        const more = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = next_off, .b = end_off },
+        });
+        _ = try self.func.addBrIf(self.gpa, self.cur_bb, more, loop_bb, &.{next_off}, done_bb, &.{});
+        self.cur_bb = done_bb;
+    }
+
+    /// Fills an array stack slot `dst_ptr` of type `arr_ty` with repeated element `elem_ref`
+    /// (plus any array sentinel at offset `arr_len * elem_size`).
+    ///
+    /// Shared by AIR `.splat` and `Air/Legalize`-expanded `.aggregate_init` `.array`:
+    /// - Small arrays (`<= 16` elems and `<= 128B`) emit element-typed stores so `mem2reg`/SROA
+    ///   promotes local accumulators (`[4]f32`, `[4]u32`, `[1..16]u8`) to SSA registers on both
+    ///   CPU and GPU, avoiding wide-chunk store-to-load stalls and avoiding `rep stosb` on tiny
+    ///   runtime byte literals.
+    /// - Large uniform/1B CPU arrays lower to a single `.memset` (`rep stosb` on x86_64).
+    /// - Large non-uniform runtime arrays (and large GPU arrays) lower to a compact counted loop.
+    fn lowerArraySplatInto(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        arr_ty: Type,
+        elem_ref: Air.Inst.Ref,
+        dst_flags: MemFlags,
+        is_safe: bool,
+    ) LowerError!void {
+        const zcu = self.zcu;
+        const elem_ty = arr_ty.childType(zcu);
+        const arr_len = arr_ty.arrayLen(zcu);
+        const elem_size = elem_ty.abiSize(zcu);
+        const data_bytes = std.math.mul(u64, arr_len, elem_size) catch return self.fail("splat_size_ovf");
+        if (self.target.ptr_bits == 32 and data_bytes > std.math.maxInt(u32)) return self.fail("splat_size_ovf");
+        const is_small = arr_len <= 16 and data_bytes <= 128;
+
+        payload: {
+            if (arr_len == 0 or elem_size == 0 or !elem_ty.hasRuntimeBits(zcu)) break :payload;
+
+            // Step 1: Handle compile-time `undefined` before lowering so Debug/ReleaseSafe always
+            // poisons with `0xaa` (even for struct/aggregate elements, never copying an uninitialized
+            // temp slot or emitting an 8192-iter byte loop), while unsafe mode stays a zero-cost no-op.
+            if (elem_ref.toInterned()) |op_ip| {
+                if (Value.fromInterned(op_ip).isUndef(zcu)) {
+                    if (is_safe) {
+                        // Small scalar arrays keep element-typed poison stores so `mem2reg` can
+                        // still promote them on CPU and GPU.
+                        if (is_small) {
+                            if (self.mapScalarType(elem_ty)) |sty| {
+                                const poison = try self.emitSafetyPoison(sty);
+                                for (0..@intCast(arr_len)) |idx| {
+                                    const off: u64 = @as(u64, idx) * elem_size;
+                                    try self.emitStoreVal(dst_ptr, @intCast(off), elem_ty, .{ .scalar = poison }, subFlags(dst_flags, off), false);
+                                }
+                                break :payload;
+                            }
+                        }
+                        if (!self.is_spirv_kernel or data_bytes <= 64) {
+                            try self.emitFillConstBytes(dst_ptr, 0xaa, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                        if (self.mapScalarType(elem_ty)) |sty| {
+                            const poison = try self.emitSafetyPoison(sty);
+                            try self.emitArraySplatLoop(dst_ptr, elem_ty, elem_size, data_bytes, .{ .scalar = poison }, dst_flags, false);
+                            break :payload;
+                        }
+                        return self.fail("gpu_splat_undef");
+                    } else if (dst_flags.is_volatile) {
+                        if (!self.is_spirv_kernel or data_bytes <= 64) {
+                            try self.emitFillConstBytes(dst_ptr, 0, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                        if (self.mapScalarType(elem_ty)) |sty| {
+                            const zero_v = if (sty.isFloat())
+                                try self.func.addFconst(self.gpa, self.cur_bb, sty, 0)
+                            else
+                                try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                            try self.emitArraySplatLoop(dst_ptr, elem_ty, elem_size, data_bytes, .{ .scalar = zero_v }, dst_flags, false);
+                            break :payload;
+                        }
+                        return self.fail("gpu_splat_undef");
+                    } else {
+                        break :payload;
+                    }
+                }
+            }
+
+            // Step 2: Small arrays (`<= 16` elems and `<= 128B`) ALWAYS emit element-typed stores
+            // so `mem2reg`/SROA promotes `[4]f32{ 0, ... }`, `[4]u32{ 0, ... }`, and `[1]u8{ c }`
+            // cleanly on both CPU and GPU without store-to-load stalls or `rep stosb`.
+            if (is_small) {
+                if (elem_ref.toInterned()) |op_ip| {
+                    if (self.mapScalarType(elem_ty) == null and self.isSupportedMemType(elem_ty)) {
+                        for (0..@intCast(arr_len)) |idx| {
+                            try self.storeInternedConstInto(dst_ptr, @as(u64, idx) * elem_size, op_ip, dst_flags, is_safe);
+                        }
+                        break :payload;
+                    }
+                }
+                const elem_val = try self.lowerRef(elem_ref);
+                for (0..@intCast(arr_len)) |idx| {
+                    const off: u64 = @as(u64, idx) * elem_size;
+                    try self.emitStoreVal(dst_ptr, @intCast(off), elem_ty, elem_val, subFlags(dst_flags, off), is_safe);
+                }
+                break :payload;
+            }
+
+            // Step 3: Large arrays (`arr_len > 16` or `data_bytes > 128`):
+            // Fast path A (CPU only — GPU backends have no `.memset`): uniform-byte compile-time
+            // constant -> single `emitFillConstBytes` (`.memset` / `rep stosb`).
+            if (!self.is_spirv_kernel) {
+                if (elem_ref.toInterned()) |op_ip| {
+                    if (self.uniformSplatByte(op_ip, 0, is_safe)) |b| {
+                        try self.emitFillConstBytes(dst_ptr, b, data_bytes, dst_flags);
+                        break :payload;
+                    }
+                }
+            }
+
+            // Fast path B: runtime scalar `.undef`, uniform `.iconst`, `+0.0` `.fconst`, or
+            // 1-byte scalar (`u8`/`i8`/`bool`) -> single `emitFillConstBytes` / `.memset` (CPU).
+            const elem_val = try self.lowerRef(elem_ref);
+            if (elem_val == .scalar) {
+                const elem_id = elem_val.scalar;
+                const elem_inst = self.func.instConst(elem_id);
+                if (elem_inst.op == .undef) {
+                    if (is_safe) {
+                        if (!self.is_spirv_kernel) {
+                            try self.emitFillConstBytes(dst_ptr, 0xaa, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                    } else if (dst_flags.is_volatile) {
+                        if (!self.is_spirv_kernel) {
+                            try self.emitFillConstBytes(dst_ptr, 0, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                    } else {
+                        break :payload;
+                    }
+                }
+                if (!self.is_spirv_kernel) {
+                    if (elem_inst.op == .iconst and elem_size >= 1 and elem_size <= 8) {
+                        if (uniformBytesOfU64(elem_inst.data.imm64, elem_size)) |b| {
+                            try self.emitFillConstBytes(dst_ptr, b, data_bytes, dst_flags);
+                            break :payload;
+                        }
+                    }
+                    if (elem_inst.op == .fconst and elem_inst.data.imm64 == 0 and
+                        (elem_inst.ty == .f32 or elem_inst.ty == .f64) and
+                        (elem_size == 4 or elem_size == 8))
+                    {
+                        try self.emitFillConstBytes(dst_ptr, 0, data_bytes, dst_flags);
+                        break :payload;
+                    }
+                    if (elem_size == 1 and elem_inst.op != .undef and (elem_inst.ty == .i8 or elem_inst.ty == .i1)) {
+                        const byte_id = if (elem_inst.ty == .i8)
+                            elem_id
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = elem_id } });
+                        const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), data_bytes);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
+                            .mem_op = .{ .dst = dst_ptr, .src_or_byte = byte_id, .len = len_c, .flags = dst_flags },
+                        });
+                        break :payload;
+                    }
+                }
+            }
+
+            // Step 4: General large non-uniform runtime array (or large GPU array): compact
+            // counted loop filling `dst_ptr[0..data_bytes)` in steps of `elem_size`.
+            try self.emitArraySplatLoop(dst_ptr, elem_ty, elem_size, data_bytes, elem_val, dst_flags, is_safe);
+        }
+
+        if (arr_ty.sentinel(zcu)) |sent| {
+            if (elem_ty.hasRuntimeBits(zcu)) {
+                try self.storeInternedConstInto(dst_ptr, data_bytes, sent.toIntern(), dst_flags, is_safe);
+            }
         }
     }
 
@@ -12598,11 +13556,16 @@ const LowerCtx = struct {
         // Darwin ARM64 passes all variadic arguments on the stack in 8-byte aligned slots
         // (matching `Select.zig`'s `CallAbiIterator.nonSysvVarArg`).
         const is_aapcs64_darwin_varargs = fn_info.is_var_args and fn_info.cc == .aarch64_aapcs_darwin and !self.any_error_tracing and self.isAarch64();
-        if ((fn_info.is_var_args and !is_aapcs64_darwin_varargs) or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
+        // System V AMD64 C variadic calls pass fixed and variadic scalar arguments using the
+        // exact same GP (`rdi..r9`) / SSE (`xmm0..xmm7`) / 8-byte stack-slot rules, and pass
+        // the exact count (`0..8`) of SSE register arguments in `%al`.
+        const is_sysv_varargs = fn_info.is_var_args and is_sysv_call;
+        if ((fn_info.is_var_args and !is_aapcs64_darwin_varargs and !is_sysv_varargs) or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
-        const ret_abi = self.classifyRetAbi(ret_ty, is_aapcs64_call) orelse return self.fail("call_ret_abi");
-        if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar and !(is_aapcs64_call and ret_abi == .gp_pair and (self.isA64F80(ret_ty) or self.is128Int(ret_ty)))) return self.fail("call_cc");
+        const ret_abi = self.classifyRetAbi(ret_ty, is_aapcs64_call, is_sysv_call) orelse return self.fail("call_ret_abi");
+        const sysv_ret_agg_ok = is_sysv_call and (ret_abi == .gp_agg or ret_abi == .gp_pair) and self.classifySysVIntAgg(ret_ty, .ret) != null;
+        if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar and !sysv_ret_agg_ok and !(is_aapcs64_call and ret_abi == .gp_pair and (self.isA64F80(ret_ty) or self.is128Int(ret_ty)))) return self.fail("call_cc");
         const is_darwin_sub32_ret = fn_info.cc == .aarch64_aapcs_darwin and ret_abi == .scalar and self.isSub32IntScalar(ret_ty);
 
         var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
@@ -12636,7 +13599,8 @@ const LowerCtx = struct {
             ty: Type,
             val: LoweredVal,
             ref: Air.Inst.Ref,
-            is_vararg: bool,
+            is_a64_darwin_vararg: bool,
+            is_sysv_vararg: bool,
         };
         var eval_args: std.ArrayListUnmanaged(LoweredArg) = .empty;
         defer eval_args.deinit(self.gpa);
@@ -12655,9 +13619,11 @@ const LowerCtx = struct {
                     return self.fail("call_arg_vec");
                 }
             }
-            const is_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
-            if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null and !(is_aapcs64_call and self.is128Int(arg_ty))) return self.fail("call_cc");
-            if (is_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
+            const is_a64_darwin_vararg = is_aapcs64_darwin_varargs and raw_idx >= fn_info.param_types.len;
+            const is_sysv_vararg = is_sysv_varargs and raw_idx >= fn_info.param_types.len;
+            const sysv_arg_agg_ok = is_sysv_call and !is_sysv_vararg and self.classifySysVIntAgg(arg_ty, .arg) != null;
+            if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null and !sysv_arg_agg_ok and !(is_aapcs64_call and self.is128Int(arg_ty))) return self.fail("call_cc");
+            if (is_a64_darwin_vararg and (arg_ty.zigTypeTag(zcu) == .float or arg_ty.abiSize(zcu) > 8)) return self.fail("call_a64_darwin_vararg_ty");
             if (self.isAarch64() and self.isSupportedMemType(arg_ty) and self.isAarch64Hfa(arg_ty, is_aapcs64_call) and
                 !self.isAarch64F128PairHfa(arg_ty) and
                 !(fn_info.cc == .auto and self.a64AutoHfa(arg_ty) != null))
@@ -12665,7 +13631,13 @@ const LowerCtx = struct {
                 return self.fail("call_a64_hfa");
             }
             const v = try self.lowerRef(arg_ref);
-            try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref, .is_vararg = is_vararg });
+            try eval_args.append(self.gpa, .{
+                .ty = arg_ty,
+                .val = v,
+                .ref = arg_ref,
+                .is_a64_darwin_vararg = is_a64_darwin_vararg,
+                .is_sysv_vararg = is_sysv_vararg,
+            });
         }
 
         // Inline small constant-length `std.mem.eqlBytes(a, b)` calls (0..16B) directly in SSA
@@ -12722,7 +13694,7 @@ const LowerCtx = struct {
         for (eval_args.items, 0..) |ea, arg_idx| {
             const is_nc = zest_call_all_nc or (arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(arg_idx))) != 0));
             const arg_ty = ea.ty;
-            if (ea.is_vararg) {
+            if (ea.is_a64_darwin_vararg) {
                 // Apple ARM64 varargs ABI places each variadic scalar in an 8-byte aligned 8-byte stack slot.
                 if (ea.val != .scalar) return self.fail("call_a64_darwin_vararg_ty");
                 stack_off = std.mem.alignForward(u64, stack_off, 8);
@@ -12836,7 +13808,14 @@ const LowerCtx = struct {
                 } else if (fp_left >= 1) {
                     fp_left -= 1;
                     if (ea.val != .scalar) return self.fail("call_fp_val");
-                    try reg_args.append(self.gpa, ea.val.scalar);
+                    // C default argument promotion: ensure any variadic `f32` is promoted to `f64`.
+                    const fp_val = if (ea.is_sysv_vararg and self.func.instConst(ea.val.scalar).ty == .f32)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .float_cast, .f64, .{
+                            .un = .{ .a = ea.val.scalar },
+                        })
+                    else
+                        ea.val.scalar;
+                    try reg_args.append(self.gpa, fp_val);
                     continue;
                 }
             } else if (self.isSliceRep(arg_ty)) {
@@ -12882,8 +13861,19 @@ const LowerCtx = struct {
                     }
                     const passed_val = if (fn_info.cc == .aarch64_aapcs_darwin and self.isSub32IntScalar(arg_ty))
                         try self.extendDarwinSub32(ea.val.scalar, arg_ty)
-                    else
-                        ea.val.scalar;
+                    else if (ea.is_sysv_vararg) blk_va_gp: {
+                        const sty = self.mapScalarType(arg_ty) orelse return self.fail("call_cc");
+                        if (sty == .i1 or sty == .i8 or sty == .i16) {
+                            const canon = try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                            break :blk_va_gp try self.func.appendInst(self.gpa, self.cur_bb, if (self.isSignedIntType(arg_ty)) .sext else .zext, .i32, .{
+                                .un = .{ .a = canon },
+                            });
+                        }
+                        if (sty == .i32 or sty == .i64) {
+                            break :blk_va_gp try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                        }
+                        break :blk_va_gp ea.val.scalar;
+                    } else ea.val.scalar;
                     try reg_args.append(self.gpa, passed_val);
                     continue;
                 }
@@ -13004,6 +13994,53 @@ const LowerCtx = struct {
                     stack_off = std.math.add(u64, stack_off, hi_size) catch return self.fail("call_stack_end_ovf");
                     continue;
                 }
+            } else if (is_sysv_call and self.classifySysVIntAgg(arg_ty, .arg) != null) {
+                const sysv_cls = self.classifySysVIntAgg(arg_ty, .arg).?;
+                const src_ptr = try self.ensureMemPtr(ea.val, arg_ty);
+                const src_al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                const param_align: u64 = @max(@as(u64, 8), src_al);
+                if (!std.math.isPowerOfTwo(param_align) or param_align > 64) return self.fail("call_stack_align");
+                switch (sysv_cls) {
+                    .one_gp => {
+                        if (gp_left >= 1) {
+                            gp_left -= 1;
+                            const packed_reg = try self.packMemToGpReg(src_ptr, arg_ty);
+                            try reg_args.append(self.gpa, packed_reg);
+                            continue;
+                        }
+                        stack_off = std.mem.alignForward(u64, stack_off, param_align);
+                        max_stack_align = @max(max_stack_align, param_align);
+                        if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                        const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                            .param_index = @intCast(stack_off),
+                        });
+                        try self.emitCopyBytes(dst_ptr, src_ptr, arg_ty.abiSize(zcu), memFlagsForAlign(param_align, false), memFlagsForAlign(src_al, false));
+                        stack_off = std.math.add(u64, stack_off, 8) catch return self.fail("call_stack_end_ovf");
+                        continue;
+                    },
+                    .two_gp => {
+                        // AMD64 SysV ABI §3.2.3: a 2-eightbyte INTEGER aggregate passes in 2 GP
+                        // regs ONLY when `gp_left >= 2`. If `gp_left < 2` (including `gp_left == 1`),
+                        // the whole aggregate goes onto the stack in 16 bytes (aligned to `max(8, abiAlignment)`)
+                        // and `gp_left` is NOT decremented so a subsequent 1-reg arg still gets `%r9`.
+                        if (gp_left >= 2) {
+                            gp_left -= 2;
+                            const pair = try self.packMemToGpPair(src_ptr, arg_ty);
+                            try reg_args.append(self.gpa, pair.lo);
+                            try reg_args.append(self.gpa, pair.hi);
+                            continue;
+                        }
+                        stack_off = std.mem.alignForward(u64, stack_off, param_align);
+                        max_stack_align = @max(max_stack_align, param_align);
+                        if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                        const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                            .param_index = @intCast(stack_off),
+                        });
+                        try self.emitCopyBytes(dst_ptr, src_ptr, arg_ty.abiSize(zcu), memFlagsForAlign(param_align, false), memFlagsForAlign(src_al, false));
+                        stack_off = std.math.add(u64, stack_off, 16) catch return self.fail("call_stack_end_ovf");
+                        continue;
+                    },
+                }
             } else if (self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) <= self.target.ptrBytes()) {
                 if (gp_left >= 1) {
                     gp_left -= 1;
@@ -13014,7 +14051,40 @@ const LowerCtx = struct {
                 }
             }
 
-            if (is_sysv_call) return self.fail("call_cc");
+            if (is_sysv_call) {
+                // System V AMD64 ABI places every register-overflow scalar argument (GP or SSE,
+                // fixed or variadic) in an 8-byte aligned 8-byte stack slot at `[rsp + stack_off]`.
+                if (ea.val != .scalar) return self.fail("call_cc");
+                const sty = self.mapScalarType(arg_ty) orelse return self.fail("call_cc");
+                if (sty.isVector() or sty == .void or sty == .i128) return self.fail("call_cc");
+                stack_off = std.mem.alignForward(u64, stack_off, 8);
+                max_stack_align = @max(max_stack_align, 8);
+                if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                    .param_index = @intCast(stack_off),
+                });
+                const store_val: InstId = if (sty == .f32)
+                    if (ea.is_sysv_vararg)
+                        try self.func.appendInst(self.gpa, self.cur_bb, .float_cast, .f64, .{ .un = .{ .a = ea.val.scalar } })
+                    else
+                        ea.val.scalar
+                else if (sty == .f64 or sty == .ptr)
+                    ea.val.scalar
+                else if (sty == .i64)
+                    try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty)
+                else blk_ext: {
+                    const canon = try self.canonOddIfNeeded(ea.val.scalar, arg_ty, sty);
+                    break :blk_ext try self.func.appendInst(self.gpa, self.cur_bb, if (self.isSignedIntType(arg_ty)) .sext else .zext, .i64, .{
+                        .un = .{ .a = canon },
+                    });
+                };
+                const store_align: u64 = if (self.func.instConst(store_val).ty == .f32) 4 else 8;
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = store_val, .off = 0, .flags = memFlagsForAlign(store_align, false) },
+                });
+                stack_off = std.math.add(u64, stack_off, 8) catch return self.fail("call_stack_end_ovf");
+                continue;
+            }
             if (fn_info.cc == .aarch64_aapcs_darwin and arg_ty.abiSize(zcu) < 8) return self.fail("call_a64_darwin_stack");
             // Stack-passed argument (large aggregate, u128, or reg overflow)!
             const natural_align: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
@@ -13055,16 +14125,32 @@ const LowerCtx = struct {
         };
 
         const cc_u8: u8 = @intCast(@backingInt(fn_info.cc));
+        // Under x86_64 SysV varargs ABI, `%al` carries the exact count (`0..8`) of SSE
+        // register arguments passed in `xmm0..xmm7` (never counting stack-spilled floats).
+        const sysv_varargs_fp_count: ir.SysVVarArgsFpCount = if (is_sysv_varargs)
+            ir.SysVVarArgsFpCount.fromCount(@intCast(8 - fp_left))
+        else
+            .none;
         const call_id = if (direct_nav) |nav| blk: {
             const cid = try self.func.addCall(self.gpa, self.cur_bb, call_ret_sty, .nav, @backingInt(nav), cc_u8, reg_args.items);
             self.func.instPtr(cid).data.call.nocapture_mask = ssa_nc_mask;
-            self.func.instPtr(cid).data.call.is_std_eql_bytes = is_std_eql_bytes;
-            self.func.instPtr(cid).data.call.is_a64_sret = is_a64_sret_call;
+            self.func.instPtr(cid).data.call.flags = .{
+                .is_std_eql_bytes = is_std_eql_bytes,
+                .is_a64_sret = is_a64_sret_call,
+            };
+            self.func.instPtr(cid).data.call.sysv_varargs_fp_count = sysv_varargs_fp_count;
             break :blk cid;
         } else blk: {
             const range = try self.func.addInstList(self.gpa, reg_args.items);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .call_indirect, call_ret_sty, .{
-                .call = .{ .sym_kind = .nav, .sym_id = 0, .args = range, .cc = cc_u8, .is_a64_sret = is_a64_sret_call },
+                .call = .{
+                    .sym_kind = .nav,
+                    .sym_id = 0,
+                    .args = range,
+                    .cc = cc_u8,
+                    .flags = .{ .is_a64_sret = is_a64_sret_call },
+                    .sysv_varargs_fp_count = sysv_varargs_fp_count,
+                },
             });
         };
 
@@ -13264,11 +14350,14 @@ pub fn lowerAirToSsa(
     };
     defer ctx.deinit();
 
-    const ret_abi = ctx.classifyRetAbi(ret_ty, is_aapcs64_cc) orelse return ctx.fail("fn_ret_abi");
+    const ret_abi = ctx.classifyRetAbi(ret_ty, is_aapcs64_cc, is_sysv_cc) orelse return ctx.fail("fn_ret_abi");
     if (is_spirv_kernel and ret_abi != .none) return ctx.fail("spirv_kernel_ret");
     // On AAPCS64 (Linux and Darwin), `.gp_agg` (x0), `.gp_pair` (x0:x1 for i128/non-HFA 9..16B),
     // and `.sret` (x8 for >16B non-HFA) match Zig `.auto` verbatim.
-    if ((is_sysv_cc or is_win64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
+    // On x86_64 SysV C ABI, pure-INTEGER <=16B aggregates return in `%rax` (`.gp_agg`) or
+    // `%rax:%rdx` (`.gp_pair`).
+    const sysv_ret_agg_ok = is_sysv_cc and (ret_abi == .gp_agg or ret_abi == .gp_pair) and ctx.classifySysVIntAgg(ret_ty, .ret) != null;
+    if ((is_sysv_cc or is_win64_cc) and ret_abi != .none and ret_abi != .scalar and !sysv_ret_agg_ok) return ctx.fail("c_ret_abi");
     ctx.fn_ret_abi = ret_abi;
 
     switch (ret_abi) {

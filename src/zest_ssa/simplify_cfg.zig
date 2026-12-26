@@ -93,6 +93,8 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         var round_changed = false;
 
         if (try foldConstantAndUnreachBranches(gpa, func, &stats)) round_changed = true;
+        if (try foldIdentityCondReturns(gpa, func, &stats)) round_changed = true;
+        if (try propagateDominatedEqualities(gpa, func, &stats)) round_changed = true;
         if (try removeUnusedBlockParams(gpa, func, &stats)) round_changed = true;
         if (try localizeBrTableEscapingParams(gpa, func)) round_changed = true;
         if (try threadConstantBlockParams(gpa, func, &stats)) round_changed = true;
@@ -102,7 +104,9 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try fuseDisjointBitfieldBranches(gpa, func, &stats)) round_changed = true;
         if (try foldRangeCheckBranches(gpa, func, &stats)) round_changed = true;
         if (try foldOrChainToBitmaskBranches(gpa, func, &stats)) round_changed = true;
+        if (try foldTwoTargetBrTableToBitmask(gpa, func, &stats)) round_changed = true;
         if (try foldValueRangeAndBitmask(gpa, func, &stats)) round_changed = true;
+        if (try subsumeDisjointGuards(gpa, func, &stats)) round_changed = true;
         if (try tailMergeIdenticalReturnBlocks(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
         if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
@@ -120,6 +124,75 @@ fn isPureUnreachBlock(func: *const Func, bb: BlockId) bool {
     const blk = func.blockConst(bb);
     if (blk.insts.items.len != 1) return false;
     return func.instConst(blk.insts.items[0]).op == .unreach;
+}
+
+/// Extracts the returned SSA value from a bare single-`.ret` block (0 or 1 block param),
+/// substituting `edge_args[0]` when the block returns its own parameter.
+fn extractPureRetVal(func: *const Func, bb: BlockId, edge_args: ExtraRange) ?InstId {
+    const blk = func.blockConst(bb);
+    if (blk.insts.items.len != 1) return null;
+    const term = func.instConst(blk.insts.items[0]);
+    if (term.op != .ret) return null;
+    const rvals = func.extraInsts(term.data.ret.vals);
+    if (rvals.len != 1) return null;
+    const rv = rvals[0];
+    if (blk.params.items.len == 0) {
+        return rv;
+    }
+    if (blk.params.items.len == 1 and edge_args.len == 1) {
+        if (rv == blk.params.items[0]) {
+            return func.extraInsts(edge_args)[0];
+        }
+        if (func.instConst(rv).block != bb) return rv;
+    }
+    return null;
+}
+
+/// Folds identity conditional return diamonds directly into `ret x`:
+///   `br_if(icmp_eq(x, c), bb_ret_c, bb_ret_x)` -> `ret x`
+///   `br_if(icmp_ne(x, c), bb_ret_x, bb_ret_c)` -> `ret x`
+/// (symmetric in `(x, c)`). Unblocks sibling tail calls in wrappers such as
+/// `if (res == null) return null; return res;` (`repalloc_extended`).
+fn foldIdentityCondReturns(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    if (func.ret_types.items.len != 1) return false;
+    const ret_ty = func.ret_types.items[0];
+    var changed = false;
+    for (func.blocks.items) |*blk| {
+        if (blk.insts.items.len == 0) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instConst(term_id);
+        if (term.op != .br_if) continue;
+        const cond_i = func.instConst(term.data.br_if.cond);
+        if (cond_i.op != .icmp) continue;
+        const ic = cond_i.data.icmp;
+        if (ic.cond != .eq and ic.cond != .ne) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        const t_val = extractPureRetVal(func, br.then_bb, br.then_args) orelse continue;
+        const e_val = extractPureRetVal(func, br.else_bb, br.else_args) orelse continue;
+        const a = ic.a;
+        const b = ic.b;
+        const x_val: ?InstId = if (ic.cond == .eq) blk_eq: {
+            if (t_val == b and e_val == a) break :blk_eq a;
+            if (t_val == a and e_val == b) break :blk_eq b;
+            break :blk_eq null;
+        } else blk_ne: {
+            if (t_val == a and e_val == b) break :blk_ne a;
+            if (t_val == b and e_val == a) break :blk_ne b;
+            break :blk_ne null;
+        };
+        if (x_val) |rv| {
+            if (func.instConst(rv).ty != ret_ty) continue;
+            const one = [1]InstId{rv};
+            const r = try func.addInstList(gpa, &one);
+            const term_p = func.instPtr(term_id);
+            term_p.op = .ret;
+            term_p.ty = .void;
+            term_p.data = .{ .ret = .{ .vals = r } };
+            stats.branches_folded += 1;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 fn extraArgsEqual(func: *const Func, a: ExtraRange, b: ExtraRange) bool {
@@ -141,8 +214,10 @@ fn foldConstantAndUnreachBranches(gpa: Allocator, func: *Func, stats: *Stats) Al
 
         switch (term.op) {
             .br_if => {
-                const br = func.getBrIf(term.data.br_if.payload);
-                const cond_inst = func.instConst(term.data.br_if.cond);
+                const payload = term.data.br_if.payload;
+                const br = func.getBrIf(payload);
+                const cond_id = term.data.br_if.cond;
+                const cond_inst = func.instConst(cond_id);
 
                 // 1. Constant condition `br_if(iconst)`
                 if (cond_inst.op == .iconst) {
@@ -155,6 +230,95 @@ fn foldConstantAndUnreachBranches(gpa: Allocator, func: *Func, stats: *Stats) Al
                     stats.branches_folded += 1;
                     changed = true;
                     continue;
+                }
+
+                // 1b. Strip `trunc(zext*(x: i1))` wrapper on `br_if` condition.
+                if (cond_inst.op == .trunc) {
+                    var src_id = cond_inst.data.un.a;
+                    var steps: usize = 0;
+                    while (steps < 8) : (steps += 1) {
+                        const si = func.instConst(src_id);
+                        if (si.op != .zext) break;
+                        src_id = si.data.un.a;
+                    }
+                    if (func.instConst(src_id).ty == .i1) {
+                        func.instPtr(term_id).data.br_if.cond = src_id;
+                        changed = true;
+                        continue;
+                    }
+                }
+
+                // 1c. Constant `br_if(icmp(iconst, iconst))`, self-compare `icmp(x, x)`,
+                //     and `br_if(icmp(cond, zext*(x: i1), iconst))` (e.g. exposed after CFG
+                //     block-param substitution when GVN has already run).
+                if (cond_inst.op == .icmp) {
+                    const cmp = cond_inst.data.icmp;
+                    const a_i = func.instConst(cmp.a);
+                    const b_i = func.instConst(cmp.b);
+                    const maybe_const: ?bool = if (cmp.a == cmp.b)
+                        switch (cmp.cond) {
+                            .eq, .sle, .sge, .ule, .uge => true,
+                            .ne, .slt, .sgt, .ult, .ugt => false,
+                        }
+                    else if (a_i.op == .iconst and b_i.op == .iconst)
+                        evalICmpConst(cmp.cond, a_i.data.imm64, b_i.data.imm64, a_i.ty, func.target)
+                    else
+                        null;
+
+                    if (maybe_const) |take_then| {
+                        const dst_bb = if (take_then) br.then_bb else br.else_bb;
+                        const dst_args = if (take_then) br.then_args else br.else_args;
+                        const mut_t = func.instPtr(term_id);
+                        mut_t.op = .jmp;
+                        mut_t.data = .{ .jmp = .{ .target = dst_bb, .args = dst_args } };
+                        stats.branches_folded += 1;
+                        changed = true;
+                        continue;
+                    }
+
+                    // Strip `icmp(cond, zext*(x: i1), iconst)` (or constant on LHS) directly on `br_if`.
+                    const norm: ?struct { cond: ICmpCond, lhs: InstId, rhs_k: u64, cmp_ty: ScalarType } =
+                        if (b_i.op == .iconst)
+                            .{ .cond = cmp.cond, .lhs = cmp.a, .rhs_k = b_i.data.imm64, .cmp_ty = a_i.ty }
+                        else if (a_i.op == .iconst)
+                            .{ .cond = cmp.cond.swap(), .lhs = cmp.b, .rhs_k = a_i.data.imm64, .cmp_ty = b_i.ty }
+                        else
+                            null;
+                    if (norm) |n| {
+                        var base_id = n.lhs;
+                        var steps: usize = 0;
+                        while (steps < 8) : (steps += 1) {
+                            const bi_inst = func.instConst(base_id);
+                            if (bi_inst.op != .zext) break;
+                            base_id = bi_inst.data.un.a;
+                        }
+                        if (func.instConst(base_id).ty == .i1) {
+                            const wf = evalICmpConst(n.cond, 0, n.rhs_k, n.cmp_ty, func.target);
+                            const wt = evalICmpConst(n.cond, 1, n.rhs_k, n.cmp_ty, func.target);
+                            if (wf != null and wt != null) {
+                                if (wt.? == wf.?) {
+                                    const dst_bb = if (wt.?) br.then_bb else br.else_bb;
+                                    const dst_args = if (wt.?) br.then_args else br.else_args;
+                                    const mut_t = func.instPtr(term_id);
+                                    mut_t.op = .jmp;
+                                    mut_t.data = .{ .jmp = .{ .target = dst_bb, .args = dst_args } };
+                                    stats.branches_folded += 1;
+                                    changed = true;
+                                    continue;
+                                }
+                                func.instPtr(term_id).data.br_if.cond = base_id;
+                                if (!wt.?) {
+                                    // Negated sense: swap `(then_bb, then_args) <-> (else_bb, else_args)`.
+                                    const s = func.extra.items[payload..][0..6];
+                                    std.mem.swap(u32, &s[0], &s[3]);
+                                    std.mem.swap(u32, &s[1], &s[4]);
+                                    std.mem.swap(u32, &s[2], &s[5]);
+                                }
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
                 }
 
                 // 2. Identical target & identical args
@@ -216,6 +380,24 @@ fn foldConstantAndUnreachBranches(gpa: Allocator, func: *Func, stats: *Stats) Al
                     mut_t.data = .{ .jmp = .{ .target = view.default_bb, .args = view.default_args } };
                     stats.branches_folded += 1;
                     changed = true;
+                } else {
+                    // Collapse `br_table` when every case targets the exact same `(target, args)`
+                    // as `default_bb` (e.g. exposed after threading/merging identical arms).
+                    var all_same = true;
+                    for (0..view.case_count) |ci| {
+                        const c = view.caseAt(func, @intCast(ci));
+                        if (c.target != view.default_bb or !extraArgsEqual(func, c.args, view.default_args)) {
+                            all_same = false;
+                            break;
+                        }
+                    }
+                    if (all_same) {
+                        const mut_t = func.instPtr(term_id);
+                        mut_t.op = .jmp;
+                        mut_t.data = .{ .jmp = .{ .target = view.default_bb, .args = view.default_args } };
+                        stats.branches_folded += 1;
+                        changed = true;
+                    }
                 }
             },
             else => {},
@@ -229,8 +411,102 @@ const ThreadSpec = union(enum) {
     none,
     br_if_param: struct { param_idx: u32 },
     br_if_icmp_param: struct { param_idx: u32, cond: ICmpCond, rhs_const: u64, cmp_ty: ScalarType },
-    br_table_param: struct { param_idx: u32 },
+    br_table_param: struct { param_idx: u32, val_mask: u64 },
 };
+
+const BrTableParamMatch = struct {
+    param_idx: u32,
+    /// Bitmask applied to an incoming constant argument to reproduce the exact value
+    /// dispatched by `br_table` (handles direct `br_table(param)` as well as Zig's
+    /// odd-width enum canonicalization `bit_and(param, mask)` and `zext`/`trunc(param)`).
+    val_mask: u64,
+};
+
+/// Matches a pure `br_table` dispatch block `bb` whose only live side effect is branching
+/// on one of its own block parameters `p`, optionally through a single single-use pure
+/// masking/width-conversion instruction (`bit_and(p, iconst)`, `zext(p)`, or `trunc(p)`).
+///
+/// Why: Zig labeled-switch state machines with odd-width enums (e.g. `Tokenizer.State`
+/// backed by `u6` -> `and $0x3f`) emit `[iconst(0x3f)?, bit_and(state, 0x3f), br_table]`
+/// in the dispatch header. Allowing that exact single-use mask lets `localizeBrTableEscapingParams`
+/// and `threadConstantBlockParams` eliminate 100% of indirect dispatch jumps on constant
+/// state transitions (`continue :state .identifier` -> tight direct inner loop).
+fn matchBrTableParam(func: *const Func, bb: BlockId, total_uses: []const u32) ?BrTableParamMatch {
+    const blk = func.blockConst(bb);
+    const n = blk.insts.items.len;
+    if (blk.params.items.len == 0 or n == 0 or n > 3) return null;
+    const term_id = blk.insts.items[n - 1];
+    const term = func.instConst(term_id);
+    if (term.op != .br_table) return null;
+
+    const val_id = term.data.br_table.val;
+    const val_inst = func.instConst(val_id);
+
+    if (n == 1) {
+        if (val_inst.op != .block_param or val_inst.block != bb) return null;
+        const info = scalarIntMask(val_inst.ty) orelse return null;
+        return .{ .param_idx = val_inst.data.param_index, .val_mask = info.mask };
+    }
+
+    // `n == 2` or `n == 3`: `val_id` must be a single-use pure transform in `bb`
+    // (`bit_and(param, iconst)`, `zext(param)`, or `trunc(param)`), and any third
+    // instruction in `bb` may only be the single-use `iconst` feeding `bit_and`.
+    if (val_inst.block != bb or total_uses[val_id.index()] != 1) return null;
+    var param_id: InstId = .none;
+    var const_id: InstId = .none;
+    var mask: u64 = 0;
+
+    switch (val_inst.op) {
+        .bit_and => {
+            const a_id = val_inst.data.bin.a;
+            const b_id = val_inst.data.bin.b;
+            const a_i = func.instConst(a_id);
+            const b_i = func.instConst(b_id);
+            const out_info = scalarIntMask(val_inst.ty) orelse return null;
+            if (a_i.op == .block_param and a_i.block == bb and b_i.op == .iconst) {
+                param_id = a_id;
+                const_id = b_id;
+                mask = b_i.data.imm64 & out_info.mask;
+            } else if (b_i.op == .block_param and b_i.block == bb and a_i.op == .iconst) {
+                param_id = b_id;
+                const_id = a_id;
+                mask = a_i.data.imm64 & out_info.mask;
+            } else {
+                return null;
+            }
+        },
+        .zext => {
+            const a_id = val_inst.data.un.a;
+            const a_i = func.instConst(a_id);
+            if (a_i.op != .block_param or a_i.block != bb) return null;
+            const in_info = scalarIntMask(a_i.ty) orelse return null;
+            param_id = a_id;
+            mask = in_info.mask;
+        },
+        .trunc => {
+            const a_id = val_inst.data.un.a;
+            const a_i = func.instConst(a_id);
+            if (a_i.op != .block_param or a_i.block != bb) return null;
+            const out_info = scalarIntMask(val_inst.ty) orelse return null;
+            param_id = a_id;
+            mask = out_info.mask;
+        },
+        else => return null,
+    }
+
+    // Ensure every non-terminator instruction in `bb` is strictly `val_id` or `const_id`
+    // (with `total_uses == 1`) so bypassing `bb` drops zero side effects or escaping defs.
+    for (blk.insts.items[0 .. n - 1]) |iid| {
+        if (iid == val_id) continue;
+        if (const_id != .none and iid == const_id and total_uses[iid.index()] == 1) continue;
+        return null;
+    }
+
+    return .{
+        .param_idx = func.instConst(param_id).data.param_index,
+        .val_mask = mask,
+    };
+}
 
 fn computeUseCounts(gpa: Allocator, func: *const Func) Allocator.Error![]u32 {
     const counts = try gpa.alloc(u32, func.insts.items.len);
@@ -325,18 +601,16 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
         const term_id = blk.insts.items[blk.insts.items.len - 1];
         const term = func.instConst(term_id);
 
-        if (blk.insts.items.len == 1) {
+        if (matchBrTableParam(func, bb, total_uses)) |m| {
+            params_local[bi] = blockParamsStayLocal(func, bb, total_uses);
+            specs[bi] = .{ .br_table_param = .{ .param_idx = m.param_idx, .val_mask = m.val_mask } };
+            any_spec = true;
+        } else if (blk.insts.items.len == 1) {
             params_local[bi] = blockParamsStayLocal(func, bb, total_uses);
             if (term.op == .br_if) {
                 const ci = func.instConst(term.data.br_if.cond);
                 if (ci.op == .block_param and ci.block == bb) {
                     specs[bi] = .{ .br_if_param = .{ .param_idx = ci.data.param_index } };
-                    any_spec = true;
-                }
-            } else if (term.op == .br_table) {
-                const vi = func.instConst(term.data.br_table.val);
-                if (vi.op == .block_param and vi.block == bb) {
-                    specs[bi] = .{ .br_table_param = .{ .param_idx = vi.data.param_index } };
                     any_spec = true;
                 }
             }
@@ -487,16 +761,13 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
     for (1..num_blocks) |bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
         const blk = func.blockConst(bb);
-        if (blk.insts.items.len != 1) continue;
         if (blk.params.items.len < 2 or blk.params.items.len > 17) continue;
-        const term = func.instConst(blk.insts.items[0]);
-        if (term.op != .br_table) continue;
-        const val_inst = func.instConst(term.data.br_table.val);
-        if (val_inst.op != .block_param or val_inst.block != bb) continue;
-        const sidx = val_inst.data.param_index;
+        const m = matchBrTableParam(func, bb, total_uses) orelse continue;
+        const sidx = m.param_idx;
         if (total_uses[blk.params.items[sidx].index()] != 1) continue;
         if (blockParamsStayLocal(func, bb, total_uses)) continue;
 
+        const term = func.instConst(blk.terminator().?);
         // Only localize if at least one incoming edge passes an `.iconst` for `sidx`
         // that resolves to a non-self target block.
         const view = func.getBrTable(term.data.br_table.payload);
@@ -506,15 +777,16 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
             const ptid = pblk.terminator() orelse continue;
             const pt = func.instConst(ptid);
             const checkArgs = struct {
-                fn f(fn_ptr: *const Func, er: ExtraRange, idx: usize, v: ir.Func.BrTableView, self_bb: BlockId) bool {
+                fn f(fn_ptr: *const Func, er: ExtraRange, idx: usize, vmask: u64, v: ir.Func.BrTableView, self_bb: BlockId) bool {
                     const args = fn_ptr.extraInsts(er);
                     if (idx >= args.len) return false;
                     const ai = fn_ptr.instConst(args[idx]);
                     if (ai.op != .iconst) return false;
+                    const cval = ai.data.imm64 & vmask;
                     var tgt = v.default_bb;
                     for (0..v.case_count) |ci| {
                         const c = v.caseAt(fn_ptr, @intCast(ci));
-                        if (ai.data.imm64 >= c.lo and ai.data.imm64 <= c.hi) {
+                        if (cval >= c.lo and cval <= c.hi) {
                             tgt = c.target;
                             break;
                         }
@@ -523,14 +795,14 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
                 }
             }.f;
             switch (pt.op) {
-                .jmp => if (pt.data.jmp.target == bb and checkArgs(func, pt.data.jmp.args, sidx, view, bb)) {
+                .jmp => if (pt.data.jmp.target == bb and checkArgs(func, pt.data.jmp.args, sidx, m.val_mask, view, bb)) {
                     has_const_edge = true;
                     break;
                 },
                 .br_if => {
                     const pbr = func.getBrIf(pt.data.br_if.payload);
-                    if ((pbr.then_bb == bb and checkArgs(func, pbr.then_args, sidx, view, bb)) or
-                        (pbr.else_bb == bb and checkArgs(func, pbr.else_args, sidx, view, bb)))
+                    if ((pbr.then_bb == bb and checkArgs(func, pbr.then_args, sidx, m.val_mask, view, bb)) or
+                        (pbr.else_bb == bb and checkArgs(func, pbr.else_args, sidx, m.val_mask, view, bb)))
                     {
                         has_const_edge = true;
                         break;
@@ -538,13 +810,13 @@ fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bo
                 },
                 .br_table => {
                     const pv = func.getBrTable(pt.data.br_table.payload);
-                    if (pv.default_bb == bb and checkArgs(func, pv.default_args, sidx, view, bb)) {
+                    if (pv.default_bb == bb and checkArgs(func, pv.default_args, sidx, m.val_mask, view, bb)) {
                         has_const_edge = true;
                         break;
                     }
                     for (0..pv.case_count) |ci| {
                         const c = pv.caseAt(func, @intCast(ci));
-                        if (c.target == bb and checkArgs(func, c.args, sidx, view, bb)) {
+                        if (c.target == bb and checkArgs(func, c.args, sidx, m.val_mask, view, bb)) {
                             has_const_edge = true;
                             break;
                         }
@@ -1113,9 +1385,11 @@ const ConstRange = struct {
 };
 
 /// Matches a constant equality or non-wrapping unsigned range test on an integer `x`:
-/// `x == k`, `x <=u hi`, `x <u hi`, `(x - lo) <=u span`, or `(x - lo) <u span`.
-/// Rejects wrap-around ranges (`lo + span > full_mask`) so the matched interval `[lo, hi]`
-/// is exact after zero-extending `x` to `.i64` for 64-bit bitmask dispatch.
+/// `x == k`, `x <=u hi`, `x <u hi`, `x >=u lo` / `x >u lo` (when upper span `< 128`),
+/// `(x - lo) <=u span`, or `(x - lo) <u span`. Also peels a single lossless widening
+/// `zext(x)` when `[lo, hi]` fits inside `x`'s unsigned domain so mixed `u8`/`zext(u8)`
+/// checks share the same base value. Rejects wrap-around ranges (`lo + span > full_mask`)
+/// so the matched interval `[lo, hi]` is exact after zero-extending `x` to `.i64`.
 fn matchConstRange(func: *const Func, cond_id_in: InstId, negated_in: bool) ?ConstRange {
     var cond_id = cond_id_in;
     var negated = negated_in;
@@ -1145,9 +1419,9 @@ fn matchConstRange(func: *const Func, cond_id_in: InstId, negated_in: bool) ?Con
     const k = raw_k & info.mask;
     if (negated) cond = invertICmpCond(cond);
 
-    switch (cond) {
-        .eq => return .{ .base = lhs, .ty = ty, .lo = k, .hi = k },
-        .ule, .ult => {
+    const raw_range: ConstRange = switch (cond) {
+        .eq => .{ .base = lhs, .ty = ty, .lo = k, .hi = k },
+        .ule, .ult => blk_u: {
             const span: u64 = if (cond == .ule) k else if (k > 0) k - 1 else return null;
             const lhs_inst = func.instConst(lhs);
             if (lhs_inst.op == .sub and lhs_inst.ty == ty) {
@@ -1156,18 +1430,183 @@ fn matchConstRange(func: *const Func, cond_id_in: InstId, negated_in: bool) ?Con
                     const lo = sub_rhs.data.imm64 & info.mask;
                     const hi = std.math.add(u64, lo, span) catch return null;
                     if (hi <= info.mask) {
-                        return .{ .base = lhs_inst.data.bin.a, .ty = ty, .lo = lo, .hi = hi };
+                        break :blk_u .{ .base = lhs_inst.data.bin.a, .ty = ty, .lo = lo, .hi = hi };
                     }
                     return null;
                 }
             }
             if (span <= info.mask) {
-                return .{ .base = lhs, .ty = ty, .lo = 0, .hi = span };
+                break :blk_u .{ .base = lhs, .ty = ty, .lo = 0, .hi = span };
+            }
+            return null;
+        },
+        .uge, .ugt => blk_g: {
+            const lo: u64 = if (cond == .uge) k else if (k < info.mask) k + 1 else return null;
+            // Only match narrow upper-domain intervals (`[lo, info.mask]` with span < 128,
+            // e.g. `c >= 0x7f` on `u8`) to avoid synthesizing huge non-bitmaskable spans.
+            if (info.mask - lo < 128) {
+                break :blk_g .{ .base = lhs, .ty = ty, .lo = lo, .hi = info.mask };
             }
             return null;
         },
         else => return null,
+    };
+
+    // Peel lossless widening `zext(narrow)` when `[lo, hi]` lies wholly inside `narrow`'s range.
+    const base_inst = func.instConst(raw_range.base);
+    if (base_inst.op == .zext) {
+        const inner_id = base_inst.data.un.a;
+        const inner_ty = func.instConst(inner_id).ty;
+        if (scalarIntMask(inner_ty)) |inner_info| {
+            if (raw_range.hi <= inner_info.mask) {
+                return .{ .base = inner_id, .ty = inner_ty, .lo = raw_range.lo, .hi = raw_range.hi };
+            }
+        }
     }
+    return raw_range;
+}
+
+/// Strategy for lowering a set of constant integer intervals `[lo, hi]` on the same SSA value
+/// into a branchless membership predicate without `.rodata` tables or memory loads.
+const BitmaskPlan = union(enum) {
+    /// All values in `[min_c, max_c]` are contiguous 1s: lowers to `(x - min_c) <=u (max_c - min_c)`.
+    contiguous: struct { min_c: u64, max_c: u64 },
+    /// Span `max_c - min_c < 64`: lowers to a single 64-bit bitmask test.
+    single64: struct { min_c: u64, max_c: u64, mask: u64 },
+    /// All values `< 128` spanning both `[0..63]` and `[64..127]` (ASCII char classes such as
+    /// HTTP/1.1 `isTchar` `0x21..0x7e` and control-char sets `1..9, 0xb..0xc, 0xe..0x1f, 0x7f`):
+    /// lowers to two register-held 64-bit masks selected via `select(x < 64, lo_mask, hi_mask)`.
+    split128: struct { max_c: u64, lo_mask: u64, hi_mask: u64 },
+};
+
+/// Pure classifier inspecting `ranges` without mutating the IR.
+/// Returns `null` if the set has too few ranges for its span or exceeds both the 64-bit
+/// sliding-window bound (`max_c - min_c < 64`) and the 128-bit ASCII bound (`max_c < 128`).
+fn planRangesBitmask(ranges: []const ConstRange, min_for_64: usize, min_for_128: usize) ?BitmaskPlan {
+    if (ranges.len == 0) return null;
+    var min_c: u64 = std.math.maxInt(u64);
+    var max_c: u64 = 0;
+    for (ranges) |rg| {
+        if (rg.lo > rg.hi) return null;
+        if (rg.lo < min_c) min_c = rg.lo;
+        if (rg.hi > max_c) max_c = rg.hi;
+    }
+    if (max_c < min_c) return null;
+
+    const span = max_c - min_c;
+    if (span < 64) {
+        if (ranges.len < min_for_64) return null;
+        var mask: u64 = 0;
+        for (ranges) |rg| {
+            const lo_bit: u6 = @intCast(rg.lo - min_c);
+            const width: u7 = @intCast(rg.hi - rg.lo + 1);
+            const seg_mask: u64 = if (width == 64)
+                std.math.maxInt(u64)
+            else
+                ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
+            mask |= seg_mask;
+        }
+        if (mask == 0) return null;
+        const all_ones: u64 = if (span == 63) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(span + 1)) - 1;
+        if ((mask & all_ones) == all_ones) {
+            return .{ .contiguous = .{ .min_c = min_c, .max_c = max_c } };
+        }
+        return .{ .single64 = .{ .min_c = min_c, .max_c = max_c, .mask = mask } };
+    }
+
+    if (max_c < 128 and ranges.len >= min_for_128) {
+        var lo_mask: u64 = 0;
+        var hi_mask: u64 = 0;
+        for (ranges) |rg| {
+            if (rg.lo < 64) {
+                const seg_hi = @min(rg.hi, 63);
+                const lo_bit: u6 = @intCast(rg.lo);
+                const width: u7 = @intCast(seg_hi - rg.lo + 1);
+                const seg_mask: u64 = if (width == 64)
+                    std.math.maxInt(u64)
+                else
+                    ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
+                lo_mask |= seg_mask;
+            }
+            if (rg.hi >= 64) {
+                const seg_lo = @max(rg.lo, 64);
+                const lo_bit: u6 = @intCast(seg_lo - 64);
+                const width: u7 = @intCast(rg.hi - seg_lo + 1);
+                const seg_mask: u64 = if (width == 64)
+                    std.math.maxInt(u64)
+                else
+                    ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
+                hi_mask |= seg_mask;
+            }
+        }
+        if (lo_mask == 0 and hi_mask == 0) return null;
+        // Check if the merged union covers `[min_c, max_c]` contiguously (single range check!).
+        const total_pop: u64 = @as(u64, @popCount(lo_mask)) + @as(u64, @popCount(hi_mask));
+        if (total_pop == span + 1) {
+            return .{ .contiguous = .{ .min_c = min_c, .max_c = max_c } };
+        }
+        return .{ .split128 = .{ .max_c = max_c, .lo_mask = lo_mask, .hi_mask = hi_mask } };
+    }
+
+    return null;
+}
+
+/// Emits IR for a validated `BitmaskPlan` appended to the end of `bb`, returning the `.i1` predicate.
+fn emitBitmaskPlan(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    base: InstId,
+    ty: ScalarType,
+    plan: BitmaskPlan,
+) Allocator.Error!InstId {
+    return switch (plan) {
+        .contiguous => |c| try appendRangeCheck(gpa, func, bb, base, ty, c.min_c, c.max_c - c.min_c, false),
+        .single64 => |s| try appendBitmaskTest(gpa, func, bb, base, ty, s.min_c, s.max_c, s.mask),
+        .split128 => |s| try appendSplit128BitmaskTest(gpa, func, bb, base, ty, s.max_c, s.lo_mask, s.hi_mask),
+    };
+}
+
+/// Appends a branchless 128-bit split-bitmask membership test for `base` over `[0, max_c]`
+/// (`max_c < 128`, spanning both `0..63` and `64..127` — e.g., ASCII character classes like
+/// HTTP/1.1 `isTchar` `0x21..0x7e` and control-char classes `1..9, 0xb..0xc, 0xe..0x1f, 0x7f`):
+///   `x64      = zext64(base)`
+///   `in_range = x64 <=u max_c`
+///   `is_lo    = x64 <u 64`
+///   `sel_mask = select(is_lo, lo_mask, hi_mask)`
+///   `bit_set  = ((sel_mask >> (x64 & 63)) & 1) != 0`
+///   `res      = in_range & bit_set`
+/// Zero `.rodata` tables and zero memory loads; on x86_64 `isel` fuses `br_if(res)` into
+/// `cmp $64; cmovb; cmp $max_c; ja miss; bt sel_mask, x64; jc hit` (and strips `& 63` on `shrx`).
+fn appendSplit128BitmaskTest(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    base: InstId,
+    ty: ScalarType,
+    max_c: u64,
+    lo_mask: u64,
+    hi_mask: u64,
+) Allocator.Error!InstId {
+    const x64 = if (ty == .i64)
+        base
+    else
+        try func.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = base } });
+    const c_max = try func.addIconst(gpa, bb, .i64, max_c);
+    const in_range = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = x64, .b = c_max } });
+    const c_64 = try func.addIconst(gpa, bb, .i64, 64);
+    const is_lo = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = x64, .b = c_64 } });
+    const c_lo = try func.addIconst(gpa, bb, .i64, lo_mask);
+    const c_hi = try func.addIconst(gpa, bb, .i64, hi_mask);
+    const sel_mask = try func.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = is_lo, .t = c_lo, .f = c_hi } });
+    const c_63 = try func.addIconst(gpa, bb, .i64, 63);
+    const bit_idx = try func.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = x64, .b = c_63 } });
+    const shifted = try func.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = sel_mask, .b = bit_idx } });
+    const c_one = try func.addIconst(gpa, bb, .i64, 1);
+    const bit_val = try func.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = shifted, .b = c_one } });
+    const c_zero = try func.addIconst(gpa, bb, .i64, 0);
+    const bit_set = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = bit_val, .b = c_zero } });
+    return try func.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = in_range, .b = bit_set } });
 }
 
 /// Appends a branchless 64-bit bitmask membership test for `base` in `mask` over `[min_c, max_c]`
@@ -1349,6 +1788,340 @@ fn foldRangeCheckBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
     return changed;
 }
 
+/// Propagates constant equality facts `x == K` along single-predecessor `br_if` edges into
+/// `eq_bb` and every block strictly dominated by `eq_bb` (e.g. `consumeCrlf` switching on `x`
+/// right after proving `x == K`).
+///
+/// Soundness:
+/// - Tracks exact incoming edge count (NOT deduplicated predecessor count) and requires
+///   `edge_count[eq_bb] == 1` and `eq_bb != bb`, ensuring `eq_bb` is reachable ONLY via the
+///   edge where `x == K` holds (never from `else_bb` or a loop backedge).
+/// - Substitutes strictly while recursing into `eq_bb`'s dominator-tree subtree, popping on
+///   exit so siblings (e.g. `else_bb` or merge blocks whose `idom` is `bb`) are never touched.
+/// - Reuses the existing dominating `iconst` `K_id` (zero new instructions allocated).
+fn propagateDominatedEqualities(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks < 2 or func.insts.items.len == 0) return false;
+
+    var cfg = try Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+
+    const edge_count = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(edge_count);
+    @memset(edge_count, 0);
+    for (0..num_blocks) |bi| {
+        const blk = func.blockConst(BlockId.fromIndex(@intCast(bi)));
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        switch (term.op) {
+            .jmp => edge_count[term.data.jmp.target.index()] +|= 1,
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                edge_count[br.then_bb.index()] +|= 1;
+                edge_count[br.else_bb.index()] +|= 1;
+            },
+            .br_table => {
+                const view = func.getBrTable(term.data.br_table.payload);
+                edge_count[view.default_bb.index()] +|= 1;
+                for (0..view.case_count) |ci| {
+                    edge_count[view.caseAt(func, @intCast(ci)).target.index()] +|= 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    const subst = try gpa.alloc(InstId, func.insts.items.len);
+    defer gpa.free(subst);
+    @memset(subst, .none);
+
+    var changed = false;
+    var active_count: u32 = 0;
+
+    const Dfs = struct {
+        func: *Func,
+        cfg: *const Cfg,
+        edge_count: []const u32,
+        subst: []InstId,
+        active_count: *u32,
+        changed: *bool,
+        stats: *Stats,
+
+        fn visit(self: *@This(), bb: BlockId) void {
+            if (self.active_count.* > 0) {
+                for (self.func.blockConst(bb).insts.items) |iid| {
+                    // Check whether any operand of `iid` actually hits `subst` before mutating.
+                    const Checker = struct {
+                        map: []const InstId,
+                        hit: bool = false,
+                        fn cb(s: *@This(), ref: InstId) error{}!void {
+                            if (ref != .none and ref.index() < s.map.len and s.map[ref.index()] != .none) {
+                                s.hit = true;
+                            }
+                        }
+                    };
+                    var chk: Checker = .{ .map = self.subst };
+                    self.func.forEachOperand(self.func.instConst(iid), &chk, error{}, Checker.cb) catch unreachable;
+                    if (chk.hit) {
+                        rewriteOperands(self.func, iid, self.subst);
+                        self.changed.* = true;
+                        self.stats.branches_folded += 1;
+                    }
+                }
+            }
+
+            // Detect equality fact `x == K_id` emitted by `bb`'s terminating `br_if`.
+            var eq_bb: BlockId = .none;
+            var eq_var: InstId = .none;
+            var eq_const: InstId = .none;
+            if (self.func.blockConst(bb).terminator()) |tid| {
+                const term = self.func.instConst(tid);
+                if (term.op == .br_if) {
+                    const ci = self.func.instConst(term.data.br_if.cond);
+                    if (ci.op == .icmp and (ci.data.icmp.cond == .eq or ci.data.icmp.cond == .ne)) {
+                        const a = ci.data.icmp.a;
+                        const b = ci.data.icmp.b;
+                        const ai = self.func.instConst(a);
+                        const bi_inst = self.func.instConst(b);
+                        const pair: ?struct { v: InstId, k: InstId } =
+                            if (bi_inst.op == .iconst and ai.op != .iconst and ai.ty.isInt() and ai.ty == bi_inst.ty)
+                                .{ .v = a, .k = b }
+                            else if (ai.op == .iconst and bi_inst.op != .iconst and bi_inst.ty.isInt() and ai.ty == bi_inst.ty)
+                                .{ .v = b, .k = a }
+                            else
+                                null;
+                        if (pair) |pk| {
+                            const br = self.func.getBrIf(term.data.br_if.payload);
+                            const cand_bb = if (ci.data.icmp.cond == .eq) br.then_bb else br.else_bb;
+                            if (cand_bb != bb and
+                                cand_bb.index() != 0 and
+                                self.edge_count[cand_bb.index()] == 1 and
+                                self.subst[pk.v.index()] == .none)
+                            {
+                                eq_bb = cand_bb;
+                                eq_var = pk.v;
+                                eq_const = pk.k;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recurse into dominator-tree children, pushing `eq_var -> eq_const` strictly
+            // for `eq_bb`'s subtree so siblings (`else_bb`, merge blocks) stay untouched.
+            for (self.cfg.domChildren(bb)) |child| {
+                if (child == eq_bb) {
+                    self.subst[eq_var.index()] = eq_const;
+                    self.active_count.* += 1;
+                    self.visit(child);
+                    self.active_count.* -= 1;
+                    self.subst[eq_var.index()] = .none;
+                } else {
+                    self.visit(child);
+                }
+            }
+        }
+    };
+
+    var dfs: Dfs = .{
+        .func = func,
+        .cfg = &cfg,
+        .edge_count = edge_count,
+        .subst = subst,
+        .active_count = &active_count,
+        .changed = &changed,
+        .stats = stats,
+    };
+    dfs.visit(BlockId.fromIndex(0));
+    return changed;
+}
+
+/// Evaluates a pure, non-trapping integer/boolean SSA DAG rooted at `id` under the single
+/// assumption that `bound_var == bound_val`. Returns `null` if evaluation encounters any
+/// unknown variable, side-effecting op, division/remainder, exceeds `depth >= 16`, or
+/// exhausts the bounded `steps_left` node budget (preventing exponential diamond-DAG walks).
+fn evalPureDagWithBinding(func: *const Func, id: InstId, bound_var: InstId, bound_val: u64, depth: u32, steps_left: *u32) ?u64 {
+    if (depth >= 16 or steps_left.* == 0) return null;
+    steps_left.* -= 1;
+    const inst = func.instConst(id);
+    const info_bits: u16, const info_mask: u64 = if (inst.ty == .i1)
+        .{ 1, 1 }
+    else if (scalarIntMask(inst.ty)) |m|
+        .{ m.bits, m.mask }
+    else
+        return null;
+    const info = .{ .bits = info_bits, .mask = info_mask };
+    if (id == bound_var) return bound_val & info.mask;
+    return switch (inst.op) {
+        .iconst => inst.data.imm64 & info.mask,
+        .zext => blk: {
+            const v = evalPureDagWithBinding(func, inst.data.un.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk v & info.mask;
+        },
+        .sext => blk: {
+            const src_info = scalarIntMask(func.instConst(inst.data.un.a).ty) orelse return null;
+            const v = evalPureDagWithBinding(func, inst.data.un.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk @as(u64, @bitCast(signExtendToI64(v & src_info.mask, src_info.bits))) & info.mask;
+        },
+        .trunc => blk: {
+            const v = evalPureDagWithBinding(func, inst.data.un.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk v & info.mask;
+        },
+        .add => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a +% b) & info.mask;
+        },
+        .sub => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a -% b) & info.mask;
+        },
+        .mul => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a *% b) & info.mask;
+        },
+        .bit_and => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a & b) & info.mask;
+        },
+        .bit_or => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a | b) & info.mask;
+        },
+        .bit_xor => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            break :blk (a ^ b) & info.mask;
+        },
+        .shl => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            if (b >= info.bits) return null;
+            break :blk (a << @intCast(b)) & info.mask;
+        },
+        .shr_u => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            if (b >= info.bits) return null;
+            break :blk ((a & info.mask) >> @intCast(b)) & info.mask;
+        },
+        .shr_s => blk: {
+            const a = evalPureDagWithBinding(func, inst.data.bin.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.bin.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            if (b >= info.bits) return null;
+            const sa = signExtendToI64(a & info.mask, info.bits);
+            break :blk @as(u64, @bitCast(sa >> @intCast(b))) & info.mask;
+        },
+        .icmp => blk: {
+            const cmp_ty = func.instConst(inst.data.icmp.a).ty;
+            const a = evalPureDagWithBinding(func, inst.data.icmp.a, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const b = evalPureDagWithBinding(func, inst.data.icmp.b, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const res = evalICmpConst(inst.data.icmp.cond, a, b, cmp_ty, func.target) orelse return null;
+            break :blk @intFromBool(res);
+        },
+        .select => blk: {
+            const c = evalPureDagWithBinding(func, inst.data.select.cond, bound_var, bound_val, depth + 1, steps_left) orelse return null;
+            const arm = if (c != 0) inst.data.select.t else inst.data.select.f;
+            break :blk evalPureDagWithBinding(func, arm, bound_var, bound_val, depth + 1, steps_left);
+        },
+        else => null,
+    };
+}
+
+/// Subsumes redundant/disjoint guards feeding the exact same error block as a subsequent
+/// equality check:
+///   `B1: br_if(cond1(x), ERR(err_args), B2)`
+///   `B2: [pure local insts]; br_if(x != C, ERR(err_args), ok_bb)`
+/// (or dual polarity `B1: br_if(cond1(x), B2, ERR)` / `B2: br_if(x == C, ok_bb, ERR)`).
+///
+/// Proof:
+/// - If `x == C` and `cond1(C) == false` (resp. `true` on dual polarity), `B1` always goes
+///   to `B2`, which takes `ok_bb`.
+/// - If `x != C`, `B1` goes either to `ERR(err_args)` directly or to `B2`, which goes to
+///   `ERR(err_args)`. Bypassing `B1` straight to `B2` preserves observable behavior for ALL `x`.
+/// Collapses multi-branch character-class checks before a final `x == ':'` check (e.g.
+/// `http1.zest:stepHeaderNameByte`) down to a single compare + branch.
+fn subsumeDisjointGuards(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks < 3) return false;
+
+    const total_uses = try computeUseCounts(gpa, func);
+    defer gpa.free(total_uses);
+
+    var changed = false;
+    for (0..num_blocks) |bi| {
+        const bb1 = BlockId.fromIndex(@intCast(bi));
+        const blk1 = func.blockConst(bb1);
+        const tid1 = blk1.terminator() orelse continue;
+        const term1 = func.instConst(tid1);
+        if (term1.op != .br_if) continue;
+
+        const br1 = func.getBrIf(term1.data.br_if.payload);
+        const sides = [2]struct {
+            bb2: BlockId,
+            bb2_args: ExtraRange,
+            err_bb: BlockId,
+            err_args: ExtraRange,
+            want_cond1_at_c: bool,
+        }{
+            .{ .bb2 = br1.else_bb, .bb2_args = br1.else_args, .err_bb = br1.then_bb, .err_args = br1.then_args, .want_cond1_at_c = false },
+            .{ .bb2 = br1.then_bb, .bb2_args = br1.then_args, .err_bb = br1.else_bb, .err_args = br1.else_args, .want_cond1_at_c = true },
+        };
+
+        for (sides) |side| {
+            if (side.bb2 == bb1 or side.bb2 == side.err_bb or side.bb2.index() == 0) continue;
+            if (side.bb2_args.len != 0) continue;
+            const blk2 = func.blockConst(side.bb2);
+            if (blk2.params.items.len != 0) continue;
+            if (blk2.insts.items.len == 0 or blk2.insts.items.len > 8) continue;
+            const tid2 = blk2.insts.items[blk2.insts.items.len - 1];
+            const term2 = func.instConst(tid2);
+            if (term2.op != .br_if) continue;
+            if (!blockInstsArePureAndLocal(func, side.bb2, total_uses)) continue;
+
+            const br2 = func.getBrIf(term2.data.br_if.payload);
+            const c2 = func.instConst(term2.data.br_if.cond);
+            if (c2.op != .icmp) continue;
+
+            const matches_ne_err = c2.data.icmp.cond == .ne and
+                br2.then_bb == side.err_bb and
+                extraArgsEqual(func, br2.then_args, side.err_args);
+            const matches_eq_err = c2.data.icmp.cond == .eq and
+                br2.else_bb == side.err_bb and
+                extraArgsEqual(func, br2.else_args, side.err_args);
+            if (!matches_ne_err and !matches_eq_err) continue;
+
+            const a = c2.data.icmp.a;
+            const b = c2.data.icmp.b;
+            const ai = func.instConst(a);
+            const bi_inst = func.instConst(b);
+            const bound_x: InstId, const bound_c: u64 =
+                if (bi_inst.op == .iconst and ai.op != .iconst and scalarIntMask(ai.ty) != null)
+                    .{ a, bi_inst.data.imm64 }
+                else if (ai.op == .iconst and bi_inst.op != .iconst and scalarIntMask(bi_inst.ty) != null)
+                    .{ b, ai.data.imm64 }
+                else
+                    continue;
+
+            var steps_left: u32 = 64;
+            const eval_res = evalPureDagWithBinding(func, term1.data.br_if.cond, bound_x, bound_c, 0, &steps_left) orelse continue;
+            if ((eval_res != 0) != side.want_cond1_at_c) continue;
+
+            const mut_t1 = func.instPtr(tid1);
+            mut_t1.op = .jmp;
+            mut_t1.data = .{ .jmp = .{ .target = side.bb2, .args = .{} } };
+            stats.branches_folded += 1;
+            changed = true;
+            break;
+        }
+    }
+    return changed;
+}
+
 /// Folds short-circuiting multi-constant `or`-chains (or dual `and` of `!=` chains) of `>= 3`
 /// equality/range tests on the same integer `x` whose `[min_c, max_c]` span is `< 64` into a
 /// single branch testing a 64-bit bitmask (`(x - min_c) <=u span && ((mask >> ((x - min_c) & 63)) & 1) != 0`).
@@ -1406,8 +2179,8 @@ fn foldOrChainToBitmaskBranches(gpa: Allocator, func: *Func, stats: *Stats) Allo
             const r0 = matchConstRange(func, c0, st.neg0) orelse continue;
             if (st.next_args.len != 0) continue;
 
-            var ranges: [32]ConstRange = undefined;
-            var chain_bbs: [32]BlockId = undefined;
+            var ranges: [64]ConstRange = undefined;
+            var chain_bbs: [64]BlockId = undefined;
             ranges[0] = r0;
             var n_ranges: usize = 1;
             var n_chain: usize = 0;
@@ -1458,30 +2231,10 @@ fn foldOrChainToBitmaskBranches(gpa: Allocator, func: *Func, stats: *Stats) Allo
                 cur_args_empty = (false_args.len == 0);
             }
 
-            if (n_ranges < 3) continue;
-
-            var min_c: u64 = std.math.maxInt(u64);
-            var max_c: u64 = 0;
-            for (ranges[0..n_ranges]) |rg| {
-                if (rg.lo < min_c) min_c = rg.lo;
-                if (rg.hi > max_c) max_c = rg.hi;
-            }
-            if (max_c < min_c or (max_c - min_c) >= 64) continue;
-
-            var mask: u64 = 0;
-            for (ranges[0..n_ranges]) |rg| {
-                const lo_bit: u6 = @intCast(rg.lo - min_c);
-                const width: u7 = @intCast(rg.hi - rg.lo + 1);
-                const seg_mask: u64 = if (width == 64)
-                    std.math.maxInt(u64)
-                else
-                    ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
-                mask |= seg_mask;
-            }
-            if (mask == 0) continue;
+            const plan = planRangesBitmask(ranges[0..n_ranges], 3, 6) orelse continue;
 
             _ = func.blockPtr(bb0).insts.pop(); // remove `tid0` temporarily
-            const bm_cond = try appendBitmaskTest(gpa, func, bb0, r0.base, r0.ty, min_c, max_c, mask);
+            const bm_cond = try emitBitmaskPlan(gpa, func, bb0, r0.base, r0.ty, plan);
             func.instPtr(tid0).data.br_if.cond = bm_cond;
             func.extra.items[pl0 + 0] = @backingInt(st.true_bb);
             func.extra.items[pl0 + 1] = st.true_args.start;
@@ -1507,15 +2260,79 @@ fn foldOrChainToBitmaskBranches(gpa: Allocator, func: *Func, stats: *Stats) Allo
     return changed;
 }
 
+/// Lowers 2-outcome `br_table` terminators (e.g. Zig `switch (c) { '0'...'9', 'A'...'Z', ... => hit, else => miss }`)
+/// where every case targets the exact same `(hit_bb, hit_args)` into a target-independent
+/// 64-bit or 128-bit split bitmask `br_if`. Avoids 18-branch sequential fallback chains on
+/// ASCII character classifiers (`isTchar`, control-char tables) across both x86_64 and AArch64.
+fn foldTwoTargetBrTableToBitmask(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    var changed = false;
+    for (0..func.blocks.items.len) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const blk = func.blockConst(bb);
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_table) continue;
+
+        const view = func.getBrTable(term.data.br_table.payload);
+        if (view.case_count < 3 or view.case_count > 64) continue;
+        const val_id = term.data.br_table.val;
+        const val_ty = func.instConst(val_id).ty;
+        const info = scalarIntMask(val_ty) orelse continue;
+
+        const first_case = view.caseAt(func, 0);
+        const hit_bb = first_case.target;
+        const hit_args = first_case.args;
+        const hit_args_slice = func.extraInsts(hit_args);
+
+        var ranges: [64]ConstRange = undefined;
+        var all_same_hit = true;
+        for (0..view.case_count) |ci| {
+            const c = view.caseAt(func, @intCast(ci));
+            if (c.target != hit_bb or !std.mem.eql(InstId, func.extraInsts(c.args), hit_args_slice)) {
+                all_same_hit = false;
+                break;
+            }
+            if (c.lo > c.hi or c.hi > info.mask) {
+                all_same_hit = false;
+                break;
+            }
+            ranges[ci] = .{ .base = val_id, .ty = val_ty, .lo = c.lo, .hi = c.hi };
+        }
+        if (!all_same_hit) continue;
+
+        const plan = planRangesBitmask(ranges[0..view.case_count], 3, 6) orelse continue;
+        const def_bb = view.default_bb;
+        const def_args = view.default_args;
+
+        // Pop old `br_table`, emit bitmask predicate, and append replacement `br_if`.
+        _ = func.blockPtr(bb).insts.pop();
+        func.instPtr(tid).block = .none;
+        const bm_cond = try emitBitmaskPlan(gpa, func, bb, val_id, val_ty, plan);
+        const new_pl: u32 = @intCast(func.extra.items.len);
+        try func.extra.appendSlice(gpa, &.{
+            @backingInt(hit_bb),
+            hit_args.start,
+            hit_args.len,
+            @backingInt(def_bb),
+            def_args.start,
+            def_args.len,
+        });
+        _ = try func.appendInst(gpa, bb, .br_if, .void, .{ .br_if = .{ .cond = bm_cond, .payload = new_pl } });
+        stats.branches_folded += 1;
+        changed = true;
+    }
+    return changed;
+}
+
 /// Collects constant equality/range leaves of a `.i1` `bit_or` tree on the same `(base, ty)`.
 fn collectBitOrConstRanges(
     func: *const Func,
     id: InstId,
-    out: *[32]ConstRange,
+    out: *[64]ConstRange,
     count: *usize,
     depth: u8,
 ) bool {
-    if (depth > 16 or count.* >= out.len) return false;
+    if (depth > 64 or count.* >= out.len) return false;
     const inst = func.instConst(id);
     if (inst.op == .bit_or and inst.ty == .i1) {
         return collectBitOrConstRanges(func, inst.data.bin.a, out, count, depth + 1) and
@@ -1588,29 +2405,11 @@ fn foldValueRangeAndBitmask(gpa: Allocator, func: *Func, stats: *Stats) Allocato
                         }
                     }
                     if (!has_parent_or) {
-                        var ranges: [32]ConstRange = undefined;
+                        var ranges: [64]ConstRange = undefined;
                         var n_ranges: usize = 0;
-                        if (collectBitOrConstRanges(func, iid, &ranges, &n_ranges, 0) and n_ranges >= 3) {
-                            var min_c: u64 = std.math.maxInt(u64);
-                            var max_c: u64 = 0;
-                            for (ranges[0..n_ranges]) |rg| {
-                                if (rg.lo < min_c) min_c = rg.lo;
-                                if (rg.hi > max_c) max_c = rg.hi;
-                            }
-                            if (max_c >= min_c and (max_c - min_c) < 64) {
-                                var mask: u64 = 0;
-                                for (ranges[0..n_ranges]) |rg| {
-                                    const lo_bit: u6 = @intCast(rg.lo - min_c);
-                                    const width: u7 = @intCast(rg.hi - rg.lo + 1);
-                                    const seg_mask: u64 = if (width == 64)
-                                        std.math.maxInt(u64)
-                                    else
-                                        ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
-                                    mask |= seg_mask;
-                                }
-                                if (mask != 0) {
-                                    replacement = try appendBitmaskTest(gpa, func, bb, ranges[0].base, ranges[0].ty, min_c, max_c, mask);
-                                }
+                        if (collectBitOrConstRanges(func, iid, &ranges, &n_ranges, 0)) {
+                            if (planRangesBitmask(ranges[0..n_ranges], 3, 6)) |plan| {
+                                replacement = try emitBitmaskPlan(gpa, func, bb, ranges[0].base, ranges[0].ty, plan);
                             }
                         }
                     }
@@ -2290,7 +3089,7 @@ fn tryThreadEdge(
         .br_table_param => |s| {
             const arg_inst = func.instConst(args[s.param_idx]);
             if (arg_inst.op != .iconst) return null;
-            const v = arg_inst.data.imm64;
+            const v = arg_inst.data.imm64 & s.val_mask;
             const view = func.getBrTable(term_inst.data.br_table.payload);
             next_bb = view.default_bb;
             next_args = view.default_args;
@@ -2312,8 +3111,12 @@ fn tryThreadEdge(
     return next_bb;
 }
 
-/// Forwards edges targeting trivial empty jump blocks (`B: jmp T(args)`) straight
-/// to `T`, substituting any `B.params` safely (only when `B.params` never escape `B`).
+/// Forwards edges targeting trivial empty jump blocks (`B: [dead pure insts]; jmp T(args)`)
+/// straight to `T`, substituting any `B.params` safely (only when `B.params` never escape `B`).
+///
+/// Allowing dead pure non-terminator instructions lets chains like `StartTransactionCommand`
+/// (`cmp $k, x; je T` collapsing to `icmp; jmp T` before DCE runs) forward and collapse in a
+/// single `simplify_cfg` fixpoint instead of stalling on stale `icmp`/`iconst` instructions.
 fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
     const num_blocks = func.blocks.items.len;
     const total_uses = try computeUseCounts(gpa, func);
@@ -2327,10 +3130,59 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
     for (1..num_blocks) |bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
         const blk = func.blockConst(bb);
-        if (blk.insts.items.len != 1) continue;
-        const term = func.instConst(blk.insts.items[0]);
+        if (blk.insts.items.len == 0) continue;
+        const term = func.instConst(blk.insts.items[blk.insts.items.len - 1]);
         if (term.op != .jmp) continue;
         if (term.data.jmp.target == bb) continue; // self-loop!
+        var only_dead_pure = true;
+        const n_non_term = blk.insts.items.len - 1;
+        // Walk backwards so dead local chains (e.g. `k = iconst; eq = icmp(x, k); jmp T`
+        // left behind after collapsing `br_if`) are recognized as wholly dead even before
+        // DCE runs. Any instruction used by `jmp.args` or outside `bb` stops forwarding.
+        if (n_non_term > 0) {
+            const jmp_args = func.extraInsts(term.data.jmp.args);
+            for (blk.insts.items[0..n_non_term]) |iid| {
+                if (!func.instConst(iid).op.isPure()) {
+                    only_dead_pure = false;
+                    break;
+                }
+                for (jmp_args) |arg| {
+                    if (arg == iid) {
+                        only_dead_pure = false;
+                        break;
+                    }
+                }
+                if (!only_dead_pure) break;
+            }
+            if (only_dead_pure) {
+                var dead_set = try gpa.alloc(bool, n_non_term);
+                defer gpa.free(dead_set);
+                @memset(dead_set, false);
+                var ri = n_non_term;
+                while (ri > 0) {
+                    ri -= 1;
+                    const iid = blk.insts.items[ri];
+                    const DeadUseCounter = struct {
+                        target: InstId,
+                        count: u32 = 0,
+                        fn visit(s: *@This(), ref: InstId) error{}!void {
+                            if (ref == s.target) s.count +|= 1;
+                        }
+                    };
+                    var cnt: DeadUseCounter = .{ .target = iid };
+                    for (ri + 1..n_non_term) |later| {
+                        if (!dead_set[later]) continue;
+                        func.forEachOperand(func.instConst(blk.insts.items[later]), &cnt, error{}, DeadUseCounter.visit) catch unreachable;
+                    }
+                    if (total_uses[iid.index()] != cnt.count) {
+                        only_dead_pure = false;
+                        break;
+                    }
+                    dead_set[ri] = true;
+                }
+            }
+        }
+        if (!only_dead_pure) continue;
         if (!blockParamsStayLocal(func, bb, total_uses)) continue;
         is_empty_jmp[bi] = true;
         any_empty = true;
@@ -2353,7 +3205,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
             .jmp => {
                 const tgt = term.data.jmp.target;
                 if (tgt != cur_bb and is_empty_jmp[tgt.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(tgt).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(tgt);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, tgt, term.data.jmp.args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.instPtr(term_id).data.jmp = .{ .target = t_jmp.target, .args = new_range };
@@ -2365,7 +3218,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                 const payload = term.data.br_if.payload;
                 const br = func.getBrIf(payload);
                 if (br.then_bb != cur_bb and is_empty_jmp[br.then_bb.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(br.then_bb).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(br.then_bb);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, br.then_bb, br.then_args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 0] = @backingInt(t_jmp.target);
@@ -2375,7 +3229,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                     changed = true;
                 }
                 if (br.else_bb != cur_bb and is_empty_jmp[br.else_bb.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(br.else_bb).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(br.else_bb);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, br.else_bb, br.else_args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 3] = @backingInt(t_jmp.target);
@@ -2389,7 +3244,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                 const payload = term.data.br_table.payload;
                 const view = func.getBrTable(payload);
                 if (view.default_bb != cur_bb and is_empty_jmp[view.default_bb.index()]) {
-                    const t_jmp = func.instConst(func.blockConst(view.default_bb).insts.items[0]).data.jmp;
+                    const t_blk = func.blockConst(view.default_bb);
+                    const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                     try substituteEdgeArgs(gpa, func, view.default_bb, view.default_args, t_jmp.args, &sub_args);
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 0] = @backingInt(t_jmp.target);
@@ -2401,7 +3257,8 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
                 for (0..view.case_count) |ci| {
                     const c = view.caseAt(func, @intCast(ci));
                     if (c.target != cur_bb and is_empty_jmp[c.target.index()]) {
-                        const t_jmp = func.instConst(func.blockConst(c.target).insts.items[0]).data.jmp;
+                        const t_blk = func.blockConst(c.target);
+                        const t_jmp = func.instConst(t_blk.insts.items[t_blk.insts.items.len - 1]).data.jmp;
                         try substituteEdgeArgs(gpa, func, c.target, c.args, t_jmp.args, &sub_args);
                         const new_range = try func.addInstList(gpa, sub_args.items);
                         const off = view.cases_base + @as(u32, @intCast(ci)) * 7;
@@ -3620,7 +4477,7 @@ pub fn lowerConstEqlBytesCalls(gpa: Allocator, func: *Func) Allocator.Error!usiz
         while (pos < blk.insts.items.len) {
             const cid = blk.insts.items[pos];
             const cinst = func.instConst(cid);
-            if (cinst.op != .call or !cinst.data.call.is_std_eql_bytes or cinst.ty != .i1) {
+            if (cinst.op != .call or !cinst.data.call.flags.is_std_eql_bytes or cinst.ty != .i1) {
                 pos += 1;
                 continue;
             }

@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 23;
+pub const CACHE_FORMAT_VERSION: u32 = 41;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -149,6 +149,10 @@ pub const IselFlags = struct {
     allow_abs_sym_sib: bool = false,
     use_sysv_auto_regs: bool = false,
     has_sse2: bool = true,
+    c_abi_is_win64: bool = false,
+    omit_frame_pointer: bool = false,
+    has_movbe: bool = false,
+    has_fsrm: bool = false,
 };
 
 /// All compilation and target parameters that influence ZestSSA passes after `lower_air`.
@@ -161,6 +165,7 @@ pub const CacheConfig = struct {
     optimize_mode: std.builtin.OptimizeMode,
     pic: bool,
     strip: bool,
+    omit_frame_pointer: bool = false,
     any_error_tracing: bool,
     allow_jump_table: bool,
     use_rethunk: bool = false,
@@ -178,12 +183,15 @@ pub const CacheConfig = struct {
     cpu_features: std.Target.Cpu.Feature.Set,
     vec_cfg: vec_loop.VecConfig,
     isel_opts: IselFlags,
+    /// Optional per-UAV immutable byte-array contents (parallel to `func.uavs`) so
+    /// constant-index UAV folding cannot collide two functions with differing literals.
+    uav_bytes: []const ?[]const u8 = &.{},
 };
 
 comptime {
     // Guard against silently omitting newly added VecConfig or IselFlags fields from computeKey.
     assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 9);
-    assert(@typeInfo(IselFlags).@"struct".field_names.len == 14);
+    assert(@typeInfo(IselFlags).@"struct".field_names.len == 18);
 }
 
 /// Bidirectional mapping between the current compilation's raw `Nav.Index` integers and
@@ -310,6 +318,40 @@ pub const KeyResult = struct {
     }
 };
 
+/// Strips leading module prefixes (`foo.bar.`) and trailing compiler specialization suffixes
+/// (`__anon_...`, `__func_...`) to match `compiler_rt`'s `memcpy`/`memset` implementations so
+/// ISel never emits a recursive self-call and `computeKey` keys the guard accurately.
+fn matchSelfHelper(name: []const u8, targets: []const []const u8) bool {
+    const after_dot = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
+    const base = if (std.mem.indexOf(u8, after_dot, "__anon_")) |du|
+        after_dot[0..du]
+    else if (std.mem.indexOf(u8, after_dot, "__func_")) |du|
+        after_dot[0..du]
+    else
+        after_dot;
+    for (targets) |t| {
+        if (std.mem.eql(u8, base, t)) return true;
+    }
+    return false;
+}
+
+/// Returns true when `name` identifies `compiler_rt`'s own `memcpy` implementation.
+pub fn isMemcpySelfName(name: []const u8) bool {
+    return matchSelfHelper(name, &.{ "memcpy", "__memcpy", "memcpySmall", "memcpyFast" });
+}
+
+/// Returns true when `name` identifies `compiler_rt`'s own `memset` implementation.
+pub fn isMemsetSelfName(name: []const u8) bool {
+    return matchSelfHelper(name, &.{
+        "memset",
+        "__memset",
+        "fastMemset",
+        "smallMemset",
+        "shortMemset",
+        "memsetSmallPowerOf2",
+    });
+}
+
 /// Computes the deterministic BLAKE3 cache key for `(func, config)` and populates a
 /// `NavTable` mapping the current compilation's raw `Nav.Index` IDs to dense local IDs.
 ///
@@ -335,6 +377,7 @@ pub fn computeKey(
     hashU8(&h, @backingInt(config.optimize_mode));
     hashBool(&h, config.pic);
     hashBool(&h, config.strip);
+    hashBool(&h, config.omit_frame_pointer);
     hashBool(&h, config.any_error_tracing);
     hashBool(&h, config.allow_jump_table);
     hashBool(&h, config.use_rethunk);
@@ -372,9 +415,17 @@ pub fn computeKey(
     hashBool(&h, config.isel_opts.allow_abs_sym_sib);
     hashBool(&h, config.isel_opts.use_sysv_auto_regs);
     hashBool(&h, config.isel_opts.has_sse2);
+    hashBool(&h, config.isel_opts.c_abi_is_win64);
+    hashBool(&h, config.isel_opts.omit_frame_pointer);
+    hashBool(&h, config.isel_opts.has_movbe);
+    hashBool(&h, config.isel_opts.has_fsrm);
 
-    // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed so
-    //    structurally identical monomorphized generics can share a cache entry).
+    // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed in general
+    //    so structurally identical monomorphized generics can share a cache entry; only the
+    //    `compiler_rt` self-recursion guard bits are hashed so `memcpy`/`fastMemset` never
+    //    collide with ordinary user functions).
+    hashBool(&h, isMemcpySelfName(func.name));
+    hashBool(&h, isMemsetSelfName(func.name));
     hashU8(&h, func.target.ptr_bits);
     hashU8(&h, @backingInt(func.target.endian));
     hashU8(&h, @backingInt(func.abi_cc));
@@ -411,6 +462,16 @@ pub fn computeKey(
     // NOT hashed because they shift across compilations; only counts and `lazy_sym.kind`
     // affect emitted MIR, and cache hits re-materialize the current compilation's exact IDs.
     hashU32(&h, @intCast(func.uavs.items.len));
+    hashU32(&h, @intCast(config.uav_bytes.len));
+    for (config.uav_bytes) |opt_b| {
+        if (opt_b) |bytes| {
+            hashBool(&h, true);
+            hashU32(&h, @intCast(bytes.len));
+            h.update(bytes);
+        } else {
+            hashBool(&h, false);
+        }
+    }
     hashU32(&h, @intCast(func.lazy_syms.items.len));
     for (func.lazy_syms.items) |ls| {
         hashU8(&h, ls.kind);
@@ -707,8 +768,8 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
-                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
-                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
+                hashU8(&h, @bitCast(inst.data.call.flags));
+                hashU8(&h, @backingInt(inst.data.call.sysv_varargs_fp_count));
             },
             .call_indirect => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
@@ -717,8 +778,8 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
-                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
-                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
+                hashU8(&h, @bitCast(inst.data.call.flags));
+                hashU8(&h, @backingInt(inst.data.call.sysv_varargs_fp_count));
             },
             .jmp => {
                 hashU32(&h, @backingInt(inst.data.jmp.target));

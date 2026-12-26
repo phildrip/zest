@@ -2018,6 +2018,7 @@ pub fn emit(
     const fn_info = zcu.typeToFunc(.fromInterned(func.ty)).?;
     const nav = func.owner_nav;
     const mod = zcu.navFileScope(nav).mod.?;
+    const nav_align = zcu.intern_pool.getNav(nav).resolved.?.@"align";
     var em: Emit = .{
         .lower = .{
             .target = &mod.resolved_target.result,
@@ -2032,6 +2033,7 @@ pub fn emit(
         .atom_id = atom_id,
         .debug_output = debug_output,
         .w = w,
+        .loop_align_mask = Emit.computeLoopAlignMask(&mod.resolved_target.result, mod.optimize_mode, nav_align),
 
         .prev_di_loc = .{
             .line = func.lbrace_line,
@@ -2137,6 +2139,7 @@ pub fn emitLazy(
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const mod = comp.root_mod;
+    const lazy_align = target_util.defaultFunctionAlignment(&mod.resolved_target.result);
     var em: Emit = .{
         .lower = .{
             .target = &mod.resolved_target.result,
@@ -2151,6 +2154,7 @@ pub fn emitLazy(
         .atom_id = atom_id,
         .debug_output = debug_output,
         .w = w,
+        .loop_align_mask = Emit.computeLoopAlignMask(&mod.resolved_target.result, mod.optimize_mode, lazy_align),
 
         .prev_di_loc = undefined,
         .prev_di_pc = undefined,
@@ -2229,4 +2233,5 @@ const Register = bits.Register;
 const Emit = @import("Emit.zig");
 const codegen = @import("../../codegen.zig");
 const link = @import("../../link.zig");
+const target_util = @import("../../target.zig");
 const Zcu = @import("../../Zcu.zig");

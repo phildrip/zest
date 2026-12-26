@@ -389,6 +389,35 @@ pub const SymKind = enum(u8) {
     lazy_sym,
 };
 
+/// Compact per-call metadata flags packed into 1 byte so `InstData.call` remains 20 bytes
+/// and `ir.Inst` stays within its 32-byte budget (even with Debug union safety tags).
+pub const CallFlags = packed struct(u8) {
+    is_std_eql_bytes: bool = false,
+    is_a64_sret: bool = false,
+    _pad: u6 = 0,
+};
+
+/// System V AMD64 C variadic call SSE register-argument count (`%al` ABI contract).
+///
+/// Why: Under the x86_64 SysV ABI (§3.5.7), callers of C variadic functions must pass the
+/// exact number of SSE vector registers (`xmm0..xmm7`, i.e. `0..8`) used for arguments in
+/// `%al` (excluding stack-spilled floats). A dedicated `enum(u8)` with sentinel `.none = 0xff`
+/// avoids boolean soup, keeps `ir.Inst` within 32 bytes, and lets `verify.zig` reject counts > 8.
+pub const SysVVarArgsFpCount = enum(u8) {
+    none = 0xff,
+    _,
+
+    pub inline fn fromCount(n: u8) SysVVarArgsFpCount {
+        assert(n <= 8);
+        return @fromBackingInt(n);
+    }
+
+    pub inline fn count(self: SysVVarArgsFpCount) ?u8 {
+        if (self == .none) return null;
+        return @backingInt(self);
+    }
+};
+
 pub const VecElem = enum(u8) {
     i8,
     i16,
@@ -750,7 +779,7 @@ pub const InstData = union {
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
-    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false, is_a64_sret: bool = false },
+    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, flags: CallFlags = .{}, sysv_varargs_fp_count: SysVVarArgsFpCount = .none },
     gpu_builtin: GpuBuiltin,
     gpu_push_const: u32,
     gpu_barrier: GpuBarrierKind,
@@ -1876,4 +1905,128 @@ pub fn emitConstEqlBytes(
     const diff = try func.appendInst(gpa, bb, .bit_or, chunk_ty, .{ .bin = .{ .a = d0, .b = d1 } });
     const zero = try func.addIconst(gpa, bb, chunk_ty, 0);
     return func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = diff, .b = zero } });
+}
+
+/// One non-overlapping scalar leaf field extracted by flattening a small aggregate for typed copy.
+///
+/// Why: Copying structs field-by-field at exact scalar widths (rather than chunked 8/16/32B
+/// `emitCopyBytes` loads/stores) eliminates x86_64 store-to-load forwarding (STLF) stalls across
+/// mixed field widths (e.g. `Token { tag: i8, loc: { start: usize, end: usize } }`) and allows
+/// SROA + `mem2reg` to promote temporary aggregate stack slots completely into SSA registers.
+pub const CopyLeaf = struct {
+    off: u32,
+    size: u8, // strictly in {1, 2, 4, 8}
+    sty: ScalarType,
+};
+
+/// Returns true iff any two leaves in `leaves` overlap in byte range `[off, off + size)`.
+/// Uses a bounded pairwise check (input length is `<= 16`) with zero heap allocation.
+pub fn leavesHaveOverlap(leaves: []const CopyLeaf) bool {
+    for (leaves, 0..) |a, i| {
+        const a_end: u64 = @as(u64, a.off) + a.size;
+        for (leaves[i + 1 ..]) |b| {
+            const b_end: u64 = @as(u64, b.off) + b.size;
+            if (@as(u64, a.off) < b_end and @as(u64, b.off) < a_end) return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `leaves` do not cover every byte in `[0, total_size)`.
+/// Used to keep `.extern` struct copies bit-exact (e.g. when passed to C `memcmp`/hashing)
+/// by rejecting field-only scalarization whenever padding bytes exist.
+pub fn leavesHavePadding(leaves: []const CopyLeaf, total_size: u64) bool {
+    if (leavesHaveOverlap(leaves)) return true;
+    var covered: u64 = 0;
+    for (leaves) |l| {
+        const end: u64 = @as(u64, l.off) + l.size;
+        if (end > total_size) return true;
+        covered += l.size;
+    }
+    return covered != total_size;
+}
+
+/// Returns true iff `dst_ptr` and `src_ptr` are provably disjoint memory regions.
+///
+/// Sound cases:
+/// - Two distinct local stack slots (`stack_addr` with `slot_a != slot_b`), or
+/// - One local `stack_addr` slot and the function's hidden `sret_ptr` parameter (a callee's
+///   private stack frame can never alias a caller-allocated return buffer).
+/// Conservative (`false`) for all other pointer pairs so callers fall back to load-all-then-
+/// store-all ordering.
+pub fn isProvablyNoAlias(func: *const Func, dst_ptr: InstId, src_ptr: InstId, sret_ptr: InstId) bool {
+    if (dst_ptr == src_ptr) return false;
+    const di = func.instConst(dst_ptr);
+    const si = func.instConst(src_ptr);
+    if (di.op == .stack_addr and si.op == .stack_addr) {
+        return di.data.slot_off.slot != si.data.slot_off.slot;
+    }
+    if (sret_ptr != .none) {
+        if (dst_ptr == sret_ptr and si.op == .stack_addr) return true;
+        if (src_ptr == sret_ptr and di.op == .stack_addr) return true;
+    }
+    return false;
+}
+
+/// Emits typed scalar loads/stores for `leaves` (up to 16 leaves, non-overlapping).
+///
+/// Alias safety & register pressure:
+/// - Non-volatile self-copy (`dst_ptr == src_ptr`) emits 0 instructions.
+/// - When `isProvablyNoAlias` holds (e.g. distinct local slots or `sret` vs local slot),
+///   interleaves `load`/`store` per leaf (peak live register pressure = 1).
+/// - Otherwise (pointers may overlap), loads ALL leaves into SSA temporaries before issuing
+///   ANY store, matching `memmove` semantics even when `src` and `dst` overlap partially.
+pub fn emitCopyLeaves(
+    func: *Func,
+    gpa: Allocator,
+    bb: BlockId,
+    dst_ptr: InstId,
+    src_ptr: InstId,
+    leaves: []const CopyLeaf,
+    dst_flags: MemFlags,
+    src_flags: MemFlags,
+    sret_ptr: InstId,
+) Allocator.Error!void {
+    assert(leaves.len <= 16);
+    if (leaves.len == 0) return;
+    const is_vol = dst_flags.is_volatile or src_flags.is_volatile;
+    if (!is_vol and dst_ptr == src_ptr) return;
+
+    const no_alias = isProvablyNoAlias(func, dst_ptr, src_ptr, sret_ptr);
+    if (no_alias) {
+        for (leaves) |l| {
+            const off_i32: i32 = @intCast(l.off);
+            const v = try func.appendInst(gpa, bb, .load, l.sty, .{
+                .load = .{ .ptr = src_ptr, .off = off_i32, .flags = subMemFlags(src_flags, l.off) },
+            });
+            _ = try func.appendInst(gpa, bb, .store, .void, .{
+                .store = .{ .ptr = dst_ptr, .val = v, .off = off_i32, .flags = subMemFlags(dst_flags, l.off) },
+            });
+        }
+        return;
+    }
+
+    var loaded: [16]InstId = undefined;
+    for (leaves, 0..) |l, i| {
+        loaded[i] = try func.appendInst(gpa, bb, .load, l.sty, .{
+            .load = .{ .ptr = src_ptr, .off = @intCast(l.off), .flags = subMemFlags(src_flags, l.off) },
+        });
+    }
+    for (leaves, 0..) |l, i| {
+        _ = try func.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = dst_ptr, .val = loaded[i], .off = @intCast(l.off), .flags = subMemFlags(dst_flags, l.off) },
+        });
+    }
+}
+
+fn subMemFlags(base: MemFlags, off: u64) MemFlags {
+    const al = base.alignment();
+    if (al <= 1 or off == 0) return base;
+    const new_al = std.math.gcd(al, off);
+    return .{
+        .is_volatile = base.is_volatile,
+        .is_atomic = base.is_atomic,
+        .align_log2 = @intCast(@ctz(new_al)),
+        .addr_space = base.addr_space,
+    };
 }

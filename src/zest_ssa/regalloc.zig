@@ -1089,6 +1089,16 @@ fn runSegmentedGreedyAlloc(
     defer gpa.free(hints);
     @memset(hints, .none);
 
+    // Secondary fixed-register hint capturing the hottest `.use` fixed constraint on each
+    // VReg (e.g. a parameter defined in `%rdi` and forwarded to a call/tail-call arg in `%rsi`).
+    const use_hints = try gpa.alloc(PhysReg, num_vregs);
+    defer gpa.free(use_hints);
+    @memset(use_hints, .none);
+
+    const use_hint_weights = try gpa.alloc(u64, num_vregs);
+    defer gpa.free(use_hint_weights);
+    @memset(use_hint_weights, 0);
+
     const extra_avoid = try gpa.alloc(u64, num_vregs);
     defer gpa.free(extra_avoid);
     @memset(extra_avoid, 0);
@@ -1402,12 +1412,18 @@ fn runSegmentedGreedyAlloc(
                 }
                 switch (op.constraint) {
                     .fixed => |r| {
-                        if (hints[vi] == .none) hints[vi] = r;
                         if (op.kind == .use) {
+                            if (use_hints[vi] == .none or blk_w > use_hint_weights[vi]) {
+                                use_hints[vi] = r;
+                                use_hint_weights[vi] = blk_w;
+                            }
+                            if (hints[vi] == .none) hints[vi] = r;
                             switch (vfunc.vregInfo(op.vreg).class) {
                                 .gp => inst_fixed_use_gp |= r.mask(),
                                 .fp => inst_fixed_use_fp |= r.mask(),
                             }
+                        } else if (hints[vi] == .none) {
+                            hints[vi] = r;
                         }
                     },
                     .tied => |use_idx| {
@@ -1599,6 +1615,9 @@ fn runSegmentedGreedyAlloc(
             if (hints[vi] != .none and hints[tu.index()] == .none) {
                 hints[tu.index()] = hints[vi];
             }
+            if (use_hints[vi] != .none and use_hints[tu.index()] == .none) {
+                use_hints[tu.index()] = use_hints[vi];
+            }
             extra_avoid[tu.index()] |= extra_avoid[vi];
         }
     }
@@ -1659,6 +1678,7 @@ fn runSegmentedGreedyAlloc(
             pred_ranges,
             all_preds,
             hints,
+            use_hints,
             extra_avoid,
             tied_uses,
             coalesce_partners,
@@ -2338,6 +2358,7 @@ fn allocateClass(
     pred_ranges: []const ExtraRange,
     all_preds: []const MBlockId,
     hints: []const PhysReg,
+    use_hints: []const PhysReg,
     extra_avoid: []const u64,
     tied_uses: []const VReg,
     coalesce_partners: []const VReg,
@@ -2353,6 +2374,46 @@ fn allocateClass(
 
     const allocatable = vfunc.target.allocatableMask(rc);
     const allocatable_count: u8 = @intCast(@popCount(allocatable));
+
+    // Identify caller-saved GP registers that carry incoming entry arguments whose live
+    // ranges actually cross a call/clobber point. Preferring other caller-saved GP regs for
+    // non-loop temporaries avoids clobbering those entry-arg regs on the fast path — unlocking
+    // push-free/copy-free cold-call and cold-rejoining shrink-wrapping (e.g. PG
+    // `ResourceOwnerRemember`, `AllocSetFree`) without adding REX prefixes in call-free or
+    // non-crossing functions.
+    var entry_arg_gp_mask: u64 = 0;
+    if (rc == .gp and rpo_blocks.len >= 2) {
+        const eblk = vfunc.blockConst(rpo_blocks[0]);
+        if (eblk.insts.items.len > 0) {
+            const first_iid = eblk.insts.items[0];
+            const first_inst = vfunc.insts.items[first_iid.index()];
+            if (!first_inst.flags.is_call and !first_inst.flags.is_terminator and first_inst.clobbers_gp == 0) {
+                const ops = vfunc.instOperands(first_iid);
+                var all_fixed_defs = ops.len > 0;
+                var mask: u64 = 0;
+                for (ops) |op| {
+                    if (op.kind != .def or op.constraint != .fixed) {
+                        all_fixed_defs = false;
+                        break;
+                    }
+                    if (vfunc.vregInfo(op.vreg).class != .gp) continue;
+                    const pm = op.constraint.fixed.mask();
+                    if ((pm & vfunc.target.gp_caller_saved) == 0) continue;
+                    // Filter to entry-arg VRegs that actually cross a call/clobber point.
+                    const vr = split_state.vreg_span_ranges[op.vreg.index()];
+                    var crosses_clobber = false;
+                    for (all_spans[vr.start .. vr.start + vr.len]) |sp| {
+                        if (sp.is_call_bridge or (sp.forb & pm) != 0) {
+                            crosses_clobber = true;
+                            break;
+                        }
+                    }
+                    if (crosses_clobber) mask |= pm;
+                }
+                if (all_fixed_defs) entry_arg_gp_mask = mask;
+            }
+        }
+    }
 
     // Precompute live-through register caps for multi-use terminators (`k >= 2` distinct
     // uses in class `rc`). Since terminators cannot emit after_inst restores, at most
@@ -2507,6 +2568,55 @@ fn allocateClass(
     var reg_occ: [64]std.ArrayListUnmanaged(LiveSeg) = @splat(.empty);
     defer for (&reg_occ) |*l| l.deinit(gpa);
 
+    // Per-register sorted live segments of VRegs that have a direct `.use` fixed constraint
+    // on that register. Used during allocation to avoid stealing an overlapping call/tail-call
+    // operand's target register (preventing domino shuffles like `rdi -> rax -> rsi`).
+    // Tracks `prefix_max_end` for O(log N) overlap pruning and `span_idx` to skip spans
+    // that have already been assigned or spilled.
+    const HintSeg = struct {
+        start: u32,
+        end: u32,
+        prefix_max_end: u32 = 0,
+        vreg: u32,
+        span_idx: u32,
+    };
+    var use_hint_occ: [64]std.ArrayListUnmanaged(HintSeg) = @splat(.empty);
+    defer for (&use_hint_occ) |*l| l.deinit(gpa);
+    for (0..num_vregs) |vi| {
+        if (vfunc.vregs.items[vi].class != rc) continue;
+        const ur = use_hints[vi];
+        if (ur == .none or (allocatable & ur.mask()) == 0) continue;
+        const sp_range = split_state.vreg_span_ranges[vi];
+        if (sp_range.len == 0) continue;
+        const list = &use_hint_occ[ur.index()];
+        for (all_spans[sp_range.start .. sp_range.start + sp_range.len], 0..) |sp, offset| {
+            // Skip spans whose `forb` already forbids `ur` so unallocatable hints never
+            // steer unrelated neighbors away from a usable register.
+            if ((sp.forb & ur.mask()) != 0) continue;
+            try list.append(gpa, .{
+                .start = sp.start,
+                .end = sp.end,
+                .vreg = @intCast(vi),
+                .span_idx = sp_range.start + @as(u32, @intCast(offset)),
+            });
+        }
+    }
+    for (&use_hint_occ) |*list| {
+        if (list.items.len == 0) continue;
+        if (list.items.len > 1) {
+            std.mem.sort(HintSeg, list.items, {}, struct {
+                fn lessThan(_: void, a: HintSeg, b: HintSeg) bool {
+                    return a.start < b.start;
+                }
+            }.lessThan);
+        }
+        var run_max: u32 = 0;
+        for (list.items) |*hs| {
+            if (hs.end > run_max) run_max = hs.end;
+            hs.prefix_max_end = run_max;
+        }
+    }
+
     var assigned: std.ArrayListUnmanaged(AssignedRecord) = .empty;
     defer {
         for (assigned.items) |rec| {
@@ -2628,25 +2738,92 @@ fn allocateClass(
             }
         }
 
+        // Build bitmask of registers claimed as `.use` fixed hints by any OTHER unassigned
+        // overlapping live range (e.g. a forwarded parameter avoids `%rdi` when a sibling value
+        // must be passed in `%rdi` at the overlapping call/tail-call).
+        var avoid_neighbor_use_hints: u64 = 0;
+        if (allowed != 0 and cur.segs.len > 0) {
+            const cur_first_start = cur.segs[0].start;
+            const cur_last_end = cur.segs[cur.segs.len - 1].end;
+            var am = allowed;
+            while (am != 0) {
+                const r_idx: u6 = @intCast(@ctz(am));
+                am &= am - 1;
+                const hlist = use_hint_occ[r_idx].items;
+                if (hlist.len == 0) continue;
+                if (hlist[hlist.len - 1].prefix_max_end < cur_first_start or cur_last_end < hlist[0].start) continue;
+                var lo: usize = 0;
+                var hi: usize = hlist.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (hlist[mid].prefix_max_end < cur_first_start) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                var si: usize = 0;
+                var hi_idx: usize = lo;
+                while (si < cur.segs.len and hi_idx < hlist.len) {
+                    const cs = cur.segs[si];
+                    const hs = hlist[hi_idx];
+                    if (hs.start > cur_last_end) break;
+                    if (hs.vreg == vi or all_spans[hs.span_idx].loc != .none or hs.end < cs.start) {
+                        hi_idx += 1;
+                    } else if (cs.end < hs.start) {
+                        si += 1;
+                    } else {
+                        avoid_neighbor_use_hints |= (@as(u64, 1) << r_idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        const def_h = hints[vi];
+        const use_h = use_hints[vi];
+        // Prefer secondary `use_h` ahead of `def_h` when `def_h` is contended by an overlapping
+        // neighbor's fixed `.use` constraint (e.g. `palloc(size)`: `size` has def `%rdi`, use
+        // `%rsi`, while `ctx` overlaps and needs `%rdi` -> pick `%rsi` directly!).
+        const swap_def_use = use_h != .none and def_h != .none and use_h != def_h and
+            (avoid_neighbor_use_hints & def_h.mask()) != 0 and
+            (avoid_neighbor_use_hints & use_h.mask()) == 0;
+        const primary_fixed_h = if (swap_def_use) use_h else def_h;
+        const secondary_fixed_h = if (swap_def_use) def_h else (if (use_h != def_h) use_h else .none);
+
         const hint_regs = [_]PhysReg{
             findPreferredRegForVReg(tied_uses[vi], split_state, first_rpo),
             findPreferredRegForVReg(coalesce_partners[vi], split_state, first_rpo),
             group_reg[root],
             findPreferredRegForVReg(cur.vreg, split_state, first_rpo),
-            hints[vi],
+            primary_fixed_h,
+            secondary_fixed_h,
             aff_hint[root],
         };
 
         var chosen: PhysReg = .none;
         if (allowed != 0 and !blocked_by_term) {
             const pref_mask = if ((allowed & ~cur.avoid) != 0) allowed & ~cur.avoid else allowed;
+            // For low-weight rematerializable values (e.g. constants `0, 1, 5` with <= 2 uses
+            // outside loops live across a call: `1 def + <=2 uses` at depth 0 => weight <= 12),
+            // prefer `.remat` over dirtying a brand-new, previously unused callee-saved register
+            // (avoiding prologue push/pop on every call). Already-used callee-saved registers
+            // (`reg_occ.len > 0`) and loop-hot constants (depth >= 1 adds `loopWeight(1) = 128`
+            // per use) remain eligible as usual.
+            const avoid_fresh_callee_saved = remat_insts[vi] != .none and cur.weight <= loopWeight(0) * 3;
 
-            // 1a. Try coalescing & affinity hints. Only direct `hints[vi]` (hi == 4) may bypass
-            //     `cur.avoid`; transitive `aff_hint[root]` (hi == 5) must respect `pref_mask`!
+            // 1a. Try coalescing & affinity hints. Only the direct def hint (`hints[vi]`, at index 4
+            //     when unswapped or index 5 when `swap_def_use` promotes `use_hints[vi]` ahead of it)
+            //     may bypass `cur.avoid`; `use_hints[vi]` and transitive `aff_hint[root]` must respect
+            //     `pref_mask`!
             for (hint_regs, 0..) |hr, hi| {
                 if (hr == .none) continue;
-                const check_mask = if (hi == 4) allowed else pref_mask;
+                const is_direct_def = (hi == 4 and !swap_def_use) or (hi == 5 and swap_def_use);
+                const check_mask = if (is_direct_def) allowed else pref_mask;
                 if ((check_mask & hr.mask()) == 0) continue;
+                if (avoid_fresh_callee_saved and (callee_saved & hr.mask()) != 0 and reg_occ[hr.index()].items.len == 0) {
+                    continue;
+                }
                 if (!segmentsOverlap(reg_occ[hr.index()].items, cur.segs)) {
                     chosen = hr;
                     break;
@@ -2690,19 +2867,33 @@ fn allocateClass(
                 // (avoids per-iteration copies without increasing total register pressure).
                 // Outside loops, keep caller-saved strictly first so leaf functions never
                 // pay an extra prologue push/pop.
+                const non_entry_cs = caller_saved & ~entry_arg_gp_mask;
+                const entry_cs = caller_saved & entry_arg_gp_mask;
+                const clean_non_entry_cs = free_pref & non_entry_cs & ~avoid_neighbor_use_hints;
+                const hinted_non_entry_cs = free_pref & non_entry_cs & avoid_neighbor_use_hints;
+                const clean_entry_cs = free_pref & entry_cs & ~avoid_neighbor_use_hints;
+                const hinted_entry_cs = free_pref & entry_cs & avoid_neighbor_use_hints;
                 const search_order = if (cur.weight > 1) [_]u64{
-                    free_pref & caller_saved,
+                    clean_non_entry_cs,
+                    hinted_non_entry_cs,
+                    clean_entry_cs,
+                    hinted_entry_cs,
                     free_pref & callee_saved,
                     free_pref & ~(caller_saved | callee_saved),
-                    conf_pref & caller_saved,
+                    conf_pref & non_entry_cs,
+                    conf_pref & entry_cs,
                     conf_pref & callee_saved,
                     conf_pref & ~(caller_saved | callee_saved),
                     (allowed & ~pref_mask) & caller_saved,
                     (allowed & ~pref_mask) & callee_saved,
                     (allowed & ~pref_mask) & ~(caller_saved | callee_saved),
                 } else [_]u64{
-                    free_pref & caller_saved,
-                    conf_pref & caller_saved,
+                    clean_non_entry_cs,
+                    hinted_non_entry_cs,
+                    clean_entry_cs,
+                    hinted_entry_cs,
+                    conf_pref & non_entry_cs,
+                    conf_pref & entry_cs,
                     free_pref & callee_saved,
                     conf_pref & callee_saved,
                     pref_mask & ~(caller_saved | callee_saved),
@@ -2716,6 +2907,9 @@ fn allocateClass(
                     while (m != 0) {
                         const r_idx: u6 = @intCast(@ctz(m));
                         m &= m - 1;
+                        if (avoid_fresh_callee_saved and (callee_saved & (@as(u64, 1) << r_idx)) != 0 and reg_occ[r_idx].items.len == 0) {
+                            continue;
+                        }
                         if (!segmentsOverlap(reg_occ[r_idx].items, cur.segs)) {
                             chosen = PhysReg.fromIndex(r_idx);
                             break;
@@ -3650,7 +3844,7 @@ fn eliminateDeadBlockSpillStores(
                 return;
             }
             const out_start: u32 = @intCast(out.items.len);
-            for (range.start .. range.start + range.len) |abs_idx| {
+            for (range.start..range.start + range.len) |abs_idx| {
                 if (keep_mask[abs_idx]) {
                     out.appendAssumeCapacity(src[abs_idx]);
                 }
@@ -3867,9 +4061,31 @@ fn runForwardSpillCachePass(
                             self.markOriginUnfoldable(ci, s.src, out);
                             continue;
                         }
+                        // Also drop immediate `load_spill(r, s, w) -> store_spill(s, r, w)` pairs
+                        // within the same edit range even when `r == scratch` or `w < 4` (e.g.
+                        // narrow `u8`/`bool` spilled loop phis in `parseHeaders`).
+                        if (out.items.len > out_start) {
+                            const prev_idx = out.items.len - 1;
+                            if (out.items[prev_idx] == .load_spill) {
+                                const pl = out.items[prev_idx].load_spill;
+                                if (pl.class == s.class and pl.dst == s.src and pl.slot == s.slot and pl.byte_size == s.byte_size) {
+                                    out.items[prev_idx].load_spill.foldable = false;
+                                    continue;
+                                }
+                            }
+                        }
                         try out.append(alloc, ed);
                         self.invalidateSlot(s.slot);
-                        if (cacheable) {
+                        // Do NOT cache `scratch_gp` after `remat(scratch_gp) + store_spill(s, scratch_gp)`:
+                        // x86_64 `emitEditsSkipping` may fuse that pair into `mov $imm32, [disp]` without
+                        // materializing `scratch_gp`, so a later `load_spill` rewritten to `move_reg(dst, r10)`
+                        // would read stale garbage.
+                        const prev_was_scratch_remat = s.class == .gp and s.src == target.scratch_gp and
+                            out.items.len >= 2 + out_start and
+                            out.items[out.items.len - 2] == .remat and
+                            out.items[out.items.len - 2].remat.class == .gp and
+                            out.items[out.items.len - 2].remat.dst == target.scratch_gp;
+                        if (cacheable and !prev_was_scratch_remat) {
                             self.slot[ci][s.src.index()] = s.slot;
                             self.size[ci][s.src.index()] = s.byte_size;
                             self.origin_edit[ci][s.src.index()] = NO_ORIGIN;
@@ -3961,21 +4177,66 @@ fn runForwardSpillCachePass(
             try cache.processRange(gpa, vfunc.target, inst_preserves_scratch_gp, old_edits, &after_inst[iid.index()], &new_edits);
         }
 
-        // Copy edge edits verbatim into `new_edits` and update their ranges.
+        // Eliminate redundant `store_spill` / `load_spill` pairs on outgoing edge edits
+        // (e.g. spilled loop-carried phis copying `slot X -> reg -> slot X` on backedges).
+        // Snapshot `cache` per sibling edge so mutations on edge 0 never leak into edge 1!
+        // For `.before_terminator` single-successor blocks, edge edits execute BEFORE the
+        // terminator's `before_inst` edits, so start from a clean cache conservatively.
+        const edge_base_cache: Cache = if (blk.succs.items.len == 1 and AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
+            .{}
+        else
+            cache;
         for (0..blk.succs.items.len) |si| {
             const er = &edge_edits[block_edge_base[bi] + si];
             if (er.len == 0) {
                 er.* = .{};
                 continue;
             }
-            const out_start: u32 = @intCast(new_edits.items.len);
-            try new_edits.appendSlice(gpa, old_edits[er.start .. er.start + er.len]);
-            er.start = out_start;
+            var edge_cache = edge_base_cache;
+            try edge_cache.processRange(gpa, vfunc.target, false, old_edits, er, &new_edits);
         }
     }
 
     edits.deinit(gpa);
     edits.* = new_edits;
+}
+
+/// Test entrypoint exposing `runForwardSpillCachePass` without requiring a full `SplitState`.
+pub fn runForwardSpillCachePassForTest(
+    gpa: Allocator,
+    vfunc: *const VFunc,
+    rpo_blocks: []const MBlockId,
+    operand_regs: []const PhysReg,
+    before_inst: []ExtraRange,
+    after_inst: []ExtraRange,
+    edge_edits: []ExtraRange,
+    block_edge_base: []const u32,
+    edits: *std.ArrayListUnmanaged(Edit),
+) Allocator.Error!void {
+    const empty_homes = try gpa.alloc(Location, vfunc.vregs.items.len);
+    defer gpa.free(empty_homes);
+    @memset(empty_homes, .none);
+    const dummy: SplitState = .{
+        .vreg_homes = empty_homes,
+        .is_split = &.{},
+        .vreg_span_ranges = &.{},
+        .all_spans = &.{},
+        .block_rpo_idx = &.{},
+        .is_split_call_inst = &.{},
+        .any_split = false,
+    };
+    try runForwardSpillCachePass(
+        gpa,
+        vfunc,
+        rpo_blocks,
+        &dummy,
+        operand_regs,
+        before_inst,
+        after_inst,
+        edge_edits,
+        block_edge_base,
+        edits,
+    );
 }
 
 /// Backward intra-block pass that deletes dead `load_spill`, `move_reg`, and `remat` edits
@@ -4172,7 +4433,7 @@ fn eliminateDeadBlockSpillLoads(
                 return;
             }
             const out_start: u32 = @intCast(out.items.len);
-            for (range.start .. range.start + range.len) |abs_idx| {
+            for (range.start..range.start + range.len) |abs_idx| {
                 if (keep_mask[abs_idx]) {
                     out.appendAssumeCapacity(src[abs_idx]);
                 }
