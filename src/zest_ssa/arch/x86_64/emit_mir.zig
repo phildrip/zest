@@ -5704,13 +5704,12 @@ const Emitter = struct {
             },
             .ret => {
                 const total_sub: u32 = self.sub_rsp_bytes + self.call_stack_aligned;
-                // Match LLVM TailDuplicator / GCC -O2: duplicate short hot epilogues (`2..5` ops)
-                // as direct `pop; ret` instead of taken backward `jmp`s; only tail-merge epilogues
-                // inside cold regions or when teardown cost is substantial (`>= 6` steps).
+                // Match LLVM TailDuplicator / GCC -O2: duplicate short epilogues (`< 6` steps)
+                // as direct `pop; ret` even inside shrink-wrapped regions (where `cur_in_cold_region`
+                // covers the entire post-guard body), avoiding taken backward `jmp`s on returns.
                 const epi_cost = @as(usize, @intFromBool(self.has_frame)) + self.saved_gp.len +
                     self.saved_fp.len * 2 + @as(usize, @intFromBool(total_sub > 0));
-                const nontrivial_epi = !self.suppress_epilogue and !self.use_rethunk and
-                    (self.cur_in_cold_region or epi_cost >= 6);
+                const nontrivial_epi = !self.suppress_epilogue and !self.use_rethunk and epi_cost >= 6;
                 if (nontrivial_epi) {
                     const reg_i: usize = @intFromBool(self.cur_in_cold_region);
                     const ymm_i: usize = @intFromBool(self.ymm_dirty);
@@ -14697,4 +14696,56 @@ test "Wave H3c R2: bb0 CS deferral (4.0b) does not trigger cold-rejoin shrink-wr
     defer emit_res.mir.deinit(gpa);
 
     try testing.expect(!emit_res.shrink_wrapped);
+}
+
+test "Wave H3d: shrink-wrapped region with two short (epi_cost < 6) returns duplicates pop+ret" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const gpa = testing.allocator;
+
+    // `bb0`: fast early return if `p == null`, otherwise enters shrink-wrapped `in_cold` region
+    // with 2 separate calls and 2 short return paths (`epi_cost < 6`). Both MUST emit direct `ret`
+    // (NOT merged into a backward `jmp`!).
+    var f = ir.Func.init("h3d_sw_short_ret_dup", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    f.abi_cc = .sysv;
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const bb_fast = try f.addBlock(gpa);
+    const bb_c0 = try f.addBlock(gpa);
+    const bb_r1 = try f.addBlock(gpa);
+    const bb_r2 = try f.addBlock(gpa);
+    const p = try f.addBlockParam(gpa, bb0, .ptr);
+    const flag = try f.addBlockParam(gpa, bb0, .i64);
+    const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+    const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+    const p_int = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = p } });
+    const is_null = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p_int, .b = c0 } });
+    _ = try f.addBrIf(gpa, bb0, is_null, bb_fast, &.{}, bb_c0, &.{});
+    _ = try f.addRet(gpa, bb_fast, &.{c0});
+    const rv = try f.addCall(gpa, bb_c0, .i64, .nav, 1, @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv), &.{p});
+    const eq1 = try f.appendInst(gpa, bb_c0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = flag, .b = c1 } });
+    _ = try f.addBrIf(gpa, bb_c0, eq1, bb_r1, &.{}, bb_r2, &.{});
+    const r1 = try f.appendInst(gpa, bb_r1, .add, .i64, .{ .bin = .{ .a = rv, .b = flag } });
+    _ = try f.addRet(gpa, bb_r1, &.{r1});
+    const r2 = try f.appendInst(gpa, bb_r2, .sub, .i64, .{ .bin = .{ .a = rv, .b = flag } });
+    _ = try f.addRet(gpa, bb_r2, &.{r2});
+
+    var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var isel_res = try isel.select(gpa, &f, &cfg, .{});
+    defer isel_res.deinit(gpa);
+    _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+    var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .omit_frame_pointer = true });
+    defer emit_res.mir.deinit(gpa);
+
+    try testing.expect(emit_res.shrink_wrapped);
+    var ret_count: usize = 0;
+    for (emit_res.mir.instructions.items(.tag)) |t| {
+        if (t == .ret) ret_count += 1;
+    }
+    // 1 bare fast-path `ret` + 2 duplicated `pop; ret` returns inside the shrink-wrapped region!
+    try testing.expectEqual(@as(usize, 3), ret_count);
 }

@@ -403,6 +403,9 @@ pub const IselOptions = struct {
     omit_frame_pointer: bool = false,
     /// Enables 1-cycle fused big-endian `movbe` loads/stores (`bswap(load)` / `store(bswap)`).
     has_movbe: bool = false,
+    /// True when the CPU supports Fast Short REP MOVSB (`.fsrm`, Zen 3 / Ice Lake+), keeping
+    /// non-volatile `.memcpy` as compact 5B `rep movsb` with zero PLT/caller-save spill overhead.
+    has_fsrm: bool = false,
 };
 
 /// Payload for direct `X86Op.call_nav` machine instructions.
@@ -2303,11 +2306,11 @@ fn matchSmallZeroMemset(func: *const Func, inst: *const ir.Inst, use_counts: []c
 }
 
 /// Returns true when lowering a `.memcpy` via a 5-byte C ABI `call memcpy` is legal and
-/// profitable: hosted SSE2+ target, function already has calls (keeps leaf helpers leaf with
-/// compact 5B `rep movsb`), no error-return tracing, non-volatile/non-atomic, and not inside
-/// `compiler_rt`'s own `memcpy` implementation.
+/// profitable: hosted SSE2+ target without hardware FSRM (Fast Short REP MOVSB), function
+/// already has calls (keeps leaf helpers leaf with compact 5B `rep movsb`), no error-return
+/// tracing, non-volatile/non-atomic, and not inside `compiler_rt`'s own `memcpy`.
 fn canEmitCallMemcpy(func: *const Func, inst: *const ir.Inst, opts: IselOptions, func_has_calls: bool) bool {
-    if (!func_has_calls or !opts.has_sse2 or opts.any_error_tracing) return false;
+    if (!func_has_calls or !opts.has_sse2 or opts.has_fsrm or opts.any_error_tracing) return false;
     if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return false;
     return !func_cache.isMemcpySelfName(func.name);
 }
@@ -12171,4 +12174,48 @@ test "Wave H3c: call_memcpy/call_memset guards, movbe load/store, bt imm/reg, an
         try testing.expect(saw_and63);
         try testing.expect(saw_bzhi);
     }
+}
+
+test "Wave H3d: has_fsrm keeps dynamic memcpy as rep_movsb even in call-bearing functions" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    var f = Func.init("h3d_fsrm_memcpy", t64);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    const dst = try f.addBlockParam(gpa, bb0, .ptr);
+    const src = try f.addBlockParam(gpa, bb0, .ptr);
+    const len = try f.addBlockParam(gpa, bb0, .i64);
+    _ = try f.addCall(gpa, bb0, .void, .nav, 77, @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv), &.{});
+    _ = try f.appendInst(gpa, bb0, .memcpy, .void, .{ .mem_op = .{
+        .dst = dst,
+        .src_or_byte = src,
+        .len = len,
+        .flags = ir.MemFlags.fromAlign(1),
+    } });
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    var res_fsrm = try select(gpa, &f, &cfg, .{ .has_sse2 = true, .has_fsrm = true });
+    defer res_fsrm.deinit(gpa);
+    var n_rep: usize = 0;
+    for (res_fsrm.vfunc.insts.items) |vi| {
+        const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+        try testing.expect(xop != .call_memcpy);
+        if (xop == .rep_movsb) n_rep += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), n_rep);
+
+    var res_nofsrm = try select(gpa, &f, &cfg, .{ .has_sse2 = true, .has_fsrm = false });
+    defer res_nofsrm.deinit(gpa);
+    var n_call: usize = 0;
+    for (res_nofsrm.vfunc.insts.items) |vi| {
+        const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+        try testing.expect(xop != .rep_movsb);
+        if (xop == .call_memcpy) n_call += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), n_call);
 }

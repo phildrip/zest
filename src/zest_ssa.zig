@@ -230,6 +230,7 @@ pub fn tryGenerateX86_64(
         .c_abi_is_win64 = if (target_res.cCallingConvention()) |cc| cc == .x86_64_win else false,
         .omit_frame_pointer = mod.omit_frame_pointer,
         .has_movbe = target_res.cpu.has(.x86, .movbe),
+        .has_fsrm = target_res.cpu.has(.x86, .fsrm),
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
@@ -305,6 +306,7 @@ pub fn tryGenerateX86_64(
                 .c_abi_is_win64 = isel_opts.c_abi_is_win64,
                 .omit_frame_pointer = isel_opts.omit_frame_pointer,
                 .has_movbe = isel_opts.has_movbe,
+                .has_fsrm = isel_opts.has_fsrm,
             },
             .uav_bytes = uav_bytes,
         };
