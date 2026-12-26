@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 31;
+pub const CACHE_FORMAT_VERSION: u32 = 35;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;

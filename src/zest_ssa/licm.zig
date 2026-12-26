@@ -6494,3 +6494,646 @@ pub fn strengthReduceScaledIvs(gpa: Allocator, func: *Func, cfg: *const Cfg) All
 
     return total_reduced;
 }
+
+/// Returns `true` iff `inst` is a hard barrier across which `eliminateDeadSameLocLoads`
+/// must not assume a pointer stays mapped/readable or side-effect ordering is unaffected.
+/// Reuses `isLocalLoadSinkBarrier`'s strict allowlist while additionally allowing
+/// non-volatile, non-atomic `.store` instructions.
+fn isDeadLoadBarrier(inst: *const Inst) bool {
+    if (inst.op == .store) return inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic;
+    return isLocalLoadSinkBarrier(inst);
+}
+
+/// Eliminates dead (`use_count == 0`) non-volatile, non-atomic `.load` instructions that are
+/// provably non-trapping because the exact same `(ptr, off)` with width `>= load_bytes` is:
+/// - (A) post-dominated in the same block (with zero intervening calls/traps/volatiles/atomics)
+///   by a non-volatile, non-atomic `.load` or `.store`, OR
+/// - (B) dominated along a call-free, barrier-free single-predecessor chain in the dominator
+///   tree by an earlier non-volatile, non-atomic `.load` or `.store`.
+///
+/// Why: HashMap/struct updates frequently leave dead metadata loads right before overwriting
+/// the same slot (e.g. `movzx edx, [rsi+rax]; mov [rsi+rax], r8b`). Checking zero intervening
+/// calls/barriers preserves exact trapping semantics even across `munmap`/`mprotect`.
+pub fn eliminateDeadSameLocLoads(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
+    if (cfg.rpo.len == 0 or func.insts.items.len == 0) return 0;
+
+    var aa = try AliasCtx.compute(gpa, func, cfg);
+    defer aa.deinit(gpa);
+
+    const num_insts = func.insts.items.len;
+    const use_counts = try gpa.alloc(u32, num_insts);
+    defer gpa.free(use_counts);
+    @memset(use_counts, 0);
+
+    const CountCtx = struct {
+        counts: []u32,
+        fn visit(self: *@This(), id: InstId) error{}!void {
+            if (id != .none and id.index() < self.counts.len) self.counts[id.index()] +|= 1;
+        }
+    };
+    var count_ctx: CountCtx = .{ .counts = use_counts };
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            func.forEachOperand(func.instConst(iid), &count_ctx, error{}, CountCtx.visit) catch unreachable;
+        }
+    }
+
+    const AccessLoc = struct {
+        ptr: InstId,
+        off: i32,
+        bytes: u64,
+    };
+
+    var removed_flag = try gpa.alloc(bool, num_insts);
+    defer gpa.free(removed_flag);
+    @memset(removed_flag, false);
+
+    var total_removed: u32 = 0;
+
+    // Pass A: Same-block post-dominating access at exact same location with `>= bytes`.
+    for (cfg.rpo) |bid| {
+        const insts = func.blockConst(bid).insts.items;
+        if (insts.len < 2) continue;
+        const n_non_term = insts.len - 1;
+        var seen: std.ArrayListUnmanaged(AccessLoc) = .empty;
+        defer seen.deinit(gpa);
+
+        var i: usize = n_non_term;
+        while (i > 0) {
+            i -= 1;
+            const iid = insts[i];
+            const inst = func.instConst(iid);
+            if (isDeadLoadBarrier(inst)) {
+                seen.clearRetainingCapacity();
+                continue;
+            }
+            if (inst.op == .store) {
+                // Any intervening store to a different address could fault first if the dead
+                // load was originally ordered before it, so reset `seen` before recording this store.
+                seen.clearRetainingCapacity();
+                const st = inst.data.store;
+                const sz = func.instConst(st.val).ty.byteSize(func.target);
+                if (sz > 0 and seen.items.len < 64) {
+                    try seen.append(gpa, .{ .ptr = st.ptr, .off = st.off, .bytes = sz });
+                }
+            } else if (inst.op == .load) {
+                const ld = inst.data.load;
+                const sz = inst.ty.byteSize(func.target);
+                if (sz == 0) continue;
+                var covered = false;
+                for (seen.items) |loc| {
+                    if (loc.bytes >= sz and aa.sameExactLoc(ld.ptr, ld.off, loc.ptr, loc.off)) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (covered and use_counts[iid.index()] == 0) {
+                    removed_flag[iid.index()] = true;
+                    total_removed += 1;
+                } else if (seen.items.len < 64) {
+                    try seen.append(gpa, .{ .ptr = ld.ptr, .off = ld.off, .bytes = sz });
+                }
+            }
+        }
+    }
+
+    // Pass B: Dominating access along call-free, barrier-free single-predecessor domtree paths.
+    if (!cfg.is_irreducible) {
+        var dom_locs: std.ArrayListUnmanaged(AccessLoc) = .empty;
+        defer dom_locs.deinit(gpa);
+        const Frame = struct { bb: BlockId, next_child: usize, undo_mark: usize, saved_parent: ?[]AccessLoc = null };
+        var stack: std.ArrayListUnmanaged(Frame) = .empty;
+        defer {
+            for (stack.items) |fr| {
+                if (fr.saved_parent) |sv| gpa.free(sv);
+            }
+            stack.deinit(gpa);
+        }
+
+        const processDomBlock = struct {
+            fn run(
+                gpa_i: Allocator,
+                f: *const Func,
+                aa_i: *const AliasCtx,
+                uc: []const u32,
+                rem: []bool,
+                locs: *std.ArrayListUnmanaged(AccessLoc),
+                saved_parent: ?*?[]AccessLoc,
+                parent_mark: usize,
+                bid: BlockId,
+                tot: *u32,
+            ) Allocator.Error!void {
+                const insts = f.blockConst(bid).insts.items;
+                const n_non_term = if (insts.len > 0) insts.len - 1 else 0;
+                for (insts[0..n_non_term]) |iid| {
+                    if (rem[iid.index()]) continue;
+                    const inst = f.instConst(iid);
+                    if (isDeadLoadBarrier(inst)) {
+                        // Snapshot ONLY the parent prefix `[0..parent_mark]` before the first
+                        // clear so popping this frame never leaks this block's own pre-barrier
+                        // accesses into a sibling subtree.
+                        if (saved_parent) |sp| {
+                            if (sp.* == null and parent_mark > 0) {
+                                assert(locs.items.len >= parent_mark);
+                                sp.* = try gpa_i.dupe(AccessLoc, locs.items[0..parent_mark]);
+                            }
+                        }
+                        locs.clearRetainingCapacity();
+                        continue;
+                    }
+                    if (inst.op == .store) {
+                        const st = inst.data.store;
+                        const sz = f.instConst(st.val).ty.byteSize(f.target);
+                        if (sz > 0 and locs.items.len < 64) {
+                            try locs.append(gpa_i, .{ .ptr = st.ptr, .off = st.off, .bytes = sz });
+                        }
+                    } else if (inst.op == .load) {
+                        const ld = inst.data.load;
+                        const sz = inst.ty.byteSize(f.target);
+                        if (sz == 0) continue;
+                        var covered = false;
+                        for (locs.items) |loc| {
+                            if (loc.bytes >= sz and aa_i.sameExactLoc(ld.ptr, ld.off, loc.ptr, loc.off)) {
+                                covered = true;
+                                break;
+                            }
+                        }
+                        if (covered and uc[iid.index()] == 0) {
+                            rem[iid.index()] = true;
+                            tot.* += 1;
+                        } else if (locs.items.len < 64) {
+                            try locs.append(gpa_i, .{ .ptr = ld.ptr, .off = ld.off, .bytes = sz });
+                        }
+                    }
+                }
+            }
+        }.run;
+
+        const root = BlockId.fromIndex(0);
+        try processDomBlock(gpa, func, &aa, use_counts, removed_flag, &dom_locs, null, 0, root, &total_removed);
+        try stack.append(gpa, .{ .bb = root, .next_child = 0, .undo_mark = 0 });
+
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const children = cfg.domChildren(top.bb);
+            if (top.next_child < children.len) {
+                const child = children[top.next_child];
+                top.next_child += 1;
+                const preds = cfg.preds(child);
+                const can_inherit = preds.len == 1 and preds[0] == top.bb;
+                const mark = dom_locs.items.len;
+                var saved: ?[]AccessLoc = null;
+                if (!can_inherit) {
+                    if (mark > 0) {
+                        saved = try gpa.dupe(AccessLoc, dom_locs.items);
+                        dom_locs.clearRetainingCapacity();
+                    }
+                }
+                errdefer if (saved) |sv| gpa.free(sv);
+                try processDomBlock(gpa, func, &aa, use_counts, removed_flag, &dom_locs, &saved, mark, child, &total_removed);
+                try stack.append(gpa, .{ .bb = child, .next_child = 0, .undo_mark = mark, .saved_parent = saved });
+            } else {
+                const popped = stack.pop().?;
+                if (popped.saved_parent) |sv| {
+                    dom_locs.clearRetainingCapacity();
+                    try dom_locs.appendSlice(gpa, sv);
+                    gpa.free(sv);
+                } else if (dom_locs.items.len > popped.undo_mark) {
+                    dom_locs.items.len = popped.undo_mark;
+                }
+            }
+        }
+    }
+
+    if (total_removed > 0) {
+        for (cfg.rpo) |bid| {
+            const blk = func.blockPtr(bid);
+            var write_i: usize = 0;
+            for (blk.insts.items) |iid| {
+                if (removed_flag[iid.index()]) {
+                    func.instPtr(iid).block = .none;
+                } else {
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                }
+            }
+            blk.insts.items.len = write_i;
+        }
+    }
+
+    return total_removed;
+}
+
+/// Cross-block sinking of non-volatile, non-atomic `.load` instructions from a branching
+/// block `B` into a single-predecessor successor `S` when ALL uses of the load are dominated
+/// by `S` (and never in `B` or unreachable blocks), with zero memory/trap barriers between
+/// the load and `B`'s terminator, and without sinking into a deeper or sibling loop.
+///
+/// Why: Struct fields like `map.allocator` in `std.AutoHashMap.put` (or cold error-context
+/// fields in PostgreSQL) are often loaded in the hot loop body before `if (unlikely_cond)`
+/// even though they are only consumed inside the cold successor arm.
+pub fn sinkColdLoads(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
+    if (cfg.rpo.len <= 1 or cfg.is_irreducible) return 0;
+
+    const num_insts = func.insts.items.len;
+    const num_blocks = func.blocks.items.len;
+    if (num_insts == 0) return 0;
+
+    const reachable = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(reachable);
+    @memset(reachable, false);
+    for (cfg.rpo) |bid| reachable[bid.index()] = true;
+
+    // Build CSR list of user instructions per operand across ALL blocks (including unreachable
+    // blocks so `verify.verify` never sees a dominance violation on a dead edge).
+    const use_counts = try gpa.alloc(u32, num_insts);
+    defer gpa.free(use_counts);
+    @memset(use_counts, 0);
+    const CountCtx = struct {
+        counts: []u32,
+        fn visit(self: *@This(), id: InstId) error{}!void {
+            if (id != .none and id.index() < self.counts.len) self.counts[id.index()] +|= 1;
+        }
+    };
+    var count_ctx: CountCtx = .{ .counts = use_counts };
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            func.forEachOperand(func.instConst(iid), &count_ctx, error{}, CountCtx.visit) catch unreachable;
+        }
+    }
+
+    const use_off = try gpa.alloc(u32, num_insts + 1);
+    defer gpa.free(use_off);
+    use_off[0] = 0;
+    for (0..num_insts) |ii| use_off[ii + 1] = use_off[ii] + use_counts[ii];
+    const use_buf = try gpa.alloc(InstId, use_off[num_insts]);
+    defer gpa.free(use_buf);
+    @memset(use_counts, 0);
+    const FillCtx = struct {
+        off: []const u32,
+        counts: []u32,
+        buf: []InstId,
+        user: InstId = .none,
+        fn visit(self: *@This(), id: InstId) error{}!void {
+            if (id == .none or id.index() >= self.counts.len) return;
+            const pos = self.off[id.index()] + self.counts[id.index()];
+            self.buf[pos] = self.user;
+            self.counts[id.index()] += 1;
+        }
+    };
+    var fill_ctx: FillCtx = .{ .off = use_off, .counts = use_counts, .buf = use_buf };
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            fill_ctx.user = iid;
+            func.forEachOperand(func.instConst(iid), &fill_ctx, error{}, FillCtx.visit) catch unreachable;
+        }
+    }
+
+    var total_sunk: u32 = 0;
+    var ri: usize = cfg.rpo.len;
+    while (ri > 0) {
+        ri -= 1;
+        const bid = cfg.rpo[ri];
+        const blk = func.blockConst(bid);
+        if (blk.insts.items.len < 2) continue;
+        const tid = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instConst(tid);
+        if (term.op != .br_if) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        if (br.then_bb == br.else_bb) continue;
+
+        const b_loop = cfg.block_loop[bid.index()];
+        var cands: [2]BlockId = .{ .none, .none };
+        var n_cands: usize = 0;
+        for ([_]BlockId{ br.then_bb, br.else_bb }) |s| {
+            if (s == bid or !reachable[s.index()]) continue;
+            if (cfg.preds(s).len != 1 or cfg.preds(s)[0] != bid) continue;
+            if (!isSameOrAncestorLoop(cfg, cfg.block_loop[s.index()], b_loop)) continue;
+            cands[n_cands] = s;
+            n_cands += 1;
+        }
+        if (n_cands == 0) continue;
+
+        // Scan backwards from the terminator, stopping at the first memory/trap/sync barrier.
+        const n_non_term = blk.insts.items.len - 1;
+        var i: usize = n_non_term;
+        while (i > 0) {
+            i -= 1;
+            const iid = func.blockConst(bid).insts.items[i];
+            const inst = func.instConst(iid);
+            if (isLocalLoadSinkBarrier(inst)) break;
+            if (inst.op != .load) continue;
+            if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) continue;
+            const uses = use_buf[use_off[iid.index()]..use_off[iid.index() + 1]];
+            if (uses.len == 0) continue;
+
+            var target: BlockId = .none;
+            for (cands[0..n_cands]) |s| {
+                var all_in_s = true;
+                for (uses) |u| {
+                    const u_bb = func.instConst(u).block;
+                    if (u_bb == .none or u_bb == bid or !reachable[u_bb.index()] or !cfg.dominates(s, u_bb)) {
+                        all_in_s = false;
+                        break;
+                    }
+                }
+                if (all_in_s) {
+                    target = s;
+                    break;
+                }
+            }
+            if (target == .none) continue;
+
+            _ = func.blockPtr(bid).insts.orderedRemove(i);
+            try func.blockPtr(target).insts.insert(gpa, 0, iid);
+            func.instPtr(iid).block = target;
+            total_sunk += 1;
+        }
+    }
+
+    return total_sunk;
+}
+
+/// Replaces loop-carried induction-variable multiplications `mul(iv, const_c)` directly
+/// inside a loop `L` with strength-reduced wrapping induction variables:
+///   `(init + k * step) *% C == (init *% C) +% k *% (step *% C)  (mod 2^W)`
+///
+/// Unlike `strengthReduceScaledIvs`, this requires NO overflow proof and works even when
+/// `iv` has multiple uses (e.g. `k = i *% 2654435761 ^ mix`, `val = i *% 13 +% round`),
+/// and works on outer loops containing inner sub-loops (only reducing `mul`s directly in `L`).
+/// Strictly capped at `MAX_SR_PER_LOOP = 3` new params per loop to avoid register pressure.
+pub fn strengthReduceMulIvs(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
+    if (cfg.loops.len == 0 or cfg.is_irreducible) return 0;
+
+    const MAX_SR_PER_LOOP: usize = 3;
+    const MAX_HDR_PARAMS: usize = 10;
+
+    const reachable = try gpa.alloc(bool, func.blocks.items.len);
+    defer gpa.free(reachable);
+    @memset(reachable, false);
+    for (cfg.rpo) |bid| reachable[bid.index()] = true;
+
+    const extractEdgeArgs = struct {
+        fn get(f: *const Func, tid: InstId, target: BlockId) ?ir.ExtraRange {
+            const t = f.instConst(tid);
+            return switch (t.op) {
+                .jmp => if (t.data.jmp.target == target) t.data.jmp.args else null,
+                .br_if => blk: {
+                    const br = f.getBrIf(t.data.br_if.payload);
+                    if (br.then_bb == target and br.else_bb == target) break :blk null;
+                    if (br.then_bb == target) break :blk br.then_args;
+                    if (br.else_bb == target) break :blk br.else_args;
+                    break :blk null;
+                },
+                else => null,
+            };
+        }
+    }.get;
+
+    const setEdgeArgs = struct {
+        fn set(gpa_i: Allocator, f: *Func, tid: InstId, target: BlockId, old_range: ir.ExtraRange, extra_arg: InstId) Allocator.Error!void {
+            const new_start: u32 = @intCast(f.extra.items.len);
+            try f.extra.ensureUnusedCapacity(gpa_i, old_range.len + 1);
+            for (0..old_range.len) |k| {
+                f.extra.appendAssumeCapacity(f.extra.items[old_range.start + k]);
+            }
+            f.extra.appendAssumeCapacity(@backingInt(extra_arg));
+            const new_range: ir.ExtraRange = .{ .start = new_start, .len = old_range.len + 1 };
+            const t = f.instPtr(tid);
+            switch (t.op) {
+                .jmp => t.data.jmp.args = new_range,
+                .br_if => {
+                    const payload = t.data.br_if.payload;
+                    const then_bb: BlockId = @fromBackingInt(f.extra.items[payload]);
+                    if (then_bb == target) {
+                        f.extra.items[payload + 1] = new_range.start;
+                        f.extra.items[payload + 2] = new_range.len;
+                    } else {
+                        f.extra.items[payload + 4] = new_range.start;
+                        f.extra.items[payload + 5] = new_range.len;
+                    }
+                },
+                else => unreachable,
+            }
+        }
+    }.set;
+
+    var total_reduced: u32 = 0;
+
+    for (cfg.loops, 0..) |lp, li| {
+        const lid = LoopId.fromIndex(@intCast(li));
+        const header = lp.header;
+        if (header.index() == 0) continue;
+        if (func.blockConst(header).params.items.len >= MAX_HDR_PARAMS) continue;
+
+        // Refuse to add loop-carried params to loops containing calls: calls clobber all
+        // caller-saved registers, so extra IVSR params compete for the scarce callee-saved pool
+        // and can spill the loop counter itself (e.g. `AutoHashMap.put`'s cold `grow` call).
+        var loop_has_call = false;
+        for (cfg.rpo) |bid| {
+            if (!isBlockInLoop(cfg, bid, lid)) continue;
+            for (func.blockConst(bid).insts.items) |iid| {
+                const op = func.instConst(iid).op;
+                if (op == .call or op == .call_indirect) {
+                    loop_has_call = true;
+                    break;
+                }
+            }
+            if (loop_has_call) break;
+        }
+        if (loop_has_call) continue;
+
+        // Refuse to add block params if ANY unreachable block targets `header` (would break verify).
+        var has_unreach_pred = false;
+        for (func.blocks.items, 0..) |*blk, bi| {
+            if (reachable[bi]) continue;
+            const tid = blk.terminator() orelse continue;
+            const t = func.instConst(tid);
+            switch (t.op) {
+                .jmp => if (t.data.jmp.target == header) {
+                    has_unreach_pred = true;
+                },
+                .br_if => {
+                    const br = func.getBrIf(t.data.br_if.payload);
+                    if (br.then_bb == header or br.else_bb == header) has_unreach_pred = true;
+                },
+                .br_table => {
+                    const bt = func.getBrTable(t.data.br_table.payload);
+                    if (bt.default_bb == header) has_unreach_pred = true;
+                    for (0..bt.case_count) |ci| {
+                        if (bt.caseAt(func, @intCast(ci)).target == header) {
+                            has_unreach_pred = true;
+                            break;
+                        }
+                    }
+                },
+                else => {},
+            }
+            if (has_unreach_pred) break;
+        }
+        if (has_unreach_pred) continue;
+
+        // Require exactly 1 outside predecessor (`preheader`) dominating `header` and 1 latch.
+        var preheader: BlockId = .none;
+        var latch: BlockId = .none;
+        var outside_cnt: usize = 0;
+        var inside_cnt: usize = 0;
+        for (cfg.preds(header)) |p| {
+            if (isBlockInLoop(cfg, p, lid)) {
+                latch = p;
+                inside_cnt += 1;
+            } else {
+                preheader = p;
+                outside_cnt += 1;
+            }
+        }
+        if (outside_cnt != 1 or inside_cnt != 1) continue;
+        if (!cfg.dominates(preheader, header)) continue;
+
+        const pre_tid = func.blockConst(preheader).terminator() orelse continue;
+        const latch_tid = func.blockConst(latch).terminator() orelse continue;
+        if (extractEdgeArgs(func, pre_tid, header) == null) continue;
+        if (extractEdgeArgs(func, latch_tid, header) == null) continue;
+
+        const orig_param_count = func.blockConst(header).params.items.len;
+        var added_in_loop: usize = 0;
+
+        for (0..orig_param_count) |pidx| {
+            if (added_in_loop >= MAX_SR_PER_LOOP) break;
+            if (func.blockConst(header).params.items.len >= MAX_HDR_PARAMS) break;
+            const iv = func.blockConst(header).params.items[pidx];
+            const iv_ty = func.instConst(iv).ty;
+            if (iv_ty != .i64 and iv_ty != .i32) continue;
+            const mask: u64 = if (iv_ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+
+            const pre_args_r = extractEdgeArgs(func, pre_tid, header) orelse break;
+            const latch_args_r = extractEdgeArgs(func, latch_tid, header) orelse break;
+            if (pre_args_r.len != func.blockConst(header).params.items.len or
+                latch_args_r.len != func.blockConst(header).params.items.len) break;
+
+            const init_arg = func.extra.items[pre_args_r.start + pidx];
+            const init_inst = func.instConst(@fromBackingInt(init_arg));
+            if (init_inst.op != .iconst) continue;
+            const init_c = init_inst.data.imm64 & mask;
+
+            const iv_next_id: InstId = @fromBackingInt(func.extra.items[latch_args_r.start + pidx]);
+            const next_inst = func.instConst(iv_next_id);
+            if (next_inst.op != .add or next_inst.ty != iv_ty) continue;
+            if (!isBlockInLoop(cfg, next_inst.block, lid)) continue;
+            const step_is_b = next_inst.data.bin.a == iv;
+            const step_is_a = next_inst.data.bin.b == iv;
+            if (!step_is_b and !step_is_a) continue;
+            const step_id = if (step_is_b) next_inst.data.bin.b else next_inst.data.bin.a;
+            const step_inst = func.instConst(step_id);
+            if (step_inst.op != .iconst) continue;
+            const step_c = step_inst.data.imm64 & mask;
+            if (step_c == 0) continue;
+
+            // Collect unique non-power-of-two `mul(iv, const_c)` ops directly inside `lid`.
+            const Cand = struct { mul_id: InstId, mul_c: u64 };
+            var cands: [MAX_SR_PER_LOOP]Cand = undefined;
+            var n_cands: usize = 0;
+
+            for (cfg.rpo) |bid| {
+                if (cfg.block_loop[bid.index()] != lid) continue;
+                for (func.blockConst(bid).insts.items) |iid| {
+                    const inst = func.instConst(iid);
+                    if (inst.op != .mul or inst.ty != iv_ty) continue;
+                    const c_id = if (inst.data.bin.a == iv)
+                        inst.data.bin.b
+                    else if (inst.data.bin.b == iv)
+                        inst.data.bin.a
+                    else
+                        continue;
+                    const ci = func.instConst(c_id);
+                    if (ci.op != .iconst) continue;
+                    const mc = ci.data.imm64 & mask;
+                    if (mc == 0 or mc == 1 or std.math.isPowerOfTwo(mc)) continue;
+                    var dup = false;
+                    for (cands[0..n_cands]) |prev| {
+                        if (prev.mul_c == mc) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    if (added_in_loop + n_cands >= MAX_SR_PER_LOOP) break;
+                    if (func.blockConst(header).params.items.len + n_cands >= MAX_HDR_PARAMS) break;
+                    cands[n_cands] = .{ .mul_id = iid, .mul_c = mc };
+                    n_cands += 1;
+                }
+            }
+
+            for (cands[0..n_cands]) |cand| {
+                const init_sr = (init_c *% cand.mul_c) & mask;
+                const step_sr = (step_c *% cand.mul_c) & mask;
+
+                const c_init_sr = try insertIconstBeforeTerm(gpa, func, preheader, iv_ty, init_sr);
+                // Place `c_step_sr` in `preheader` so large 64-bit step constants materialize
+                // once before the loop instead of `movabs` on every backedge iteration.
+                const c_step_sr = try insertIconstBeforeTerm(gpa, func, preheader, iv_ty, step_sr);
+                const sr_iv = try func.addBlockParam(gpa, header, iv_ty);
+
+                const latch_blk = func.blockPtr(latch);
+                const latch_term_idx = latch_blk.insts.items.len - 1;
+                const sr_next = try func.appendInst(gpa, latch, .add, iv_ty, .{ .bin = .{ .a = sr_iv, .b = c_step_sr } });
+                // Move `sr_next` immediately before `latch_tid` (which `appendInst` placed after).
+                _ = func.blockPtr(latch).insts.pop();
+                try func.blockPtr(latch).insts.insert(gpa, latch_term_idx, sr_next);
+
+                const cur_pre_r = extractEdgeArgs(func, pre_tid, header).?;
+                try setEdgeArgs(gpa, func, pre_tid, header, cur_pre_r, c_init_sr);
+                const cur_latch_r = extractEdgeArgs(func, latch_tid, header).?;
+                try setEdgeArgs(gpa, func, latch_tid, header, cur_latch_r, sr_next);
+
+                // Replace ALL matching `mul(iv, cand.mul_c)` directly in `lid` with `sr_iv`
+                // and delete them from their blocks in one pass.
+                var dup_muls: std.ArrayListUnmanaged(InstId) = .empty;
+                defer dup_muls.deinit(gpa);
+                for (cfg.rpo) |bid| {
+                    if (cfg.block_loop[bid.index()] != lid) continue;
+                    for (func.blockConst(bid).insts.items) |iid| {
+                        const inst = func.instConst(iid);
+                        if (inst.op != .mul or inst.ty != iv_ty) continue;
+                        const c_id = if (inst.data.bin.a == iv)
+                            inst.data.bin.b
+                        else if (inst.data.bin.b == iv)
+                            inst.data.bin.a
+                        else
+                            continue;
+                        const ci = func.instConst(c_id);
+                        if (ci.op != .iconst) continue;
+                        if ((ci.data.imm64 & mask) != cand.mul_c) continue;
+                        try dup_muls.append(gpa, iid);
+                    }
+                }
+                const repl = try gpa.alloc(InstId, func.insts.items.len);
+                defer gpa.free(repl);
+                @memset(repl, .none);
+                for (dup_muls.items) |mid| {
+                    repl[mid.index()] = sr_iv;
+                }
+                for (func.blocks.items) |*blk| {
+                    for (blk.insts.items) |iid| {
+                        simplify_cfg.rewriteOperands(func, iid, repl);
+                    }
+                }
+                for (dup_muls.items) |mid| {
+                    const mblk = func.blockPtr(func.instConst(mid).block);
+                    for (mblk.insts.items, 0..) |mi, k| {
+                        if (mi == mid) {
+                            _ = mblk.insts.orderedRemove(k);
+                            func.instPtr(mid).block = .none;
+                            break;
+                        }
+                    }
+                }
+
+                added_in_loop += 1;
+                total_reduced += 1;
+            }
+        }
+    }
+
+    return total_reduced;
+}

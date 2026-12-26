@@ -497,9 +497,17 @@ pub fn tryGenerateX86_64(
     if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
         post_licm_changed = true;
     }
+    if (try licm.strengthReduceMulIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+    }
+    if (try licm.eliminateDeadSameLocLoads(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+    }
 
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
     if (sunk_insts > 0) post_licm_changed = true;
+    const sunk_cold_loads = try licm.sinkColdLoads(gpa, &ssa_func, &ssa_cfg);
+    if (sunk_cold_loads > 0) post_licm_changed = true;
     const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
     if (sunk_loads > 0) post_licm_changed = true;
     const sched_stats = try schedule.run(gpa, &ssa_func);
@@ -950,9 +958,17 @@ pub fn tryGenerateAarch64(
         if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
             middle_end_changed = true;
         }
+        if (try licm.strengthReduceMulIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+        }
+        if (try licm.eliminateDeadSameLocLoads(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+        }
 
         const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
         if (sunk_insts > 0) middle_end_changed = true;
+        const sunk_cold_loads = try licm.sinkColdLoads(gpa, &ssa_func, &ssa_cfg);
+        if (sunk_cold_loads > 0) middle_end_changed = true;
         const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
         if (sunk_loads > 0) middle_end_changed = true;
         const sched_stats = try schedule.run(gpa, &ssa_func);

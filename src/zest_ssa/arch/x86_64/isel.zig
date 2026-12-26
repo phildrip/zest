@@ -58,6 +58,7 @@ pub const X86Op = enum(u16) {
     lea_add, // def0 = use0 + use1 (32/64-bit)
     lea_add_imm, // def0 = use0 + imm32 (32/64-bit, payload -> imms64)
     lea_scale, // def0 = use0 + use0*scale (payload = 2/4/8 for *3/*5/*9)
+    lea_sib, // def0 = use0 + use1*scale + disp (64-bit/ptr, payload -> mem_ops)
     imul_imm, // def0 = use0 * imm32 (32/64-bit, payload -> imms64)
     rorx_imm, // BMI2 3-addr rotate right: def0 = rotr(use0, payload) (32/64-bit)
     shlx, // BMI2 3-addr flag-free logical shift left: def0 = use0 << use1 (32/64-bit, any count reg)
@@ -1268,8 +1269,10 @@ pub fn select(
             // rather than fusing a load into `and`/`xor`.
             if (matchBmi1Bls(func, inst, opts) != null or matchAndn(func, inst, opts) != null) continue;
             const bs = scalarByteSize(inst.ty) orelse continue;
-            // If `b` already folds as an immediate, keep immediate encoding.
-            if (constI32Func(func, inst.data.bin.b, bs) != null) continue;
+            // If either operand already folds as an immediate, keep immediate encoding
+            // (so `add(1, single_use_load)` never gets fused before `matchIndexDelta` peels it).
+            if (constI32Func(func, inst.data.bin.b, bs) != null or
+                (is_comm and constI32Func(func, inst.data.bin.a, bs) != null)) continue;
             const cands: [2]InstId = if (is_comm) .{ inst.data.bin.b, inst.data.bin.a } else .{ inst.data.bin.b, .none };
             for (cands) |cand_id| {
                 if (cand_id == .none) continue;
@@ -1563,6 +1566,9 @@ pub fn select(
                         try dh.mark(an.other);
                     } else if (matchBextr(func, cfg, inst, opts, use_counts)) |bx| {
                         try dh.mark(bx.src);
+                    } else if (matchLeaSib(func, inst, use_counts, gp_alu_fused_mem)) |ls| {
+                        try dh.mark(ls.base);
+                        try dh.mark(ls.index);
                     } else {
                         try dh.mark(inst.data.bin.a);
                         const bs = scalarByteSize(inst.ty) orelse 8;
@@ -1898,6 +1904,7 @@ fn x86OpAllowsScratchGpTemp(xop: X86Op) bool {
         .lea_add,
         .lea_add_imm,
         .lea_scale,
+        .lea_sib,
         .imul_imm,
         .rorx_imm,
         .shlx,
@@ -2989,6 +2996,9 @@ fn forEachEffectiveOperand(
                 visitFn(ctx, an.other);
             } else if (matchBextr(func, fusion.cfg, inst, fusion.opts, fusion.use_counts)) |bx| {
                 visitFn(ctx, bx.src);
+            } else if (matchLeaSib(func, inst, fusion.use_counts, fusion.gp_alu_fused_mem)) |ls| {
+                visitFn(ctx, ls.base);
+                visitFn(ctx, ls.index);
             } else {
                 visitFn(ctx, inst.data.bin.a);
                 const bs = scalarByteSize(inst.ty) orelse 8;
@@ -3472,9 +3482,19 @@ inline fn shouldSkipIndexDeltaPeel(delta_id: InstId, base_idx: InstId, use_count
     return use_counts[delta_id.index()] > 1 and use_counts[base_idx.index()] == 1;
 }
 
+const ScaledShiftMatch = struct { index: InstId, scale: u8, disp: i32 };
+
 /// Matches scaled offset `shl(idx_or_add_sub, k)` (`k in 1..3`) folding any constant index
 /// offset `±c` into `disp64 = base_off64 + delta * (1 << k)` if it fits in signed `i32`.
-fn matchScaledShift(func: *const Func, off_id: InstId, base_off64: i64, use_counts: []const u32) ?struct { index: InstId, scale: u8, disp: i32 } {
+/// Never peels `sh_a` when `gp_alu_fused_mem` claimed `sh_a` (belt-and-suspenders against
+/// crashing on a dead fused load vreg).
+fn matchScaledShiftOpt(
+    func: *const Func,
+    off_id: InstId,
+    base_off64: i64,
+    use_counts: []const u32,
+    gp_alu_fused_mem: ?[]const InstId,
+) ?ScaledShiftMatch {
     const off_inst = func.instConst(off_id);
     if (off_inst.op != .shl or off_inst.ty != .i64) return null;
     const sh_k = func.instConst(off_inst.data.bin.b);
@@ -3482,17 +3502,46 @@ fn matchScaledShift(func: *const Func, off_id: InstId, base_off64: i64, use_coun
     const shift: u3 = @intCast(sh_k.data.imm64);
     const scale: u8 = @as(u8, 1) << shift;
     const sh_a = off_inst.data.bin.a;
-    if (matchIndexDelta(func, sh_a)) |id_delta| {
-        if (!shouldSkipIndexDeltaPeel(sh_a, id_delta.index, use_counts)) {
-            const scaled_c: i64 = id_delta.delta * @as(i64, scale);
-            const sum64: i64 = base_off64 + scaled_c;
-            if (sum64 >= std.math.minInt(i32) and sum64 <= std.math.maxInt(i32)) {
-                return .{ .index = id_delta.index, .scale = scale, .disp = @intCast(sum64) };
+    const sh_a_fused = if (gp_alu_fused_mem) |fm| fm[sh_a.index()] != .none else false;
+    if (!sh_a_fused) {
+        if (matchIndexDelta(func, sh_a)) |id_delta| {
+            if (!shouldSkipIndexDeltaPeel(sh_a, id_delta.index, use_counts)) {
+                const scaled_c: i64 = id_delta.delta * @as(i64, scale);
+                const sum64: i64 = base_off64 + scaled_c;
+                if (sum64 >= std.math.minInt(i32) and sum64 <= std.math.maxInt(i32)) {
+                    return .{ .index = id_delta.index, .scale = scale, .disp = @intCast(sum64) };
+                }
             }
         }
     }
     if (base_off64 >= std.math.minInt(i32) and base_off64 <= std.math.maxInt(i32)) {
         return .{ .index = sh_a, .scale = scale, .disp = @intCast(base_off64) };
+    }
+    return null;
+}
+
+fn matchScaledShift(func: *const Func, off_id: InstId, base_off64: i64, use_counts: []const u32) ?ScaledShiftMatch {
+    return matchScaledShiftOpt(func, off_id, base_off64, use_counts, null);
+}
+
+/// Matches 64-bit / pointer scaled-index address arithmetic `ptr_add(base, shl(idx ± c, k))`
+/// (or commutative `add`) with `k in 1..3`, folding both the shift and add into a single
+/// x86_64 `lea dst, [base + idx*scale + disp]` (`X86Op.lea_sib`).
+fn matchLeaSib(
+    func: *const Func,
+    inst: *const ir.Inst,
+    use_counts: []const u32,
+    gp_alu_fused_mem: []const InstId,
+) ?struct { base: InstId, index: InstId, scale: u8, disp: i32 } {
+    if (inst.ty != .ptr and inst.ty != .i64) return null;
+    if (inst.op != .ptr_add and inst.op != .add) return null;
+    if (matchScaledShiftOpt(func, inst.data.bin.b, 0, use_counts, gp_alu_fused_mem)) |sc| {
+        return .{ .base = inst.data.bin.a, .index = sc.index, .scale = sc.scale, .disp = sc.disp };
+    }
+    if (inst.op == .add) {
+        if (matchScaledShiftOpt(func, inst.data.bin.a, 0, use_counts, gp_alu_fused_mem)) |sc| {
+            return .{ .base = inst.data.bin.b, .index = sc.index, .scale = sc.scale, .disp = sc.disp };
+        }
     }
     return null;
 }
@@ -5308,6 +5357,18 @@ const Ctx = struct {
                         .{ .vreg = self.vregOf(bx.src), .kind = .use },
                         .{ .vreg = ctrl_v, .kind = .use },
                     }, .{});
+                    return;
+                }
+
+                // 5. Scaled-index `lea dst, [base + idx*scale + disp]` BEFORE reading `bin.a`
+                //    so commutative `add(shl(idx, k), base)` never calls `vregOf` on a dead `shl`.
+                if (matchLeaSib(self.func, inst, self.use_counts, self.gp_alu_fused_mem)) |ls| {
+                    const payload = try self.addMemOp(.{ .scale = ls.scale, .disp = ls.disp, .byte_size = bs });
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.lea_sib), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = self.vregOf(ls.base), .kind = .use },
+                        .{ .vreg = self.vregOf(ls.index), .kind = .use },
+                    }, .{ .payload = payload });
                     return;
                 }
 
@@ -10318,5 +10379,101 @@ test "Wave F4.2: br_if(load.i1) -> cmpb $0, [mem] and br_if(trunc(load, i1)) -> 
             const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
             try testing.expect(op != .br_if_icmp_mem_imm and op != .br_if_test_mem_imm);
         }
+    }
+}
+
+test "Wave H1: lea_sib folds ptr_add/add with shl(idx, 1..3) and drops dead shl" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var f = Func.init("h1_lea_sib", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .ptr);
+    const bb0 = try f.addBlock(gpa);
+    const base = try f.addBlockParam(gpa, bb0, .ptr);
+    const idx = try f.addBlockParam(gpa, bb0, .i64);
+    const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+    const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c3 } });
+    const pa = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = sh } });
+    _ = try f.addRet(gpa, bb0, &.{pa});
+
+    var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var res = try select(gpa, &f, &cfg, .{});
+    defer res.deinit(gpa);
+
+    var n_lea_sib: usize = 0;
+    var n_shl: usize = 0;
+    for (res.vfunc.insts.items) |vi| {
+        const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+        if (op == .lea_sib) n_lea_sib += 1;
+        if (op == .shl_imm or op == .shl_cl or op == .shlx) n_shl += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), n_lea_sib);
+    try testing.expectEqual(@as(usize, 0), n_shl);
+}
+
+test "Wave H1 Neon R1: commutative add(shl, base) and peeling add(1, single_use_load)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Neon R1 #1 (CRITICAL): commutative `add.i64(shl(idx, 3), base)` with single-use `shl`
+    //    on `bin.a` must NOT panic calling `vregOf` on the dead `shl`.
+    {
+        var f = Func.init("h1_neon_r1_comm_lea_sib", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .i64);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx, .b = c3 } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = sh, .b = base } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var n_lea_sib: usize = 0;
+        var n_shl: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .lea_sib) n_lea_sib += 1;
+            if (op == .shl_imm or op == .shl_cl or op == .shlx) n_shl += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_lea_sib);
+        try testing.expectEqual(@as(usize, 0), n_shl);
+    }
+
+    // 2. Neon R1 #3 (HIGH): `add.i64(1, single_use_load)` inside `shl(..., 3)` + `ptr_add`
+    //    must NOT crash via `fused_gp_alu_load`.
+    {
+        var f = Func.init("h1_neon_r1_peel_fused_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const ld = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const d = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = c1, .b = ld } });
+        const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = d, .b = c3 } });
+        const pa = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = sh } });
+        _ = try f.addRet(gpa, bb0, &.{pa});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var n_lea_sib: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .lea_sib) n_lea_sib += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_lea_sib);
     }
 }
