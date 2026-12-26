@@ -534,94 +534,200 @@ NOINLINE static uint64_t run_quicksort_u64(uint64_t *buf) {
 }
 
 // ============================================================================
-// 9. hashmap_churn (clean open-addressing u64->u64 hash table with tombstones)
+// 9. hashmap_churn (Wyhash + 7-bit fingerprint metadata open-addressing map,
+//    matching Zig/Zest std.AutoHashMap(u64, u64) algorithm & layout)
 // ============================================================================
 
-#define HASHMAP_CAPACITY 65536U
-#define HASHMAP_MASK (HASHMAP_CAPACITY - 1U)
+#define HASHMAP_INIT_CAPACITY 32768U
+#define HASHMAP_MAX_LOAD_PCT 80U
 
-enum { SLOT_EMPTY = 0, SLOT_OCCUPIED = 1, SLOT_TOMBSTONE = 2 };
+enum { META_FREE = 0U, META_TOMBSTONE = 1U, META_USED_BIT = 0x80U };
 
 typedef struct {
+    uint64_t *values;
     uint64_t *keys;
-    uint64_t *vals;
-    uint8_t *states;
-    uint32_t mask;
+    uint32_t capacity;
+} U64MapHeader;
+
+typedef struct {
+    uint8_t *metadata; // points immediately after U64MapHeader
+    uint32_t size;
+    uint32_t available;
 } U64Map;
 
-static inline uint64_t hash_u64(uint64_t k) {
-    k ^= k >> 30;
-    k *= 0xbf58476d1ce4e5b9ULL;
-    k ^= k >> 27;
-    k *= 0x94d049bb133111ebULL;
-    k ^= k >> 31;
-    return k;
+static inline uint64_t wyhash_mix(uint64_t a, uint64_t b) {
+    unsigned __int128 x = (unsigned __int128)a * (unsigned __int128)b;
+    return (uint64_t)x ^ (uint64_t)(x >> 64);
+}
+
+// Exact match for std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) on u64.
+static inline uint64_t wyhash_u64(uint64_t key) {
+    const uint64_t s0 = 0xa0761d6478bd642fULL;
+    const uint64_t s1 = 0xe7037ed1a0b428dbULL;
+    uint64_t state0 = wyhash_mix(s0, s1);
+    uint64_t lo = (uint32_t)key;
+    uint64_t hi = key >> 32;
+    uint64_t a = ((lo << 32) | hi) ^ s1;
+    uint64_t b = ((hi << 32) | lo) ^ state0;
+    unsigned __int128 x = (unsigned __int128)a * (unsigned __int128)b;
+    a = (uint64_t)x;
+    b = (uint64_t)(x >> 64);
+    return wyhash_mix(a ^ s0 ^ 8ULL, b ^ s1);
+}
+
+static inline U64MapHeader *u64map_header(const U64Map *m) {
+    return ((U64MapHeader *)m->metadata) - 1;
+}
+
+static inline uint8_t u64map_fingerprint(uint64_t h) {
+    return (uint8_t)(h >> 57);
+}
+
+static void u64map_alloc(U64Map *m, uint32_t new_cap) {
+    size_t hdr_bytes = sizeof(U64MapHeader);
+    size_t meta_bytes = (size_t)new_cap;
+    size_t keys_off = (hdr_bytes + meta_bytes + 7U) & ~(size_t)7U;
+    size_t vals_off = keys_off + (size_t)new_cap * sizeof(uint64_t);
+    size_t total = vals_off + (size_t)new_cap * sizeof(uint64_t);
+    uint8_t *raw = (uint8_t *)malloc(total);
+    if (!raw) abort();
+    U64MapHeader *hdr = (U64MapHeader *)raw;
+    uint8_t *meta = raw + hdr_bytes;
+    memset(meta, 0, meta_bytes);
+    hdr->keys = (uint64_t *)(raw + keys_off);
+    hdr->values = (uint64_t *)(raw + vals_off);
+    hdr->capacity = new_cap;
+    m->metadata = meta;
+    m->size = 0;
+    m->available = (uint32_t)(((uint64_t)new_cap * HASHMAP_MAX_LOAD_PCT) / 100ULL);
 }
 
 static void u64map_init(U64Map *m) {
-    m->keys = (uint64_t *)malloc(HASHMAP_CAPACITY * sizeof(uint64_t));
-    m->vals = (uint64_t *)malloc(HASHMAP_CAPACITY * sizeof(uint64_t));
-    m->states = (uint8_t *)calloc(HASHMAP_CAPACITY, sizeof(uint8_t));
-    m->mask = HASHMAP_MASK;
+    uint64_t min_cap = ((uint64_t)HASHMAP_INIT_CAPACITY * 100ULL) / HASHMAP_MAX_LOAD_PCT + 1ULL;
+    uint32_t cap = 8U;
+    while ((uint64_t)cap < min_cap) cap <<= 1;
+    u64map_alloc(m, cap);
 }
 
 static void u64map_deinit(U64Map *m) {
-    free(m->keys);
-    free(m->vals);
-    free(m->states);
+    if (m->metadata) {
+        free(u64map_header(m));
+        m->metadata = NULL;
+    }
+}
+
+static void u64map_grow(U64Map *m);
+
+static inline void u64map_put_assume_cap(U64Map *m, uint64_t key, uint64_t val) {
+    uint64_t h = wyhash_u64(key);
+    U64MapHeader *hdr = u64map_header(m);
+    uint32_t cap = hdr->capacity;
+    uint32_t mask = cap - 1U;
+    uint8_t used_fp = (uint8_t)(META_USED_BIT | u64map_fingerprint(h));
+    uint32_t idx = (uint32_t)h & mask;
+    uint32_t limit = cap;
+    uint32_t first_tomb = cap;
+    uint8_t *meta = m->metadata;
+    uint64_t *keys = hdr->keys;
+    uint64_t *vals = hdr->values;
+
+    while (meta[idx] != META_FREE && limit != 0) {
+        uint8_t st = meta[idx];
+        if (st == used_fp && keys[idx] == key) {
+            vals[idx] = val;
+            return;
+        }
+        if (first_tomb == cap && st == META_TOMBSTONE) {
+            first_tomb = idx;
+        }
+        limit--;
+        idx = (idx + 1U) & mask;
+    }
+    if (first_tomb < cap) idx = first_tomb;
+    m->available--;
+    meta[idx] = used_fp;
+    keys[idx] = key;
+    vals[idx] = val;
+    m->size++;
+}
+
+NOINLINE static void u64map_grow(U64Map *m) {
+    U64MapHeader *old_hdr = u64map_header(m);
+    uint32_t old_cap = old_hdr->capacity;
+    uint8_t *old_meta = m->metadata;
+    uint64_t *old_keys = old_hdr->keys;
+    uint64_t *old_vals = old_hdr->values;
+    U64Map next;
+    u64map_alloc(&next, old_cap * 2U);
+    for (uint32_t i = 0; i < old_cap; i++) {
+        if (old_meta[i] & META_USED_BIT) {
+            u64map_put_assume_cap(&next, old_keys[i], old_vals[i]);
+        }
+    }
+    free(old_hdr);
+    *m = next;
 }
 
 static inline void u64map_put(U64Map *m, uint64_t key, uint64_t val) {
-    uint32_t idx = (uint32_t)hash_u64(key) & m->mask;
-    uint32_t first_tomb = UINT32_MAX;
-    for (;;) {
-        uint8_t st = m->states[idx];
-        if (st == SLOT_EMPTY) {
-            uint32_t target = (first_tomb != UINT32_MAX) ? first_tomb : idx;
-            m->states[target] = SLOT_OCCUPIED;
-            m->keys[target] = key;
-            m->vals[target] = val;
-            return;
-        }
-        if (st == SLOT_OCCUPIED && m->keys[idx] == key) {
-            m->vals[idx] = val;
-            return;
-        }
-        if (st == SLOT_TOMBSTONE && first_tomb == UINT32_MAX) {
-            first_tomb = idx;
-        }
-        idx = (idx + 1U) & m->mask;
+    if (__builtin_expect(m->available == 0, 0)) {
+        u64map_grow(m);
     }
+    u64map_put_assume_cap(m, key, val);
 }
 
 static inline int u64map_get(const U64Map *m, uint64_t key, uint64_t *out_val) {
-    uint32_t idx = (uint32_t)hash_u64(key) & m->mask;
-    for (;;) {
-        uint8_t st = m->states[idx];
-        if (st == SLOT_EMPTY) return 0;
-        if (st == SLOT_OCCUPIED && m->keys[idx] == key) {
-            *out_val = m->vals[idx];
+    if (__builtin_expect(m->size == 0, 0)) return 0;
+    uint64_t h = wyhash_u64(key);
+    U64MapHeader *hdr = u64map_header(m);
+    uint32_t cap = hdr->capacity;
+    uint32_t mask = cap - 1U;
+    uint8_t used_fp = (uint8_t)(META_USED_BIT | u64map_fingerprint(h));
+    uint32_t idx = (uint32_t)h & mask;
+    uint32_t limit = cap;
+    const uint8_t *meta = m->metadata;
+    const uint64_t *keys = hdr->keys;
+
+    while (meta[idx] != META_FREE && limit != 0) {
+        if (meta[idx] == used_fp && keys[idx] == key) {
+            *out_val = hdr->values[idx];
             return 1;
         }
-        idx = (idx + 1U) & m->mask;
+        limit--;
+        idx = (idx + 1U) & mask;
     }
+    return 0;
 }
 
 static inline int u64map_remove(U64Map *m, uint64_t key) {
-    uint32_t idx = (uint32_t)hash_u64(key) & m->mask;
-    for (;;) {
-        uint8_t st = m->states[idx];
-        if (st == SLOT_EMPTY) return 0;
-        if (st == SLOT_OCCUPIED && m->keys[idx] == key) {
-            m->states[idx] = SLOT_TOMBSTONE;
+    if (__builtin_expect(m->size == 0, 0)) return 0;
+    uint64_t h = wyhash_u64(key);
+    U64MapHeader *hdr = u64map_header(m);
+    uint32_t cap = hdr->capacity;
+    uint32_t mask = cap - 1U;
+    uint8_t used_fp = (uint8_t)(META_USED_BIT | u64map_fingerprint(h));
+    uint32_t idx = (uint32_t)h & mask;
+    uint32_t limit = cap;
+    uint8_t *meta = m->metadata;
+    const uint64_t *keys = hdr->keys;
+
+    while (meta[idx] != META_FREE && limit != 0) {
+        if (meta[idx] == used_fp && keys[idx] == key) {
+            meta[idx] = META_TOMBSTONE;
+            m->size--;
             return 1;
         }
-        idx = (idx + 1U) & m->mask;
+        limit--;
+        idx = (idx + 1U) & mask;
     }
+    return 0;
 }
 
 static inline void u64map_clear(U64Map *m) {
-    memset(m->states, 0, HASHMAP_CAPACITY);
+    U64MapHeader *hdr = u64map_header(m);
+    uint32_t cap = hdr->capacity;
+    memset(m->metadata, 0, cap);
+    m->size = 0;
+    m->available = (uint32_t)(((uint64_t)cap * HASHMAP_MAX_LOAD_PCT) / 100ULL);
 }
 
 NOINLINE static uint64_t run_hashmap_churn(U64Map *map) {
