@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 37;
+pub const CACHE_FORMAT_VERSION: u32 = 38;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -150,6 +150,7 @@ pub const IselFlags = struct {
     use_sysv_auto_regs: bool = false,
     has_sse2: bool = true,
     c_abi_is_win64: bool = false,
+    omit_frame_pointer: bool = false,
 };
 
 /// All compilation and target parameters that influence ZestSSA passes after `lower_air`.
@@ -188,7 +189,7 @@ pub const CacheConfig = struct {
 comptime {
     // Guard against silently omitting newly added VecConfig or IselFlags fields from computeKey.
     assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 9);
-    assert(@typeInfo(IselFlags).@"struct".field_names.len == 15);
+    assert(@typeInfo(IselFlags).@"struct".field_names.len == 16);
 }
 
 /// Bidirectional mapping between the current compilation's raw `Nav.Index` integers and
@@ -379,6 +380,7 @@ pub fn computeKey(
     hashBool(&h, config.isel_opts.use_sysv_auto_regs);
     hashBool(&h, config.isel_opts.has_sse2);
     hashBool(&h, config.isel_opts.c_abi_is_win64);
+    hashBool(&h, config.isel_opts.omit_frame_pointer);
 
     // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed so
     //    structurally identical monomorphized generics can share a cache entry).

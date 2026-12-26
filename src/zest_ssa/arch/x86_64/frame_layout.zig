@@ -135,6 +135,38 @@ pub const FrameLayout = struct {
     }
 };
 
+/// Returns true iff `func` is guaranteed to omit the x86_64 `rbp` frame pointer under
+/// `frame_layout.compute`, allowing pre-RA `isel` to soundly unlock `rbp` as a 6th
+/// callee-saved GP register.
+///
+/// Why: Register allocation runs before `frame_layout.compute`, so `rbp` must only be
+/// added to `gp_allocatable` when NO post-RA layout condition can force `has_frame = true`.
+/// Conservatively rejects:
+/// - `!omit_frame_pointer` or `needs_stack_probe` (Windows >4 KiB probes);
+/// - invalid or `> 16` `call_stack_align` (triggers dynamic `and $-stack_align, %rsp`);
+/// - any `br_table` terminator (which can emit a mid-body transient `push`/`pop rax` when
+///   its discriminant lands in scratch `r10`, forcing a stable `rbp` frame pointer);
+/// - any `ret_addr` op (reserved for frame-pointer-based return-address queries).
+pub fn canOmitFramePointer(
+    func: *const ir.Func,
+    omit_frame_pointer: bool,
+    needs_stack_probe: bool,
+) bool {
+    if (!omit_frame_pointer or needs_stack_probe) return false;
+    if (func.call_stack_align == 0 or func.call_stack_align > 16 or !std.math.isPowerOfTwo(func.call_stack_align)) {
+        return false;
+    }
+    for (func.blocks.items) |blk| {
+        if (blk.insts.items.len == 0) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        if (func.instConst(term_id).op == .br_table) return false;
+        for (blk.insts.items) |iid| {
+            if (func.instConst(iid).op == .ret_addr) return false;
+        }
+    }
+    return true;
+}
+
 /// Computes the exact x86_64 stack frame layout for `ssa_func`.
 ///
 /// Mirrors the prologue emitted by `emit_mir.zig`:

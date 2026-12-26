@@ -383,6 +383,9 @@ pub const IselOptions = struct {
     /// True iff the target's C calling convention is Microsoft x64 (`.x86_64_win`, used on
     /// both Windows and UEFI), governing synthesized C-ABI helper calls like `call_memmove`.
     c_abi_is_win64: bool = false,
+    /// When `true` and `frame_layout.canOmitFramePointer` proves `has_frame == false`,
+    /// unlocks `%rbp` as a 6th callee-saved GP register in the selected `TargetDesc`.
+    omit_frame_pointer: bool = false,
 };
 
 /// Payload for direct `X86Op.call_nav` machine instructions.
@@ -812,15 +815,19 @@ pub fn select(
         }
     }
 
+    const allow_rbp = @import("frame_layout.zig").canOmitFramePointer(func, opts.omit_frame_pointer, opts.needs_stack_probe);
     const target_desc = switch (func.abi_cc) {
-        .sysv => xtarget.sysv_target_desc,
-        .win64 => xtarget.win64_target_desc,
+        .sysv => if (allow_rbp) xtarget.sysv_target_desc_omit_fp else xtarget.sysv_target_desc,
+        .win64 => if (allow_rbp) xtarget.win64_target_desc_omit_fp else xtarget.win64_target_desc,
         .auto => if (opts.use_sysv_auto_regs)
-            (if (opts.any_error_tracing) xtarget.auto_target_desc_kernel_err_trace else xtarget.auto_target_desc_kernel)
+            (if (opts.any_error_tracing)
+                (if (allow_rbp) xtarget.auto_target_desc_kernel_err_trace_omit_fp else xtarget.auto_target_desc_kernel_err_trace)
+            else
+                (if (allow_rbp) xtarget.auto_target_desc_kernel_omit_fp else xtarget.auto_target_desc_kernel))
         else if (opts.any_error_tracing)
-            xtarget.auto_target_desc_err_trace
+            (if (allow_rbp) xtarget.auto_target_desc_err_trace_omit_fp else xtarget.auto_target_desc_err_trace)
         else
-            xtarget.auto_target_desc,
+            (if (allow_rbp) xtarget.auto_target_desc_omit_fp else xtarget.auto_target_desc),
         .aapcs64 => return error.Unsupported,
     };
 

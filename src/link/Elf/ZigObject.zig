@@ -1015,19 +1015,6 @@ pub fn uavSymbol(
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }
 
-    const osec = if (self.data_relro_index) |sym_index|
-        self.symbol(sym_index).outputShndx(elf_file).?
-    else osec: {
-        const osec = try elf_file.addSection(.{
-            .name = try elf_file.insertShString(".data.rel.ro"),
-            .type = elf.SHT_PROGBITS,
-            .addralign = 1,
-            .flags = elf.SHF_ALLOC | elf.SHF_WRITE,
-        });
-        self.data_relro_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".data.rel.ro"), osec);
-        break :osec osec;
-    };
-
     var name_buf: [32]u8 = undefined;
     const name = std.mem.print(&name_buf, "__anon_{d}", .{
         @backingInt(uav),
@@ -1038,7 +1025,6 @@ pub fn uavSymbol(
         name,
         val,
         uav_alignment,
-        osec,
     ) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => |e| return elf_file.base.comp.link_diags.fail(
@@ -1129,6 +1115,34 @@ fn addSectionSymbol(self: *ZigObject, allocator: Allocator, name_off: u32, shndx
     return index;
 }
 
+/// Returns the output section index for `.rodata` (`SHF_ALLOC`), creating it on first use.
+fn getOrCreateRodataSection(self: *ZigObject, elf_file: *Elf) error{OutOfMemory}!u32 {
+    const gpa = elf_file.base.comp.gpa;
+    if (self.rodata_index) |sidx| return self.symbol(sidx).outputShndx(elf_file).?;
+    const osec = try elf_file.addSection(.{
+        .name = try elf_file.insertShString(".rodata"),
+        .type = elf.SHT_PROGBITS,
+        .addralign = 1,
+        .flags = elf.SHF_ALLOC,
+    });
+    self.rodata_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".rodata"), osec);
+    return osec;
+}
+
+/// Returns the output section index for `.data.rel.ro` (`SHF_ALLOC | SHF_WRITE`), creating it on first use.
+fn getOrCreateDataRelroSection(self: *ZigObject, elf_file: *Elf) error{OutOfMemory}!u32 {
+    const gpa = elf_file.base.comp.gpa;
+    if (self.data_relro_index) |sidx| return self.symbol(sidx).outputShndx(elf_file).?;
+    const osec = try elf_file.addSection(.{
+        .name = try elf_file.insertShString(".data.rel.ro"),
+        .type = elf.SHT_PROGBITS,
+        .addralign = 1,
+        .flags = elf.SHF_ALLOC | elf.SHF_WRITE,
+    });
+    self.data_relro_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".data.rel.ro"), osec);
+    return osec;
+}
+
 fn getNavShdrIndex(
     self: *ZigObject,
     elf_file: *Elf,
@@ -1149,7 +1163,13 @@ fn getNavShdrIndex(
             if (is_func) {
                 elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_EXECINSTR;
             } else {
-                elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_WRITE;
+                // Only widen an existing section to `SHF_WRITE` for mutable vars or
+                // reloc-bearing constants; a non-reloc `const` placed in `linksection(".rodata")`
+                // must never corrupt `.rodata` to writable.
+                const sec_has_relocs = self.symbol(sym_index).atom(elf_file).?.relocs(elf_file).len > 0;
+                if (!nav.resolved.?.@"const" or sec_has_relocs) {
+                    elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_WRITE;
+                }
             }
             return osec;
         }
@@ -1312,19 +1332,19 @@ fn getNavShdrIndex(
         return osec;
     }
     if (nav.resolved.?.@"const") {
-        if (split_data_sections) {
-            return addPerNavSection(elf_file, ".data.rel.ro.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 1);
+        // Place constant navs with no relocations in read-only `.rodata` (`SHF_ALLOC`);
+        // reserve writable `.data.rel.ro` (`SHF_ALLOC | SHF_WRITE`) strictly for constants
+        // that carry pointer/symbol relocations requiring load-time RELRO patching.
+        if (has_relocs) {
+            if (split_data_sections) {
+                return addPerNavSection(elf_file, ".data.rel.ro.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 1);
+            }
+            return self.getOrCreateDataRelroSection(elf_file);
         }
-        if (self.data_relro_index) |symbol_index|
-            return self.symbol(symbol_index).outputShndx(elf_file).?;
-        const osec = try elf_file.addSection(.{
-            .name = try elf_file.insertShString(".data.rel.ro"),
-            .type = elf.SHT_PROGBITS,
-            .addralign = 1,
-            .flags = elf.SHF_ALLOC | elf.SHF_WRITE,
-        });
-        self.data_relro_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".data.rel.ro"), osec);
-        return osec;
+        if (split_data_sections) {
+            return addPerNavSection(elf_file, ".rodata.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC, 1);
+        }
+        return self.getOrCreateRodataSection(elf_file);
     }
     if (nav_val.isUndef(zcu))
         return switch (opt_mode) {
@@ -1851,18 +1871,7 @@ fn updateLazySymbol(
             self.text_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".text"), osec);
             break :osec osec;
         },
-        .const_data => if (self.rodata_index) |sym_index|
-            self.symbol(sym_index).outputShndx(elf_file).?
-        else osec: {
-            const osec = try elf_file.addSection(.{
-                .name = try elf_file.insertShString(".rodata"),
-                .type = elf.SHT_PROGBITS,
-                .addralign = 1,
-                .flags = elf.SHF_ALLOC,
-            });
-            self.rodata_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".rodata"), osec);
-            break :osec osec;
-        },
+        .const_data => try self.getOrCreateRodataSection(elf_file),
     };
     const local_sym = self.symbol(symbol_index);
     local_sym.name_offset = name_str_index;
@@ -1893,7 +1902,6 @@ fn lowerConst(
     name: []const u8,
     val: Value,
     required_alignment: InternPool.Alignment,
-    output_section_index: u32,
 ) !link.File.SymbolId {
     const gpa = pt.zcu.gpa;
 
@@ -1920,6 +1928,12 @@ fn lowerConst(
     local_esym.st_info |= elf.STT_OBJECT;
     local_esym.st_size = code.len;
     const atom_ptr = local_sym.atom(elf_file).?;
+    // Choose `.data.rel.ro` vs read-only `.rodata` after `generateSymbol` emits any relocs.
+    const has_relocs = atom_ptr.relocs(elf_file).len > 0;
+    const output_section_index = if (has_relocs)
+        try self.getOrCreateDataRelroSection(elf_file)
+    else
+        try self.getOrCreateRodataSection(elf_file);
     atom_ptr.alive = true;
     atom_ptr.alignment = required_alignment;
     atom_ptr.size = code.len;

@@ -112,7 +112,7 @@ pub fn emitMir(
 
     // 1. Collect used callee-saved GP registers and (for Win64) callee-saved XMM registers
     //    in deterministic ascending index order.
-    var saved_gp_buf: [14]Register = undefined;
+    var saved_gp_buf: [15]Register = undefined;
     var saved_gp_len: usize = 0;
     {
         var m = alloc.used_callee_saved_gp;
@@ -220,6 +220,8 @@ pub fn emitMir(
     const spill_disps = layout.spill_disps;
     const has_call_stack = @max(ssa_func.call_stack_bytes, isel_res.min_call_stack_bytes) > 0;
     const has_frame = layout.has_frame;
+    // Invariant: `rbp` may only be allocated as a GP register when the frame pointer is omitted.
+    assert(!(has_frame and (alloc.used_callee_saved_gp & xtarget.gp.rbp.mask()) != 0));
     const stack_align = layout.stack_align;
     const sub_rsp_bytes = layout.sub_rsp_bytes;
     const call_stack_aligned = layout.call_stack_aligned;
@@ -708,7 +710,7 @@ pub fn emitMir(
         entry_iid: mach.VInstId,
         edit_idx: u8,
     };
-    var deferred_copies: [14]DeferredCsCopy = undefined;
+    var deferred_copies: [15]DeferredCsCopy = undefined;
     var deferred_len: usize = 0;
     var cs_remap_active = false;
     var cs_remap_tbl: [16]PhysReg = undefined;
@@ -727,7 +729,7 @@ pub fn emitMir(
         //     PostgreSQL's `AllocSetFree` / `ResourceOwnerRemember` take a completely push-free,
         //     copy-free fast path!
         const raw_entry_bid = emit_order[0];
-        var cand_deferred: [14]DeferredCsCopy = undefined;
+        var cand_deferred: [15]DeferredCsCopy = undefined;
         var cand_len: usize = 0;
         var cand_cs_mask: u64 = 0;
         var cand_orig_mask: u64 = 0;
@@ -3288,7 +3290,11 @@ const Emitter = struct {
                 } else if (regs[0] == regs[2]) {
                     try self.asmRR(.{ ._, .add }, dst_r, xtarget.gpReg(regs[1], bs));
                 } else {
-                    const b_pr = if (regs[1] == xtarget.gp.r13 and regs[2] != xtarget.gp.r13) regs[2] else regs[1];
+                    // Both `r13` and `rbp` have `lowEnc() == 5`, forcing a slower 3-cycle
+                    // `[base + index*1 + disp8=0]` LEA encoding when placed in the base slot.
+                    const b_disp0 = regs[1] == xtarget.gp.r13 or regs[1] == xtarget.gp.rbp;
+                    const i_disp0 = regs[2] == xtarget.gp.r13 or regs[2] == xtarget.gp.rbp;
+                    const b_pr = if (b_disp0 and !i_disp0) regs[2] else regs[1];
                     const i_pr = if (b_pr == regs[1]) regs[2] else regs[1];
                     const mem = sibMem(xtarget.gpReg64(b_pr), xtarget.gpReg64(i_pr), .@"1", 0, .qword);
                     try self.asmRM(.{ ._, .lea }, dst_r, mem);
@@ -12882,5 +12888,322 @@ test "Wave H2-2 regression: cold-exit stub MUST NOT clobber dc.orig read directl
         });
         defer emit_res.mir.deinit(gpa);
         try testing.expect(!emit_res.shrink_wrapped);
+    }
+}
+
+test "Wave H3a-1: omit_frame_pointer unlocks rbp as 6th callee-saved GP register with 0 spills" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const verify_mod = @import("../../verify.zig");
+    const gpa = testing.allocator;
+    const sysv_cc = @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv);
+
+    // 6 live SysV values across a call: with `omit_frame_pointer = true`, ZestSSA unlocks
+    // `%rbp` as the 6th callee-saved GP register (`rbx, r14, r15, r12, r13, rbp`), achieving
+    // ZERO spills and emitting valid `push rbp ... pop rbp` + `.cfi_rel_offset rbp`!
+    const buildSixLiveFunc = struct {
+        fn build(a: Allocator, name: []const u8, align_bytes: u16) !ir.Func {
+            var f = ir.Func.init(name, .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(a);
+            f.abi_cc = .sysv;
+            f.call_stack_align = align_bytes;
+            try f.addRetType(a, .i64);
+            const bb0 = try f.addBlock(a);
+            var args: [6]ir.InstId = undefined;
+            for (&args) |*slot| {
+                slot.* = try f.addBlockParam(a, bb0, .i64);
+            }
+            const call_res = try f.addCall(a, bb0, .i64, .nav, 42, sysv_cc, &.{});
+            var acc = call_res;
+            for (args) |arg| {
+                acc = try f.appendInst(a, bb0, .add, .i64, .{ .bin = .{ .a = acc, .b = arg } });
+            }
+            _ = try f.addRet(a, bb0, &.{acc});
+            try verify_mod.verify(a, &f);
+            return f;
+        }
+    }.build;
+
+    // 1. Positive: `omit_frame_pointer = true`, normal 16B alignment -> allocates `rbp`, 0 spills, `!has_frame`.
+    {
+        var f = try buildSixLiveFunc(gpa, "h3a_six_live_omit_fp", 16);
+        defer f.deinit(gpa);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .omit_frame_pointer = true });
+        defer isel_res.deinit(gpa);
+        try testing.expect((isel_res.vfunc.target.gp_callee_saved & xtarget.gp.rbp.mask()) != 0);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+        try testing.expect((alloc.used_callee_saved_gp & xtarget.gp.rbp.mask()) != 0);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{
+            .strip = true,
+            .omit_frame_pointer = true,
+        });
+        defer emit_res.mir.deinit(gpa);
+        try testing.expect(!emit_res.has_frame);
+    }
+
+    // 2. Negative: `omit_frame_pointer = false` -> MUST NOT expose/allocate `rbp` as GP reg.
+    {
+        var f = try buildSixLiveFunc(gpa, "h3a_six_live_keep_fp", 16);
+        defer f.deinit(gpa);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .omit_frame_pointer = false });
+        defer isel_res.deinit(gpa);
+        try testing.expect((isel_res.vfunc.target.gp_callee_saved & xtarget.gp.rbp.mask()) == 0);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expect((alloc.used_callee_saved_gp & xtarget.gp.rbp.mask()) == 0);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{
+            .strip = true,
+            .omit_frame_pointer = false,
+        });
+        defer emit_res.mir.deinit(gpa);
+        try testing.expect(emit_res.has_frame);
+    }
+
+    // 3. Negative: dynamic stack alignment (`call_stack_align = 32`) -> MUST NOT allocate `rbp`
+    //    even when `omit_frame_pointer = true`!
+    {
+        var f = try buildSixLiveFunc(gpa, "h3a_six_live_dyn_align", 32);
+        defer f.deinit(gpa);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .omit_frame_pointer = true });
+        defer isel_res.deinit(gpa);
+        try testing.expect((isel_res.vfunc.target.gp_callee_saved & xtarget.gp.rbp.mask()) == 0);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expect((alloc.used_callee_saved_gp & xtarget.gp.rbp.mask()) == 0);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{
+            .strip = true,
+            .omit_frame_pointer = true,
+        });
+        defer emit_res.mir.deinit(gpa);
+        try testing.expect(emit_res.has_frame);
+    }
+}
+
+test "Wave H3a R1: rbp CFI/shrink-wrap/encoding (bpl, [rbp]) and lea_add base-swap avoiding rbp" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const verify_mod = @import("../../verify.zig");
+    const Lower = @import("../../../codegen/x86_64/Lower.zig");
+    const gpa = testing.allocator;
+    const sysv_cc = @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv);
+
+    // 1. Verify `push rbp`, `pop rbp`, and `.pseudo_cfi_rel_offset_ri_s` for `.rbp` in a
+    //    6-live-across-call function with `omit_frame_pointer = true`, AND verify `Lower` +
+    //    `encode` cleanly encodes `[rbp]` and `bpl` operands!
+    {
+        var f = ir.Func.init("h3a_r1_rbp_cfi_encode", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.abi_cc = .sysv;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        var args: [6]ir.InstId = undefined;
+        for (&args) |*slot| {
+            slot.* = try f.addBlockParam(gpa, bb0, .i64);
+        }
+        const call_res = try f.addCall(a_unused: { break :a_unused gpa; }, bb0, .i64, .nav, 42, sysv_cc, &.{});
+        var acc = call_res;
+        for (args) |arg| {
+            acc = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = acc, .b = arg } });
+        }
+        _ = try f.addRet(gpa, bb0, &.{acc});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .omit_frame_pointer = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{
+            .strip = true,
+            .omit_frame_pointer = true,
+        });
+        defer emit_res.mir.deinit(gpa);
+        try testing.expect(!emit_res.has_frame);
+
+        var saw_push_rbp = false;
+        var saw_pop_rbp = false;
+        var saw_cfi_rbp = false;
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        for (tags, ops, datas) |t, o, d| {
+            if (t == .push and o == .r and d.r.r1 == .rbp) saw_push_rbp = true;
+            if (t == .pop and o == .r and d.r.r1 == .rbp) saw_pop_rbp = true;
+            if (t == .pseudo and o == .pseudo_cfi_rel_offset_ri_s and d.ri.r1 == .rbp) saw_cfi_rbp = true;
+        }
+        try testing.expect(saw_push_rbp);
+        try testing.expect(saw_pop_rbp);
+        try testing.expect(saw_cfi_rbp);
+
+        // Verify `Lower` + encoder handle `mov al, [rbp]` / `mov [rbp], bpl` cleanly (no panics/corrupt REX).
+        const target_q = std.Target.Query.parse(.{ .arch_os_abi = "x86_64-linux-gnu" }) catch unreachable;
+        const resolved_target = try std.zig.system.resolveTargetQuery(std.testing.io, target_q);
+        var mir_insts: std.MultiArrayList(Mir.Inst) = .empty;
+        defer mir_insts.deinit(gpa);
+        var mir_extra: std.ArrayListUnmanaged(u32) = .empty;
+        defer mir_extra.deinit(gpa);
+        const m_idx: u32 = @intCast(mir_extra.items.len);
+        const mem_val = Mir.Memory.encode(regMem(.rbp, 0, .byte));
+        const mem_words = @divExact(@sizeOf(@TypeOf(mem_val)), 4);
+        try mir_extra.appendSlice(gpa, @as([*]const u32, @ptrCast(@alignCast(&mem_val)))[0..mem_words]);
+        try mir_insts.append(gpa, .{
+            .tag = .mov,
+            .ops = .mr,
+            .data = .{ .rx = .{ .fixes = ._, .r1 = .bpl, .payload = m_idx } },
+        });
+        try mir_insts.append(gpa, .{
+            .tag = .mov,
+            .ops = .rm,
+            .data = .{ .rx = .{ .fixes = ._, .r1 = .al, .payload = m_idx } },
+        });
+        const mir_enc: Mir = .{
+            .instructions = mir_insts.slice(),
+            .extra = mir_extra.items,
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = &.{},
+            .table_rel32 = false,
+            .frame_locs = .empty,
+            .trace_origins = &.{},
+        };
+        var lower: Lower = .{
+            .target = &resolved_target,
+            .allocator = gpa,
+            .mir = mir_enc,
+            .cc = .c,
+            .src_loc = undefined,
+        };
+        var buf: [32]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
+        const l0 = try lower.lowerMir(0);
+        try l0.insts[0].encode(&writer, .{});
+        const len0 = writer.buffered().len;
+        try testing.expect(len0 >= 3); // REX(0x40) + mov(0x88) + modrm(0x6d) + disp8(0x00)
+        const l1 = try lower.lowerMir(1);
+        try l1.insts[0].encode(&writer, .{});
+        try testing.expect(writer.buffered().len > len0);
+    }
+
+    // 2. Shrink-wrapped cold-entry/cold-exit stubs using `.rbp` emit `.cfi_rel_offset rbp`
+    //    on cold entry and `.cfi_restore rbp` on cold exit without corrupting `rbp` on fast path.
+    {
+        var f = ir.Func.init("h3a_r1_rbp_shrink_wrap", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.abi_cc = .sysv;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_cold = try f.addBlock(gpa);
+        const bb_ret = try f.addBlock(gpa);
+        var args: [6]ir.InstId = undefined;
+        for (&args) |*slot| {
+            slot.* = try f.addBlockParam(gpa, bb0, .i64);
+        }
+        const z = try f.addIconst(gpa, bb0, .i64, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = args[0], .b = z } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_cold, &.{}, bb_ret, &.{z});
+        const call_res = try f.addCall(gpa, bb_cold, .i64, .nav, 99, sysv_cc, &.{});
+        var acc = call_res;
+        for (args) |arg| {
+            acc = try f.appendInst(gpa, bb_cold, .add, .i64, .{ .bin = .{ .a = acc, .b = arg } });
+        }
+        _ = try f.addJmp(gpa, bb_cold, bb_ret, &.{acc});
+        const ret_p = try f.addBlockParam(gpa, bb_ret, .i64);
+        _ = try f.addRet(gpa, bb_ret, &.{ret_p});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .omit_frame_pointer = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expect((alloc.used_callee_saved_gp & xtarget.gp.rbp.mask()) != 0);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{
+            .strip = true,
+            .omit_frame_pointer = true,
+        });
+        defer emit_res.mir.deinit(gpa);
+        try testing.expect(!emit_res.has_frame);
+        try testing.expect(emit_res.shrink_wrapped);
+
+        var saw_cfi_rel_rbp = false;
+        var saw_cfi_restore_rbp = false;
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        for (tags, ops, datas) |t, o, d| {
+            if (t == .pseudo and o == .pseudo_cfi_rel_offset_ri_s and d.ri.r1 == .rbp) saw_cfi_rel_rbp = true;
+            if (t == .pseudo and o == .pseudo_cfi_restore_r and d.r.r1 == .rbp) saw_cfi_restore_rbp = true;
+        }
+        try testing.expect(saw_cfi_rel_rbp);
+        try testing.expect(saw_cfi_restore_rbp);
+    }
+
+    // 3. `.lea_add` MUST swap `%rbp` out of base position when index is not `r13`/`rbp`
+    //    (avoiding 3-cycle `disp8=0` LEA encoding `[rbp + reg*1 + 0]`).
+    {
+        var f = ir.Func.init("h3a_r1_lea_add_rbp_swap", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.abi_cc = .sysv;
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .omit_frame_pointer = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        // Force the `.lea_add` operands to `dst = rax, base = rbp, idx = rsi`.
+        for (isel_res.vfunc.blocks.items) |blk| {
+            for (blk.insts.items) |iid| {
+                const vi = isel_res.vfunc.insts.items[iid.index()];
+                if (@as(X86Op, @fromBackingInt(@intCast(vi.arch_op))) == .lea_add) {
+                    alloc.operand_regs[vi.operands.start + 0] = xtarget.gp.rax;
+                    alloc.operand_regs[vi.operands.start + 1] = xtarget.gp.rbp;
+                    alloc.operand_regs[vi.operands.start + 2] = xtarget.gp.rsi;
+                }
+            }
+        }
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{
+            .strip = true,
+            .omit_frame_pointer = true,
+        });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_lea = false;
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops = emit_res.mir.instructions.items(.ops);
+        const datas = emit_res.mir.instructions.items(.data);
+        for (tags, ops, datas) |t, o, d| {
+            if (t == .lea and o == .rm) {
+                saw_lea = true;
+                const mem = emit_res.mir.extraData(Mir.Memory, d.rx.payload).data;
+                try testing.expect(mem.info.base == .reg);
+                try testing.expectEqual(@backingInt(Register.rsi), mem.base);
+            }
+        }
+        try testing.expect(saw_lea);
     }
 }

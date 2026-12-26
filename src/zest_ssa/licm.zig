@@ -94,7 +94,7 @@ const ByteRange = struct {
     hi: i128,
 };
 
-const OffsetRange = struct {
+pub const OffsetRange = struct {
     min: u64,
     max: u64,
 };
@@ -103,16 +103,17 @@ const OffsetRange = struct {
 /// On 64-bit targets, capping at 2^47 guarantees `base + off` cannot wrap the 64-bit
 /// address space across canonical memory; on 32-bit targets, capping at `maxInt(i32)`
 /// guarantees no 32-bit address wraparound.
-inline fn maxNoWrapOffset(ptr_bits: u8) u64 {
+pub inline fn maxNoWrapOffset(ptr_bits: u8) u64 {
     return if (ptr_bits == 32) std.math.maxInt(i32) else (@as(u64, 1) << 47);
 }
 
 /// Computes a conservative non-negative, overflow-free byte range `[min, max]` for an
 /// integer offset expression (bounded to depth 6, zero heap allocation).
 ///
-/// Matches: non-negative `iconst`, `zext` from `<= 32`-bit integers, `bit_and` with a
-/// non-negative constant mask, and checked `shl`/`mul`/`add` over bounded sub-expressions.
-fn nonNegBoundedRange(func: *const Func, id: InstId, depth: u8) ?OffsetRange {
+/// Matches: non-negative `iconst`, `zext` from `<= 32`-bit integers, `sext` whose input
+/// is itself proven non-negative, `bit_and` with a non-negative constant mask, `lshr`,
+/// `urem` by a non-zero constant, and checked `shl`/`mul`/`add` over bounded sub-expressions.
+pub fn nonNegBoundedRange(func: *const Func, id: InstId, depth: u8) ?OffsetRange {
     if (depth >= 6 or id == .none or id.index() >= func.insts.items.len) return null;
     const cap = maxNoWrapOffset(func.target.ptr_bits);
     const inst = func.instConst(id);
@@ -138,6 +139,40 @@ fn nonNegBoundedRange(func: *const Func, id: InstId, depth: u8) ?OffsetRange {
             const smax = (@as(u64, 1) << @intCast(src_bits)) - 1;
             if (smax > ty_max) break :blk null;
             break :blk .{ .min = 0, .max = smax };
+        },
+        .sext => blk: {
+            // Only accept `sext` when its input is itself proven non-negative within the
+            // source type's signed positive half (so sign extension cannot turn it negative).
+            const src_id = inst.data.un.a;
+            if (src_id == .none or src_id.index() >= func.insts.items.len) break :blk null;
+            const src_bits = func.instConst(src_id).ty.bitSize(func.target);
+            if (src_bits == 0 or src_bits > 64) break :blk null;
+            const src_signed_max: u64 = (@as(u64, 1) << @intCast(src_bits - 1)) - 1;
+            const sub = nonNegBoundedRange(func, src_id, depth + 1) orelse break :blk null;
+            if (sub.max > src_signed_max or sub.max > ty_max) break :blk null;
+            break :blk sub;
+        },
+        .shr_u => blk: {
+            const sh_i = func.instConst(inst.data.bin.b);
+            if (sh_i.op != .iconst) break :blk null;
+            const sh = sh_i.data.imm64 & bit_mask;
+            if (sh >= bits) break :blk null;
+            if (nonNegBoundedRange(func, inst.data.bin.a, depth + 1)) |r| {
+                const hi = r.max >> @intCast(sh);
+                if (hi <= ty_max) break :blk .{ .min = r.min >> @intCast(sh), .max = hi };
+            }
+            const hi = bit_mask >> @intCast(sh);
+            if (hi > ty_max) break :blk null;
+            break :blk .{ .min = 0, .max = hi };
+        },
+        .rem_u => blk: {
+            const mod_i = func.instConst(inst.data.bin.b);
+            if (mod_i.op != .iconst) break :blk null;
+            const m = mod_i.data.imm64 & bit_mask;
+            if (m == 0) break :blk null;
+            const hi = m - 1;
+            if (hi > ty_max) break :blk null;
+            break :blk .{ .min = 0, .max = hi };
         },
         .bit_and => blk: {
             const a = func.instConst(inst.data.bin.a);

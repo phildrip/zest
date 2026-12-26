@@ -32036,3 +32036,423 @@ test "Wave H2-3: frame_layout uses 16B stack alignment for .auto under AVX unles
     try testing.expect(l_32.needs_dynamic_align);
     try testing.expect(l_32.has_frame);
 }
+
+test "Wave H3a-1: frame_layout.canOmitFramePointer gates rbp allocation soundly" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Normal function: allowed only when omit_frame_pointer == true and !needs_stack_probe.
+    {
+        var f = Func.init("h3a_can_omit_ok", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expect(frame_layout.canOmitFramePointer(&f, true, false));
+        try testing.expect(!frame_layout.canOmitFramePointer(&f, false, false));
+        try testing.expect(!frame_layout.canOmitFramePointer(&f, true, true));
+
+        // Dynamic stack alignment (`call_stack_align > 16`) MUST forbid omitting FP.
+        f.call_stack_align = 32;
+        try testing.expect(!frame_layout.canOmitFramePointer(&f, true, false));
+    }
+
+    // Function containing `br_table`: MUST forbid pre-RA rbp allocation (transient push risk).
+    {
+        var f = Func.init("h3a_can_omit_br_table", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const tbl = try f.addBrTable(gpa, bb0, x, bb1, &.{}, &.{.{ .lo = 0, .hi = 0, .target = bb2, .args = &.{} }});
+        _ = tbl;
+        _ = try f.addRet(gpa, bb1, &.{});
+        _ = try f.addRet(gpa, bb2, &.{});
+        try testing.expect(!frame_layout.canOmitFramePointer(&f, true, false));
+    }
+
+    // Function containing `ret_addr`: MUST forbid pre-RA rbp allocation.
+    {
+        var f = Func.init("h3a_can_omit_ret_addr", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const ra = try f.appendInst(gpa, bb0, .ret_addr, .ptr, .{ .none = {} });
+        _ = try f.addRet(gpa, bb0, &.{ra});
+        try testing.expect(!frame_layout.canOmitFramePointer(&f, true, false));
+    }
+}
+
+test "Wave H3a-2: regalloc multi-hint forwarding and neighbor-hint avoidance eliminate palloc-style domino shuffle" {
+    const gpa = testing.allocator;
+    // Synthetic SysV-like x86_64 target descriptor (indices matching `arch/x86_64/target.zig`):
+    //   rax=0, rdx=1, rbx=2, rcx=3, rsi=4, rdi=5, r8=6, r9=7, r10=8(scratch), r11=9, r14=10, r15=11, r12=12, r13=13
+    const rax = mach.PhysReg.fromIndex(0);
+    const rdx = mach.PhysReg.fromIndex(1);
+    const rsi = mach.PhysReg.fromIndex(4);
+    const rdi = mach.PhysReg.fromIndex(5);
+    const desc: mach.TargetDesc = .{
+        .gp_allocatable = 0b11_1110_1111_1111,
+        .fp_allocatable = 0b0111_1111_1111_1111,
+        .gp_caller_saved = 0b00_0010_1111_1011,
+        .gp_callee_saved = 0b11_1100_0000_0100,
+        .fp_caller_saved = 0b0111_1111_1111_1111,
+        .fp_callee_saved = 0,
+        .scratch_gp = mach.PhysReg.fromIndex(8),
+        .scratch_fp = mach.PhysReg.fromIndex(15),
+    };
+    var vf = mach.VFunc.init("h3a_palloc_forward", desc);
+    defer vf.deinit(gpa);
+
+    const bb0 = try vf.addBlock(gpa);
+    const v_size = try vf.addVReg(gpa, .gp, 8); // entry arg in rdi, forwarded to tail call arg1 in rsi
+    const v_ctx = try vf.addVReg(gpa, .gp, 8); // loaded global ctx, tail call arg0 in rdi
+    const v_fn = try vf.addVReg(gpa, .gp, 8); // loaded fn_ptr, tail call target in rax
+    const v_zero = try vf.addVReg(gpa, .gp, 8); // iconst 0, tail call arg2 in rdx
+
+    // entry_args: v_size fixed def in rdi
+    _ = try vf.appendInst(gpa, bb0, 0, &.{.{ .vreg = v_size, .kind = .def, .constraint = .{ .fixed = rdi } }}, .{});
+    // load_rip ctx
+    _ = try vf.appendInst(gpa, bb0, 1, &.{.{ .vreg = v_ctx, .kind = .def, .constraint = .any }}, .{});
+    // load fn_ptr = [ctx + off]
+    _ = try vf.appendInst(gpa, bb0, 2, &.{
+        .{ .vreg = v_fn, .kind = .def, .constraint = .any },
+        .{ .vreg = v_ctx, .kind = .use, .constraint = .any },
+    }, .{});
+    // iconst 0
+    _ = try vf.appendInst(gpa, bb0, 3, &.{.{ .vreg = v_zero, .kind = .def, .constraint = .any }}, .{});
+    // tail_call_indirect v_fn(v_ctx, v_size, v_zero)
+    const tc_iid = try vf.appendInst(gpa, bb0, 4, &.{
+        .{ .vreg = v_fn, .kind = .use, .constraint = .{ .fixed = rax } },
+        .{ .vreg = v_ctx, .kind = .use, .constraint = .{ .fixed = rdi } },
+        .{ .vreg = v_size, .kind = .use, .constraint = .{ .fixed = rsi } },
+        .{ .vreg = v_zero, .kind = .use, .constraint = .{ .fixed = rdx } },
+    }, .{ .flags = .{ .is_terminator = true } });
+
+    var alloc = try regalloc.allocate(gpa, &vf);
+    defer alloc.deinit(gpa);
+
+    // Zero spills, zero callee-saved pushes, AND every tail-call operand already sits in
+    // its exact ABI target register (no domino shuffle before `jmp *%rax`!).
+    try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+    try testing.expectEqual(@as(u64, 0), alloc.used_callee_saved_gp);
+    const tc_ops = vf.insts.items[tc_iid.index()].operands;
+    try testing.expectEqual(rax, alloc.operand_regs[tc_ops.start + 0]);
+    try testing.expectEqual(rdi, alloc.operand_regs[tc_ops.start + 1]);
+    try testing.expectEqual(rsi, alloc.operand_regs[tc_ops.start + 2]);
+    try testing.expectEqual(rdx, alloc.operand_regs[tc_ops.start + 3]);
+    try testing.expectEqual(@as(usize, 0), alloc.beforeInstEdits(tc_iid).len);
+}
+
+test "Wave H3a R1: search_order keeps non_entry_cs ahead of entry_cs when ret hints rax, and use_hint_occ ignores forb-blocked hints" {
+    const gpa = testing.allocator;
+    // SysV-like x86_64 descriptor (`r10=8` scratch).
+    const rax = mach.PhysReg.fromIndex(0);
+    const rdx = mach.PhysReg.fromIndex(1);
+    const rdi = mach.PhysReg.fromIndex(5);
+    const desc: mach.TargetDesc = .{
+        .gp_allocatable = 0b11_1110_1111_1111,
+        .fp_allocatable = 0b0111_1111_1111_1111,
+        .gp_caller_saved = 0b00_0010_1111_1011,
+        .gp_callee_saved = 0b11_1100_0000_0100,
+        .fp_caller_saved = 0b0111_1111_1111_1111,
+        .fp_callee_saved = 0,
+        .scratch_gp = mach.PhysReg.fromIndex(8),
+        .scratch_fp = mach.PhysReg.fromIndex(15),
+    };
+
+    // 1. Entry arg `p` (`rdi`) crosses a call (`entry_arg_gp_mask` includes `rdi`).
+    //    Temp `tmp` is short-lived before the call and overlaps `rv` which hints `rax`
+    //    (from `ret`). `tmp` MUST pick `rax` (non-entry caller-saved, even though hinted)
+    //    before stealing `rdi` (entry-arg caller-saved)!
+    {
+        var vf = mach.VFunc.init("h3a_r1_non_entry_before_entry", desc);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const bb_cold = try vf.addBlock(gpa);
+        const bb_fast = try vf.addBlock(gpa);
+        try vf.addEdge(gpa, bb0, bb_cold, &.{});
+        try vf.addEdge(gpa, bb0, bb_fast, &.{});
+
+        const p = try vf.addVReg(gpa, .gp, 8);
+        const tmp = try vf.addVReg(gpa, .gp, 8);
+        const rv = try vf.addVReg(gpa, .gp, 8);
+        // Pin all non-entry caller-saved regs except `rax` (`rdx, rcx, rsi, r8, r9, r11`) so
+        // the choice for `tmp` is strictly between `rax` (`hinted_non_entry_cs`) and `rdi`
+        // (`clean_entry_cs`)!
+        const block_other_non_entry: u64 = (desc.gp_caller_saved & ~(rax.mask() | rdi.mask()));
+
+        _ = try vf.appendInst(gpa, bb0, 0, &.{.{ .vreg = p, .kind = .def, .constraint = .{ .fixed = rdi } }}, .{});
+        _ = try vf.appendInst(gpa, bb0, 2, &.{.{ .vreg = rv, .kind = .def, .constraint = .any }}, .{});
+        const tmp_def = try vf.appendInst(gpa, bb0, 1, &.{.{ .vreg = tmp, .kind = .def, .constraint = .any }}, .{});
+        // Clobber all other non-entry caller-saved regs inside `tmp`'s live range so `tmp`
+        // MUST choose strictly between `rax` (`hinted_non_entry_cs`) and `rdi` (`clean_entry_cs`)!
+        _ = try vf.appendInst(gpa, bb0, 9, &.{}, .{ .clobbers_gp = block_other_non_entry });
+        // Use `tmp` at branch (so `tmp` is live alongside `rv` and `p`, and dies before call).
+        _ = try vf.appendInst(gpa, bb0, 3, &.{
+            .{ .vreg = tmp, .kind = .use, .constraint = .any },
+        }, .{ .flags = .{ .is_terminator = true } });
+
+        // Cold block calls clobbering all caller-saved regs, keeping `p` live across the call.
+        _ = try vf.appendInst(gpa, bb_cold, 4, &.{}, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = desc.gp_caller_saved | desc.scratch_gp.mask(),
+        });
+        _ = try vf.appendInst(gpa, bb_cold, 5, &.{.{ .vreg = p, .kind = .use, .constraint = .any }}, .{ .flags = .{ .is_terminator = true } });
+
+        // Fast block returns `rv` in fixed `rax`.
+        _ = try vf.appendInst(gpa, bb_fast, 6, &.{
+            .{ .vreg = rv, .kind = .use, .constraint = .{ .fixed = rax } },
+        }, .{ .flags = .{ .is_terminator = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+        const tmp_reg = alloc.operand_regs[vf.insts.items[tmp_def.index()].operands.start];
+        // `tmp` MUST pick `rax` (`hinted_non_entry_cs`), NOT `rdi` (`clean_entry_cs` in `entry_arg_gp_mask`)!
+        try testing.expectEqual(rax, tmp_reg);
+    }
+
+    // 2. `use_hint_occ` must ignore a span whose `forb` already blocks its `use_hint`
+    //    (e.g. a call-crossing VReg with a fixed `.use` hint on caller-saved `rdx` cannot
+    //    stay in `rdx` across the call, so it must NOT block a neighbor from picking `rdx`).
+    {
+        var vf = mach.VFunc.init("h3a_r1_forb_blocked_hint", desc);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const v_cross = try vf.addVReg(gpa, .gp, 8);
+        const v_short = try vf.addVReg(gpa, .gp, 8);
+        const call_clob = desc.gp_caller_saved | desc.scratch_gp.mask();
+
+        // Keep `v_cross` live across a call, then use in `rdx` (so `v_cross`'s span has `rdx` in `forb`).
+        _ = try vf.appendInst(gpa, bb0, 0, &.{.{ .vreg = v_cross, .kind = .def, .constraint = .any }}, .{});
+        const short_def = try vf.appendInst(gpa, bb0, 1, &.{.{ .vreg = v_short, .kind = .def, .constraint = .any }}, .{});
+        _ = try vf.appendInst(gpa, bb0, 2, &.{.{ .vreg = v_short, .kind = .use, .constraint = .any }}, .{});
+        _ = try vf.appendInst(gpa, bb0, 3, &.{}, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = call_clob,
+        });
+        _ = try vf.appendInst(gpa, bb0, 4, &.{
+            .{ .vreg = v_cross, .kind = .use, .constraint = .{ .fixed = rdx } },
+        }, .{ .flags = .{ .is_terminator = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+        // Zero spills, valid allocation (and verify `v_short` gets a caller-saved register cleanly).
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+        const short_reg = alloc.operand_regs[vf.insts.items[short_def.index()].operands.start];
+        try testing.expect((desc.gp_caller_saved & short_reg.mask()) != 0);
+    }
+}
+
+test "Wave H3a-3a: post-rotation licm hoists invariant pointer load out of while-loop body" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    var f = Func.init("h3a_post_rot_licm", t64);
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    // `while (i < n) { sum += owner.arr[i]; i += 1; }`
+    // Before loop rotation, `owner.arr` is in `bb_body` (guarded by `i < n`), so initial
+    // LICM cannot hoist it into `bb0` (would fault on `n == 0`). After `rotateLoops`, the
+    // entry guard sits in `bb0` and the rotated body executes unconditionally inside the
+    // loop — so a post-rotation `licm.run` MUST hoist the invariant `owner.arr` load into
+    // the rotated preheader!
+    const bb0 = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const owner = try f.addBlockParam(gpa, bb0, .ptr);
+    const n = try f.addBlockParam(gpa, bb0, .i64);
+    const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+    const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+    const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+    _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+    const i_p = try f.addBlockParam(gpa, bb_hdr, .i64);
+    const sum_p = try f.addBlockParam(gpa, bb_hdr, .i64);
+    const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_p, .b = n } });
+    _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+    const arr_ld = try f.appendInst(gpa, bb_body, .load, .ptr, .{ .load = .{
+        .ptr = owner,
+        .off = 16,
+        .flags = MemFlags.fromAlign(8),
+    } });
+    const byte_off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = i_p, .b = c3 } });
+    const elem_ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = arr_ld, .b = byte_off } });
+    const elem = try f.appendInst(gpa, bb_body, .load, .i64, .{ .load = .{
+        .ptr = elem_ptr,
+        .off = 0,
+        .flags = MemFlags.fromAlign(8),
+    } });
+    const sum_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = sum_p, .b = elem } });
+    const i_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = i_p, .b = c1 } });
+    _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ i_next, sum_next });
+
+    _ = try f.addRet(gpa, bb_exit, &.{sum_p});
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    // Initial LICM must NOT hoist `arr_ld` (not executed on 0-trip entry).
+    _ = try licm.run(gpa, &f, &cfg);
+    try testing.expectEqual(bb_body, f.instConst(arr_ld).block);
+
+    // Rotate loop, then re-run LICM!
+    const rotated = try licm.rotateLoops(gpa, &f, &cfg);
+    try testing.expect(rotated > 0);
+    _ = try gvn.run(gpa, &f, &cfg);
+    _ = try simplify_cfg.run(gpa, &f);
+    {
+        const new_cfg = try Cfg.compute(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = new_cfg;
+    }
+    const post_rot = try licm.run(gpa, &f, &cfg);
+    try testing.expect(post_rot.loads_hoisted > 0 or post_rot.insts_hoisted > 0);
+    // Verify the rotated loop body no longer contains any load of `[owner + 16]` (loop depth 0).
+    for (f.blocks.items, 0..) |blk, bi| {
+        if (cfg.loop_depth[bi] == 0) continue;
+        for (blk.insts.items) |iid| {
+            const inst = f.instConst(iid);
+            if (inst.op == .load and inst.ty == .ptr and inst.data.load.off == 16) {
+                try testing.expect(false);
+            }
+        }
+    }
+    try verify_mod.verify(gpa, &f);
+}
+
+test "Wave H3a-3b: gvn non-negative zext/masked offset range proves disjoint from base field offset" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const t32: TargetConfig = .{ .ptr_bits = 32, .endian = .little };
+
+    // 1. Positive (64-bit): `store [base + 16 + zext(idx_u32)*8]` MUST NOT kill `load [base + 0]`.
+    {
+        var f = Func.init("h3a_gvn_disjoint_zext", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx32 = try f.addBlockParam(gpa, bb0, .i32);
+        const val = try f.addBlockParam(gpa, bb0, .i64);
+
+        const ld1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{
+            .ptr = base,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const c16 = try f.addIconst(gpa, bb0, .i64, 16);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const idx64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = idx32 } });
+        const scaled = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx64, .b = c3 } });
+        const arr_base = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = c16 } });
+        const elem_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = arr_base, .b = scaled } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{
+            .ptr = elem_ptr,
+            .val = val,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const ld2 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{
+            .ptr = base,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = ld1, .b = ld2 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const stats = try gvn.run(gpa, &f, &cfg);
+        try testing.expect(stats.gvn_hits >= 1);
+        try testing.expectEqual(ld1, f.instConst(sum).data.bin.a);
+        try testing.expectEqual(ld1, f.instConst(sum).data.bin.b);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 2. Negative soundness (64-bit `sext` may be negative): MUST NOT forward `ld1`!
+    {
+        var f = Func.init("h3a_gvn_neg_sext", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx32 = try f.addBlockParam(gpa, bb0, .i32);
+        const val = try f.addBlockParam(gpa, bb0, .i64);
+
+        const ld1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{
+            .ptr = base,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const c16 = try f.addIconst(gpa, bb0, .i64, 16);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const idx64 = try f.appendInst(gpa, bb0, .sext, .i64, .{ .un = .{ .a = idx32 } });
+        const scaled = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = idx64, .b = c3 } });
+        const arr_base = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = c16 } });
+        const elem_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = arr_base, .b = scaled } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{
+            .ptr = elem_ptr,
+            .val = val,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const ld2 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{
+            .ptr = base,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = ld1, .b = ld2 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try testing.expectEqual(ld2, f.instConst(sum).data.bin.b);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 3. Negative soundness (32-bit `zext(u32)*8` can wrap 32-bit address space): MUST NOT forward!
+    {
+        var f = Func.init("h3a_gvn_neg_ptr32_wrap", t32);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx16 = try f.addBlockParam(gpa, bb0, .i16);
+        const val = try f.addBlockParam(gpa, bb0, .i64);
+
+        const ld1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{
+            .ptr = base,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const c16 = try f.addIconst(gpa, bb0, .i32, 16);
+        const c17 = try f.addIconst(gpa, bb0, .i32, 17);
+        const idx32 = try f.appendInst(gpa, bb0, .zext, .i32, .{ .un = .{ .a = idx16 } });
+        const scaled = try f.appendInst(gpa, bb0, .shl, .i32, .{ .bin = .{ .a = idx32, .b = c17 } });
+        const arr_base = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = c16 } });
+        const elem_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = arr_base, .b = scaled } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{
+            .ptr = elem_ptr,
+            .val = val,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const ld2 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{
+            .ptr = base,
+            .off = 0,
+            .flags = MemFlags.fromAlign(8),
+        } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = ld1, .b = ld2 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try testing.expectEqual(ld2, f.instConst(sum).data.bin.b);
+        try verify_mod.verify(gpa, &f);
+    }
+}

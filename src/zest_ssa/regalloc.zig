@@ -1089,6 +1089,16 @@ fn runSegmentedGreedyAlloc(
     defer gpa.free(hints);
     @memset(hints, .none);
 
+    // Secondary fixed-register hint capturing the hottest `.use` fixed constraint on each
+    // VReg (e.g. a parameter defined in `%rdi` and forwarded to a call/tail-call arg in `%rsi`).
+    const use_hints = try gpa.alloc(PhysReg, num_vregs);
+    defer gpa.free(use_hints);
+    @memset(use_hints, .none);
+
+    const use_hint_weights = try gpa.alloc(u64, num_vregs);
+    defer gpa.free(use_hint_weights);
+    @memset(use_hint_weights, 0);
+
     const extra_avoid = try gpa.alloc(u64, num_vregs);
     defer gpa.free(extra_avoid);
     @memset(extra_avoid, 0);
@@ -1402,12 +1412,18 @@ fn runSegmentedGreedyAlloc(
                 }
                 switch (op.constraint) {
                     .fixed => |r| {
-                        if (hints[vi] == .none) hints[vi] = r;
                         if (op.kind == .use) {
+                            if (use_hints[vi] == .none or blk_w > use_hint_weights[vi]) {
+                                use_hints[vi] = r;
+                                use_hint_weights[vi] = blk_w;
+                            }
+                            if (hints[vi] == .none) hints[vi] = r;
                             switch (vfunc.vregInfo(op.vreg).class) {
                                 .gp => inst_fixed_use_gp |= r.mask(),
                                 .fp => inst_fixed_use_fp |= r.mask(),
                             }
+                        } else if (hints[vi] == .none) {
+                            hints[vi] = r;
                         }
                     },
                     .tied => |use_idx| {
@@ -1599,6 +1615,9 @@ fn runSegmentedGreedyAlloc(
             if (hints[vi] != .none and hints[tu.index()] == .none) {
                 hints[tu.index()] = hints[vi];
             }
+            if (use_hints[vi] != .none and use_hints[tu.index()] == .none) {
+                use_hints[tu.index()] = use_hints[vi];
+            }
             extra_avoid[tu.index()] |= extra_avoid[vi];
         }
     }
@@ -1659,6 +1678,7 @@ fn runSegmentedGreedyAlloc(
             pred_ranges,
             all_preds,
             hints,
+            use_hints,
             extra_avoid,
             tied_uses,
             coalesce_partners,
@@ -2338,6 +2358,7 @@ fn allocateClass(
     pred_ranges: []const ExtraRange,
     all_preds: []const MBlockId,
     hints: []const PhysReg,
+    use_hints: []const PhysReg,
     extra_avoid: []const u64,
     tied_uses: []const VReg,
     coalesce_partners: []const VReg,
@@ -2547,6 +2568,55 @@ fn allocateClass(
     var reg_occ: [64]std.ArrayListUnmanaged(LiveSeg) = @splat(.empty);
     defer for (&reg_occ) |*l| l.deinit(gpa);
 
+    // Per-register sorted live segments of VRegs that have a direct `.use` fixed constraint
+    // on that register. Used during allocation to avoid stealing an overlapping call/tail-call
+    // operand's target register (preventing domino shuffles like `rdi -> rax -> rsi`).
+    // Tracks `prefix_max_end` for O(log N) overlap pruning and `span_idx` to skip spans
+    // that have already been assigned or spilled.
+    const HintSeg = struct {
+        start: u32,
+        end: u32,
+        prefix_max_end: u32 = 0,
+        vreg: u32,
+        span_idx: u32,
+    };
+    var use_hint_occ: [64]std.ArrayListUnmanaged(HintSeg) = @splat(.empty);
+    defer for (&use_hint_occ) |*l| l.deinit(gpa);
+    for (0..num_vregs) |vi| {
+        if (vfunc.vregs.items[vi].class != rc) continue;
+        const ur = use_hints[vi];
+        if (ur == .none or (allocatable & ur.mask()) == 0) continue;
+        const sp_range = split_state.vreg_span_ranges[vi];
+        if (sp_range.len == 0) continue;
+        const list = &use_hint_occ[ur.index()];
+        for (all_spans[sp_range.start .. sp_range.start + sp_range.len], 0..) |sp, offset| {
+            // Skip spans whose `forb` already forbids `ur` so unallocatable hints never
+            // steer unrelated neighbors away from a usable register.
+            if ((sp.forb & ur.mask()) != 0) continue;
+            try list.append(gpa, .{
+                .start = sp.start,
+                .end = sp.end,
+                .vreg = @intCast(vi),
+                .span_idx = sp_range.start + @as(u32, @intCast(offset)),
+            });
+        }
+    }
+    for (&use_hint_occ) |*list| {
+        if (list.items.len == 0) continue;
+        if (list.items.len > 1) {
+            std.mem.sort(HintSeg, list.items, {}, struct {
+                fn lessThan(_: void, a: HintSeg, b: HintSeg) bool {
+                    return a.start < b.start;
+                }
+            }.lessThan);
+        }
+        var run_max: u32 = 0;
+        for (list.items) |*hs| {
+            if (hs.end > run_max) run_max = hs.end;
+            hs.prefix_max_end = run_max;
+        }
+    }
+
     var assigned: std.ArrayListUnmanaged(AssignedRecord) = .empty;
     defer {
         for (assigned.items) |rec| {
@@ -2668,12 +2738,66 @@ fn allocateClass(
             }
         }
 
+        // Build bitmask of registers claimed as `.use` fixed hints by any OTHER unassigned
+        // overlapping live range (e.g. a forwarded parameter avoids `%rdi` when a sibling value
+        // must be passed in `%rdi` at the overlapping call/tail-call).
+        var avoid_neighbor_use_hints: u64 = 0;
+        if (allowed != 0 and cur.segs.len > 0) {
+            const cur_first_start = cur.segs[0].start;
+            const cur_last_end = cur.segs[cur.segs.len - 1].end;
+            var am = allowed;
+            while (am != 0) {
+                const r_idx: u6 = @intCast(@ctz(am));
+                am &= am - 1;
+                const hlist = use_hint_occ[r_idx].items;
+                if (hlist.len == 0) continue;
+                if (hlist[hlist.len - 1].prefix_max_end < cur_first_start or cur_last_end < hlist[0].start) continue;
+                var lo: usize = 0;
+                var hi: usize = hlist.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (hlist[mid].prefix_max_end < cur_first_start) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                var si: usize = 0;
+                var hi_idx: usize = lo;
+                while (si < cur.segs.len and hi_idx < hlist.len) {
+                    const cs = cur.segs[si];
+                    const hs = hlist[hi_idx];
+                    if (hs.start > cur_last_end) break;
+                    if (hs.vreg == vi or all_spans[hs.span_idx].loc != .none or hs.end < cs.start) {
+                        hi_idx += 1;
+                    } else if (cs.end < hs.start) {
+                        si += 1;
+                    } else {
+                        avoid_neighbor_use_hints |= (@as(u64, 1) << r_idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        const def_h = hints[vi];
+        const use_h = use_hints[vi];
+        // Prefer secondary `use_h` ahead of `def_h` when `def_h` is contended by an overlapping
+        // neighbor's fixed `.use` constraint (e.g. `palloc(size)`: `size` has def `%rdi`, use
+        // `%rsi`, while `ctx` overlaps and needs `%rdi` -> pick `%rsi` directly!).
+        const swap_def_use = use_h != .none and def_h != .none and use_h != def_h and
+            (avoid_neighbor_use_hints & def_h.mask()) != 0 and
+            (avoid_neighbor_use_hints & use_h.mask()) == 0;
+        const primary_fixed_h = if (swap_def_use) use_h else def_h;
+        const secondary_fixed_h = if (swap_def_use) def_h else (if (use_h != def_h) use_h else .none);
+
         const hint_regs = [_]PhysReg{
             findPreferredRegForVReg(tied_uses[vi], split_state, first_rpo),
             findPreferredRegForVReg(coalesce_partners[vi], split_state, first_rpo),
             group_reg[root],
             findPreferredRegForVReg(cur.vreg, split_state, first_rpo),
-            hints[vi],
+            primary_fixed_h,
+            secondary_fixed_h,
             aff_hint[root],
         };
 
@@ -2688,11 +2812,14 @@ fn allocateClass(
             // per use) remain eligible as usual.
             const avoid_fresh_callee_saved = remat_insts[vi] != .none and cur.weight <= loopWeight(0) * 3;
 
-            // 1a. Try coalescing & affinity hints. Only direct `hints[vi]` (hi == 4) may bypass
-            //     `cur.avoid`; transitive `aff_hint[root]` (hi == 5) must respect `pref_mask`!
+            // 1a. Try coalescing & affinity hints. Only the direct def hint (`hints[vi]`, at index 4
+            //     when unswapped or index 5 when `swap_def_use` promotes `use_hints[vi]` ahead of it)
+            //     may bypass `cur.avoid`; `use_hints[vi]` and transitive `aff_hint[root]` must respect
+            //     `pref_mask`!
             for (hint_regs, 0..) |hr, hi| {
                 if (hr == .none) continue;
-                const check_mask = if (hi == 4) allowed else pref_mask;
+                const is_direct_def = (hi == 4 and !swap_def_use) or (hi == 5 and swap_def_use);
+                const check_mask = if (is_direct_def) allowed else pref_mask;
                 if ((check_mask & hr.mask()) == 0) continue;
                 if (avoid_fresh_callee_saved and (callee_saved & hr.mask()) != 0 and reg_occ[hr.index()].items.len == 0) {
                     continue;
@@ -2742,9 +2869,15 @@ fn allocateClass(
                 // pay an extra prologue push/pop.
                 const non_entry_cs = caller_saved & ~entry_arg_gp_mask;
                 const entry_cs = caller_saved & entry_arg_gp_mask;
+                const clean_non_entry_cs = free_pref & non_entry_cs & ~avoid_neighbor_use_hints;
+                const hinted_non_entry_cs = free_pref & non_entry_cs & avoid_neighbor_use_hints;
+                const clean_entry_cs = free_pref & entry_cs & ~avoid_neighbor_use_hints;
+                const hinted_entry_cs = free_pref & entry_cs & avoid_neighbor_use_hints;
                 const search_order = if (cur.weight > 1) [_]u64{
-                    free_pref & non_entry_cs,
-                    free_pref & entry_cs,
+                    clean_non_entry_cs,
+                    hinted_non_entry_cs,
+                    clean_entry_cs,
+                    hinted_entry_cs,
                     free_pref & callee_saved,
                     free_pref & ~(caller_saved | callee_saved),
                     conf_pref & non_entry_cs,
@@ -2755,8 +2888,10 @@ fn allocateClass(
                     (allowed & ~pref_mask) & callee_saved,
                     (allowed & ~pref_mask) & ~(caller_saved | callee_saved),
                 } else [_]u64{
-                    free_pref & non_entry_cs,
-                    free_pref & entry_cs,
+                    clean_non_entry_cs,
+                    hinted_non_entry_cs,
+                    clean_entry_cs,
+                    hinted_entry_cs,
                     conf_pref & non_entry_cs,
                     conf_pref & entry_cs,
                     free_pref & callee_saved,

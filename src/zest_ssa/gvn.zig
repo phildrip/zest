@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
 const simplify_cfg = @import("simplify_cfg.zig");
+const licm = @import("licm.zig");
 
 const Func = ir.Func;
 const Inst = ir.Inst;
@@ -612,10 +613,18 @@ const CanonAddr = struct {
     idx_id: InstId = .none,
     scale_shift: u6 = 0,
     off: i64,
+    /// When `has_range == true`, the access base lies within the proven non-negative,
+    /// wrap-free byte interval `[range_min, range_max]` relative to `(is_slot, base_id)`.
+    range_min: i64 = 0,
+    range_max: i64 = 0,
+    has_range: bool = false,
+
+    fn sameRootBase(a: CanonAddr, b: CanonAddr) bool {
+        return a.is_slot == b.is_slot and a.base_id == b.base_id;
+    }
 
     fn sameBase(a: CanonAddr, b: CanonAddr) bool {
-        return a.is_slot == b.is_slot and
-            a.base_id == b.base_id and
+        return a.sameRootBase(b) and
             a.idx_id == b.idx_id and
             a.scale_shift == b.scale_shift;
     }
@@ -624,16 +633,44 @@ const CanonAddr = struct {
         return a.sameBase(b) and a.off == b.off;
     }
 
+    /// Converts this address plus access width `size` into a wrap-free non-negative byte
+    /// interval `[lo, hi)` bounded by `cap` (`maxNoWrapOffset`), or `null` if unproven.
+    fn byteInterval(self: CanonAddr, size: i64, cap: i128) ?struct { lo: i128, hi: i128 } {
+        if (size < 0) return null;
+        if (self.idx_id == .none) {
+            const lo: i128 = @as(i128, self.off);
+            const hi: i128 = lo + @as(i128, size);
+            if (lo < 0 or hi < lo or hi > cap) return null;
+            return .{ .lo = lo, .hi = hi };
+        }
+        if (!self.has_range) return null;
+        const lo: i128 = @as(i128, self.range_min);
+        const hi: i128 = @as(i128, self.range_max) + @as(i128, size);
+        if (lo < 0 or hi < lo or hi > cap) return null;
+        return .{ .lo = lo, .hi = hi };
+    }
+
     /// Returns true iff `[a.off, a.off + a_size)` and `[b.off, b.off + b_size)` are
-    /// proven non-overlapping (disjoint stack slots, or same base with non-overlapping
-    /// constant byte ranges checked at target pointer width so 32-bit wraparound cannot
-    /// produce false disjointness).
+    /// proven non-overlapping:
+    /// - disjoint stack slots;
+    /// - same `(base, idx, scale)` with non-overlapping constant byte offsets (checked at
+    ///   target pointer width so 32-bit wraparound cannot produce false disjointness); or
+    /// - same root base with wrap-free non-negative byte intervals (e.g. `base + field_off`
+    ///   vs `base + arr_off + zext(idx) * elem_size`).
     fn isProvenDisjoint(a: CanonAddr, a_size: i64, b: CanonAddr, b_size: i64, is_ptr32: bool) bool {
         if (a.is_slot and b.is_slot and a.base_id != b.base_id) return true;
-        if (a.sameBase(b)) {
-            const a_end = checkedPtrAdd(a.off, a_size, is_ptr32) orelse return false;
-            const b_end = checkedPtrAdd(b.off, b_size, is_ptr32) orelse return false;
-            return a_end <= b.off or b_end <= a.off;
+        if (a.sameRootBase(b)) {
+            if (a.sameBase(b)) {
+                const a_end = checkedPtrAdd(a.off, a_size, is_ptr32) orelse return false;
+                const b_end = checkedPtrAdd(b.off, b_size, is_ptr32) orelse return false;
+                if (a_end <= b.off or b_end <= a.off) return true;
+            }
+            const cap: i128 = @intCast(licm.maxNoWrapOffset(if (is_ptr32) 32 else 64));
+            if (a.byteInterval(a_size, cap)) |ra| {
+                if (b.byteInterval(b_size, cap)) |rb| {
+                    return ra.hi <= rb.lo or rb.hi <= ra.lo;
+                }
+            }
         }
         return false;
     }
@@ -687,6 +724,10 @@ fn canonicalMemAddr(func: *const Func, ptr_in: InstId, off_in: i32) CanonAddr {
     var off: i64 = off_in;
     var idx_id: InstId = .none;
     var scale_shift: u6 = 0;
+    const cap: i128 = @intCast(licm.maxNoWrapOffset(if (is_ptr32) 32 else 64));
+    var r_min: i128 = off_in;
+    var r_max: i128 = off_in;
+    var r_ok: bool = true;
 
     var depth: usize = 0;
     while (depth < 8) : (depth += 1) {
@@ -695,12 +736,18 @@ fn canonicalMemAddr(func: *const Func, ptr_in: InstId, off_in: i32) CanonAddr {
             .stack_addr => {
                 const so = inst.data.slot_off;
                 const total = checkedPtrAdd(off, @as(i64, so.off), is_ptr32) orelse break;
+                const sr_min = r_min + @as(i128, so.off);
+                const sr_max = r_max + @as(i128, so.off);
+                const has_rng = r_ok and idx_id != .none and sr_min >= 0 and sr_max <= cap;
                 return .{
                     .base_id = so.slot.index(),
                     .is_slot = true,
                     .idx_id = idx_id,
                     .scale_shift = scale_shift,
                     .off = total,
+                    .range_min = if (has_rng) @intCast(sr_min) else 0,
+                    .range_max = if (has_rng) @intCast(sr_max) else 0,
+                    .has_range = has_rng,
                 };
             },
             .ptr_add => {
@@ -708,11 +755,14 @@ fn canonicalMemAddr(func: *const Func, ptr_in: InstId, off_in: i32) CanonAddr {
                 if (rhs.op == .iconst) {
                     const delta = signExtendPtrImm(rhs.data.imm64, is_ptr32);
                     off = checkedPtrAdd(off, delta, is_ptr32) orelse break;
+                    r_min += @as(i128, delta);
+                    r_max += @as(i128, delta);
                     cur = inst.data.bin.a;
                     continue;
                 }
                 if (idx_id == .none and rhs.ty == func.target.ptrIntType()) {
-                    var idx_expr = inst.data.bin.b;
+                    const raw_rhs = inst.data.bin.b;
+                    var idx_expr = raw_rhs;
                     // First peel outer constant byte offsets `add(shl(i, s), k)` / `sub(shl(i, s), k)`
                     // (e.g. `block[i * 4 + 1]` in big-endian word loads!).
                     var outer_off: i64 = 0;
@@ -788,6 +838,12 @@ fn canonicalMemAddr(func: *const Func, ptr_in: InstId, off_in: i32) CanonAddr {
                     const scaled_off = checkedPtrShl(inner_off, sh, is_ptr32) orelse break;
                     const delta_off = checkedPtrAdd(outer_off, scaled_off, is_ptr32) orelse break;
                     off = checkedPtrAdd(off, delta_off, is_ptr32) orelse break;
+                    if (licm.nonNegBoundedRange(func, raw_rhs, 0)) |rng| {
+                        r_min += @as(i128, rng.min);
+                        r_max += @as(i128, rng.max);
+                    } else {
+                        r_ok = false;
+                    }
                     idx_id = idx_expr;
                     scale_shift = sh;
                     cur = inst.data.bin.a;
@@ -799,12 +855,16 @@ fn canonicalMemAddr(func: *const Func, ptr_in: InstId, off_in: i32) CanonAddr {
         }
     }
 
+    const has_rng = r_ok and idx_id != .none and r_min >= 0 and r_max <= cap;
     return .{
         .base_id = cur.index(),
         .is_slot = false,
         .idx_id = idx_id,
         .scale_shift = scale_shift,
         .off = off,
+        .range_min = if (has_rng) @intCast(r_min) else 0,
+        .range_max = if (has_rng) @intCast(r_max) else 0,
+        .has_range = has_rng,
     };
 }
 

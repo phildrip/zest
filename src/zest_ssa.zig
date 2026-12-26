@@ -228,6 +228,7 @@ pub fn tryGenerateX86_64(
         .use_sysv_auto_regs = x86_64_abi.useKernelSysvAutoRegs(target_res),
         .has_sse2 = has_sse2,
         .c_abi_is_win64 = if (target_res.cCallingConvention()) |cc| cc == .x86_64_win else false,
+        .omit_frame_pointer = mod.omit_frame_pointer,
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
@@ -301,6 +302,7 @@ pub fn tryGenerateX86_64(
                 .use_sysv_auto_regs = isel_opts.use_sysv_auto_regs,
                 .has_sse2 = isel_opts.has_sse2,
                 .c_abi_is_win64 = isel_opts.c_abi_is_win64,
+                .omit_frame_pointer = isel_opts.omit_frame_pointer,
             },
             .uav_bytes = uav_bytes,
         };
@@ -473,8 +475,18 @@ pub fn tryGenerateX86_64(
         const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
         const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
         if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
-            ssa_cfg.deinit(gpa);
-            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        // Re-run LICM after rotation: loop-body loads that were previously guarded by the
+        // header condition now execute unconditionally on every rotated iteration, so invariant
+        // pointer/field loads (e.g. `owner->hash` in a probe loop) can hoist to the preheader.
+        const licm_rot = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (licm_rot.changedAny()) {
+            const gvn_rot2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_rot2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (gvn_rot2.changedAny() or scfg_rot2.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
         }
     }
 
