@@ -1,0 +1,175 @@
+//! Pillar 1 Core Zest (`-fzest`-verified) GPU Kernel: LDS 2D Halo-Tiled 3x3 Gaussian
+//! Blur + Sobel Edge Blend + ACES Filmic Tone-Map over Row-Major FP32 RGBA Images.
+//!
+//! Why: Exercises real-world 2D spatial stencil + transcendentals (`@sqrt`) + channel
+//! interleaving over 4K (`3840x2160`) and arbitrary odd (`3853x2177`) frames split
+//! concurrently across GPU rows `[0..split)` and CPU SIMD rows `[split..height)` on
+//! one zero-copy UMA slab. Tiling an `18x18` RGB halo in LDS eliminates redundant
+//! global neighbor reads (7.1x fewer RGB global loads vs the naive per-pixel stencil).
+//!
+//! How:
+//! - Uses a 1D workgroup (`256 x 1 x 1`) mapped onto a `16 x 16` output tile
+//!   (`lx = tid % 16`, `ly = tid / 16`) for AMDGCN 1D workgroup compatibility.
+//! - Cooperatively loads the `18 x 18` RGB halo (324 pixels) in two passes: all 256
+//!   threads load indices `0..255`, then threads `tid < 68` load `256..323`, clamping
+//!   coordinates to `[0..width-1] x [0..height-1]` over the full-frame `src` slice so
+//!   rows adjacent to the GPU/CPU split seam match the full-frame reference to `< 1e-6`.
+//! - Stores only RGB in LDS (`3 x 324 x 4 B = 3,888 B`, keeping wave occupancy high);
+//!   copies alpha once directly on writeback (hitting L1 cache).
+//! - All early-outs before `gk.Dispatch.barrierWorkgroup()` are strictly workgroup-uniform
+//!   so every thread enters the barrier unconditionally; output bounds are guarded after.
+//! - Zero raw pointers, zero `@ptrFromInt`, zero `@extern`, zero VGPR spills.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant root (64 bytes exact, zero implicit padding).
+pub const ImgFilterPush = extern struct {
+    src: gk.ConstGlobalSlice(f32),
+    dst: gk.GlobalSlice(f32),
+    width: u32,
+    height: u32,
+    row_start: u32,
+    row_count: u32,
+    edge_gain: f32,
+    exposure: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(ImgFilterPush) != 64) @compileError("ImgFilterPush must be 64 bytes");
+}
+
+const tile_dim: u32 = 16;
+const halo_dim: u32 = tile_dim + 2; // 18
+const halo_elems: u32 = halo_dim * halo_dim; // 324
+const wg_threads: u32 = tile_dim * tile_dim; // 256
+
+const pc = gk.PushRoot(ImgFilterPush, "pc");
+const tile_r = gk.SharedBuf(f32, halo_elems, "img_tile_r");
+const tile_g = gk.SharedBuf(f32, halo_elems, "img_tile_g");
+const tile_b = gk.SharedBuf(f32, halo_elems, "img_tile_b");
+
+inline fn acesToneMap(v_in: f32) f32 {
+    const x: f32 = if (v_in > 0.0) v_in else 0.0;
+    const num = x * (2.51 * x + 0.03);
+    const den = x * (2.43 * x + 0.59) + 0.14;
+    const y = num / den;
+    return @min(@max(y, 0.0), 1.0);
+}
+
+/// Clamps `origin + offset - 1` into `[0 .. limit - 1]` without u32 underflow or wrap.
+inline fn clampHaloCoord(origin: u32, offset: u32, limit: u32) u32 {
+    const sum: u64 = @as(u64, origin) +% @as(u64, offset);
+    if (sum == 0) return 0;
+    const shifted: u64 = sum - 1;
+    const max_c: u64 = @as(u64, limit -% 1);
+    return @intCast(if (shifted > max_c) max_c else shifted);
+}
+
+/// Evaluates the 3x3 Gaussian + Sobel + ACES pipeline for one channel from its LDS halo.
+inline fn evalChannelFromLds(
+    comptime Tile: type,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    lx: u32,
+    edge_gain: f32,
+    exposure: f32,
+) f32 {
+    const inv16: f32 = 1.0 / 16.0;
+    const tl = Tile.load(r0 +% lx);
+    const tc = Tile.load(r0 +% lx +% 1);
+    const tr = Tile.load(r0 +% lx +% 2);
+    const ml = Tile.load(r1 +% lx);
+    const mc = Tile.load(r1 +% lx +% 1);
+    const mr = Tile.load(r1 +% lx +% 2);
+    const bl = Tile.load(r2 +% lx);
+    const bc = Tile.load(r2 +% lx +% 1);
+    const br = Tile.load(r2 +% lx +% 2);
+
+    const blur = (tl + 2.0 * tc + tr + 2.0 * ml + 4.0 * mc + 2.0 * mr + bl + 2.0 * bc + br) * inv16;
+    const gx = (-tl + tr) + (-2.0 * ml + 2.0 * mr) + (-bl + br);
+    const gy = (-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br);
+    const edge = @sqrt(gx * gx + gy * gy);
+    return acesToneMap((blur + edge_gain * edge) * exposure);
+}
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const src = pc.field("src");
+    const dst = pc.field("dst");
+    const width = pc.field("width");
+    const height = pc.field("height");
+    const row_start = pc.field("row_start");
+    const row_count = pc.field("row_count");
+    const edge_gain = pc.field("edge_gain");
+    const exposure = pc.field("exposure");
+
+    const tile_x0_u64: u64 = @as(u64, gk.Dispatch.groupIdX()) *% @as(u64, tile_dim);
+    const tile_ry0_u64: u64 = @as(u64, gk.Dispatch.groupIdY()) *% @as(u64, tile_dim);
+
+    // Strictly workgroup-uniform guard before entering the cooperative load + barrier.
+    // Comparing total_pixels against len() / 4 cannot overflow u64 and proves every
+    // pixel index (including alpha at base + 3) fits within u32 bounds.
+    const total_pixels: u64 = @as(u64, width) *% @as(u64, height);
+    const tile_y0_u64: u64 = @as(u64, row_start) +% tile_ry0_u64;
+    const bad = (@intFromBool(width == 0) |
+        @intFromBool(height == 0) |
+        @intFromBool(row_count == 0) |
+        @intFromBool(row_start >= height) |
+        @intFromBool(tile_x0_u64 >= @as(u64, width)) |
+        @intFromBool(tile_ry0_u64 >= @as(u64, row_count)) |
+        @intFromBool(tile_y0_u64 >= @as(u64, height)) |
+        @intFromBool(total_pixels > @as(u64, src.len() / 4)) |
+        @intFromBool(total_pixels > @as(u64, dst.len() / 4))) != 0;
+    if (bad) return;
+
+    const tid = gk.Dispatch.localIdX();
+    const tile_x0: u32 = @intCast(tile_x0_u64);
+    const tile_ry0: u32 = @intCast(tile_ry0_u64);
+    const tile_y0: u32 = @intCast(tile_y0_u64);
+
+    // Cooperative halo load pass 1: all 256 threads load halo indices 0..255.
+    {
+        const hx = tid % halo_dim;
+        const hy = tid / halo_dim;
+        const gx = clampHaloCoord(tile_x0, hx, width);
+        const gy = clampHaloCoord(tile_y0, hy, height);
+        const base: u32 = (gy *% width +% gx) *% 4;
+        tile_r.store(tid, src.load(base));
+        tile_g.store(tid, src.load(base +% 1));
+        tile_b.store(tid, src.load(base +% 2));
+    }
+
+    // Cooperative halo load pass 2: threads 0..67 load remaining halo indices 256..323.
+    if (tid < (halo_elems - wg_threads)) {
+        const idx = wg_threads +% tid;
+        const hx = idx % halo_dim;
+        const hy = idx / halo_dim;
+        const gx = clampHaloCoord(tile_x0, hx, width);
+        const gy = clampHaloCoord(tile_y0, hy, height);
+        const base: u32 = (gy *% width +% gx) *% 4;
+        tile_r.store(idx, src.load(base));
+        tile_g.store(idx, src.load(base +% 1));
+        tile_b.store(idx, src.load(base +% 2));
+    }
+
+    gk.Dispatch.barrierWorkgroup();
+
+    const lx = tid % tile_dim;
+    const ly = tid / tile_dim;
+    const x = tile_x0 +% lx;
+    const ry = tile_ry0 +% ly;
+    const y = tile_y0 +% ly;
+    if (x < width and ry < row_count and y < height) {
+        const r0 = ly *% halo_dim;
+        const r1 = r0 +% halo_dim;
+        const r2 = r1 +% halo_dim;
+        const out_base: u32 = (y *% width +% x) *% 4;
+        dst.store(out_base, evalChannelFromLds(tile_r, r0, r1, r2, lx, edge_gain, exposure));
+        dst.store(out_base +% 1, evalChannelFromLds(tile_g, r0, r1, r2, lx, edge_gain, exposure));
+        dst.store(out_base +% 2, evalChannelFromLds(tile_b, r0, r1, r2, lx, edge_gain, exposure));
+        dst.store(out_base +% 3, src.load(out_base +% 3));
+    }
+}

@@ -1,0 +1,1470 @@
+//! Pure Core Zest (`-fzest`-verified) kernels, verification logic, telemetry parsers,
+//! thermal safety guard, and reporting formatters for the Real-World Hetero CPU+GPU
+//! Hammer & Overnight Soak Suite.
+//!
+//! Why: Keeps all non-syscall computation, ABI push-constant definitions, CPU SIMD row
+//! processors, parity/canary checks, `/proc` parsers, thermal-cooldown state machine, and
+//! structured JSONL/Markdown output inside strict `-fzest`-verified Core Zest (zero raw
+//! pointers, zero `@ptrFromInt`, zero heap allocations in hot paths).
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+const schedule = std.zest.gpu.schedule;
+
+// ============================================================================
+// 1. Composable Config & Telemetry Enums (Zero Booleans)
+// ============================================================================
+
+/// Execution profile controlling wave repetition, pause lengths, and lifecycle soak cycles.
+pub const RunMode = enum(u8) {
+    /// Short verification smoke soak across all selected pillars (e.g. 2 minutes).
+    quick,
+    /// Continuous multi-hour overnight soak with periodic thermal checks and checkpointing.
+    soak,
+    /// Runs exactly one wave of the selected pillar(s) and exits.
+    single,
+};
+
+/// Selects which real-world pillar(s) are active in the suite.
+pub const PillarFilter = enum(u8) {
+    all,
+    image,
+    rag,
+    physics,
+    audio,
+    chaos,
+    llm,
+};
+
+/// Individual workload pillar identifier logged in telemetry records and summary tables.
+pub const PillarId = enum(u8) {
+    image,
+    rag,
+    physics,
+    audio,
+    chaos,
+    llm,
+};
+
+/// Wave outcome status recorded in telemetry JSONL and summary markdown.
+pub const WaveStatus = enum(u8) {
+    pass,
+    cooldown,
+    fail,
+};
+
+/// Decision returned by `ThermalGuard.evaluate`.
+pub const ThermalAction = enum(u8) {
+    proceed,
+    cooldown,
+    abort_overheat,
+};
+
+/// Hysteresis state of `ThermalGuard` (replaces boolean cooling flag).
+pub const ThermalState = enum(u8) {
+    normal,
+    cooling,
+};
+
+/// Cache flush policy for CPU-written regions of zero-copy UMA slabs (replaces boolean flags).
+pub const CacheFlushPolicy = enum(u8) {
+    none,
+    flush_written_rows,
+};
+
+/// Fault injection mode for in-session chaos error-propagation verification.
+pub const InjectedFault = enum(u8) {
+    none,
+    gpu_error,
+};
+
+/// One-time lazy initialization state for reference caches (replaces raw 0/1 flags).
+pub const InitState = enum(u8) {
+    uninitialized,
+    ready,
+};
+
+/// GPU share split selection policy (`auto` = roofline-calibrated from measured GPU/CPU ms).
+pub const SharePolicy = enum(u8) {
+    auto_roofline,
+    fixed_override,
+};
+
+/// Top-level heterogeneous gating policy controlling whether bandwidth/launch-bound
+/// pillars are forced into concurrent splits (`.forced_soak`) or routed via the
+/// hardware-aware roofline model (`.auto_roofline`).
+pub const SplitPolicy = enum(u8) {
+    forced_soak,
+    auto_roofline,
+};
+
+/// Computes an analytical `WorkCost` for a soak pillar and its active problem dimensions.
+///
+/// Dimensions follow each pillar's natural shape:
+/// - `.image`: `(width, height, 0)` — 2D 3x3 blur + Sobel + ACES (~141 FLOPs, ~32 B/px: 1 RGBA read + 1 RGBA write via LDS halo tile).
+/// - `.rag`: `(batch, num_docs, dim)` — Phase B L2-normalized cosine similarity (streaming corpus).
+/// - `.physics`: `(grid_w, grid_h, csr_rows)` — dense GPU 2D stencil + irregular CPU CSR SpMV.
+/// - `.audio`: `(n_frames, n_freqs, n_mels)` — log-mel filterbank projection (LDS-tiled).
+/// - `.chaos`: `(m, n, k)` — FP32 tiled GEMM.
+/// - `.llm`: `(tokens, out_dim, in_dim)` — F16 weight-NT prefill GEMM.
+pub fn pillarWorkCost(
+    pillar: PillarId,
+    dim_a: u32,
+    dim_b: u32,
+    dim_c: u32,
+) schedule.WorkCost {
+    return switch (pillar) {
+        .image => blk: {
+            const pixels: u64 = @as(u64, dim_a) *| @as(u64, dim_b);
+            break :blk (schedule.WorkCost{
+                .flops = 141,
+                .global_bytes = 32,
+                .cost_kind = .dense_fp32,
+            }).scale(pixels);
+        },
+        .rag => blk: {
+            if (dim_a == 0 or dim_b == 0 or dim_c == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .streaming };
+            }
+            // Phase B cosine similarity streams the corpus (> L2) across query tiles.
+            const pairs: u64 = @as(u64, dim_a) *| @as(u64, dim_b);
+            const dim_u: u64 = dim_c;
+            break :blk (schedule.WorkCost{
+                .flops = dim_u *| 4,
+                .global_bytes = dim_u *| 4,
+                .cost_kind = .streaming,
+            }).scale(pairs);
+        },
+        .physics => blk: {
+            const grid_cells: u64 = @as(u64, dim_a) *| @as(u64, dim_b);
+            const csr_rows: u64 = dim_c;
+            const flops: u64 = (grid_cells *| 7) +| (csr_rows *| 64);
+            const bytes: u64 = (grid_cells *| 12) +| (csr_rows *| 256);
+            break :blk .{
+                .flops = flops,
+                .global_bytes = bytes,
+                .cost_kind = .irregular_hybrid,
+            };
+        },
+        .audio => blk: {
+            const nf: u64 = dim_a;
+            const nfreq: u64 = dim_b;
+            const nm: u64 = dim_c;
+            if (nf == 0 or nfreq == 0 or nm == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .dense_fp32 };
+            }
+            const grid_x: u64 = (nm +| 15) / 16;
+            const grid_y: u64 = (nf +| 15) / 16;
+            const flops: u64 = (nf *| nfreq *| nm *| 2) +| (nf *| nm *| 20);
+            const global_bytes: u64 = (grid_x *| nf *| nfreq *| 4) +|
+                (grid_y *| nm *| nfreq *| 4) +|
+                (nf *| nm *| 4);
+            break :blk .{
+                .flops = flops,
+                .global_bytes = global_bytes,
+                .shared_bytes = grid_x *| grid_y *| 2176,
+                .cost_kind = .dense_fp32,
+            };
+        },
+        .chaos => blk: {
+            if (dim_a == 0 or dim_b == 0 or dim_c == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .dense_fp32 };
+            }
+            const m: u64 = dim_a;
+            const n: u64 = dim_b;
+            const k: u64 = dim_c;
+            const flops: u64 = m *| n *| k *| 2;
+            const bytes: u64 = ((m *| k) +| (k *| n) +| (m *| n)) *| 4;
+            break :blk .{
+                .flops = flops,
+                .global_bytes = bytes,
+                .shared_bytes = 8512,
+                .cost_kind = .dense_fp32,
+            };
+        },
+        .llm => blk: {
+            if (dim_a == 0 or dim_b == 0 or dim_c == 0) {
+                break :blk .{ .flops = 0, .global_bytes = 0, .cost_kind = .dense_fp16 };
+            }
+            const m: u64 = dim_a;
+            const n: u64 = dim_b;
+            const k: u64 = dim_c;
+            const flops: u64 = m *| n *| k *| 2;
+            const bytes: u64 = (m *| k *| 4) +| (n *| k *| 2) +| (m *| n *| 4);
+            break :blk .{
+                .flops = flops,
+                .global_bytes = bytes,
+                .shared_bytes = 8512,
+                .cost_kind = .dense_fp16,
+            };
+        },
+    };
+}
+
+/// Resolves the active `HeteroPlan` for a pillar under either legacy `.forced_soak`
+/// or physics-guided `.auto_roofline` gating.
+///
+/// When `.auto_roofline` selects `.hetero_split` and the caller provides an interior
+/// empirically calibrated `measured_gpu_share_pct` (`1..99`), preserves that share so
+/// live APU throughput balance refines the analytical ranking; when roofline gates a
+/// pillar to `.gpu_only` or `.cpu_only`, honors that decision unconditionally.
+pub fn resolvePillarPlan(
+    policy: SplitPolicy,
+    pillar: PillarId,
+    cpu: schedule.CpuDeviceCaps,
+    gpu: schedule.DeviceCaps,
+    measured_gpu_share_pct: u8,
+    cpu_threads: u32,
+    dim_a: u32,
+    dim_b: u32,
+    dim_c: u32,
+) schedule.HeteroPlan {
+    const safe_thr: u16 = @intCast(@min(@max(cpu_threads, 1), 64));
+    const rel = cpu.domainRelation(gpu);
+
+    switch (policy) {
+        .forced_soak => {
+            if (pillar == .physics) return makeHybridDomainPlan(cpu_threads);
+            const target: schedule.ExecTarget = if (measured_gpu_share_pct == 0)
+                .cpu_only
+            else if (measured_gpu_share_pct >= 100)
+                .gpu_only
+            else
+                .hetero_split;
+            return .{
+                .target = target,
+                .gpu_share_pct = measured_gpu_share_pct,
+                .domain_relation = rel,
+                .workload_class = .compute_bound,
+                .cpu_threads = if (target == .gpu_only) 0 else safe_thr,
+            };
+        },
+        .auto_roofline => {
+            const cost = pillarWorkCost(pillar, dim_a, dim_b, dim_c);
+            var plans: [8]schedule.HeteroPlan = @splat(.{
+                .target = .gpu_only,
+                .gpu_share_pct = 100,
+                .domain_relation = rel,
+                .workload_class = .bandwidth_bound,
+                .cpu_threads = 0,
+            });
+            const n = schedule.rankHeteroPlansForCost(cpu, gpu, cost, .auto, &plans);
+            if (n == 0) {
+                return .{
+                    .target = .gpu_only,
+                    .gpu_share_pct = 100,
+                    .domain_relation = rel,
+                    .workload_class = .bandwidth_bound,
+                    .cpu_threads = 0,
+                };
+            }
+            var chosen = plans[0];
+            if (chosen.target == .hetero_split) {
+                if (measured_gpu_share_pct > 0 and measured_gpu_share_pct < 100) {
+                    chosen.gpu_share_pct = measured_gpu_share_pct;
+                }
+                chosen.cpu_threads = safe_thr;
+            } else if (chosen.target == .cpu_only and chosen.workload_class != .launch_bound) {
+                chosen.cpu_threads = safe_thr;
+            }
+            return chosen;
+        },
+    }
+}
+
+// ============================================================================
+// 2. Descriptor-Free GPU Push-Constant ABI Structs (Zero Implicit Padding)
+// ============================================================================
+
+/// Push-constant root matching `benchmarks/gpu_kernels_src/hetero/hetero_img_filter.zest` (64 B).
+pub const ImgFilterPush = extern struct {
+    src: gk.ConstGlobalSlice(f32),
+    dst: gk.GlobalSlice(f32),
+    width: u32,
+    height: u32,
+    row_start: u32,
+    row_count: u32,
+    edge_gain: f32,
+    exposure: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+/// Push-constant root matching `benchmarks/gpu_kernels_src/hetero/hetero_cosine_sim.zest` (80 B).
+pub const CosineSimPush = extern struct {
+    q: gk.ConstGlobalSlice(f32),
+    d: gk.ConstGlobalSlice(f32),
+    scores: gk.GlobalSlice(f32),
+    num_queries: u32,
+    num_docs: u32,
+    dim: u32,
+    row_start: u32,
+    row_count: u32,
+    eps: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+/// Push-constant root matching `benchmarks/gpu_kernels_src/hetero/hetero_stencil_2d.zest` (64 B).
+pub const Stencil2dPush = extern struct {
+    src: gk.ConstGlobalSlice(f32),
+    dst: gk.GlobalSlice(f32),
+    width: u32,
+    height: u32,
+    row_start: u32,
+    row_count: u32,
+    c0: f32,
+    c1: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+/// Push-constant root matching `benchmarks/gpu_kernels_src/hetero/hetero_mel_proj.zest` (104 B).
+pub const MelProjPush = extern struct {
+    power: gk.ConstGlobalSlice(f32),
+    mel_w: gk.ConstGlobalSlice(f32),
+    enc_scale: gk.ConstGlobalSlice(f32),
+    enc_bias: gk.ConstGlobalSlice(f32),
+    out: gk.GlobalSlice(f32),
+    n_frames: u32,
+    n_freqs: u32,
+    n_mels: u32,
+    row_start: u32,
+    row_count: u32,
+    _pad0: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(ImgFilterPush) != 64) @compileError("ImgFilterPush must be 64 bytes");
+    if (@sizeOf(CosineSimPush) != 80) @compileError("CosineSimPush must be 80 bytes");
+    if (@sizeOf(Stencil2dPush) != 64) @compileError("Stencil2dPush must be 64 bytes");
+    if (@sizeOf(MelProjPush) != 104) @compileError("MelProjPush must be 104 bytes");
+}
+
+// ============================================================================
+// 3. Deterministic Generators & Verification Helpers
+// ============================================================================
+
+/// Xorshift64* step for fast deterministic test inputs without OS entropy calls.
+pub inline fn xorshift64(state: *u64) u64 {
+    var x = state.*;
+    if (x == 0) x = 0x9e37_79b9_7f4a_7c15;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    state.* = x;
+    return x *% 0x2545_f491_4f6c_dd1d;
+}
+
+/// Fills `buf` with deterministic positive FP32 values in `[0.0, max_val]`.
+pub fn fillPositiveF32(buf: []f32, seed: u64, max_val: f32) void {
+    var s: u64 = seed;
+    for (buf) |*v| {
+        const u: f32 = @floatFromInt(@as(u32, @truncate(xorshift64(&s) & 0xFFFF)));
+        v.* = (u / 65535.0) * max_val;
+    }
+}
+
+/// Fills `buf` with deterministic signed FP32 values in `[-0.5, 0.5]`.
+pub fn fillSignedF32(buf: []f32, seed: u64) void {
+    var s: u64 = seed;
+    for (buf) |*v| {
+        const u: f32 = @floatFromInt(@as(u32, @truncate(xorshift64(&s) & 0xFFFF)));
+        v.* = (u / 65535.0) - 0.5;
+    }
+}
+
+/// Fills `buf` with deterministic IEEE-754 binary16 weights in `[-0.25, 0.25]`.
+pub fn fillDeterministicF16(buf: []u16, seed: u64) void {
+    var s: u64 = seed;
+    for (buf) |*v| {
+        const u: f32 = @floatFromInt(@as(u32, @truncate(xorshift64(&s) & 0xFFFF)));
+        const f: f32 = ((u / 65535.0) - 0.5) * 0.5;
+        v.* = @bitCast(@as(f16, @floatCast(f)));
+    }
+}
+
+/// Verifies every element of `got` is finite and within `tol` of `ref`, returning `max_abs_err`.
+pub fn checkMaxAbsErr(got: []const f32, ref: []const f32, tol: f64) !f64 {
+    if (got.len != ref.len) return error.LengthMismatch;
+    var max_err: f64 = 0.0;
+    for (got, ref) |g, r| {
+        if (!std.math.isFinite(g) or !std.math.isFinite(r)) return error.NonFiniteOutput;
+        const err = @abs(@as(f64, g) - @as(f64, r));
+        if (err > max_err) max_err = err;
+    }
+    if (max_err > tol) return error.ParityMismatch;
+    return max_err;
+}
+
+/// Scans `buf` ensuring every single element is finite (catches untouched `NaN`-poisoned slots).
+pub fn assertAllFinite(buf: []const f32) !void {
+    for (buf) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteOutput;
+    }
+}
+
+/// Verifies that for every query row `q in 0..num_queries`, the argmax doc ID of `got`
+/// matches the argmax doc ID of `ref` (tie-breaking by lowest index).
+///
+/// Why near-tie tolerance: Across hundreds of thousands of uniform-random queries x 4096
+/// docs in overnight soaks, two independent docs can legitimately land within ~2e-7 ULP
+/// of each other so GPU FMA and CPU AVX2 break the tie oppositely. When `best_gi != best_ri`,
+/// permits the tie-break ONLY if BOTH `|got[best_gi] - got[best_ri]| <= 1e-5` AND
+/// `|ref[best_gi] - ref[best_ri]| <= 1e-5`; any real Top-1 error (> 1e-5 on either side)
+/// still fails immediately with `error.Top1Mismatch`.
+pub fn verifyTop1Matches(
+    got: []const f32,
+    ref: []const f32,
+    num_queries: u32,
+    num_docs: u32,
+) !void {
+    const nq: usize = num_queries;
+    const nd: usize = num_docs;
+    if (got.len < nq * nd or ref.len < nq * nd) return error.LengthMismatch;
+    if (nd == 0) return;
+    const tie_tol: f64 = 1e-5;
+    for (0..nq) |q| {
+        const base = q * nd;
+        var best_g: f32 = -std.math.inf(f32);
+        var best_gi: usize = 0;
+        var best_r: f32 = -std.math.inf(f32);
+        var best_ri: usize = 0;
+        for (0..nd) |d| {
+            const gv = got[base + d];
+            const rv = ref[base + d];
+            if (!std.math.isFinite(gv) or !std.math.isFinite(rv)) return error.NonFiniteOutput;
+            if (gv > best_g) {
+                best_g = gv;
+                best_gi = d;
+            }
+            if (rv > best_r) {
+                best_r = rv;
+                best_ri = d;
+            }
+        }
+        if (best_gi != best_ri) {
+            const got_gap = @abs(@as(f64, got[base + best_gi]) - @as(f64, got[base + best_ri]));
+            const ref_gap = @abs(@as(f64, ref[base + best_gi]) - @as(f64, ref[base + best_ri]));
+            if (got_gap > tie_tol or ref_gap > tie_tol) return error.Top1Mismatch;
+        }
+    }
+}
+
+/// Writes a deterministic 64-byte cache-line seam canary pattern (salted by `epoch_tag`).
+///
+/// Why: Placed directly on the 64-byte boundary separating GPU-owned and CPU-owned regions
+/// of a single zero-copy UMA slab so any false-sharing overwrite or cache-flush clobbering
+/// is caught immediately with zero ambiguity.
+pub fn writeSeamCanary(canary: []u32, epoch_tag: u32) void {
+    for (canary, 0..) |*slot, i| {
+        const idx_u32: u32 = @intCast(i);
+        slot.* = (epoch_tag ^ 0xa5a5_5a5a) +% (idx_u32 *% 0x9e37_79b9);
+    }
+}
+
+/// Computes throughput-balanced GPU share percentage `clamp(round(100 * cpu_ms / (gpu_ms + cpu_ms)), 50, 90)`.
+///
+/// Why: On a unified-memory APU where GPU/CPU throughput ratios vary wildly across workloads
+/// (e.g. ~3.5x on 4K RGBA tone-mapping vs ~1.6x on 2048^3 GEMM), matching the split to
+/// `gpu_rate / (gpu_rate + cpu_rate)` keeps both engines finishing simultaneously instead of
+/// letting the slower engine become a straggler. Falls back to `65%` if inputs are non-positive.
+pub fn computeRooflineGpuSharePct(gpu_ms: f64, cpu_ms: f64) u8 {
+    if (!std.math.isFinite(gpu_ms) or !std.math.isFinite(cpu_ms) or gpu_ms <= 0.0 or cpu_ms <= 0.0) {
+        return 65;
+    }
+    const raw = (100.0 * cpu_ms) / (gpu_ms + cpu_ms);
+    const rounded: i64 = @intFromFloat(raw + 0.5);
+    if (rounded < 50) return 50;
+    if (rounded > 90) return 90;
+    return @intCast(rounded);
+}
+
+/// Returns `true` iff `byte_offset` lies on an exact 64-byte x86/AMD cache-line boundary.
+pub inline fn isCacheLineAligned(byte_offset: usize) bool {
+    return (byte_offset & 63) == 0;
+}
+
+/// Validates that any active GPU/CPU split boundary falls on an exact 64-byte cache line.
+///
+/// Why: When either `gpu_rows == 0` (CPU-only) or `cpu_rows == 0` (GPU-only), no shared
+/// cache-line boundary exists between engines (even on odd frames like `3853 x 2177`), so
+/// alignment is only required when BOTH engines write concurrently to the same output slab.
+pub fn validateSplitSeamAlignment(split: schedule.RowSplit, row_bytes: usize) !void {
+    if (split.gpu_rows > 0 and split.cpu_rows > 0) {
+        const seam_bytes = @as(usize, split.gpu_rows) * row_bytes;
+        if (!isCacheLineAligned(seam_bytes)) return error.MisalignedSeam;
+    }
+}
+
+/// Builds an independent-domain hybrid `HeteroPlan` assigning domain 0 (dense GPU stencil)
+/// and domain 1 (irregular CPU CSR SpMV) to execute concurrently regardless of `--gpu-share-pct`.
+pub fn makeHybridDomainPlan(cpu_threads: u32) schedule.HeteroPlan {
+    return .{
+        .target = .hetero_split,
+        .gpu_share_pct = 50,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .compute_bound,
+        .cpu_threads = @intCast(@min(@max(cpu_threads, 1), 64)),
+    };
+}
+
+/// Verifies every word of a 64-byte seam canary matches `writeSeamCanary(..., epoch_tag)`.
+pub fn verifySeamCanary(canary: []const u32, epoch_tag: u32) !void {
+    for (canary, 0..) |val, i| {
+        const idx_u32: u32 = @intCast(i);
+        const expected = (epoch_tag ^ 0xa5a5_5a5a) +% (idx_u32 *% 0x9e37_79b9);
+        if (val != expected) return error.SeamCorruption;
+    }
+}
+
+// ============================================================================
+// 4. Real-World Pillar CPU Row Processors (Zero-LLVM, Zero-Allocation)
+// ============================================================================
+
+/// ACES filmic tone-mapping curve clamped cleanly into `[0.0, 1.0]`.
+pub inline fn acesToneMap(v_in: f32) f32 {
+    const x: f32 = if (v_in > 0.0) v_in else 0.0;
+    const num = x * (2.51 * x + 0.03);
+    const den = x * (2.43 * x + 0.59) + 0.14;
+    const y = num / den;
+    if (y < 0.0) return 0.0;
+    if (y > 1.0) return 1.0;
+    return y;
+}
+
+/// Computes total KFD dispatch work-items `{ ceil(width/16)*256, ceil(row_count/16), 1 }`
+/// matching the `16x16` LDS halo-tiled `256x1x1` workgroup in `hetero_img_filter.zest`.
+/// Returns `error.GridOverflow` if `ceil(width / 16) * 256` exceeds `u32`.
+pub inline fn imgFilterGridDims(width: u32, row_count: u32) error{GridOverflow}![3]u32 {
+    if (width == 0 or row_count == 0) return .{ 0, 0, 1 };
+    const gx = (width - 1) / 16 + 1;
+    const gy = (row_count - 1) / 16 + 1;
+    const grid_x = std.math.mul(u32, gx, 256) catch return error.GridOverflow;
+    return .{ grid_x, gy, 1 };
+}
+
+const Vec4f = @Vector(4, f32);
+
+inline fn loadRgba(row: []const f32, off: usize) Vec4f {
+    return row[off..][0..4].*;
+}
+
+inline fn storeRgba(row: []f32, off: usize, v: Vec4f) void {
+    const arr: [4]f32 = v;
+    row[off..][0..4].* = arr;
+}
+
+/// Vectorized 4-lane ACES filmic tone-mapping curve clamped into `[0.0, 1.0]`.
+inline fn acesToneMapV4(v_in: Vec4f) Vec4f {
+    const zero: Vec4f = @splat(0.0);
+    const one: Vec4f = @splat(1.0);
+    const x: Vec4f = @max(v_in, zero);
+    const c251: Vec4f = @splat(2.51);
+    const c003: Vec4f = @splat(0.03);
+    const c243: Vec4f = @splat(2.43);
+    const c059: Vec4f = @splat(0.59);
+    const c014: Vec4f = @splat(0.14);
+    const num = x * (c251 * x + c003);
+    const den = x * (c243 * x + c059) + c014;
+    const y = num / den;
+    return @min(@max(y, zero), one);
+}
+
+/// Evaluates the 3x3 Gaussian blur + Sobel edge + ACES tone-map for one RGBA pixel, preserving alpha.
+inline fn filterPixelRgbaV4(
+    tl: Vec4f,
+    tc: Vec4f,
+    tr: Vec4f,
+    ml: Vec4f,
+    mc: Vec4f,
+    mr: Vec4f,
+    bl: Vec4f,
+    bc: Vec4f,
+    br: Vec4f,
+    eg_v: Vec4f,
+    exp_v: Vec4f,
+    inv16_v: Vec4f,
+) Vec4f {
+    const row_top = tl + (tc + tc) + tr;
+    const row_mid = (ml + ml) + ((mc + mc) + (mc + mc)) + (mr + mr);
+    const row_bot = bl + (bc + bc) + br;
+    const blur = (row_top + row_mid + row_bot) * inv16_v;
+    const gx = (tr - tl) + ((mr + mr) - (ml + ml)) + (br - bl);
+    const gy = row_bot - row_top;
+    const edge = @sqrt(gx * gx + gy * gy);
+    const blended = (blur + eg_v * edge) * exp_v;
+    var out_arr: [4]f32 = acesToneMapV4(blended);
+    const mc_arr: [4]f32 = mc;
+    // Preserve source alpha verbatim regardless of RGB blur/edge/ACES clamping.
+    out_arr[3] = mc_arr[3];
+    return out_arr;
+}
+
+/// Pillar 1 CPU kernel: SIMD `@Vector(4, f32)` RGBA 2D 3x3 Gaussian blur + Sobel edge
+/// blend + ACES filmic tone-map over row-major FP32 RGBA rows `[row_start .. row_start + row_count)`.
+///
+/// Why: AoS RGBA pixels (`[4]f32`) map directly onto one 128-bit `@Vector(4, f32)` register,
+/// processing R, G, B, and A in parallel with a 3-column sliding window (3 vector loads per
+/// interior pixel instead of 27 scalar loads) for coalesced cache-line throughput.
+///
+/// Matches `benchmarks/gpu_kernels_src/hetero/hetero_img_filter.zest` formula-for-formula,
+/// clamping borders against the full `width x height` frame so GPU and CPU row slices join
+/// seamlessly across arbitrary odd image dimensions (e.g. `3853 x 2177`).
+pub noinline fn imgFilterCpuRows(
+    src: []const f32,
+    dst: []f32,
+    width: u32,
+    height: u32,
+    row_start: u32,
+    row_count: u32,
+    edge_gain: f32,
+    exposure: f32,
+) void {
+    if (width == 0 or height == 0 or row_count == 0) return;
+    const w: usize = width;
+    const h: usize = height;
+    const row_stride: usize = w * 4;
+    const y_begin: usize = row_start;
+    const y_end: usize = @min(y_begin + @as(usize, row_count), h);
+
+    const eg_v: Vec4f = @splat(edge_gain);
+    const exp_v: Vec4f = @splat(exposure);
+    const inv16_v: Vec4f = @splat(1.0 / 16.0);
+
+    var y = y_begin;
+    while (y < y_end) : (y += 1) {
+        const y0: usize = if (y > 0) y - 1 else 0;
+        const y2: usize = if (y + 1 < h) y + 1 else h - 1;
+        const r0 = src[y0 * row_stride ..][0..row_stride];
+        const r1 = src[y * row_stride ..][0..row_stride];
+        const r2 = src[y2 * row_stride ..][0..row_stride];
+        const ro = dst[y * row_stride ..][0..row_stride];
+
+        // Prime sliding 3x3 RGBA window at left border (x = 0, clamped to col 0).
+        var tc = loadRgba(r0, 0);
+        var mc = loadRgba(r1, 0);
+        var bc = loadRgba(r2, 0);
+        var tl = tc;
+        var ml = mc;
+        var bl = bc;
+
+        if (w == 1) {
+            storeRgba(ro, 0, filterPixelRgbaV4(tl, tc, tc, ml, mc, mc, bl, bc, bc, eg_v, exp_v, inv16_v));
+            continue;
+        }
+
+        var tr = loadRgba(r0, 4);
+        var mr = loadRgba(r1, 4);
+        var br = loadRgba(r2, 4);
+        storeRgba(ro, 0, filterPixelRgbaV4(tl, tc, tr, ml, mc, mr, bl, bc, br, eg_v, exp_v, inv16_v));
+
+        // Branch-free interior pixels x in [1 .. w - 1): 3 vector loads per pixel.
+        var base: usize = 4;
+        const interior_end: usize = (w - 1) * 4;
+        while (base < interior_end) : (base += 4) {
+            tl = tc;
+            ml = mc;
+            bl = bc;
+            tc = tr;
+            mc = mr;
+            bc = br;
+            const nr = base + 4;
+            tr = loadRgba(r0, nr);
+            mr = loadRgba(r1, nr);
+            br = loadRgba(r2, nr);
+            storeRgba(ro, base, filterPixelRgbaV4(tl, tc, tr, ml, mc, mr, bl, bc, br, eg_v, exp_v, inv16_v));
+        }
+
+        // Right border pixel (x = w - 1, clamped to col w - 1).
+        tl = tc;
+        ml = mc;
+        bl = bc;
+        tc = tr;
+        mc = mr;
+        bc = br;
+        storeRgba(ro, interior_end, filterPixelRgbaV4(tl, tc, tr, ml, mc, mr, bl, bc, br, eg_v, exp_v, inv16_v));
+    }
+}
+
+/// Precomputes inverse L2 norms `inv_norms[i] = 1.0 / sqrt(max(||V[i]||^2, eps))` for all
+/// `num_vecs` rows of `vecs[num_vecs x dim]`.
+///
+/// Why: Computing corpus inverse norms once per wave eliminates `B * num_docs` redundant
+/// `sqrt`/`div` and `d*d` FMA operations during Pillar 2 cosine-similarity scoring.
+pub noinline fn computeInvNorms(
+    vecs: []const f32,
+    inv_norms: []f32,
+    num_vecs: u32,
+    dim: u32,
+    eps: f32,
+) void {
+    const nv: usize = num_vecs;
+    const du: usize = dim;
+    var i: usize = 0;
+    while (i < nv) : (i += 1) {
+        const row = vecs[i * du ..][0..du];
+        var s0: f32 = 0.0;
+        var s1: f32 = 0.0;
+        var k: usize = 0;
+        while (k + 2 <= du) : (k += 2) {
+            const v0 = row[k];
+            const v1 = row[k + 1];
+            s0 = @mulAdd(f32, v0, v0, s0);
+            s1 = @mulAdd(f32, v1, v1, s1);
+        }
+        if (k < du) s0 = @mulAdd(f32, row[k], row[k], s0);
+        const s = s0 + s1;
+        inv_norms[i] = 1.0 / @sqrt(if (s > eps) s else eps);
+    }
+}
+
+/// 7-way K-unrolled stride-1 vectorizable FMA micro-kernel accumulating `q_row[0..kc] * d_panel`
+/// into `out_tile[0..bn]`.
+///
+/// Why: `out_tile` plus `7` rows of `d_panel` uses exactly 8 distinct load bases, matching
+/// ZestSSA `vec_loop`'s `MAX_LOAD_BASES = 8` so the inner `j` loop auto-vectorizes directly
+/// into 256-bit AVX2 `vfmadd231ps` with zero register spills and zero backend fallback.
+noinline fn cosineTileK7(
+    out_tile: []f32,
+    d_panel: []const f32,
+    q_row: []const f32,
+    bn: usize,
+    b_stride: usize,
+    kc_len: usize,
+) void {
+    var kk: usize = 0;
+    while (kk + 7 <= kc_len) : (kk += 7) {
+        const a0 = q_row[kk + 0];
+        const a1 = q_row[kk + 1];
+        const a2 = q_row[kk + 2];
+        const a3 = q_row[kk + 3];
+        const a4 = q_row[kk + 4];
+        const a5 = q_row[kk + 5];
+        const a6 = q_row[kk + 6];
+        const b0 = d_panel[(kk + 0) * b_stride ..][0..bn];
+        const b1 = d_panel[(kk + 1) * b_stride ..][0..bn];
+        const b2 = d_panel[(kk + 2) * b_stride ..][0..bn];
+        const b3 = d_panel[(kk + 3) * b_stride ..][0..bn];
+        const b4 = d_panel[(kk + 4) * b_stride ..][0..bn];
+        const b5 = d_panel[(kk + 5) * b_stride ..][0..bn];
+        const b6 = d_panel[(kk + 6) * b_stride ..][0..bn];
+        var j: usize = 0;
+        while (j < bn) : (j += 1) {
+            var acc = out_tile[j];
+            acc = @mulAdd(f32, a0, b0[j], acc);
+            acc = @mulAdd(f32, a1, b1[j], acc);
+            acc = @mulAdd(f32, a2, b2[j], acc);
+            acc = @mulAdd(f32, a3, b3[j], acc);
+            acc = @mulAdd(f32, a4, b4[j], acc);
+            acc = @mulAdd(f32, a5, b5[j], acc);
+            acc = @mulAdd(f32, a6, b6[j], acc);
+            out_tile[j] = acc;
+        }
+    }
+    while (kk < kc_len) : (kk += 1) {
+        const a0 = q_row[kk];
+        const b0 = d_panel[kk * b_stride ..][0..bn];
+        var j: usize = 0;
+        while (j < bn) : (j += 1) {
+            out_tile[j] = @mulAdd(f32, a0, b0[j], out_tile[j]);
+        }
+    }
+}
+
+/// Pillar 2 fast AVX2 CPU kernel: L2-normalized dense cosine similarity using precomputed
+/// corpus `inv_norm_d[0..num_docs]` and cache-blocked transposed `D` stack panels (`56 x 128`).
+///
+/// Why: Packing `D[d0..d0+bn, k0..k0+kc]^T` into a 28 KiB L1-resident stack panel converts
+/// `Q * D^T` into a stride-1 AVX2 FMA kernel (`cosineTileK7`) with zero heap allocation and
+/// zero redundant `||D[d]||` norm calculations, delivering ~5-8x higher CPU throughput than
+/// scalar per-doc dot products while matching `hetero_cosine_sim.zest` to `< 1e-5`.
+pub noinline fn cosineSimCpuRowsWithNorms(
+    q: []const f32,
+    d: []const f32,
+    inv_norm_d: []const f32,
+    scores: []f32,
+    num_queries: u32,
+    num_docs: u32,
+    dim: u32,
+    row_start: u32,
+    row_count: u32,
+    eps: f32,
+) void {
+    if (num_queries == 0 or num_docs == 0 or dim == 0 or row_count == 0) return;
+    const nq: usize = num_queries;
+    const nd: usize = num_docs;
+    const du: usize = dim;
+    const q_begin: usize = row_start;
+    const q_end: usize = @min(q_begin + @as(usize, row_count), nq);
+    if (q_begin >= q_end) return;
+
+    const bk: usize = 56; // 8 * 7 (matches cosineTileK7)
+    const bn_max: usize = 128; // 56 * 128 * 4 = 28 KiB L1-resident stack panel
+    var d_panel: [bk * bn_max]f32 = @splat(0.0);
+
+    // Zero owned score rows before K-blocked accumulation.
+    @memset(scores[q_begin * nd .. q_end * nd], 0.0);
+
+    var d0: usize = 0;
+    while (d0 < nd) : (d0 += bn_max) {
+        const bn = @min(bn_max, nd - d0);
+        var k0: usize = 0;
+        while (k0 < du) : (k0 += bk) {
+            const kc = @min(bk, du - k0);
+            // Transpose D[d0..d0+bn, k0..k0+kc] -> d_panel[kk * bn + jj]
+            var jj: usize = 0;
+            while (jj < bn) : (jj += 1) {
+                const d_row = d[(d0 + jj) * du + k0 ..][0..kc];
+                var kk: usize = 0;
+                while (kk < kc) : (kk += 1) {
+                    d_panel[kk * bn + jj] = d_row[kk];
+                }
+            }
+            var qi = q_begin;
+            while (qi < q_end) : (qi += 1) {
+                const q_sub = q[qi * du + k0 ..][0..kc];
+                const out_tile = scores[qi * nd + d0 ..][0..bn];
+                cosineTileK7(out_tile, &d_panel, q_sub, bn, bn, kc);
+            }
+        }
+    }
+
+    // Scale accumulated dot products by inv_norm_q[q] * inv_norm_d[d] (stride-1 vectorizable).
+    var qi = q_begin;
+    while (qi < q_end) : (qi += 1) {
+        const q_row = q[qi * du ..][0..du];
+        var sq0: f32 = 0.0;
+        var sq1: f32 = 0.0;
+        var k: usize = 0;
+        while (k + 2 <= du) : (k += 2) {
+            sq0 = @mulAdd(f32, q_row[k], q_row[k], sq0);
+            sq1 = @mulAdd(f32, q_row[k + 1], q_row[k + 1], sq1);
+        }
+        if (k < du) sq0 = @mulAdd(f32, q_row[k], q_row[k], sq0);
+        const sq = sq0 + sq1;
+        const inv_q = 1.0 / @sqrt(if (sq > eps) sq else eps);
+        const out_row = scores[qi * nd ..][0..nd];
+        var di: usize = 0;
+        while (di < nd) : (di += 1) {
+            out_row[di] = out_row[di] * inv_q * inv_norm_d[di];
+        }
+    }
+}
+
+/// Pillar 2 CPU kernel: L2-normalized dense cosine similarity
+/// `scores[q, d] = dot(Q[q], D[d]) / (sqrt(max(||Q[q]||^2, eps)) * sqrt(max(||D[d]||^2, eps)))`
+/// for query rows `[row_start .. row_start + row_count)` against corpus `D[num_docs x dim]`.
+///
+/// Processes 4 query rows concurrently per corpus doc `D[d]` to cut DDR4 corpus reads and
+/// `||D[d]||` norm calculations by 4x while keeping all accumulators in registers with zero
+/// ZestSSA backend fallback.
+pub noinline fn cosineSimCpuRows(
+    q: []const f32,
+    d: []const f32,
+    scores: []f32,
+    num_queries: u32,
+    num_docs: u32,
+    dim: u32,
+    row_start: u32,
+    row_count: u32,
+    eps: f32,
+) void {
+    if (num_queries == 0 or num_docs == 0 or dim == 0 or row_count == 0) return;
+    const nq: usize = num_queries;
+    const nd: usize = num_docs;
+    const du: usize = dim;
+    const q_begin: usize = row_start;
+    const q_end: usize = @min(q_begin + @as(usize, row_count), nq);
+
+    var qi = q_begin;
+    while (qi + 4 <= q_end) : (qi += 4) {
+        const q0 = q[(qi + 0) * du ..][0..du];
+        const q1 = q[(qi + 1) * du ..][0..du];
+        const q2 = q[(qi + 2) * du ..][0..du];
+        const q3 = q[(qi + 3) * du ..][0..du];
+        var nq0: f32 = 0.0;
+        var nq1: f32 = 0.0;
+        var nq2: f32 = 0.0;
+        var nq3: f32 = 0.0;
+        var k: usize = 0;
+        while (k < du) : (k += 1) {
+            nq0 = @mulAdd(f32, q0[k], q0[k], nq0);
+            nq1 = @mulAdd(f32, q1[k], q1[k], nq1);
+            nq2 = @mulAdd(f32, q2[k], q2[k], nq2);
+            nq3 = @mulAdd(f32, q3[k], q3[k], nq3);
+        }
+        const inv_q0 = 1.0 / @sqrt(if (nq0 > eps) nq0 else eps);
+        const inv_q1 = 1.0 / @sqrt(if (nq1 > eps) nq1 else eps);
+        const inv_q2 = 1.0 / @sqrt(if (nq2 > eps) nq2 else eps);
+        const inv_q3 = 1.0 / @sqrt(if (nq3 > eps) nq3 else eps);
+
+        const o0_off = (qi + 0) * nd;
+        const o1_off = (qi + 1) * nd;
+        const o2_off = (qi + 2) * nd;
+        const o3_off = (qi + 3) * nd;
+
+        var di: usize = 0;
+        while (di < nd) : (di += 1) {
+            const d_row = d[di * du ..][0..du];
+            var dot0: f32 = 0.0;
+            var dot1: f32 = 0.0;
+            var dot2: f32 = 0.0;
+            var dot3: f32 = 0.0;
+            var nd_acc: f32 = 0.0;
+            var kk: usize = 0;
+            while (kk + 2 <= du) : (kk += 2) {
+                const dv0 = d_row[kk];
+                const dv1 = d_row[kk + 1];
+                nd_acc = @mulAdd(f32, dv0, dv0, nd_acc);
+                nd_acc = @mulAdd(f32, dv1, dv1, nd_acc);
+                dot0 = @mulAdd(f32, q0[kk], dv0, dot0);
+                dot0 = @mulAdd(f32, q0[kk + 1], dv1, dot0);
+                dot1 = @mulAdd(f32, q1[kk], dv0, dot1);
+                dot1 = @mulAdd(f32, q1[kk + 1], dv1, dot1);
+                dot2 = @mulAdd(f32, q2[kk], dv0, dot2);
+                dot2 = @mulAdd(f32, q2[kk + 1], dv1, dot2);
+                dot3 = @mulAdd(f32, q3[kk], dv0, dot3);
+                dot3 = @mulAdd(f32, q3[kk + 1], dv1, dot3);
+            }
+            if (kk < du) {
+                const dv0 = d_row[kk];
+                nd_acc = @mulAdd(f32, dv0, dv0, nd_acc);
+                dot0 = @mulAdd(f32, q0[kk], dv0, dot0);
+                dot1 = @mulAdd(f32, q1[kk], dv0, dot1);
+                dot2 = @mulAdd(f32, q2[kk], dv0, dot2);
+                dot3 = @mulAdd(f32, q3[kk], dv0, dot3);
+            }
+            const inv_d = 1.0 / @sqrt(if (nd_acc > eps) nd_acc else eps);
+            scores[o0_off + di] = dot0 * inv_q0 * inv_d;
+            scores[o1_off + di] = dot1 * inv_q1 * inv_d;
+            scores[o2_off + di] = dot2 * inv_q2 * inv_d;
+            scores[o3_off + di] = dot3 * inv_q3 * inv_d;
+        }
+    }
+
+    while (qi < q_end) : (qi += 1) {
+        const q_row = q[qi * du ..][0..du];
+        var nq0: f32 = 0.0;
+        var nq1: f32 = 0.0;
+        var k: usize = 0;
+        while (k + 2 <= du) : (k += 2) {
+            const v0 = q_row[k];
+            const v1 = q_row[k + 1];
+            nq0 = @mulAdd(f32, v0, v0, nq0);
+            nq1 = @mulAdd(f32, v1, v1, nq1);
+        }
+        if (k < du) nq0 = @mulAdd(f32, q_row[k], q_row[k], nq0);
+        const nq_sum = nq0 + nq1;
+        const norm_q = @sqrt(if (nq_sum > eps) nq_sum else eps);
+        const out_row = scores[qi * nd ..][0..nd];
+
+        var di: usize = 0;
+        while (di < nd) : (di += 1) {
+            const d_row = d[di * du ..][0..du];
+            var dot0: f32 = 0.0;
+            var dot1: f32 = 0.0;
+            var nd0: f32 = 0.0;
+            var nd1: f32 = 0.0;
+            var kk: usize = 0;
+            while (kk + 2 <= du) : (kk += 2) {
+                const qv0 = q_row[kk];
+                const qv1 = q_row[kk + 1];
+                const dv0 = d_row[kk];
+                const dv1 = d_row[kk + 1];
+                dot0 = @mulAdd(f32, qv0, dv0, dot0);
+                dot1 = @mulAdd(f32, qv1, dv1, dot1);
+                nd0 = @mulAdd(f32, dv0, dv0, nd0);
+                nd1 = @mulAdd(f32, dv1, dv1, nd1);
+            }
+            if (kk < du) {
+                const qv0 = q_row[kk];
+                const dv0 = d_row[kk];
+                dot0 = @mulAdd(f32, qv0, dv0, dot0);
+                nd0 = @mulAdd(f32, dv0, dv0, nd0);
+            }
+            const nd_sum = nd0 + nd1;
+            const norm_d = @sqrt(if (nd_sum > eps) nd_sum else eps);
+            out_row[di] = (dot0 + dot1) / (norm_q * norm_d);
+        }
+    }
+}
+
+/// Pillar 3 CPU kernel A: 5-point 2D Jacobi heat-diffusion stencil over rows
+/// `[row_start .. row_start + row_count)` with clamped domain borders.
+///
+/// Inner interior columns `1 .. width - 1` have zero boundary branches so ZestSSA's
+/// auto-vectorizer emits straight-line SIMD FMA loads/stores across every row.
+pub noinline fn stencil2dCpuRows(
+    src: []const f32,
+    dst: []f32,
+    width: u32,
+    height: u32,
+    row_start: u32,
+    row_count: u32,
+    c0: f32,
+    c1: f32,
+) void {
+    if (width == 0 or height == 0 or row_count == 0) return;
+    const w: usize = width;
+    const h: usize = height;
+    const y_begin: usize = row_start;
+    const y_end: usize = @min(y_begin + @as(usize, row_count), h);
+
+    var y = y_begin;
+    while (y < y_end) : (y += 1) {
+        const yu: usize = if (y > 0) y - 1 else 0;
+        const yd: usize = if (y + 1 < h) y + 1 else h - 1;
+        const r_up = src[yu * w ..][0..w];
+        const r_mid = src[y * w ..][0..w];
+        const r_dn = src[yd * w ..][0..w];
+        const r_out = dst[y * w ..][0..w];
+
+        if (w == 1) {
+            r_out[0] = c0 * r_mid[0] + c1 * (r_up[0] + r_dn[0] + r_mid[0] + r_mid[0]);
+            continue;
+        }
+        // Left boundary x = 0
+        r_out[0] = c0 * r_mid[0] + c1 * (r_up[0] + r_dn[0] + r_mid[0] + r_mid[1]);
+        // Branch-free interior [1 .. w - 1)
+        var x: usize = 1;
+        while (x + 1 < w) : (x += 1) {
+            const neigh = (r_up[x] + r_dn[x]) + (r_mid[x - 1] + r_mid[x + 1]);
+            r_out[x] = @mulAdd(f32, c1, neigh, c0 * r_mid[x]);
+        }
+        // Right boundary x = w - 1
+        r_out[w - 1] = c0 * r_mid[w - 1] + c1 * (r_up[w - 1] + r_dn[w - 1] + r_mid[w - 2] + r_mid[w - 1]);
+    }
+}
+
+/// Builds a deterministic irregular sparse CSR matrix (`n_rows x n_cols`) with `nnz_per_row`
+/// non-zeros per row for Pillar 3 simultaneous CPU-sparse + GPU-dense physics execution.
+pub fn buildDeterministicCsr(
+    row_ptr: []u32,
+    col_idx: []u32,
+    vals: []f32,
+    n_rows: u32,
+    n_cols: u32,
+    nnz_per_row: u32,
+    seed: u64,
+) void {
+    var s: u64 = seed;
+    var cursor: u32 = 0;
+    for (0..n_rows) |r| {
+        row_ptr[r] = cursor;
+        for (0..nnz_per_row) |_| {
+            const col: u32 = @intCast(xorshift64(&s) % @as(u64, n_cols));
+            const u: f32 = @floatFromInt(@as(u32, @truncate(xorshift64(&s) & 0xFFFF)));
+            col_idx[cursor] = col;
+            vals[cursor] = ((u / 65535.0) - 0.5) * 0.5;
+            cursor += 1;
+        }
+    }
+    row_ptr[n_rows] = cursor;
+}
+
+/// Pillar 3 CPU kernel B: irregular sparse CSR matrix-vector multiply `y[r] = sum(A[r, c] * x[c])`
+/// for rows `[row_start .. row_start + row_count)`.
+pub noinline fn csrSpmvCpuRows(
+    row_ptr: []const u32,
+    col_idx: []const u32,
+    vals: []const f32,
+    x: []const f32,
+    y: []f32,
+    row_start: u32,
+    row_count: u32,
+) void {
+    if (row_count == 0) return;
+    const r_begin: usize = row_start;
+    const r_end: usize = r_begin + @as(usize, row_count);
+    var r = r_begin;
+    while (r < r_end) : (r += 1) {
+        const p0: usize = row_ptr[r];
+        const p1: usize = row_ptr[r + 1];
+        var acc: f32 = 0.0;
+        var p = p0;
+        while (p < p1) : (p += 1) {
+            acc = @mulAdd(f32, vals[p], x[col_idx[p]], acc);
+        }
+        y[r] = acc;
+    }
+}
+
+/// Branch-free IEEE-754 range-reduced `ln(1 + max(0, x))` accurate to `< 2e-7` over `[0, 1e6]`.
+///
+/// Why: Identical polynomial implementation runs on BOTH AMDGCN `gfx90c` GPU kernels
+/// (where `@log` is not a primitive ZestSSA AMDGCN opcode) and CPU AVX2 workers, giving
+/// `< 1e-6` cross-engine parity with zero lookup tables and zero spills.
+pub inline fn fastLog1p(x_in: f32) f32 {
+    const x: f32 = if (x_in > 0.0) x_in else 0.0;
+    const y: f32 = 1.0 + x;
+    const bits: u32 = @bitCast(y);
+    // Reduce into m in [sqrt(0.5), sqrt(2)] so |u| = |(m-1)/(m+1)| <= 0.171573.
+    const adj: u32 = bits -% 0x3f35_04f3;
+    const exp_i: i32 = @as(i32, @bitCast(adj)) >> 23;
+    const m_bits: u32 = (adj & 0x007f_ffff) +% 0x3f35_04f3;
+    const m: f32 = @bitCast(m_bits);
+    const u: f32 = (m - 1.0) / (m + 1.0);
+    const u_sq: f32 = u * u;
+    const poly: f32 = 1.0 + u_sq * (0.333333343 + u_sq * (0.200000003 + u_sq * 0.142857149));
+    const ln_m: f32 = 2.0 * u * poly;
+    return @as(f32, @floatFromInt(exp_i)) * 0.6931471805599453 + ln_m;
+}
+
+/// Pillar 4 CPU kernel: Whisper-style log-mel filterbank + affine encoder projection
+/// `out[t, m] = fastLog1p(max(0, sum_k power[t, k] * mel_w[m, k])) * enc_scale[m] + enc_bias[m]`
+/// over audio frames `[row_start .. row_start + row_count)`.
+///
+/// Processes 4 audio frames concurrently per mel filter row `mel_w[m]` for 4x weight reuse
+/// and full dual-FMA pipeline occupancy with zero ZestSSA backend fallback.
+pub noinline fn melProjCpuRows(
+    power: []const f32,
+    mel_w: []const f32,
+    enc_scale: []const f32,
+    enc_bias: []const f32,
+    out: []f32,
+    n_frames: u32,
+    n_freqs: u32,
+    n_mels: u32,
+    row_start: u32,
+    row_count: u32,
+) void {
+    if (n_frames == 0 or n_freqs == 0 or n_mels == 0 or row_count == 0) return;
+    const nf: usize = n_frames;
+    const nfreq: usize = n_freqs;
+    const nm: usize = n_mels;
+    const t_begin: usize = row_start;
+    const t_end: usize = @min(t_begin + @as(usize, row_count), nf);
+
+    var t = t_begin;
+    while (t + 4 <= t_end) : (t += 4) {
+        const p0 = power[(t + 0) * nfreq ..][0..nfreq];
+        const p1 = power[(t + 1) * nfreq ..][0..nfreq];
+        const p2 = power[(t + 2) * nfreq ..][0..nfreq];
+        const p3 = power[(t + 3) * nfreq ..][0..nfreq];
+        const o0_off = (t + 0) * nm;
+        const o1_off = (t + 1) * nm;
+        const o2_off = (t + 2) * nm;
+        const o3_off = (t + 3) * nm;
+
+        var m: usize = 0;
+        while (m < nm) : (m += 1) {
+            const w_row = mel_w[m * nfreq ..][0..nfreq];
+            var a0: f32 = 0.0;
+            var a1: f32 = 0.0;
+            var a2: f32 = 0.0;
+            var a3: f32 = 0.0;
+            var k: usize = 0;
+            while (k + 2 <= nfreq) : (k += 2) {
+                const w0 = w_row[k];
+                const w1 = w_row[k + 1];
+                a0 = @mulAdd(f32, p0[k], w0, a0);
+                a0 = @mulAdd(f32, p0[k + 1], w1, a0);
+                a1 = @mulAdd(f32, p1[k], w0, a1);
+                a1 = @mulAdd(f32, p1[k + 1], w1, a1);
+                a2 = @mulAdd(f32, p2[k], w0, a2);
+                a2 = @mulAdd(f32, p2[k + 1], w1, a2);
+                a3 = @mulAdd(f32, p3[k], w0, a3);
+                a3 = @mulAdd(f32, p3[k + 1], w1, a3);
+            }
+            if (k < nfreq) {
+                const w0 = w_row[k];
+                a0 = @mulAdd(f32, p0[k], w0, a0);
+                a1 = @mulAdd(f32, p1[k], w0, a1);
+                a2 = @mulAdd(f32, p2[k], w0, a2);
+                a3 = @mulAdd(f32, p3[k], w0, a3);
+            }
+            const sc = enc_scale[m];
+            const bs = enc_bias[m];
+            out[o0_off + m] = @mulAdd(f32, fastLog1p(a0), sc, bs);
+            out[o1_off + m] = @mulAdd(f32, fastLog1p(a1), sc, bs);
+            out[o2_off + m] = @mulAdd(f32, fastLog1p(a2), sc, bs);
+            out[o3_off + m] = @mulAdd(f32, fastLog1p(a3), sc, bs);
+        }
+    }
+
+    while (t < t_end) : (t += 1) {
+        const p_row = power[t * nfreq ..][0..nfreq];
+        const o_row = out[t * nm ..][0..nm];
+        var m: usize = 0;
+        while (m < nm) : (m += 1) {
+            const w_row = mel_w[m * nfreq ..][0..nfreq];
+            var acc0: f32 = 0.0;
+            var acc1: f32 = 0.0;
+            var k: usize = 0;
+            while (k + 2 <= nfreq) : (k += 2) {
+                acc0 = @mulAdd(f32, p_row[k], w_row[k], acc0);
+                acc1 = @mulAdd(f32, p_row[k + 1], w_row[k + 1], acc1);
+            }
+            if (k < nfreq) acc0 = @mulAdd(f32, p_row[k], w_row[k], acc0);
+            const lm = fastLog1p(acc0 + acc1);
+            o_row[m] = @mulAdd(f32, lm, enc_scale[m], enc_bias[m]);
+        }
+    }
+}
+
+// ============================================================================
+// 5. Process Health, Thermal Safety Guard & Telemetry Formatters
+// ============================================================================
+
+/// Live process resource snapshot read from `/proc/self/status`, `/proc/self/fd`, and `/proc/self/maps`.
+pub const ProcHealth = struct {
+    threads: u32 = 0,
+    vm_rss_kb: u64 = 0,
+    fd_count: u32 = 0,
+    maps_count: u32 = 0,
+};
+
+/// Parses `Threads:` and `VmRSS:` fields from `/proc/self/status` text without allocations.
+pub fn parseProcStatus(text: []const u8) ProcHealth {
+    var out: ProcHealth = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "Threads:")) {
+            const val = std.mem.trim(u8, line["Threads:".len..], " \t");
+            out.threads = std.fmt.parseInt(u32, val, 10) catch 0;
+        } else if (std.mem.startsWith(u8, line, "VmRSS:")) {
+            const rest = std.mem.trim(u8, line["VmRSS:".len..], " \t");
+            const end_i = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+            out.vm_rss_kb = std.fmt.parseInt(u64, rest[0..end_i], 10) catch 0;
+        }
+    }
+    return out;
+}
+
+/// Parses `utime + stime` CPU jiffies (fields 14 & 15) from `/proc/self/stat`.
+///
+/// Handles process names (`comm`) containing spaces or parentheses by scanning from the
+/// rightmost `')'` per Linux `proc(5)` specification.
+pub fn parseProcStatCpuTicks(text: []const u8) ?u64 {
+    const close_paren = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    if (close_paren + 2 >= text.len) return null;
+    const after = std.mem.trim(u8, text[close_paren + 1 ..], " \t\r\n");
+    var it = std.mem.tokenizeScalar(u8, after, ' ');
+    // Field 3 is state (index 0 here); utime is field 14 (index 11), stime is field 15 (index 12).
+    var idx: usize = 0;
+    var utime: ?u64 = null;
+    var stime: ?u64 = null;
+    while (it.next()) |tok| : (idx += 1) {
+        if (idx == 11) {
+            utime = std.fmt.parseInt(u64, tok, 10) catch return null;
+        } else if (idx == 12) {
+            stime = std.fmt.parseInt(u64, tok, 10) catch return null;
+            break;
+        }
+    }
+    if (utime != null and stime != null) return utime.? + stime.?;
+    return null;
+}
+
+/// Parses active GPU SCLK in MHz from Linux `/sys/class/drm/card*/device/pp_dpm_sclk` text.
+///
+/// Guards `colon + 1 <= end_i` before slicing so malformed or unexpected sysfs lines never panic.
+pub fn parseDpmSclkMhz(text: []const u8) ?f64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOfScalar(u8, line, '*') == null) continue;
+        const end_i = std.mem.indexOf(u8, line, "Mhz") orelse continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (colon + 1 > end_i) continue;
+        const num_str = std.mem.trim(u8, line[colon + 1 .. end_i], " \t");
+        if (std.fmt.parseInt(u64, num_str, 10)) |mhz| {
+            return @floatFromInt(mhz);
+        } else |_| {}
+    }
+    return null;
+}
+
+/// Overnight thermal safety guard enforcing a hard temperature ceiling (default 90 C)
+/// with 5 C hysteresis and a hard consecutive-cooldown overheat abort ceiling.
+///
+/// Why: Once either `amdgpu` edge temp or `k10temp` CPU Tctl meets or exceeds `limit_c`,
+/// enters `.cooling` and stays in `.cooldown` until BOTH readings drop strictly below
+/// `limit_c - 5.0 C`. If temperature fails to recover after `max_consecutive_cooldowns`
+/// (12 x 10s = 2 minutes), returns `.abort_overheat` so an unattended soak shuts down
+/// cleanly instead of cooking the hardware. Missing sensors (`null`) never falsely trip.
+pub const ThermalGuard = struct {
+    pub const hysteresis_c: f64 = 5.0;
+    pub const max_consecutive_cooldowns: u32 = 12;
+
+    limit_c: f64,
+    state: ThermalState = .normal,
+    cooldown_events: u32 = 0,
+    consecutive_cooldowns: u32 = 0,
+    peak_gpu_c: f64 = 0.0,
+    peak_cpu_c: f64 = 0.0,
+
+    pub fn init(limit_c: f64) ThermalGuard {
+        return .{ .limit_c = limit_c };
+    }
+
+    pub fn evaluate(self: *ThermalGuard, gpu_temp_c: ?f64, cpu_temp_c: ?f64) ThermalAction {
+        var max_temp: ?f64 = null;
+        if (gpu_temp_c) |g| {
+            if (g > self.peak_gpu_c) self.peak_gpu_c = g;
+            max_temp = g;
+        }
+        if (cpu_temp_c) |c| {
+            if (c > self.peak_cpu_c) self.peak_cpu_c = c;
+            if (max_temp) |m| {
+                if (c > m) max_temp = c;
+            } else {
+                max_temp = c;
+            }
+        }
+        const cur = max_temp orelse {
+            self.state = .normal;
+            self.consecutive_cooldowns = 0;
+            return .proceed;
+        };
+
+        const threshold = switch (self.state) {
+            .normal => self.limit_c,
+            .cooling => self.limit_c - hysteresis_c,
+        };
+        if (cur >= threshold) {
+            self.state = .cooling;
+            self.cooldown_events += 1;
+            self.consecutive_cooldowns += 1;
+            if (self.consecutive_cooldowns >= max_consecutive_cooldowns) {
+                return .abort_overheat;
+            }
+            return .cooldown;
+        }
+        self.state = .normal;
+        self.consecutive_cooldowns = 0;
+        return .proceed;
+    }
+};
+
+/// Live zero-`munmap`, zero-FD-leak, & zero-ephemeral-thread invariant verifier for active KFD sessions.
+///
+/// Rejects invalid zero baselines (`error.InvalidBaseline`) so broken `/proc` reads cannot
+/// silently disable monitoring, and asserts that `threads`, `maps_count`, and `fd_count`
+/// remain strictly unchanged across every active KFD compute wave.
+pub const LeakMonitor = struct {
+    baseline: ProcHealth,
+    peak_rss_kb: u64,
+    checks_passed: u64 = 0,
+
+    pub fn init(baseline: ProcHealth) LeakMonitor {
+        return .{
+            .baseline = baseline,
+            .peak_rss_kb = baseline.vm_rss_kb,
+            .checks_passed = 0,
+        };
+    }
+
+    pub fn checkActiveKfd(self: *LeakMonitor, cur: ProcHealth) !void {
+        if (self.baseline.threads == 0 or self.baseline.maps_count == 0 or self.baseline.fd_count == 0) {
+            return error.InvalidBaseline;
+        }
+        if (cur.vm_rss_kb > self.peak_rss_kb) self.peak_rss_kb = cur.vm_rss_kb;
+        if (cur.threads != self.baseline.threads) return error.ThreadCountDrift;
+        if (cur.maps_count != self.baseline.maps_count) return error.MapsCountDrift;
+        if (cur.fd_count != self.baseline.fd_count) return error.FdCountDrift;
+        self.checks_passed += 1;
+    }
+};
+
+/// Structured telemetry record appended as one JSONL line after every completed wave.
+pub const WaveRecord = struct {
+    wave_idx: u64,
+    elapsed_s: f64,
+    pillar: PillarId,
+    status: WaveStatus,
+    gpu_ms: f64 = 0.0,
+    cpu_ms: f64 = 0.0,
+    hetero_ms: f64 = 0.0,
+    speedup_vs_gpu: f64 = 0.0,
+    max_err: f64 = 0.0,
+    ppt_w: ?f64 = null,
+    sclk_mhz: ?f64 = null,
+    gpu_temp_c: ?f64 = null,
+    cpu_temp_c: ?f64 = null,
+    health: ProcHealth = .{},
+    cooldown_events: u32 = 0,
+};
+
+fn fmtOptJsonF64(buf: []u8, val: ?f64) []const u8 {
+    if (val) |v| {
+        return std.fmt.bufPrint(buf, "{d:.2}", .{v}) catch "null";
+    }
+    return "null";
+}
+
+/// Formats one `WaveRecord` as a single newline-terminated JSONL line into `buf`.
+pub fn formatWaveJsonl(buf: []u8, rec: WaveRecord) std.fmt.BufPrintError![]u8 {
+    var b_ppt: [24]u8 = @splat(0);
+    var b_sclk: [24]u8 = @splat(0);
+    var b_gt: [24]u8 = @splat(0);
+    var b_ct: [24]u8 = @splat(0);
+    return std.fmt.bufPrint(
+        buf,
+        "{{\"wave\":{d},\"elapsed_s\":{d:.2},\"pillar\":\"{s}\",\"status\":\"{s}\"," ++
+            "\"gpu_ms\":{d:.3},\"cpu_ms\":{d:.3},\"hetero_ms\":{d:.3}," ++
+            "\"speedup_vs_gpu\":{d:.3},\"max_err\":{e:.3}," ++
+            "\"ppt_w\":{s},\"sclk_mhz\":{s},\"gpu_temp_c\":{s},\"cpu_temp_c\":{s}," ++
+            "\"threads\":{d},\"vm_rss_kb\":{d},\"fd_count\":{d},\"maps_count\":{d}," ++
+            "\"cooldown_events\":{d}}}\n",
+        .{
+            rec.wave_idx,
+            rec.elapsed_s,
+            @tagName(rec.pillar),
+            @tagName(rec.status),
+            rec.gpu_ms,
+            rec.cpu_ms,
+            rec.hetero_ms,
+            rec.speedup_vs_gpu,
+            rec.max_err,
+            fmtOptJsonF64(&b_ppt, rec.ppt_w),
+            fmtOptJsonF64(&b_sclk, rec.sclk_mhz),
+            fmtOptJsonF64(&b_gt, rec.gpu_temp_c),
+            fmtOptJsonF64(&b_ct, rec.cpu_temp_c),
+            rec.health.threads,
+            rec.health.vm_rss_kb,
+            rec.health.fd_count,
+            rec.health.maps_count,
+            rec.cooldown_events,
+        },
+    );
+}
+
+/// Running per-pillar aggregate statistics maintained in O(1) memory across overnight runs.
+pub const PillarStats = struct {
+    waves: u64 = 0,
+    iters: u64 = 0,
+    gpu_ms_sum: f64 = 0.0,
+    cpu_ms_sum: f64 = 0.0,
+    hetero_ms_sum: f64 = 0.0,
+    max_err_worst: f64 = 0.0,
+    extra_metric_a: f64 = 0.0,
+    extra_metric_b: f64 = 0.0,
+
+    pub fn record(self: *PillarStats, gpu_ms: f64, cpu_ms: f64, hetero_ms: f64, max_err: f64, iters_inc: u64) void {
+        self.waves += 1;
+        self.iters += iters_inc;
+        self.gpu_ms_sum += gpu_ms;
+        self.cpu_ms_sum += cpu_ms;
+        self.hetero_ms_sum += hetero_ms;
+        if (max_err > self.max_err_worst) self.max_err_worst = max_err;
+    }
+
+    pub fn meanGpuMs(self: PillarStats) f64 {
+        return if (self.waves > 0) self.gpu_ms_sum / @as(f64, @floatFromInt(self.waves)) else 0.0;
+    }
+
+    pub fn meanCpuMs(self: PillarStats) f64 {
+        return if (self.waves > 0) self.cpu_ms_sum / @as(f64, @floatFromInt(self.waves)) else 0.0;
+    }
+
+    pub fn meanHeteroMs(self: PillarStats) f64 {
+        return if (self.waves > 0) self.hetero_ms_sum / @as(f64, @floatFromInt(self.waves)) else 0.0;
+    }
+
+    pub fn speedupVsGpu(self: PillarStats) f64 {
+        const hm = self.meanHeteroMs();
+        return if (hm > 0.0) self.meanGpuMs() / hm else 0.0;
+    }
+};

@@ -1,0 +1,122 @@
+//! Pillar 2 Core Zest (`-fzest`-verified) GPU Kernel: L2-Normalized Dense Cosine
+//! Similarity Scoring `scores[q, d] = dot(Q[q], D[d]) / (||Q[q]|| * ||D[d]||)`.
+//!
+//! Why: Powers Phase B of the Local RAG batch embedding & cosine reranker pipeline over
+//! query rows `[row_start .. row_start + row_count)` against a corpus `D[num_docs x dim]`.
+//!
+//! How:
+//! - Tiled `16 x 16 x 16` LDS kernel (256 threads = 4 Wave64s/WG, 2.2 KiB LDS with `+1`
+//!   stride padding for zero LDS bank conflicts), achieving 16x data reuse of both `Q`
+//!   and `D` from shared memory.
+//! - Accumulates `dot`, `nq = sum(q^2)`, and `nd = sum(d^2)` in 3 scalar FP32 registers
+//!   over a single pass through `k in [0 .. dim)`, requiring no separate norm buffer and
+//!   handling arbitrary odd `(num_queries, num_docs, dim)` with predicated zero-padding.
+//! - Zero raw pointers, zero `@ptrFromInt`, zero `@extern`, zero VGPR spills.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant root (80 bytes exact, zero implicit padding).
+pub const CosineSimPush = extern struct {
+    q: gk.ConstGlobalSlice(f32),
+    d: gk.ConstGlobalSlice(f32),
+    scores: gk.GlobalSlice(f32),
+    num_queries: u32,
+    num_docs: u32,
+    dim: u32,
+    row_start: u32,
+    row_count: u32,
+    eps: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(CosineSimPush) != 80) @compileError("CosineSimPush must be 80 bytes");
+}
+
+const tile_m: u32 = 16;
+const tile_n: u32 = 16;
+const tile_k: u32 = 16;
+const stride_k: u32 = tile_k + 1;
+
+const pc = gk.PushRoot(CosineSimPush, "pc");
+const tile_q = gk.SharedBuf(f32, tile_m * stride_k, "tile_q");
+const tile_d = gk.SharedBuf(f32, tile_n * stride_k, "tile_d");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) void {
+    const q = pc.field("q");
+    const d = pc.field("d");
+    const scores = pc.field("scores");
+    const num_queries = pc.field("num_queries");
+    const num_docs = pc.field("num_docs");
+    const dim = pc.field("dim");
+    const row_start = pc.field("row_start");
+    const row_count = pc.field("row_count");
+    const eps = pc.field("eps");
+
+    const q_elems: u64 = @as(u64, num_queries) *% @as(u64, dim);
+    const d_elems: u64 = @as(u64, num_docs) *% @as(u64, dim);
+    const s_elems: u64 = @as(u64, num_queries) *% @as(u64, num_docs);
+    const bad = (@intFromBool(num_queries == 0) |
+        @intFromBool(num_docs == 0) |
+        @intFromBool(dim == 0) |
+        @intFromBool(row_count == 0) |
+        @intFromBool(row_start >= num_queries) |
+        @intFromBool(q_elems > @as(u64, q.len())) |
+        @intFromBool(d_elems > @as(u64, d.len())) |
+        @intFromBool(s_elems > @as(u64, scores.len()))) != 0;
+    if (bad) return;
+
+    const tid = gk.Dispatch.localIdX();
+    const ty = tid / tile_n; // 0..15 (query in tile)
+    const tx = tid % tile_n; // 0..15 (doc in tile, also k-col during load)
+
+    const base_r = gk.Dispatch.groupIdY() *% tile_m;
+    const base_d = gk.Dispatch.groupIdX() *% tile_n;
+    const grid_x = (num_docs +% (tile_n - 1)) / tile_n;
+    const grid_y = (row_count +% (tile_m - 1)) / tile_m;
+    if (gk.Dispatch.groupIdX() >= grid_x or gk.Dispatch.groupIdY() >= grid_y) return;
+
+    const local_r = base_r +% ty;
+    const gq = row_start +% local_r;
+    const gd = base_d +% tx;
+    const load_gd = base_d +% ty;
+
+    var dot: f32 = 0.0;
+    var nq: f32 = 0.0;
+    var nd: f32 = 0.0;
+
+    var tk: u32 = 0;
+    while (tk < dim) : (tk +%= tile_k) {
+        const gk_col = tk +% tx;
+        const q_valid = local_r < row_count and gq < num_queries and gk_col < dim;
+        const qv: f32 = if (q_valid) q.load(gq *% dim +% gk_col) else 0.0;
+        tile_q.store(ty *% stride_k +% tx, qv);
+
+        const d_valid = load_gd < num_docs and gk_col < dim;
+        const dv: f32 = if (d_valid) d.load(load_gd *% dim +% gk_col) else 0.0;
+        tile_d.store(ty *% stride_k +% tx, dv);
+
+        gk.Dispatch.barrierWorkgroup();
+
+        const q_off = ty *% stride_k;
+        const d_off = tx *% stride_k;
+        var kk: u32 = 0;
+        while (kk < tile_k) : (kk +%= 1) {
+            const ql = tile_q.load(q_off +% kk);
+            const dl = tile_d.load(d_off +% kk);
+            dot += ql * dl;
+            nq += ql * ql;
+            nd += dl * dl;
+        }
+
+        gk.Dispatch.barrierWorkgroup();
+        if (dim -% tk <= tile_k) break;
+    }
+
+    if (local_r < row_count and gq < num_queries and gd < num_docs) {
+        const denom = @sqrt(@max(nq, eps)) * @sqrt(@max(nd, eps));
+        scores.store(gq *% num_docs +% gd, dot / denom);
+    }
+}

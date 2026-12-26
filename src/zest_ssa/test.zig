@@ -26,6 +26,7 @@ const a64_target = @import("arch/aarch64/target.zig");
 const a64_frame_layout = @import("arch/aarch64/frame_layout.zig");
 const a64_isel = @import("arch/aarch64/isel.zig");
 const gpu_uniformity = @import("gpu_uniformity.zig");
+const gpu_cost = @import("gpu_cost.zig");
 const gpu_cfg_norm = @import("gpu_cfg_norm.zig");
 const ptx_emit = @import("arch/ptx/emit_ptx.zig");
 
@@ -35,6 +36,7 @@ test {
     testing.refAllDecls(eval_mod);
     testing.refAllDecls(export_lean);
     testing.refAllDecls(gpu_uniformity);
+    testing.refAllDecls(gpu_cost);
     testing.refAllDecls(gpu_cfg_norm);
     testing.refAllDecls(ptx_emit);
 }
@@ -28417,5 +28419,311 @@ test "gpu_pack_f16x2: verify, non-commutative GVN, func_cache v23, eval trap, an
         try testing.expectEqual(@as(u32, 1), rotated);
         _ = try simplify_cfg.run(gpa, &f);
         try verify_mod.verify(gpa, &f);
+    }
+}
+
+test "gpu_cost.estimateKernelThreadCost analyzes streaming, cosine loop, shared-tiled GEMM, vfma, and stack exclusion" {
+    const gpa = testing.allocator;
+    const gpu_target: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Streaming 4K image filter style (low AI < 2): 1 fadd + 1 fmul per load + store.
+    {
+        var f = Func.init("cost_img_stream", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const src_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const dst_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const scale = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 1.5))));
+        const bias = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 0.1))));
+        const v0 = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = src_p, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .global } } });
+        const v1 = try f.appendInst(gpa, bb0, .fmul, .f32, .{ .bin = .{ .a = v0, .b = scale } });
+        const v2 = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = v1, .b = bias } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst_p, .val = v2, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .global } } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const c = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u64, 2), c.flops_per_thread);
+        try testing.expectEqual(@as(u64, 8), c.global_bytes_per_thread);
+        try testing.expectEqual(@as(u64, 0), c.shared_bytes_per_thread);
+        try testing.expectEqual(@as(u32, 0), c.loop_blocks);
+        try testing.expectEqual(@as(u32, 0), c.max_loop_depth);
+        try testing.expect(c.arithmeticIntensity() < 2.0);
+        try testing.expectApproxEqRel(@as(f64, 0.25), c.arithmeticIntensity(), 1e-12);
+    }
+
+    // 2. RAG cosine loop: depth-1 loop loading q[k] and d[k] (8 B/iter), computing dot + nd FMA (4 FLOPs/iter) -> AI = 0.5.
+    {
+        var f = Func.init("cost_rag_cosine", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const qp = try f.addBlockParam(gpa, bb0, .ptr);
+        const dp = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i32);
+        const zero_i = try f.addIconst(gpa, bb0, .i32, 0);
+        const one_i = try f.addIconst(gpa, bb0, .i32, 1);
+        const zero_f = try f.addFconst(gpa, bb0, .f32, 0);
+        _ = try f.addJmp(gpa, bb0, bb_loop, &.{ zero_i, zero_f, zero_f });
+
+        const k = try f.addBlockParam(gpa, bb_loop, .i32);
+        const dot = try f.addBlockParam(gpa, bb_loop, .f32);
+        const nd = try f.addBlockParam(gpa, bb_loop, .f32);
+        const off = try f.appendInst(gpa, bb_loop, .zext, .i64, .{ .un = .{ .a = k } });
+        const q_ptr = try f.appendInst(gpa, bb_loop, .ptr_add, .ptr, .{ .bin = .{ .a = qp, .b = off } });
+        const d_ptr = try f.appendInst(gpa, bb_loop, .ptr_add, .ptr, .{ .bin = .{ .a = dp, .b = off } });
+        const qv = try f.appendInst(gpa, bb_loop, .load, .f32, .{ .load = .{ .ptr = q_ptr, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .global } } });
+        const dv = try f.appendInst(gpa, bb_loop, .load, .f32, .{ .load = .{ .ptr = d_ptr, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .global } } });
+        const dot2 = try f.appendInst(gpa, bb_loop, .fma, .f32, .{ .fma = .{ .a = qv, .b = dv, .c = dot } });
+        const nd2 = try f.appendInst(gpa, bb_loop, .fma, .f32, .{ .fma = .{ .a = dv, .b = dv, .c = nd } });
+        const kn = try f.appendInst(gpa, bb_loop, .add, .i32, .{ .bin = .{ .a = k, .b = one_i } });
+        const cond = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = kn, .b = n } });
+        _ = try f.addBrIf(gpa, bb_loop, cond, bb_loop, &.{ kn, dot2, nd2 }, bb_exit, &.{ dot2, nd2 });
+
+        _ = try f.addBlockParam(gpa, bb_exit, .f32);
+        _ = try f.addBlockParam(gpa, bb_exit, .f32);
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const c = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 1), c.loop_blocks);
+        try testing.expectEqual(@as(u32, 1), c.max_loop_depth);
+        try testing.expectEqual(@as(u64, 4 * 8), c.flops_per_thread);
+        try testing.expectEqual(@as(u64, 8 * 8), c.global_bytes_per_thread);
+        try testing.expectApproxEqRel(@as(f64, 0.5), c.arithmeticIntensity(), 1e-12);
+    }
+
+    // 3. Shared-memory tiled GEMM: outer K-tile loop loads 2 global f32s into LDS;
+    //    inner loop does 2 LDS loads + 4 v4f32/scalar FMAs -> LDS bytes do NOT inflate global_bytes, AI >> 12!
+    {
+        var f = Func.init("cost_shared_gemm", gpu_target);
+        defer f.deinit(gpa);
+        const sh_a = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 256, .alignment = 4 });
+        const sh_b = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 256, .alignment = 4 });
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_outer = try f.addBlock(gpa);
+        const bb_inner = try f.addBlock(gpa);
+        const bb_outer_latch = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const gp_a = try f.addBlockParam(gpa, bb0, .ptr);
+        const gp_b = try f.addBlockParam(gpa, bb0, .ptr);
+        const gp_c = try f.addBlockParam(gpa, bb0, .ptr);
+        const k_tiles = try f.addBlockParam(gpa, bb0, .i32);
+        const zero_i = try f.addIconst(gpa, bb0, .i32, 0);
+        const one_i = try f.addIconst(gpa, bb0, .i32, 1);
+        const tile_k = try f.addIconst(gpa, bb0, .i32, 16);
+        const zero_f = try f.addFconst(gpa, bb0, .f32, 0);
+        _ = try f.addJmp(gpa, bb0, bb_outer, &.{ zero_i, zero_f });
+
+        const t = try f.addBlockParam(gpa, bb_outer, .i32);
+        const acc0 = try f.addBlockParam(gpa, bb_outer, .f32);
+        const sa_ptr = try f.appendInst(gpa, bb_outer, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh_a, .off = 0 } });
+        const sb_ptr = try f.appendInst(gpa, bb_outer, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh_b, .off = 0 } });
+        const ga = try f.appendInst(gpa, bb_outer, .load, .f32, .{ .load = .{ .ptr = gp_a, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .global } } });
+        const gb = try f.appendInst(gpa, bb_outer, .load, .f32, .{ .load = .{ .ptr = gp_b, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .global } } });
+        _ = try f.appendInst(gpa, bb_outer, .store, .void, .{ .store = .{ .ptr = sa_ptr, .val = ga, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .shared } } });
+        _ = try f.appendInst(gpa, bb_outer, .store, .void, .{ .store = .{ .ptr = sb_ptr, .val = gb, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .shared } } });
+        _ = try f.addJmp(gpa, bb_outer, bb_inner, &.{ zero_i, acc0 });
+
+        const kk = try f.addBlockParam(gpa, bb_inner, .i32);
+        const iacc = try f.addBlockParam(gpa, bb_inner, .f32);
+        const sa_off = try f.appendInst(gpa, bb_inner, .ptr_add, .ptr, .{ .bin = .{ .a = sa_ptr, .b = try f.appendInst(gpa, bb_inner, .zext, .i64, .{ .un = .{ .a = kk } }) } });
+        const la = try f.appendInst(gpa, bb_inner, .load, .f32, .{ .load = .{ .ptr = sa_off, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .shared } } });
+        const lb = try f.appendInst(gpa, bb_inner, .load, .f32, .{ .load = .{ .ptr = sb_ptr, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .shared } } });
+        // 8 FMAs per inner step (16 FLOPs * 64 inner weight = 1024 vs 68 global B -> ~15.1 FLOPs/B >> 12).
+        const m1 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = iacc } });
+        const m2 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = m1 } });
+        const m3 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = m2 } });
+        const m4 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = m3 } });
+        const m5 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = m4 } });
+        const m6 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = m5 } });
+        const m7 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = m6 } });
+        const m8 = try f.appendInst(gpa, bb_inner, .fma, .f32, .{ .fma = .{ .a = la, .b = lb, .c = m7 } });
+        const kkn = try f.appendInst(gpa, bb_inner, .add, .i32, .{ .bin = .{ .a = kk, .b = one_i } });
+        const icond = try f.appendInst(gpa, bb_inner, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = kkn, .b = tile_k } });
+        _ = try f.addBrIf(gpa, bb_inner, icond, bb_inner, &.{ kkn, m8 }, bb_outer_latch, &.{m8});
+
+        const oacc = try f.addBlockParam(gpa, bb_outer_latch, .f32);
+        const tn = try f.appendInst(gpa, bb_outer_latch, .add, .i32, .{ .bin = .{ .a = t, .b = one_i } });
+        const ocond = try f.appendInst(gpa, bb_outer_latch, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tn, .b = k_tiles } });
+        _ = try f.addBrIf(gpa, bb_outer_latch, ocond, bb_outer, &.{ tn, oacc }, bb_exit, &.{oacc});
+
+        const final_c = try f.addBlockParam(gpa, bb_exit, .f32);
+        _ = try f.appendInst(gpa, bb_exit, .store, .void, .{ .store = .{ .ptr = gp_c, .val = final_c, .off = 0, .flags = .{ .align_log2 = 2, .addr_space = .global } } });
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const c = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 2), c.max_loop_depth);
+        // Only global loads (2 * 4 * 8) + final global store (4) = 68 B; LDS loads/stores go to shared_bytes_per_thread!
+        try testing.expectEqual(@as(u64, 16 * 64), c.flops_per_thread);
+        try testing.expectEqual(@as(u64, 2 * 4 * 8 + 4), c.global_bytes_per_thread);
+        try testing.expectEqual(@as(u64, 2 * 4 * 8 + 2 * 4 * 64), c.shared_bytes_per_thread);
+        try testing.expect(c.arithmeticIntensity() > 12.0);
+    }
+
+    // 4. Vectorized v4f32 (v128) vfma counts 4 * 2 = 8 FLOPs per instruction.
+    {
+        var f = Func.init("cost_vfma_v4f32", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .v128);
+        const b = try f.addBlockParam(gpa, bb0, .v128);
+        const c_in = try f.addBlockParam(gpa, bb0, .v128);
+        _ = try f.appendInst(gpa, bb0, .vfma, .v128, .{ .vfma = .{ .elem = .f32, .a = a, .b = b, .c = c_in } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const cost = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u64, 8), cost.flops_per_thread);
+        try testing.expectEqual(@as(u64, 0), cost.global_bytes_per_thread);
+    }
+
+    // 5. Private stack_addr load/store (including ptr_add derived) excluded from global_bytes_per_thread.
+    {
+        var f = Func.init("cost_stack_excl", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const s_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const off4 = try f.addIconst(gpa, bb0, .i64, 4);
+        const s_ptr2 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = s_ptr, .b = off4 } });
+        const fv = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 3.0))));
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = s_ptr, .val = fv, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        const lv = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = s_ptr2, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = s_ptr2, .val = lv, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const cost = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u64, 0), cost.global_bytes_per_thread);
+        try testing.expectEqual(@as(u64, 0), cost.shared_bytes_per_thread);
+    }
+
+    // 6. Loop-carried block_param gpu_shared_ptr stays shared (0 global bytes).
+    {
+        var f = Func.init("cost_loop_param_shared", gpu_target);
+        defer f.deinit(gpa);
+        const sh = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 64, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i32);
+        const zero_i = try f.addIconst(gpa, bb0, .i32, 0);
+        const one_i = try f.addIconst(gpa, bb0, .i32, 1);
+        const stride = try f.addIconst(gpa, bb0, .i64, 4);
+        const s_base = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh, .off = 0 } });
+        _ = try f.addJmp(gpa, bb0, bb_loop, &.{ zero_i, s_base });
+
+        const iv = try f.addBlockParam(gpa, bb_loop, .i32);
+        const sp = try f.addBlockParam(gpa, bb_loop, .ptr);
+        // Generic addrspace load through loop-carried block_param must resolve to .shared!
+        _ = try f.appendInst(gpa, bb_loop, .load, .f32, .{ .load = .{ .ptr = sp, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        const sp_next = try f.appendInst(gpa, bb_loop, .ptr_add, .ptr, .{ .bin = .{ .a = sp, .b = stride } });
+        const iv_next = try f.appendInst(gpa, bb_loop, .add, .i32, .{ .bin = .{ .a = iv, .b = one_i } });
+        const cond = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_loop, cond, bb_loop, &.{ iv_next, sp_next }, bb_exit, &.{});
+
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const cost = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u64, 0), cost.global_bytes_per_thread);
+        try testing.expectEqual(@as(u64, 4 * 8), cost.shared_bytes_per_thread);
+    }
+
+    // 7. select(cond, s0, s1) on two shared ptrs stays shared; select(cond, s0, g) widens to global!
+    {
+        var f = Func.init("cost_select_provenance", gpu_target);
+        defer f.deinit(gpa);
+        const sh0 = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const sh1 = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const gp = try f.addBlockParam(gpa, bb0, .ptr);
+        const s0 = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh0, .off = 0 } });
+        const s1 = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh1, .off = 0 } });
+        const sel_sh = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = s0, .f = s1 } });
+        const sel_mix = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = s0, .f = gp } });
+        _ = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = sel_sh, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        _ = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = sel_mix, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const cost = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u64, 4), cost.shared_bytes_per_thread);
+        try testing.expectEqual(@as(u64, 4), cost.global_bytes_per_thread);
+    }
+
+    // 8. Loop backedge conflicting join (shared entering, global on backedge) widens to global.
+    {
+        var f = Func.init("cost_loop_widen_to_global", gpu_target);
+        defer f.deinit(gpa);
+        const sh = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const gp = try f.addBlockParam(gpa, bb0, .ptr);
+        const sh_p = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = sh_p, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        _ = try f.addJmp(gpa, bb0, bb_loop, &.{sh_p});
+
+        const mix_p = try f.addBlockParam(gpa, bb_loop, .ptr);
+        _ = try f.appendInst(gpa, bb_loop, .load, .f32, .{ .load = .{ .ptr = mix_p, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        // Backedge feeds global `gp` into `mix_p` -> fixed-point MUST widen `mix_p` to global!
+        _ = try f.addBrIf(gpa, bb_loop, cond, bb_loop, &.{gp}, bb_exit, &.{});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        try verify_mod.verify(gpa, &f);
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const cost = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        // Entry sh_p load is shared (4), mix_p widened to global inside loop (4 * 8 = 32)!
+        try testing.expectEqual(@as(u64, 4), cost.shared_bytes_per_thread);
+        try testing.expectEqual(@as(u64, 32), cost.global_bytes_per_thread);
+    }
+
+    // 9. bitcast on .ptr preserves stack_addr / gpu_shared_ptr provenance (defensive handling
+    //    for synthetic/pre-verified IR; `verify.zig` forbids `.ptr` bitcasts directly).
+    {
+        var f = Func.init("cost_bitcast_provenance", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addSlot(gpa, .{ .size = 16, .alignment = 4 });
+        const sh = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const st_p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const st_bc = try f.appendInst(gpa, bb0, .bitcast, .ptr, .{ .un = .{ .a = st_p } });
+        const sh_p = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = sh, .off = 0 } });
+        const sh_bc = try f.appendInst(gpa, bb0, .bitcast, .ptr, .{ .un = .{ .a = sh_p } });
+        _ = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = st_bc, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        _ = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = sh_bc, .off = 0, .flags = .{ .align_log2 = 2 } } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const cost = try gpu_cost.estimateKernelThreadCost(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u64, 0), cost.global_bytes_per_thread);
+        try testing.expectEqual(@as(u64, 4), cost.shared_bytes_per_thread);
     }
 }

@@ -902,3 +902,176 @@ test "rankHeteroPlans enforces roofline physics for launch-bound, shared-bus BW,
     try testing.expectEqual(@as(usize, 2), n_top2);
     try testing.expectEqual(plans[0].gpu_share_pct, top2[0].gpu_share_pct);
 }
+
+test "WorkCost arithmetic intensity, saturation, and roofline helpers" {
+    // Normal AI excludes shared_bytes from DRAM denominator.
+    const tiled = sched.WorkCost{
+        .flops = 64,
+        .global_bytes = 4,
+        .shared_bytes = 256,
+        .cost_kind = .dense_fp32,
+    };
+    try testing.expectApproxEqRel(@as(f64, 16.0), tiled.arithmeticIntensity(), 1e-12);
+
+    // Zero flops -> 0.0; positive flops with zero global_bytes -> 1e12.
+    try testing.expectEqual(@as(f64, 0.0), (sched.WorkCost{ .flops = 0, .global_bytes = 128 }).arithmeticIntensity());
+    try testing.expectEqual(@as(f64, 0.0), (sched.WorkCost{ .flops = 0, .global_bytes = 0 }).arithmeticIntensity());
+    try testing.expectEqual(@as(f64, 1e12), (sched.WorkCost{ .flops = 10, .global_bytes = 0 }).arithmeticIntensity());
+
+    // WorkCost.scale saturates cleanly on maxInt(u64) instead of wrapping/panicking.
+    const big = sched.WorkCost{
+        .flops = std.math.maxInt(u64) / 2 + 10,
+        .global_bytes = 1000,
+        .shared_bytes = std.math.maxInt(u64) - 5,
+        .cost_kind = .dense_fp16,
+    };
+    const scaled = big.scale(4);
+    try testing.expectEqual(std.math.maxInt(u64), scaled.flops);
+    try testing.expectEqual(@as(u64, 4000), scaled.global_bytes);
+    try testing.expectEqual(std.math.maxInt(u64), scaled.shared_bytes);
+    try testing.expectEqual(sched.KernelCostKind.dense_fp16, scaled.cost_kind);
+
+    // Backend launch overheads.
+    try testing.expectApproxEqAbs(@as(f64, 6.0), sched.estGpuLaunchOverheadUs(sched.DeviceCaps.nvidiaSm89(58)), 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 25.0), sched.estGpuLaunchOverheadUs(sched.DeviceCaps.amdGfx90c()), 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 20.0), sched.estGpuLaunchOverheadUs(sched.DeviceCaps.appleM3()), 1e-12);
+    var vk = sched.DeviceCaps.amdGfx90c();
+    vk.backend = .vulkan;
+    try testing.expectApproxEqAbs(@as(f64, 35.0), sched.estGpuLaunchOverheadUs(vk), 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 5.0), sched.estGpuLaunchOverheadUs(sched.DeviceCaps.simDefault()), 1e-12);
+
+    // Ridge point decreases when memory bandwidth increases at fixed CU count.
+    const vega = sched.DeviceCaps.amdGfx90c();
+    var high_bw_apu = vega;
+    high_bw_apu.memory_topology = .unified_high_bw;
+    const ridge_5700g = sched.gpuRidgePointFlopsPerByte(vega, .dense_fp32);
+    const ridge_hbw = sched.gpuRidgePointFlopsPerByte(high_bw_apu, .dense_fp32);
+    try testing.expectApproxEqRel(@as(f64, 384.0 / 44.0), ridge_5700g, 1e-9);
+    try testing.expectApproxEqRel(@as(f64, 384.0 / 150.0), ridge_hbw, 1e-9);
+    try testing.expect(ridge_hbw < ridge_5700g);
+
+    // Zeroed synthetic CPU/GPU caps do not divide by zero or produce NaN.
+    const zero_cpu: sched.CpuDeviceCaps = .{
+        .physical_cores = 0,
+        .logical_threads = 0,
+        .simd_width_bits = 0,
+        .l2_cache_bytes = 0,
+        .l3_cache_bytes = 0,
+        .est_peak_gflops_f32 = 0,
+        .est_mem_bw_gbps = 0,
+    };
+    const zero_gpu: sched.DeviceCaps = .{
+        .backend = .kfd,
+        .arch_id = 0,
+        .subgroup_size = 0,
+        .cu_count = 0,
+        .max_shared_mem_per_wg = 0,
+        .max_threads_per_wg = 0,
+        .regs_per_cu = 0,
+        .l2_cache_bytes = 0,
+    };
+    try testing.expect(sched.gpuRidgePointFlopsPerByte(zero_gpu, .dense_fp32) > 0.0);
+    const wc_zero = sched.classifyWorkCost(zero_cpu, zero_gpu, .{ .flops = 0, .global_bytes = 0 });
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, wc_zero);
+}
+
+test "classifyWorkCost and rankHeteroPlansForCost across 5700G, High-BW UMA, and Discrete PCIe" {
+    const ryzen = sched.CpuDeviceCaps.ryzen5700g();
+    const vega = sched.DeviceCaps.amdGfx90c();
+
+    // High-BW UMA APU (e.g. Strix Halo / M3 Max class: 150+ GB/s unified high-BW, lower ridge point ~2.56 FLOPs/B).
+    var hbw_cpu = ryzen;
+    hbw_cpu.memory_topology = .unified_high_bw;
+    hbw_cpu.est_mem_bw_gbps = 150;
+    var hbw_gpu = vega;
+    hbw_gpu.memory_topology = .unified_high_bw;
+
+    // Discrete PCIe GPU + host CPU (independent VRAM + DRAM domains).
+    const host = sched.CpuDeviceCaps.hostDiscrete(8, 256);
+    const nv = sched.DeviceCaps.nvidiaSm89(58);
+
+    // Canonical WorkCosts for the 6 soak workloads:
+    // 1. 4K Image Filter (~4.4 FLOPs/B: 141 FLOPs, 32 B/px with L1/L2 stencil reuse)
+    const img_4k = (sched.WorkCost{ .flops = 141, .global_bytes = 32, .cost_kind = .dense_fp32 }).scale(3840 * 2160);
+    // 2. RAG Cosine (streaming corpus reads, low effective AI ~1.0 FLOP/B)
+    const rag_cos = (sched.WorkCost{ .flops = 3072, .global_bytes = 3072, .cost_kind = .streaming }).scale(256 * 4096);
+    // 3. Hybrid Physics (2D stencil + irregular CSR SpMV concurrently across engines)
+    const physics = sched.WorkCost{ .flops = 2048 * 2048 * 7 + 65536 * 32 * 2, .global_bytes = 2048 * 2048 * 12, .cost_kind = .irregular_hybrid };
+    // 4. Short Audio Mel Micro-Burst (launch-bound: < 2 * 25 us GPU run time)
+    const audio_micro = (sched.WorkCost{ .flops = 2 * 201 * 80, .global_bytes = 201 * 4 + 80 * 4, .cost_kind = .dense_fp32 }).scale(100);
+    // 5. Chaos GEMM 2048^3 FP32 (~341 FLOPs/B)
+    const chaos_gemm = sched.WorkCost{ .flops = 2 * @as(u64, 2048) * 2048 * 2048, .global_bytes = 3 * @as(u64, 2048) * 2048 * 4, .shared_bytes = 8512, .cost_kind = .dense_fp32 };
+    // 6. Qwen3-0.6B Prefill F16 GEMM (T=256, N=3072, K=1024 -> ~153 FLOPs/B)
+    const qwen3_prefill = sched.WorkCost{ .flops = 2 * @as(u64, 256) * 3072 * 1024, .global_bytes = @as(u64, 256) * 1024 * 4 + @as(u64, 3072) * 1024 * 2 + @as(u64, 256) * 3072 * 4, .cost_kind = .dense_fp16 };
+
+    const default_plan: sched.HeteroPlan = .{
+        .target = .cpu_only,
+        .gpu_share_pct = 0,
+        .domain_relation = .same_memory_domain,
+        .workload_class = .launch_bound,
+        .cpu_threads = 1,
+    };
+    var plans: [8]sched.HeteroPlan = @splat(default_plan);
+
+    // --- Profile 1: Ryzen 7 5700G (unified_shared_bus, 44 GB/s, ridge ~8.73) ---
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.classifyWorkCost(ryzen, vega, img_4k));
+    const n_img = sched.rankHeteroPlansForCost(ryzen, vega, img_4k, .auto, &plans);
+    try testing.expectEqual(@as(usize, 2), n_img);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[0].target);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[1].target);
+
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.classifyWorkCost(ryzen, vega, rag_cos));
+    const n_rag = sched.rankHeteroPlansForCost(ryzen, vega, rag_cos, .auto, &plans);
+    try testing.expectEqual(@as(usize, 2), n_rag);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[0].target);
+
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, sched.classifyWorkCost(ryzen, vega, audio_micro));
+    const n_aud = sched.rankHeteroPlansForCost(ryzen, vega, audio_micro, .auto, &plans);
+    try testing.expectEqual(@as(usize, 2), n_aud);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[0].target);
+    try testing.expectEqual(@as(u16, 1), plans[0].cpu_threads);
+
+    try testing.expectEqual(sched.WorkloadClass.compute_bound, sched.classifyWorkCost(ryzen, vega, physics));
+    try testing.expect(sched.rankHeteroPlansForCost(ryzen, vega, physics, .auto, &plans) == 7);
+    try testing.expectEqual(sched.ExecTarget.hetero_split, plans[0].target);
+
+    try testing.expectEqual(sched.WorkloadClass.compute_bound, sched.classifyWorkCost(ryzen, vega, chaos_gemm));
+    try testing.expect(sched.rankHeteroPlansForCost(ryzen, vega, chaos_gemm, .auto, &plans) == 7);
+    try testing.expectEqual(sched.ExecTarget.hetero_split, plans[0].target);
+
+    try testing.expectEqual(sched.WorkloadClass.compute_bound, sched.classifyWorkCost(ryzen, vega, qwen3_prefill));
+    try testing.expect(sched.rankHeteroPlansForCost(ryzen, vega, qwen3_prefill, .auto, &plans) == 7);
+    try testing.expectEqual(sched.ExecTarget.hetero_split, plans[0].target);
+
+    // --- Profile 2: High-BW UMA (150 GB/s, ridge ~2.56) ---
+    // Medium-AI 4K image filter (~4.4 FLOPs/B) crosses ABOVE ridge point and switches to hetero_split!
+    try testing.expectEqual(sched.WorkloadClass.compute_bound, sched.classifyWorkCost(hbw_cpu, hbw_gpu, img_4k));
+    try testing.expect(sched.rankHeteroPlansForCost(hbw_cpu, hbw_gpu, img_4k, .auto, &plans) == 7);
+    try testing.expectEqual(sched.ExecTarget.hetero_split, plans[0].target);
+    // Streaming RAG cosine still stays bandwidth_bound -> gpu_only on same_memory_domain.
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.classifyWorkCost(hbw_cpu, hbw_gpu, rag_cos));
+    _ = sched.rankHeteroPlansForCost(hbw_cpu, hbw_gpu, rag_cos, .auto, &plans);
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[0].target);
+
+    // --- Profile 3: Discrete PCIe GPU + Host CPU (independent memory domains) ---
+    // Streaming bandwidth-bound workload splits across additive VRAM + DRAM!
+    try testing.expectEqual(sched.WorkloadClass.bandwidth_bound, sched.classifyWorkCost(host, nv, rag_cos));
+    try testing.expect(sched.rankHeteroPlansForCost(host, nv, rag_cos, .auto, &plans) == 7);
+    try testing.expectEqual(sched.ExecTarget.hetero_split, plans[0].target);
+    try testing.expectEqual(sched.DomainRelation.independent_memory_domains, plans[0].domain_relation);
+    // Micro-burst stays cpu_only to avoid PCIe launch latency.
+    const tiny_cost = sched.WorkCost{ .flops = 20_000, .global_bytes = 4_000, .cost_kind = .dense_fp32 };
+    try testing.expectEqual(sched.WorkloadClass.launch_bound, sched.classifyWorkCost(host, nv, tiny_cost));
+    _ = sched.rankHeteroPlansForCost(host, nv, tiny_cost, .auto, &plans);
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[0].target);
+
+    // --- Explicit policy overrides ---
+    try testing.expectEqual(@as(usize, 1), sched.rankHeteroPlansForCost(ryzen, vega, img_4k, .cpu_only, &plans));
+    try testing.expectEqual(sched.ExecTarget.cpu_only, plans[0].target);
+    try testing.expectEqual(@as(usize, 1), sched.rankHeteroPlansForCost(ryzen, vega, audio_micro, .gpu_only, &plans));
+    try testing.expectEqual(sched.ExecTarget.gpu_only, plans[0].target);
+    try testing.expectEqual(@as(usize, 5), sched.rankHeteroPlansForCost(ryzen, vega, img_4k, .hetero_split, &plans));
+    for (plans[0..5]) |p| {
+        try testing.expectEqual(sched.ExecTarget.hetero_split, p.target);
+    }
+}

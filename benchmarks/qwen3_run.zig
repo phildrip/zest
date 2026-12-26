@@ -25,7 +25,6 @@ const graph = gpu.graph;
 const trace = gpu.trace;
 const schedule = gpu.schedule;
 const cpu_exec = gpu.cpu_exec;
-const manifest = @import("qwen3_manifest");
 
 pub const zqw3_magic: [4]u8 = .{ 'Z', 'Q', 'W', '3' };
 pub const zqw3_version: u32 = 1;
@@ -696,9 +695,43 @@ pub const GpuRuntime = struct {
     cuda_ev_stop: ?cuda.Event = null,
 
     kfd_dev: ?kfd.KfdDevice = null,
+    kfd_dev_borrowed: ?*kfd.KfdDevice = null,
     kfd_mods: [kernel_count]?kfd.HsacoModule = @splat(null),
     kfd_fns: [kernel_count]?kfd.HsacoKernel = @splat(null),
     kfd_pending_sig: ?kfd.KfdSignal = null,
+
+    /// Returns the active KFD device handle (either owned or borrowed from an outer host session).
+    pub inline fn activeKfdDevice(self: *GpuRuntime) ?*kfd.KfdDevice {
+        if (self.kfd_dev) |*d| return d;
+        return self.kfd_dev_borrowed;
+    }
+
+    /// Initializes KFD runtime by borrowing an already-open `*kfd.KfdDevice` and loading
+    /// AMDGCN `.hsaco` binaries from a caller-provided table (no compile-time manifest needed).
+    ///
+    /// Why: Linux `/dev/kfd` allows only one active PASID per process; borrowing lets
+    /// multi-workload heterogeneous suites share one long-lived KFD session across Qwen3 and
+    /// other compute pipelines without duplicating kernel loading or closing the PASID.
+    pub fn initKfdBorrowedFromTableInPlace(
+        self: *GpuRuntime,
+        dev: *kfd.KfdDevice,
+        hsaco_table: [kernel_count]?[]const u8,
+    ) !void {
+        self.* = .{
+            .backend = .kfd,
+            .kfd_dev_borrowed = dev,
+        };
+        errdefer self.deinit();
+
+        for (hsaco_table, 0..) |opt_elf, i| {
+            const elf = opt_elf orelse continue;
+            var mod = try dev.loadHsaco(elf);
+            errdefer mod.deinit(dev);
+            const kern = try mod.getKernel("main");
+            self.kfd_mods[i] = mod;
+            self.kfd_fns[i] = kern;
+        }
+    }
 
     /// Initializes the requested backend in-place so child CUDA `Module`/`Function`/`Event`
     /// handles store stable `*cuda.Device` pointers into the caller's live `GpuRuntime`.
@@ -719,6 +752,7 @@ pub const GpuRuntime = struct {
     }
 
     fn initCudaInPlace(self: *GpuRuntime) !void {
+        const manifest = @import("qwen3_manifest");
         self.* = .{ .backend = .cuda };
         self.cuda_dev = try cuda.Device.init(0);
         errdefer self.deinit();
@@ -760,6 +794,7 @@ pub const GpuRuntime = struct {
     }
 
     fn initKfdInPlace(self: *GpuRuntime, allocator: std.mem.Allocator) !void {
+        const manifest = @import("qwen3_manifest");
         self.* = .{ .backend = .kfd };
         self.kfd_dev = try kfd.KfdDevice.init(allocator);
         errdefer self.deinit();
@@ -795,8 +830,9 @@ pub const GpuRuntime = struct {
         }
     }
 
-    /// Destroys all loaded modules, events, pending signals, and the GPU device handle cleanly.
-    /// Idempotent across repeated calls.
+    /// Destroys all loaded modules, events, pending signals, and any owned GPU device handle.
+    /// When borrowing an outer `*kfd.KfdDevice`, releases only Qwen3 modules/signals without
+    /// closing the borrowed PASID. Idempotent across repeated calls.
     pub fn deinit(self: *GpuRuntime) void {
         if (self.cuda_ev_stop) |*e| {
             e.deinit();
@@ -815,7 +851,7 @@ pub const GpuRuntime = struct {
             d.deinit();
             self.cuda_dev = null;
         }
-        if (self.kfd_dev) |*d| {
+        if (self.activeKfdDevice()) |d| {
             if (self.kfd_pending_sig) |sig| {
                 d.releaseSignal(sig);
                 self.kfd_pending_sig = null;
@@ -825,8 +861,11 @@ pub const GpuRuntime = struct {
                 m.* = null;
             }
             self.kfd_fns = @splat(null);
-            d.deinit();
-            self.kfd_dev = null;
+            if (self.kfd_dev) |*owned| {
+                owned.deinit();
+                self.kfd_dev = null;
+            }
+            self.kfd_dev_borrowed = null;
         }
     }
 
@@ -871,9 +910,10 @@ pub const GpuRuntime = struct {
                 const pages = try mmapHostPages(aligned);
                 kfd_host_slot.* = pages;
                 @memset(pages, 0);
+                const dev = self.activeKfdDevice().?;
                 const kbuf = switch (coherence) {
-                    .coherent => try self.kfd_dev.?.registerUserPtr(pages),
-                    .non_coherent => try self.kfd_dev.?.registerUserPtrNonCoherent(pages),
+                    .coherent => try dev.registerUserPtr(pages),
+                    .non_coherent => try dev.registerUserPtrNonCoherent(pages),
                 };
                 return .{
                     .va = kbuf.va_addr,
@@ -890,7 +930,7 @@ pub const GpuRuntime = struct {
         switch (self.backend) {
             .cuda => slab.cuda_buf.deinit(),
             .kfd => {
-                if (self.kfd_dev) |*d| {
+                if (self.activeKfdDevice()) |d| {
                     if (slab.kfd_buf.handle != 0) d.freeBuffer(&slab.kfd_buf);
                 }
             },
@@ -953,7 +993,7 @@ pub const GpuRuntime = struct {
                 try func.launch(grid_wg, wg, push_bytes);
             },
             .kfd => {
-                const dev = &self.kfd_dev.?;
+                const dev = self.activeKfdDevice().?;
                 const kern = self.kfd_fns[idx] orelse return error.UnsupportedKernel;
                 const grid_items = [3]u32{
                     std.math.mul(u32, grid_wg[0], wg[0]) catch return error.Overflow,
@@ -995,7 +1035,7 @@ pub const GpuRuntime = struct {
         switch (self.backend) {
             .cuda => try self.cuda_dev.?.sync(),
             .kfd => {
-                const dev = &self.kfd_dev.?;
+                const dev = self.activeKfdDevice().?;
                 if (self.kfd_pending_sig) |sig| {
                     self.kfd_pending_sig = null;
                     try dev.submitAndWaitTimeout(sig, 30_000_000_000);
@@ -1053,7 +1093,7 @@ pub const GpuRuntime = struct {
                 kfd_weight_slot.* = pages;
                 try preadExact(fd, pages[0..total], 0);
                 kfd.flushCacheRange(@intFromPtr(pages.ptr), total);
-                const kbuf = try self.kfd_dev.?.registerUserPtrNonCoherent(pages);
+                const kbuf = try self.activeKfdDevice().?.registerUserPtrNonCoherent(pages);
                 return .{
                     .header = hdr,
                     .slab = .{
@@ -1370,7 +1410,7 @@ pub const Qwen3Engine = struct {
                 // Single BM=64 GPU tile (T < 128) cannot shrink GPU workgroups via row splitting.
                 if (t_len < 128) return null;
                 const cpu_caps = cpu_exec.detectHostCpuCaps();
-                const gpu_caps = self.rt.kfd_dev.?.deviceCaps();
+                const gpu_caps = self.rt.activeKfdDevice().?.deviceCaps();
                 var plans: [4]schedule.HeteroPlan = undefined;
                 const count = schedule.rankHeteroPlans(cpu_caps, gpu_caps, .gemm_f16, t_len, n_out, k_in, .auto, &plans);
                 if (count == 0 or plans[0].target != .hetero_split) return null;

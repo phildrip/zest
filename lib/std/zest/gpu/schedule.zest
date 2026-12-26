@@ -1427,7 +1427,7 @@ pub const HeteroPlan = struct {
 };
 
 /// Estimates sustained GPU compute throughput in GFLOP/s for analytical split sizing.
-fn estGpuPeakGflops(gpu: DeviceCaps, op: OpProfile) f64 {
+fn estGpuPeakGflopsForKind(gpu: DeviceCaps, kind: KernelCostKind) f64 {
     const cu_f: f64 = @floatFromInt(if (gpu.cu_count > 0) gpu.cu_count else 1);
     const sg_f: f64 = @floatFromInt(if (gpu.subgroup_size > 0) gpu.subgroup_size else 32);
     const base_f32: f64 = switch (gpu.backend) {
@@ -1436,9 +1436,55 @@ fn estGpuPeakGflops(gpu: DeviceCaps, op: OpProfile) f64 {
         .metal => cu_f * 140.0,
         .sim, .cpu => cu_f * 32.0,
     };
-    if (op == .gemm_f16 and gpu.matrix_unit != .none) return base_f32 * 4.0;
+    if (kind == .dense_fp16 and gpu.matrix_unit != .none) return base_f32 * 4.0;
     return base_f32;
 }
+
+/// Estimates sustained GPU compute throughput in GFLOP/s for `op`.
+fn estGpuPeakGflops(gpu: DeviceCaps, op: OpProfile) f64 {
+    const kind: KernelCostKind = if (op == .gemm_f16) .dense_fp16 else .dense_fp32;
+    return estGpuPeakGflopsForKind(gpu, kind);
+}
+
+/// Coarse kernel arithmetic/memory character guiding roofline gating and peak rate lookup.
+pub const KernelCostKind = enum(u8) {
+    dense_fp32,
+    dense_fp16,
+    irregular_hybrid,
+    streaming,
+};
+
+/// Hardware-agnostic compute and memory cost summary for a kernel launch (or single thread).
+///
+/// Why: Separates off-chip `global_bytes` (DRAM/VRAM/bus traffic) from on-chip `shared_bytes`
+/// (LDS/threadgroup/SRAM) so tiled kernels are not misclassified as bandwidth-bound, and uses
+/// saturating `u64` scaling so large grid counts never wrap silently.
+pub const WorkCost = struct {
+    flops: u64,
+    global_bytes: u64,
+    shared_bytes: u64 = 0,
+    cost_kind: KernelCostKind = .dense_fp32,
+
+    /// Multiplies per-item costs by `work_items` with saturating `u64` arithmetic.
+    pub fn scale(self: WorkCost, work_items: u64) WorkCost {
+        return .{
+            .flops = self.flops *| work_items,
+            .global_bytes = self.global_bytes *| work_items,
+            .shared_bytes = self.shared_bytes *| work_items,
+            .cost_kind = self.cost_kind,
+        };
+    }
+
+    /// Computes arithmetic intensity in FLOPs per off-chip byte (`shared_bytes` excluded).
+    ///
+    /// Returns `0.0` when `flops == 0`, and `1e12` when `flops > 0` with zero off-chip bytes
+    /// (pure register/LDS compute).
+    pub fn arithmeticIntensity(self: WorkCost) f64 {
+        if (self.flops == 0) return 0.0;
+        if (self.global_bytes == 0) return 1e12;
+        return @as(f64, @floatFromInt(self.flops)) / @as(f64, @floatFromInt(self.global_bytes));
+    }
+};
 
 /// Estimates sustained GPU memory bandwidth in GB/s for analytical split sizing.
 fn estGpuMemBwGbps(gpu: DeviceCaps) f64 {
@@ -1450,6 +1496,76 @@ fn estGpuMemBwGbps(gpu: DeviceCaps) f64 {
             break :blk if (scaled > 120.0) scaled else 120.0;
         },
     };
+}
+
+/// Estimates per-dispatch GPU launch and fence synchronization overhead in microseconds.
+pub fn estGpuLaunchOverheadUs(gpu: DeviceCaps) f64 {
+    return switch (gpu.backend) {
+        .cuda => 6.0,
+        .kfd => 25.0,
+        .metal => 20.0,
+        .vulkan => 35.0,
+        .sim, .cpu => 5.0,
+    };
+}
+
+/// Computes the GPU roofline ridge point (`peak_gflops / mem_bw_gbps`) in FLOPs/byte.
+///
+/// Kernels with arithmetic intensity below this threshold saturate off-chip memory
+/// bandwidth before ALUs; kernels at or above it are compute-bound.
+pub fn gpuRidgePointFlopsPerByte(gpu: DeviceCaps, kind: KernelCostKind) f64 {
+    const gflops = estGpuPeakGflopsForKind(gpu, kind);
+    const bw = estGpuMemBwGbps(gpu);
+    const safe_bw = if (bw > 1e-6) bw else 1e-6;
+    return gflops / safe_bw;
+}
+
+/// Classifies a `WorkCost` into `.launch_bound`, `.compute_bound`, or `.bandwidth_bound`
+/// for a `(cpu, gpu)` pair using launch-latency break-even and roofline arithmetic intensity.
+///
+/// Decision order:
+/// 1. Zero-work (`flops == 0 and global_bytes == 0`) is `.launch_bound`.
+/// 2. Launch-bound gate: when estimated GPU runtime falls below `2 * launch_overhead` AND
+///    CPU runtime beats `launch_overhead + gpu_run`, prefer CPU to avoid dispatch latency.
+/// 3. Complementary hybrid gate: `.irregular_hybrid` (e.g. dense GPU stencil + sparse CPU
+///    CSR) returns `.compute_bound` so independent engines execute concurrently.
+/// 4. Roofline AI gate: `.streaming` or `AI < gpuRidgePointFlopsPerByte` returns
+///    `.bandwidth_bound`; otherwise `.compute_bound`.
+pub fn classifyWorkCost(cpu: CpuDeviceCaps, gpu: DeviceCaps, cost: WorkCost) WorkloadClass {
+    if (cost.flops == 0 and cost.global_bytes == 0) return .launch_bound;
+
+    const gpu_gflops_raw = estGpuPeakGflopsForKind(gpu, cost.cost_kind);
+    const gpu_gflops = if (gpu_gflops_raw > 1e-6) gpu_gflops_raw else 1e-6;
+    const gpu_bw_raw = estGpuMemBwGbps(gpu);
+    const gpu_bw = if (gpu_bw_raw > 1e-6) gpu_bw_raw else 1e-6;
+
+    const cpu_gflops_raw = cpu.effectivePeakGflopsF32();
+    const cpu_gflops = if (cpu_gflops_raw > 1e-6) cpu_gflops_raw else 1e-6;
+    const cpu_bw_raw = cpu.effectiveMemBwGbps();
+    const cpu_bw = if (cpu_bw_raw > 1e-6) cpu_bw_raw else 1e-6;
+
+    const flops_f: f64 = @floatFromInt(cost.flops);
+    const bytes_f: f64 = @floatFromInt(cost.global_bytes);
+
+    const est_gpu_compute_us = flops_f / (gpu_gflops * 1000.0);
+    const est_gpu_mem_us = bytes_f / (gpu_bw * 1000.0);
+    const est_gpu_run_us = @max(est_gpu_compute_us, est_gpu_mem_us);
+
+    const est_cpu_compute_us = flops_f / (cpu_gflops * 1000.0);
+    const est_cpu_mem_us = bytes_f / (cpu_bw * 1000.0);
+    const est_cpu_run_us = @max(est_cpu_compute_us, est_cpu_mem_us);
+
+    const launch_us = estGpuLaunchOverheadUs(gpu);
+    if (est_gpu_run_us < 2.0 * launch_us and est_cpu_run_us <= launch_us + est_gpu_run_us) {
+        return .launch_bound;
+    }
+
+    if (cost.cost_kind == .irregular_hybrid) return .compute_bound;
+
+    if (cost.cost_kind == .streaming or cost.arithmeticIntensity() < gpuRidgePointFlopsPerByte(gpu, cost.cost_kind)) {
+        return .bandwidth_bound;
+    }
+    return .compute_bound;
 }
 
 /// Clamps a `u32` worker count into `[1, 65535]` for `HeteroPlan.cpu_threads`.
@@ -1502,36 +1618,18 @@ fn emitHeteroPlan(out_plans: []HeteroPlan, written: *usize, plan: HeteroPlan) vo
     }
 }
 
-/// Ranks heterogeneous CPU+GPU execution plans into caller-owned `out_plans` with zero
-/// heap allocation, returning the number of plans written (`<= out_plans.len`).
-///
-/// Honors explicit overrides (`.gpu_only`, `.cpu_only`, `.hetero_split`) verbatim; under
-/// `.auto`, applies roofline and memory-domain physics:
-/// 1. `.launch_bound`: ranks `cpu_only (0%, 1 thread)` first to beat GPU dispatch latency,
-///    followed by `gpu_only (100%)` as an empirical fallback.
-/// 2. `.bandwidth_bound` + `.same_memory_domain`: ranks `gpu_only (100%)` first and
-///    `cpu_only (0%)` second, omitting split plans that would thrash the shared bus.
-/// 3. `.bandwidth_bound` + `.independent_memory_domains`: ranks `hetero_split` plans
-///    proportional to `gpu_bw / (gpu_bw + cpu_bw)` first for additive VRAM + DRAM
-///    bandwidth, followed by `gpu_only` and `cpu_only`.
-/// 4. `.compute_bound`: ranks `hetero_split` plans proportional to
-///    `gpu_gflops / (gpu_gflops + cpu_gflops)` first because CPU SIMD and GPU ALUs are
-///    independent compute engines even on unified-memory APUs, followed by `gpu_only`
-///    and `cpu_only`.
-pub fn rankHeteroPlans(
+/// Shared ranking core used by both `rankHeteroPlans` and `rankHeteroPlansForCost`.
+fn rankHeteroPlansWithClass(
     cpu: CpuDeviceCaps,
     gpu: DeviceCaps,
-    op: OpProfile,
-    m: u32,
-    n: u32,
-    k: u32,
+    rel: DomainRelation,
+    wc: WorkloadClass,
+    gpu_gflops: f64,
     policy: ExecTarget,
     out_plans: []HeteroPlan,
 ) usize {
     if (out_plans.len == 0) return 0;
 
-    const rel = cpu.domainRelation(gpu);
-    const wc = op.workloadClass(m, n, k);
     const cpu_thr = recommendedCpuThreads(cpu, wc);
 
     const gpu_only_plan: HeteroPlan = .{
@@ -1551,7 +1649,7 @@ pub fn rankHeteroPlans(
 
     const ideal_gpu_pct: f64 = switch (wc) {
         .compute_bound => blk: {
-            const g = estGpuPeakGflops(gpu, op);
+            const g = if (gpu_gflops > 1e-6) gpu_gflops else 1e-6;
             const c = cpu.effectivePeakGflopsF32();
             break :blk (g / (g + c)) * 100.0;
         },
@@ -1625,4 +1723,51 @@ pub fn rankHeteroPlans(
         },
     }
     return written;
+}
+
+/// Ranks heterogeneous CPU+GPU execution plans for a generic `WorkCost` into caller-owned
+/// `out_plans` with zero heap allocation, returning the number of plans written.
+pub fn rankHeteroPlansForCost(
+    cpu: CpuDeviceCaps,
+    gpu: DeviceCaps,
+    cost: WorkCost,
+    policy: ExecTarget,
+    out_plans: []HeteroPlan,
+) usize {
+    const rel = cpu.domainRelation(gpu);
+    const wc = classifyWorkCost(cpu, gpu, cost);
+    const gpu_gflops = estGpuPeakGflopsForKind(gpu, cost.cost_kind);
+    return rankHeteroPlansWithClass(cpu, gpu, rel, wc, gpu_gflops, policy, out_plans);
+}
+
+/// Ranks heterogeneous CPU+GPU execution plans into caller-owned `out_plans` with zero
+/// heap allocation, returning the number of plans written (`<= out_plans.len`).
+///
+/// Honors explicit overrides (`.gpu_only`, `.cpu_only`, `.hetero_split`) verbatim; under
+/// `.auto`, applies roofline and memory-domain physics:
+/// 1. `.launch_bound`: ranks `cpu_only (0%, 1 thread)` first to beat GPU dispatch latency,
+///    followed by `gpu_only (100%)` as an empirical fallback.
+/// 2. `.bandwidth_bound` + `.same_memory_domain`: ranks `gpu_only (100%)` first and
+///    `cpu_only (0%)` second, omitting split plans that would thrash the shared bus.
+/// 3. `.bandwidth_bound` + `.independent_memory_domains`: ranks `hetero_split` plans
+///    proportional to `gpu_bw / (gpu_bw + cpu_bw)` first for additive VRAM + DRAM
+///    bandwidth, followed by `gpu_only` and `cpu_only`.
+/// 4. `.compute_bound`: ranks `hetero_split` plans proportional to
+///    `gpu_gflops / (gpu_gflops + cpu_gflops)` first because CPU SIMD and GPU ALUs are
+///    independent compute engines even on unified-memory APUs, followed by `gpu_only`
+///    and `cpu_only`.
+pub fn rankHeteroPlans(
+    cpu: CpuDeviceCaps,
+    gpu: DeviceCaps,
+    op: OpProfile,
+    m: u32,
+    n: u32,
+    k: u32,
+    policy: ExecTarget,
+    out_plans: []HeteroPlan,
+) usize {
+    const rel = cpu.domainRelation(gpu);
+    const wc = op.workloadClass(m, n, k);
+    const gpu_gflops = estGpuPeakGflops(gpu, op);
+    return rankHeteroPlansWithClass(cpu, gpu, rel, wc, gpu_gflops, policy, out_plans);
 }
