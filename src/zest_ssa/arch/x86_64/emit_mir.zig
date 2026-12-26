@@ -5535,8 +5535,13 @@ fn blockDerefsVReg(
                     ops.len >= 2 and ops[1].vreg == target_vreg) return true;
             },
             .store, .store_imm => if (ops.len >= 1 and ops[0].vreg == target_vreg) return true,
-            .store_sib, .store_sib_imm => {
+            .store_sib => {
                 const m = isel_res.mem_ops.items[mi.payload];
+                if (m.slot == .none and m.uav_id == isel.NONE_UAV and m.nav_id == isel.NONE_UAV and
+                    ops.len >= 1 and ops[0].vreg == target_vreg) return true;
+            },
+            .store_sib_imm => {
+                const m = isel_res.store_imm_ops.items[mi.payload].mem;
                 if (m.slot == .none and m.uav_id == isel.NONE_UAV and m.nav_id == isel.NONE_UAV and
                     ops.len >= 1 and ops[0].vreg == target_vreg) return true;
             },
@@ -12100,5 +12105,46 @@ test "Wave H1: computeBlockEmitOrder prefers non-null pointer deref fallthrough"
         defer gpa.free(bypass);
         @memset(bypass, .none);
         try testing.expectEqual(@as(?MBlockId, null), nonNullDerefPreferred(&isel_res.vfunc, &isel_res, bypass, MBlockId.fromIndex(bb0.index())));
+    }
+
+    // 5. PG 450-TU regression: `.store_sib_imm` indexes `isel_res.store_imm_ops`, NOT `mem_ops`.
+    //    When `mem_ops.items.len == 0` and `store_imm_ops.items.len == 1`, `blockDerefsVReg`
+    //    must read `store_imm_ops[payload].mem` without out-of-bounds crash.
+    {
+        var f = ir.Func.init("h1_store_sib_imm_payload", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_null = try f.addBlock(gpa);
+        const bb_nz = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const idx = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_ptr = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const is_null = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = null_ptr } });
+        _ = try f.addBrIf(gpa, bb0, is_null, bb_null, &.{}, bb_nz, &.{});
+        _ = try f.addRet(gpa, bb_null, &.{});
+
+        const c3 = try f.addIconst(gpa, bb_nz, .i64, 3);
+        const sh = try f.appendInst(gpa, bb_nz, .shl, .i64, .{ .bin = .{ .a = idx, .b = c3 } });
+        const ep = try f.appendInst(gpa, bb_nz, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = sh } });
+        const z = try f.addIconst(gpa, bb_nz, .i64, 0);
+        _ = try f.appendInst(gpa, bb_nz, .store, .void, .{ .store = .{ .ptr = ep, .val = z, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb_nz, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), isel_res.mem_ops.items.len);
+        try testing.expectEqual(@as(usize, 1), isel_res.store_imm_ops.items.len);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+
+        const bypass = try gpa.alloc(MBlockId, isel_res.vfunc.blocks.items.len);
+        defer gpa.free(bypass);
+        @memset(bypass, .none);
+        try testing.expectEqual(
+            @as(?MBlockId, MBlockId.fromIndex(bb_nz.index())),
+            nonNullDerefPreferred(&isel_res.vfunc, &isel_res, bypass, MBlockId.fromIndex(bb0.index())),
+        );
     }
 }
