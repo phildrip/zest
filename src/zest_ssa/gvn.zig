@@ -1793,36 +1793,90 @@ const GvnCtx = struct {
                     inst.data.select.f = t_id;
                     self.stats.insts_simplified += 1;
                 }
-                // `select(icmp_ne(x, 0), x, 0) -> x` and `select(icmp_eq(x, 0), 0, x) -> x`
-                // (collapses optional-pointer / null-check identity chains to zero insns).
-                if (inst.ty.isInt()) {
-                    const cur_c = self.func.instConst(inst.data.select.cond);
-                    if (cur_c.op == .icmp) {
-                        const cc = cur_c.data.icmp.cond;
-                        const cur_t = inst.data.select.t;
-                        const cur_f = inst.data.select.f;
-                        const ia = cur_c.data.icmp.a;
-                        const ib = cur_c.data.icmp.b;
-                        const isZero = struct {
-                            fn check(f: *const Func, id: InstId, ty: ScalarType) bool {
-                                const ci = f.instConst(id);
-                                if (ci.op != .iconst or ci.ty != ty) return false;
-                                const bits = ty.bitSize(f.target);
-                                const mask: u64 = if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
-                                return (ci.data.imm64 & mask) == 0;
-                            }
-                        }.check;
-                        if (cc == .ne and isZero(self.func, cur_f, inst.ty)) {
-                            if ((ia == cur_t and isZero(self.func, ib, inst.ty)) or
-                                (ib == cur_t and isZero(self.func, ia, inst.ty)))
-                            {
-                                return cur_t;
-                            }
-                        } else if (cc == .eq and isZero(self.func, cur_t, inst.ty)) {
-                            if ((ia == cur_f and isZero(self.func, ib, inst.ty)) or
-                                (ib == cur_f and isZero(self.func, ia, inst.ty)))
-                            {
-                                return cur_f;
+                // `select(icmp_ne(x, c), x, c) -> x` and `select(icmp_eq(x, c), c, x) -> x`
+                // for all integer and pointer types and any constant `c` (especially `c == 0`
+                // from optional-pointer unwrapping), plus chained same-condition selects:
+                //   `select(cond, select(cond, a, b), d) -> select(cond, a, d)`
+                //   `select(cond, a, select(cond, b, d)) -> select(cond, a, d)`
+                {
+                    const cur_c_id = inst.data.select.cond;
+                    const cur_t = inst.data.select.t;
+                    const cur_f = inst.data.select.f;
+
+                    // Chained same-condition select flattening (exact for all types).
+                    const ti = self.func.instConst(cur_t);
+                    if (ti.op == .select and ti.data.select.cond == cur_c_id) {
+                        inst.data.select.t = ti.data.select.t;
+                        self.stats.insts_simplified += 1;
+                        return try self.trySimplify(bb, idx, iid);
+                    }
+                    const fi = self.func.instConst(cur_f);
+                    if (fi.op == .select and fi.data.select.cond == cur_c_id) {
+                        inst.data.select.f = fi.data.select.f;
+                        self.stats.insts_simplified += 1;
+                        return try self.trySimplify(bb, idx, iid);
+                    }
+
+                    if (inst.ty.isInt() or inst.ty == .ptr) {
+                        const cur_c = self.func.instConst(cur_c_id);
+                        if (cur_c.op == .icmp) {
+                            const cc = cur_c.data.icmp.cond;
+                            if (cc == .ne or cc == .eq) {
+                                const ia = cur_c.data.icmp.a;
+                                const ib = cur_c.data.icmp.b;
+                                const sel_helpers = struct {
+                                    fn widthMask(f: *const Func, ty: ScalarType) u64 {
+                                        const bits = if (ty == .ptr) f.target.ptr_bits else ty.bitSize(f.target);
+                                        return if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+                                    }
+                                    /// Unwraps exact lossless `ptr_to_int` / `int_to_ptr` casts of pointer width.
+                                    fn unwrapPtrInt(f: *const Func, id: InstId) InstId {
+                                        var cur = id;
+                                        const ptr_bits = f.target.ptr_bits;
+                                        var steps: u8 = 0;
+                                        while (steps < 4) : (steps += 1) {
+                                            const ci = f.instConst(cur);
+                                            if (ci.op == .ptr_to_int and ci.ty.bitSize(f.target) == ptr_bits) {
+                                                cur = ci.data.un.a;
+                                            } else if (ci.op == .int_to_ptr and f.instConst(ci.data.un.a).ty.bitSize(f.target) == ptr_bits) {
+                                                cur = ci.data.un.a;
+                                            } else break;
+                                        }
+                                        return cur;
+                                    }
+                                    fn constBits(f: *const Func, id: InstId, target_ty: ScalarType) ?u64 {
+                                        const u = unwrapPtrInt(f, id);
+                                        const ci = f.instConst(u);
+                                        if (ci.op != .iconst) return null;
+                                        const cmp_bits = if (target_ty == .ptr) f.target.ptr_bits else target_ty.bitSize(f.target);
+                                        if (ci.ty.bitSize(f.target) != cmp_bits) return null;
+                                        return ci.data.imm64 & widthMask(f, target_ty);
+                                    }
+                                    fn sameBits(f: *const Func, a: InstId, b: InstId, target_ty: ScalarType) bool {
+                                        if (a == b) return true;
+                                        const ua = unwrapPtrInt(f, a);
+                                        const ub = unwrapPtrInt(f, b);
+                                        if (ua == ub) return true;
+                                        const ca = constBits(f, ua, target_ty) orelse return false;
+                                        const cb = constBits(f, ub, target_ty) orelse return false;
+                                        return ca == cb;
+                                    }
+                                    fn sameCmpAndConst(f: *const Func, lhs: InstId, rhs: InstId, val: InstId, const_id: InstId, ty: ScalarType) bool {
+                                        const cv = constBits(f, const_id, ty) orelse return false;
+                                        if (sameBits(f, lhs, val, ty)) {
+                                            if (constBits(f, rhs, ty)) |rv| return rv == cv;
+                                        }
+                                        if (sameBits(f, rhs, val, ty)) {
+                                            if (constBits(f, lhs, ty)) |lv| return lv == cv;
+                                        }
+                                        return false;
+                                    }
+                                };
+                                if (cc == .ne and sel_helpers.sameCmpAndConst(self.func, ia, ib, cur_t, cur_f, inst.ty)) {
+                                    return cur_t;
+                                } else if (cc == .eq and sel_helpers.sameCmpAndConst(self.func, ia, ib, cur_f, cur_t, inst.ty)) {
+                                    return cur_f;
+                                }
                             }
                         }
                     }

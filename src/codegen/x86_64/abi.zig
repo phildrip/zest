@@ -456,7 +456,10 @@ fn classifySystemVArray(
 }
 
 pub const zigcc = struct {
-    pub const stack_align: ?InternPool.Alignment = null;
+    // 16B incoming stack alignment matches SysV AMD64 and lets scalar `.auto` callers omit
+    // dynamic `and rsp, -32` / frame pointers under `+avx`; `CodeGen.computeFrameLayout`
+    // automatically self-aligns any callee whose `needed_align > 16`.
+    pub const stack_align: ?InternPool.Alignment = .@"16";
     pub const return_in_regs = true;
     pub const params_in_regs = true;
 

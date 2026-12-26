@@ -52,6 +52,8 @@ pub const X86Op = enum(u16) {
     store_imm_rip, // [rip + nav + disp] = imm32 (store_imm_ops[payload], direct non-extern global imm store)
     rep_movsb, // rdi=dst, rsi=src, rcx=len; clobbers rdi|rsi|rcx
     rep_stosb, // rdi=dst, rax=byte, rcx=len; clobbers rdi|rax|rcx
+    rep_stosq_const, // rdi=dst; imms64[payload]=len (byte 0); clobbers rdi|rax|rcx
+    rep_stosq_zero, // rdi=dst, rcx=len (byte 0); clobbers rdi|rax|rcx|r10
     call_memmove, // C ABI call to extern `memmove(dst, src, len)` (SysV rdi/rsi/rdx, Win64 rcx/rdx/r8)
 
     // 3-address non-destructive GP ALU (zero tied-operand copies!)
@@ -494,6 +496,7 @@ fn isGuaranteedZeroExt32(func: *const Func, val_id: InstId, opts: IselOptions) b
         .popcnt,
         .zext,
         .sext,
+        .trunc,
         .vmovemask,
         => true,
         .shl, .shr_u, .shr_s => blk: {
@@ -509,6 +512,37 @@ fn isGuaranteedZeroExt32(func: *const Func, val_id: InstId, opts: IselOptions) b
             if (b.op != .iconst) break :blk false;
             break :blk opts.has_bmi2 or (b.data.imm64 & 31) != 0;
         },
+        else => false,
+    };
+}
+
+/// Proves with bounded recursion that a 64-bit integer SSA value already has bits `[63:32]`
+/// equal to zero on x86_64, allowing `trunc(i64 -> i32)` to elide `movl r32, r32` when
+/// `dst == src` (e.g. `and(x, 0xf)` -> `trunc(i32)` -> `zext(i64)` in `pfree`).
+fn isUpper32Zero64(func: *const Func, val_id: InstId, opts: IselOptions, depth: u8) bool {
+    const inst = func.instConst(val_id);
+    if (inst.ty == .i32) return isGuaranteedZeroExt32(func, val_id, opts);
+    if (inst.ty != .i64) return false;
+    return switch (inst.op) {
+        .iconst => inst.data.imm64 <= std.math.maxInt(u32),
+        .zext => blk: {
+            const src_ty = func.instConst(inst.data.un.a).ty;
+            break :blk src_ty == .i1 or src_ty == .i8 or src_ty == .i16 or src_ty == .i32;
+        },
+        .clz, .ctz, .popcnt, .vmovemask => true,
+        .bit_and => depth > 0 and
+            (isUpper32Zero64(func, inst.data.bin.a, opts, depth - 1) or
+                isUpper32Zero64(func, inst.data.bin.b, opts, depth - 1)),
+        .bit_or, .bit_xor => depth > 0 and
+            isUpper32Zero64(func, inst.data.bin.a, opts, depth - 1) and
+            isUpper32Zero64(func, inst.data.bin.b, opts, depth - 1),
+        .shr_u => blk: {
+            const b = func.instConst(inst.data.bin.b);
+            break :blk b.op == .iconst and b.data.imm64 >= 32 and b.data.imm64 < 64;
+        },
+        .select => depth > 0 and
+            isUpper32Zero64(func, inst.data.select.t, opts, depth - 1) and
+            isUpper32Zero64(func, inst.data.select.f, opts, depth - 1),
         else => false,
     };
 }
@@ -2045,6 +2079,30 @@ fn matchSmallZeroMemset(func: *const Func, inst: *const ir.Inst, use_counts: []c
     return .{ .len = len, .addr = addr };
 }
 
+/// Matches a non-volatile, non-atomic `.memset` with constant byte `0` and constant
+/// length `len > 256` (lowered to `rep_stosq` + `stosd/w/b` tail, 8x fewer iterations
+/// than `rep_stosb` and 100% GP-only).
+fn matchWideConstZeroMemset(func: *const Func, inst: *const ir.Inst) ?u64 {
+    if (inst.op != .memset) return null;
+    if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return null;
+    const byte_i = func.instConst(inst.data.mem_op.src_or_byte);
+    const len_i = func.instConst(inst.data.mem_op.len);
+    if (byte_i.op != .iconst or (byte_i.data.imm64 & 0xff) != 0) return null;
+    if (len_i.op != .iconst or len_i.data.imm64 <= 256) return null;
+    return len_i.data.imm64;
+}
+
+/// Matches a non-volatile, non-atomic variable-length `.memset` with constant byte `0`
+/// (lowered to `rep_stosq` + `(len & 7)` `rep_stosb` tail, 100% GP-only).
+fn matchVarZeroMemset(func: *const Func, inst: *const ir.Inst) bool {
+    if (inst.op != .memset) return false;
+    if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return false;
+    const byte_i = func.instConst(inst.data.mem_op.src_or_byte);
+    if (byte_i.op != .iconst or (byte_i.data.imm64 & 0xff) != 0) return false;
+    const len_i = func.instConst(inst.data.mem_op.len);
+    return len_i.op != .iconst;
+}
+
 const BitmaskBranchMatch = struct {
     diff: InstId,
     mask: InstId,
@@ -2964,6 +3022,11 @@ fn forEachEffectiveOperand(
         .memset => {
             if (matchSmallZeroMemset(func, inst, fusion.use_counts)) |m| {
                 if (m.len > 0) visitMemAddr(func, inst.data.mem_op.dst, 0, fusion.use_counts, ctx, visitFn);
+            } else if (matchWideConstZeroMemset(func, inst) != null) {
+                visitFn(ctx, inst.data.mem_op.dst);
+            } else if (matchVarZeroMemset(func, inst)) {
+                visitFn(ctx, inst.data.mem_op.dst);
+                visitFn(ctx, inst.data.mem_op.len);
             } else {
                 visitFn(ctx, inst.data.mem_op.dst);
                 visitFn(ctx, inst.data.mem_op.src_or_byte);
@@ -5202,6 +5265,28 @@ const Ctx = struct {
                     }
                     return;
                 }
+                if (matchWideConstZeroMemset(self.func, inst)) |len| {
+                    const dst_v = self.vregOf(inst.data.mem_op.dst);
+                    const payload = try self.addImm64(len);
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.rep_stosq_const), &.{
+                        .{ .vreg = dst_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rdi } },
+                    }, .{
+                        .payload = payload,
+                        .clobbers_gp = xtarget.gp.rdi.mask() | xtarget.gp.rax.mask() | xtarget.gp.rcx.mask(),
+                    });
+                    return;
+                }
+                if (matchVarZeroMemset(self.func, inst)) {
+                    const dst_v = self.vregOf(inst.data.mem_op.dst);
+                    const len_v = self.vregOf(inst.data.mem_op.len);
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.rep_stosq_zero), &.{
+                        .{ .vreg = dst_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rdi } },
+                        .{ .vreg = len_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rcx } },
+                    }, .{
+                        .clobbers_gp = xtarget.gp.rdi.mask() | xtarget.gp.rax.mask() | xtarget.gp.rcx.mask() | xtarget.gp.r10.mask(),
+                    });
+                    return;
+                }
                 const dst_v = self.vregOf(inst.data.mem_op.dst);
                 const byte_v = self.vregOf(inst.data.mem_op.src_or_byte);
                 const len_v = self.vregOf(inst.data.mem_op.len);
@@ -5474,6 +5559,27 @@ const Ctx = struct {
                             }, .{ .payload = @intCast(imm - 1) });
                             return;
                         }
+                        // `{3, 5, 9} * 2^k` (`k in 1..3`: 6, 10, 12, 18, 20, 24, 36, 40, 72)
+                        // lowers to 2x 1-cycle ops (`lea_scale` + `shl_imm`) instead of 3-cycle `imul`.
+                        if (imm > 0) {
+                            const imm_u: u32 = @intCast(imm);
+                            const sh: u5 = @intCast(@ctz(imm_u));
+                            if (sh >= 1 and sh <= 3) {
+                                const m = imm_u >> sh;
+                                if (m == 3 or m == 5 or m == 9) {
+                                    const tmp = try vf.addVReg(self.gpa, .gp, bs);
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.lea_scale), &.{
+                                        .{ .vreg = tmp, .kind = .def },
+                                        .{ .vreg = a_v, .kind = .use },
+                                    }, .{ .payload = @intCast(m - 1) });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.shl_imm), &.{
+                                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                                        .{ .vreg = tmp, .kind = .use },
+                                    }, .{ .payload = sh });
+                                    return;
+                                }
+                            }
+                        }
                         const payload = try self.addImm64(@bitCast(@as(i64, imm)));
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.imul_imm), &.{
                             .{ .vreg = dst, .kind = .def },
@@ -5709,11 +5815,13 @@ const Ctx = struct {
                     isGuaranteedZeroExt32(self.func, inst.data.un.a, self.opts);
                 const elidable_zext_narrow = inst.op == .zext and (src_ty == .i8 or src_ty == .i16) and
                     isGuaranteedZeroExt64(self.func, self.cfg, inst.data.un.a, self.opts);
+                const elidable_trunc32 = inst.op == .trunc and src_bs == 8 and dst_bs == 4 and
+                    isUpper32Zero64(self.func, inst.data.un.a, self.opts, 4);
                 const payload = try self.addCastOp(.{
                     .src_bytes = src_bs,
                     .dst_bytes = dst_bs,
                     .signed = inst.op == .sext,
-                    .src_zero_ext_32 = elidable_zext32,
+                    .src_zero_ext_32 = elidable_zext32 or elidable_trunc32,
                     .src_zero_ext_narrow = elidable_zext_narrow,
                 });
                 const op: X86Op = switch (inst.op) {
@@ -5722,10 +5830,11 @@ const Ctx = struct {
                     .trunc => if (inst.ty == .i1) .trunc_i1 else .trunc,
                     else => unreachable,
                 };
-                // Narrow GP truncations to 1B/2B (not `.i1`, and not 4B which must still emit
-                // `movl r32, r32` to zero-extend bits `[63:32]`) emit ZERO instructions when
-                // `dst == src`; mark `is_move = true` so regalloc coalesces them away!
-                const coalescable_trunc = inst.op == .trunc and inst.ty != .i1 and (dst_bs == 1 or dst_bs == 2);
+                // Narrow GP truncations to 1B/2B (not `.i1`), and 4B truncations whose source is
+                // already proven upper-32-zero, emit ZERO instructions when `dst == src`; mark
+                // `is_move = true` so regalloc coalesces them away!
+                const coalescable_trunc = inst.op == .trunc and inst.ty != .i1 and
+                    (dst_bs == 1 or dst_bs == 2 or elidable_trunc32);
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
                     .{ .vreg = dst, .kind = .def },
                     .{ .vreg = a_v, .kind = .use },
@@ -8586,16 +8695,24 @@ test "Phase 3B Rank 4: isel marks 32-bit zero-extending zext elidable and guards
         defer res.deinit(gpa);
 
         var non_elidable_count: usize = 0;
+        var elidable_count: usize = 0;
         for (res.vfunc.insts.items) |vi| {
             const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
             if (xop == .zext) {
                 const c = res.cast_ops.items[vi.payload];
-                try testing.expect(!c.src_zero_ext_32);
-                try testing.expect(!vi.flags.is_move);
-                non_elidable_count += 1;
+                if (c.src_zero_ext_32) {
+                    // Only `zext(trunc(p64, i32), i64)` is elidable (Wave H2-1: `trunc` to i32
+                    // already emits `movl r32, r32` which zero-extends bits [63:32]).
+                    try testing.expect(vi.flags.is_move);
+                    elidable_count += 1;
+                } else {
+                    try testing.expect(!vi.flags.is_move);
+                    non_elidable_count += 1;
+                }
             }
         }
-        try testing.expectEqual(@as(usize, 3), non_elidable_count);
+        try testing.expectEqual(@as(usize, 1), elidable_count);
+        try testing.expectEqual(@as(usize, 2), non_elidable_count);
     }
 
     // 3. Round 1 adversarial finding (BMI2 + constant count `(imm & 31) == 0`):
@@ -10475,5 +10592,258 @@ test "Wave H1 Neon R1: commutative add(shl, base) and peeling add(1, single_use_
             if (op == .lea_sib) n_lea_sib += 1;
         }
         try testing.expectEqual(@as(usize, 1), n_lea_sib);
+    }
+}
+
+test "Wave H2-1: zext/trunc upper-32 zero elision and mul {3,5,9}*2^k strength reduction" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. `and(x, 0xf)` -> `trunc(i32)` -> `zext(i64)`: BOTH `trunc` and `zext` MUST have
+    //    `src_zero_ext_32 = true` and `is_move = true` so zero `mov eax, eax` are emitted!
+    {
+        var f = Func.init("h2_zext_trunc_and", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const mask = try f.addIconst(gpa, bb0, .i64, 0xf);
+        const a = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = x, .b = mask } });
+        const tr = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = a } });
+        const zx = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tr } });
+        _ = try f.addRet(gpa, bb0, &.{zx});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var saw_trunc = false;
+        var saw_zext = false;
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .trunc) {
+                saw_trunc = true;
+                try testing.expect(res.cast_ops.items[vi.payload].src_zero_ext_32);
+                try testing.expect(vi.flags.is_move);
+            } else if (op == .zext) {
+                saw_zext = true;
+                try testing.expect(res.cast_ops.items[vi.payload].src_zero_ext_32);
+                try testing.expect(vi.flags.is_move);
+            }
+        }
+        try testing.expect(saw_trunc and saw_zext);
+    }
+
+    // 2. NEGATIVE soundness: `param.i64` -> `trunc(i32)` MUST NOT set `src_zero_ext_32 = true`
+    //    (upper 32 bits are unknown!), while the subsequent `zext(i32 -> i64)` IS guaranteed zero-ext!
+    {
+        var f = Func.init("h2_trunc_param_unsound_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const tr = try f.appendInst(gpa, bb0, .trunc, .i32, .{ .un = .{ .a = x } });
+        const zx = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tr } });
+        _ = try f.addRet(gpa, bb0, &.{zx});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .trunc) {
+                try testing.expect(!res.cast_ops.items[vi.payload].src_zero_ext_32);
+            } else if (op == .zext) {
+                try testing.expect(res.cast_ops.items[vi.payload].src_zero_ext_32);
+            }
+        }
+    }
+
+    // 3. `mul(x, 0x48)` (72 = 9 * 8) lowers to `lea_scale(x, 8)` + `shl_imm(..., 3)`, zero `imul_imm`!
+    {
+        var f = Func.init("h2_mul_72_strength", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c72 = try f.addIconst(gpa, bb0, .i64, 0x48);
+        const m = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = x, .b = c72 } });
+        _ = try f.addRet(gpa, bb0, &.{m});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var n_lea_scale: usize = 0;
+        var n_shl: usize = 0;
+        var n_imul: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .lea_scale) n_lea_scale += 1;
+            if (op == .shl_imm) n_shl += 1;
+            if (op == .imul_imm or op == .imul) n_imul += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_lea_scale);
+        try testing.expectEqual(@as(usize, 1), n_shl);
+        try testing.expectEqual(@as(usize, 0), n_imul);
+    }
+
+    // 4. `br_if(icmp(load, imm))`: single-use load folds into `br_if_icmp_mem_imm`,
+    //    multi-use load MUST NOT fold (no double-load / reload tearing!).
+    {
+        var f1 = Func.init("h2_br_if_single_use_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f1.deinit(gpa);
+        try f1.addRetType(gpa, .i32);
+        const bb0 = try f1.addBlock(gpa);
+        const bb1 = try f1.addBlock(gpa);
+        const bb2 = try f1.addBlock(gpa);
+        const p = try f1.addBlockParam(gpa, bb0, .ptr);
+        const ld = try f1.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const c5 = try f1.addIconst(gpa, bb0, .i32, 5);
+        const c0 = try f1.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f1.addIconst(gpa, bb0, .i32, 1);
+        const cmp = try f1.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ld, .b = c5 } });
+        _ = try f1.addBrIf(gpa, bb0, cmp, bb1, &.{}, bb2, &.{});
+        _ = try f1.addRet(gpa, bb1, &.{c1});
+        _ = try f1.addRet(gpa, bb2, &.{c0});
+
+        var cfg1 = try cfg_mod.Cfg.compute(gpa, &f1);
+        defer cfg1.deinit(gpa);
+        var res1 = try select(gpa, &f1, &cfg1, .{});
+        defer res1.deinit(gpa);
+        var saw_mem_cmp = false;
+        for (res1.vfunc.insts.items) |vi| {
+            if (@as(X86Op, @fromBackingInt(@intCast(vi.arch_op))) == .br_if_icmp_mem_imm) saw_mem_cmp = true;
+        }
+        try testing.expect(saw_mem_cmp);
+
+        var f2 = Func.init("h2_br_if_multi_use_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f2.deinit(gpa);
+        try f2.addRetType(gpa, .i32);
+        const b0 = try f2.addBlock(gpa);
+        const b1 = try f2.addBlock(gpa);
+        const b2 = try f2.addBlock(gpa);
+        const p2 = try f2.addBlockParam(gpa, b0, .ptr);
+        const ld2 = try f2.appendInst(gpa, b0, .load, .i32, .{ .load = .{ .ptr = p2, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const k5 = try f2.addIconst(gpa, b0, .i32, 5);
+        const cmp2 = try f2.appendInst(gpa, b0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ld2, .b = k5 } });
+        _ = try f2.addBrIf(gpa, b0, cmp2, b1, &.{}, b2, &.{});
+        _ = try f2.addRet(gpa, b1, &.{ld2});
+        _ = try f2.addRet(gpa, b2, &.{k5});
+
+        var cfg2 = try cfg_mod.Cfg.compute(gpa, &f2);
+        defer cfg2.deinit(gpa);
+        var res2 = try select(gpa, &f2, &cfg2, .{});
+        defer res2.deinit(gpa);
+        for (res2.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            try testing.expect(op != .br_if_icmp_mem_imm and op != .br_if_test_mem_imm);
+        }
+    }
+}
+
+test "Wave H2-4: wide zero memset uses rep_stosq (GP-only even without SSE2)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Constant-length 1746-byte zero memset (`PageRepairFragmentation` size) lowers to
+    //    `rep_stosq_const`, NOT `rep_stosb`, with ZERO XMM/YMM instructions even when `!has_sse2`!
+    {
+        var f = Func.init("h2_memset_1746_zero", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const z = try f.addIconst(gpa, bb0, .i8, 0);
+        const len = try f.addIconst(gpa, bb0, .i64, 1746);
+        _ = try f.appendInst(gpa, bb0, .memset, .void, .{ .mem_op = .{
+            .dst = dst,
+            .src_or_byte = z,
+            .len = len,
+            .flags = ir.MemFlags.fromAlign(1),
+        } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .has_sse2 = false, .has_avx2 = false });
+        defer res.deinit(gpa);
+
+        var n_stosq: usize = 0;
+        var n_stosb: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .rep_stosq_const) n_stosq += 1;
+            if (op == .rep_stosb) n_stosb += 1;
+            try testing.expect(op != .vzero);
+        }
+        try testing.expectEqual(@as(usize, 1), n_stosq);
+        try testing.expectEqual(@as(usize, 0), n_stosb);
+    }
+
+    // 2. Variable-length zero memset (`palloc0`) lowers to `rep_stosq_zero` (GP-only)!
+    {
+        var f = Func.init("h2_memset_var_zero", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const len = try f.addBlockParam(gpa, bb0, .i64);
+        const z = try f.addIconst(gpa, bb0, .i8, 0);
+        _ = try f.appendInst(gpa, bb0, .memset, .void, .{ .mem_op = .{
+            .dst = dst,
+            .src_or_byte = z,
+            .len = len,
+            .flags = ir.MemFlags.fromAlign(1),
+        } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .has_sse2 = false, .has_avx2 = false });
+        defer res.deinit(gpa);
+
+        var n_stosq_var: usize = 0;
+        var n_stosb: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .rep_stosq_zero) n_stosq_var += 1;
+            if (op == .rep_stosb) n_stosb += 1;
+            try testing.expect(op != .vzero);
+        }
+        try testing.expectEqual(@as(usize, 1), n_stosq_var);
+        try testing.expectEqual(@as(usize, 0), n_stosb);
+    }
+
+    // 3. NEGATIVE soundness: non-zero byte `memset(dst, 0xaa, 1746)` MUST still emit `rep_stosb`!
+    {
+        var f = Func.init("h2_memset_nonzero_byte", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const b = try f.addIconst(gpa, bb0, .i8, 0xaa);
+        const len = try f.addIconst(gpa, bb0, .i64, 1746);
+        _ = try f.appendInst(gpa, bb0, .memset, .void, .{ .mem_op = .{
+            .dst = dst,
+            .src_or_byte = b,
+            .len = len,
+            .flags = ir.MemFlags.fromAlign(1),
+        } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var n_stosb: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const op: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (op == .rep_stosb) n_stosb += 1;
+            try testing.expect(op != .rep_stosq_const and op != .rep_stosq_zero);
+        }
+        try testing.expectEqual(@as(usize, 1), n_stosb);
     }
 }

@@ -937,7 +937,9 @@ test "stack_budget: x86_64 frame layout integration (frameless leaf vs framed sp
     try testing.expectEqual(@as(u32, 64), layout_c.sub_rsp_bytes);
     try testing.expectEqual(@as(u32, 96), layout_c.totalStackBytes(0));
 
-    // With AVX enabled (`has_avx = true`), `and rsp, -32` adds 16B worst-case alignment pad -> 112B!
+    // With AVX enabled (`has_avx = true`), `.auto` callers stay 16B aligned (callees needing >16B
+    // self-align via `and rsp, -32`), while explicit `call_stack_align = 32` adds 16B worst-case
+    // alignment pad -> 112B!
     var layout_c_avx = try x86_frame.compute(gpa, &f_caller, .{
         .used_callee_saved_gp = (@as(u64, 1) << 3) | (@as(u64, 1) << 12),
         .spill_slots = &spills,
@@ -945,9 +947,22 @@ test "stack_budget: x86_64 frame layout integration (frameless leaf vs framed sp
         .has_avx = true,
     });
     defer layout_c_avx.deinit(gpa);
-    try testing.expect(layout_c_avx.needs_dynamic_align);
-    try testing.expectEqual(@as(u32, 16), layout_c_avx.dynamic_align_pad_bytes);
-    try testing.expectEqual(@as(u32, 112), layout_c_avx.totalStackBytes(0));
+    try testing.expect(!layout_c_avx.needs_dynamic_align);
+    try testing.expectEqual(@as(u32, 0), layout_c_avx.dynamic_align_pad_bytes);
+    try testing.expectEqual(@as(u32, 96), layout_c_avx.totalStackBytes(0));
+
+    f_caller.call_stack_align = 32;
+    var layout_c_avx32 = try x86_frame.compute(gpa, &f_caller, .{
+        .used_callee_saved_gp = (@as(u64, 1) << 3) | (@as(u64, 1) << 12),
+        .spill_slots = &spills,
+        .has_calls = true,
+        .has_avx = true,
+    });
+    defer layout_c_avx32.deinit(gpa);
+    try testing.expect(layout_c_avx32.needs_dynamic_align);
+    try testing.expectEqual(@as(u32, 16), layout_c_avx32.dynamic_align_pad_bytes);
+    try testing.expectEqual(@as(u32, 112), layout_c_avx32.totalStackBytes(0));
+    f_caller.call_stack_align = 16;
 
     // Wire both IR functions directly into `StackBudgetGraph` and resolve exact end-to-end budget!
     var graph: StackBudgetGraph = .empty;

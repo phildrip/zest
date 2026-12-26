@@ -28839,18 +28839,18 @@ test "Wave B Rank 2A & 4A: pure-SysV 16B frame_layout, low-use remat over fresh 
             .has_avx = true,
         });
         defer auto_layout.deinit(gpa);
-        try testing.expectEqual(@as(u32, 32), auto_layout.stack_align);
-        try testing.expect(auto_layout.needs_dynamic_align);
-        try testing.expectEqual(@as(u32, 16), auto_layout.dynamic_align_pad_bytes);
+        try testing.expectEqual(@as(u32, 16), auto_layout.stack_align);
+        try testing.expect(!auto_layout.needs_dynamic_align);
+        try testing.expectEqual(@as(u32, 0), auto_layout.dynamic_align_pad_bytes);
 
-        // Legacy `.has_calls = true` with default `.outgoing_calls = .none` remains conservative (32B under AVX).
+        // Legacy `.has_calls = true` with default `.outgoing_calls = .none` also stays 16B unless `call_stack_align > 16`.
         var legacy_layout = try frame_layout.compute(gpa, &f, .{
             .has_calls = true,
             .has_avx = true,
         });
         defer legacy_layout.deinit(gpa);
-        try testing.expectEqual(@as(u32, 32), legacy_layout.stack_align);
-        try testing.expect(legacy_layout.needs_dynamic_align);
+        try testing.expectEqual(@as(u32, 16), legacy_layout.stack_align);
+        try testing.expect(!legacy_layout.needs_dynamic_align);
 
         // Tail-call-only leaf (`.outgoing_calls = .none`, `.has_calls = false`, 0 locals, 0 saved regs) is frameless!
         var tail_layout = try frame_layout.compute(gpa, &f, .{
@@ -30176,6 +30176,7 @@ test "Wave F1: x86_64 frame_layout true omit_frame_pointer & func_cache key/vers
         defer f.deinit(gpa);
         _ = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
 
+        f.call_stack_align = 32;
         var l_dyn = try frame_layout.compute(gpa, &f, .{
             .used_callee_saved_gp = @as(u64, 1) << 2,
             .outgoing_calls = .includes_auto,
@@ -30187,6 +30188,7 @@ test "Wave F1: x86_64 frame_layout true omit_frame_pointer & func_cache key/vers
         try testing.expect(l_dyn.needs_dynamic_align);
         try testing.expect(l_dyn.slot_disps[0] < 0);
         try testing.expectEqual(@as(i32, 16), l_dyn.arg_addr_base_disp);
+        f.call_stack_align = 16;
 
         var l_probe = try frame_layout.compute(gpa, &f, .{
             .used_callee_saved_gp = @as(u64, 1) << 2,
@@ -31867,4 +31869,170 @@ test "Wave H1 Neon R2: Pass B snapshots only parent_mark before barrier in child
         try testing.expectEqual(bb2, f.instConst(dead_q).block);
         try verify_mod.verify(gpa, &f);
     }
+}
+
+test "Wave H2-1: algebraic select folding on ptr, non-zero constants, and chained conds" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `select(icmp_ne(p, null), p, null) -> p` on `.ptr`!
+    {
+        var f = Func.init("h2_select_ptr_ne_null", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p, .b = null_p } });
+        const sel = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = p, .f = null_p } });
+        _ = try f.addRet(gpa, bb0, &.{sel});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        const ret_inst = f.instConst(f.blockConst(bb0).insts.items[f.blockConst(bb0).insts.items.len - 1]);
+        try testing.expectEqual(p, f.extraInsts(ret_inst.data.ret.vals)[0]);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 2. `select(icmp_eq(p, null), null, p) -> p` on `.ptr` (symmetric operand order)!
+    {
+        var f = Func.init("h2_select_ptr_eq_null", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = null_p, .b = p } });
+        const sel = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = null_p, .f = p } });
+        _ = try f.addRet(gpa, bb0, &.{sel});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        const ret_inst = f.instConst(f.blockConst(bb0).insts.items[f.blockConst(bb0).insts.items.len - 1]);
+        try testing.expectEqual(p, f.extraInsts(ret_inst.data.ret.vals)[0]);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 3. `select(icmp_ne(x, 7), x, 7) -> x` and `select(icmp_eq(x, 7), 7, x) -> x` for non-zero constant!
+    {
+        var f = Func.init("h2_select_nonzero_const", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c7 = try f.addIconst(gpa, bb0, .i64, 7);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x, .b = c7 } });
+        const sel = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = cond, .t = x, .f = c7 } });
+        _ = try f.addRet(gpa, bb0, &.{sel});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        const ret_inst = f.instConst(f.blockConst(bb0).insts.items[f.blockConst(bb0).insts.items.len - 1]);
+        try testing.expectEqual(x, f.extraInsts(ret_inst.data.ret.vals)[0]);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 4. `select(icmp_ne(ptr_to_int(p), 0), p, int_to_ptr(0)) -> p` (optional pointer unwrap via ptr_to_int)!
+    {
+        var f = Func.init("h2_select_ptr_to_int_ne_zero", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const pi = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = p } });
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = pi, .b = c0 } });
+        const sel = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = p, .f = null_p } });
+        _ = try f.addRet(gpa, bb0, &.{sel});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        const ret_inst = f.instConst(f.blockConst(bb0).insts.items[f.blockConst(bb0).insts.items.len - 1]);
+        try testing.expectEqual(p, f.extraInsts(ret_inst.data.ret.vals)[0]);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 5. Chained `select(c, select(c, a, b), d) -> select(c, a, d)`!
+    {
+        var f = Func.init("h2_select_chain", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const c = try f.addBlockParam(gpa, bb0, .i1);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const d = try f.addBlockParam(gpa, bb0, .i64);
+        const inner = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = c, .t = a, .f = b } });
+        const outer = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = c, .t = inner, .f = d } });
+        _ = try f.addRet(gpa, bb0, &.{outer});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try testing.expectEqual(a, f.instConst(outer).data.select.t);
+        try testing.expectEqual(d, f.instConst(outer).data.select.f);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 6. NEGATIVE soundness tests: `select(icmp_ne(x, 7), y, 7)` (y != x) and
+    //    `select(icmp_ne(x, 7), x, 8)` (c1 != c2) MUST NOT fold!
+    {
+        var f = Func.init("h2_select_neg_soundness", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const y = try f.addBlockParam(gpa, bb0, .i64);
+        const c7 = try f.addIconst(gpa, bb0, .i64, 7);
+        const c8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x, .b = c7 } });
+        const s1 = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = cond, .t = y, .f = c7 } });
+        const s2 = try f.appendInst(gpa, bb0, .select, .i64, .{ .select = .{ .cond = cond, .t = x, .f = c8 } });
+        _ = try f.addRet(gpa, bb0, &.{ s1, s2 });
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        const ret_inst = f.instConst(f.blockConst(bb0).insts.items[f.blockConst(bb0).insts.items.len - 1]);
+        const rvs = f.extraInsts(ret_inst.data.ret.vals);
+        try testing.expectEqual(s1, rvs[0]);
+        try testing.expectEqual(s2, rvs[1]);
+        try verify_mod.verify(gpa, &f);
+    }
+}
+
+test "Wave H2-3: frame_layout uses 16B stack alignment for .auto under AVX unless call_stack_align > 16" {
+    const gpa = testing.allocator;
+    var f = Func.init("h2_auto_16b", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+
+    var l_auto = try frame_layout.compute(gpa, &f, .{
+        .outgoing_calls = .includes_auto,
+        .has_avx = true,
+        .omit_frame_pointer = true,
+    });
+    defer l_auto.deinit(gpa);
+    try testing.expectEqual(@as(u32, 16), l_auto.stack_align);
+    try testing.expect(!l_auto.needs_dynamic_align);
+    try testing.expect(!l_auto.has_frame);
+
+    // Explicit >16B outgoing call stack arg alignment MUST still trigger dynamic 32B alignment!
+    f.call_stack_align = 32;
+    var l_32 = try frame_layout.compute(gpa, &f, .{
+        .outgoing_calls = .includes_auto,
+        .has_avx = true,
+        .omit_frame_pointer = true,
+    });
+    defer l_32.deinit(gpa);
+    try testing.expectEqual(@as(u32, 32), l_32.stack_align);
+    try testing.expect(l_32.needs_dynamic_align);
+    try testing.expect(l_32.has_frame);
 }

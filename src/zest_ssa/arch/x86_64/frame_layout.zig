@@ -181,11 +181,11 @@ pub fn compute(
     const effective_has_calls = effective_calls != .none;
     const req_call_stack_bytes: u32 = @max(ssa_func.call_stack_bytes, inputs.min_call_stack_bytes);
     const has_call_stack = req_call_stack_bytes > 0;
-    // Only bump base stack alignment to 32B under AVX when making Zig `.auto` calls (whose
-    // callees may allocate 32B-aligned `@Vector` locals relative to `rbp`). Live >16B local
-    // slots are already rejected by `isel.zig`, `.v256` RA spills use unaligned `vmovdqu`,
-    // and pure SysV/Win64 C callers only require 16B stack alignment!
-    const base_stack_align: u32 = if (inputs.has_avx and effective_calls == .includes_auto) 32 else 16;
+    // Both `abi.zigcc.stack_align` (`.@"16"`) and SysV/Win64 require 16B incoming stack
+    // alignment; callees needing >16B stack locals self-align, and >16B stack-passed args
+    // propagate through `ssa_func.call_stack_align`. Live >16B local slots are rejected by
+    // `isel.zig` and `.v256` RA spills use unaligned `vmovdqu`.
+    const base_stack_align: u32 = 16;
     const stack_align: u32 = @max(base_stack_align, @as(u32, ssa_func.call_stack_align));
     const call_stack_aligned_u64: u64 = if (has_call_stack)
         std.mem.alignForward(u64, @as(u64, req_call_stack_bytes), stack_align)

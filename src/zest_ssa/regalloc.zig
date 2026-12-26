@@ -2354,6 +2354,46 @@ fn allocateClass(
     const allocatable = vfunc.target.allocatableMask(rc);
     const allocatable_count: u8 = @intCast(@popCount(allocatable));
 
+    // Identify caller-saved GP registers that carry incoming entry arguments whose live
+    // ranges actually cross a call/clobber point. Preferring other caller-saved GP regs for
+    // non-loop temporaries avoids clobbering those entry-arg regs on the fast path — unlocking
+    // push-free/copy-free cold-call and cold-rejoining shrink-wrapping (e.g. PG
+    // `ResourceOwnerRemember`, `AllocSetFree`) without adding REX prefixes in call-free or
+    // non-crossing functions.
+    var entry_arg_gp_mask: u64 = 0;
+    if (rc == .gp and rpo_blocks.len >= 2) {
+        const eblk = vfunc.blockConst(rpo_blocks[0]);
+        if (eblk.insts.items.len > 0) {
+            const first_iid = eblk.insts.items[0];
+            const first_inst = vfunc.insts.items[first_iid.index()];
+            if (!first_inst.flags.is_call and !first_inst.flags.is_terminator and first_inst.clobbers_gp == 0) {
+                const ops = vfunc.instOperands(first_iid);
+                var all_fixed_defs = ops.len > 0;
+                var mask: u64 = 0;
+                for (ops) |op| {
+                    if (op.kind != .def or op.constraint != .fixed) {
+                        all_fixed_defs = false;
+                        break;
+                    }
+                    if (vfunc.vregInfo(op.vreg).class != .gp) continue;
+                    const pm = op.constraint.fixed.mask();
+                    if ((pm & vfunc.target.gp_caller_saved) == 0) continue;
+                    // Filter to entry-arg VRegs that actually cross a call/clobber point.
+                    const vr = split_state.vreg_span_ranges[op.vreg.index()];
+                    var crosses_clobber = false;
+                    for (all_spans[vr.start .. vr.start + vr.len]) |sp| {
+                        if (sp.is_call_bridge or (sp.forb & pm) != 0) {
+                            crosses_clobber = true;
+                            break;
+                        }
+                    }
+                    if (crosses_clobber) mask |= pm;
+                }
+                if (all_fixed_defs) entry_arg_gp_mask = mask;
+            }
+        }
+    }
+
     // Precompute live-through register caps for multi-use terminators (`k >= 2` distinct
     // uses in class `rc`). Since terminators cannot emit after_inst restores, at most
     // `allocatable_count - (k - 1)` non-use live-through VRegs may hold registers across
@@ -2700,19 +2740,25 @@ fn allocateClass(
                 // (avoids per-iteration copies without increasing total register pressure).
                 // Outside loops, keep caller-saved strictly first so leaf functions never
                 // pay an extra prologue push/pop.
+                const non_entry_cs = caller_saved & ~entry_arg_gp_mask;
+                const entry_cs = caller_saved & entry_arg_gp_mask;
                 const search_order = if (cur.weight > 1) [_]u64{
-                    free_pref & caller_saved,
+                    free_pref & non_entry_cs,
+                    free_pref & entry_cs,
                     free_pref & callee_saved,
                     free_pref & ~(caller_saved | callee_saved),
-                    conf_pref & caller_saved,
+                    conf_pref & non_entry_cs,
+                    conf_pref & entry_cs,
                     conf_pref & callee_saved,
                     conf_pref & ~(caller_saved | callee_saved),
                     (allowed & ~pref_mask) & caller_saved,
                     (allowed & ~pref_mask) & callee_saved,
                     (allowed & ~pref_mask) & ~(caller_saved | callee_saved),
                 } else [_]u64{
-                    free_pref & caller_saved,
-                    conf_pref & caller_saved,
+                    free_pref & non_entry_cs,
+                    free_pref & entry_cs,
+                    conf_pref & non_entry_cs,
+                    conf_pref & entry_cs,
                     free_pref & callee_saved,
                     conf_pref & callee_saved,
                     pref_mask & ~(caller_saved | callee_saved),

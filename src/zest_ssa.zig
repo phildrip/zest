@@ -348,6 +348,13 @@ pub fn tryGenerateX86_64(
     if (scfg2.changedAny()) {
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        // If `simplify_cfg` if-converted branch diamonds into `select` instructions
+        // (e.g. `pfree`/`repalloc_extended` optional-pointer unwrap chains), re-run GVN
+        // so `select(icmp_ne(x, c), x, c) -> x` and chained-select folding fire even on
+        // loop-free functions.
+        if (scfg2.if_converted > 0) {
+            _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        }
     }
     if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
         _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
@@ -835,6 +842,14 @@ pub fn tryGenerateAarch64(
         if (scfg2.changedAny()) {
             middle_end_changed = true;
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            // If `simplify_cfg` if-converted branch diamonds into `select` instructions
+            // (e.g. `pfree`/`repalloc_extended` optional-pointer unwrap chains), re-run GVN
+            // so `select(icmp_ne(x, c), x, c) -> x` and chained-select folding fire even on
+            // loop-free functions.
+            if (scfg2.if_converted > 0) {
+                const gvn_ic = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+                if (gvn_ic.changedAny()) middle_end_changed = true;
+            }
         }
         if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
             middle_end_changed = true;
@@ -1739,7 +1754,7 @@ fn x86MirToBlob(
                 wire[0] = @backingInt(d.inst.fixes);
                 std.mem.writeInt(u32, wire[4..8], d.inst.inst, .little);
             },
-            .r, .pseudo_cfi_def_cfa_register_r => {
+            .r, .pseudo_cfi_def_cfa_register_r, .pseudo_cfi_restore_r => {
                 wire[0] = @backingInt(d.r.fixes);
                 wire[1] = @backingInt(d.r.r1);
             },
@@ -2482,7 +2497,7 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .fixes = decodeFixes(wire[0]) orelse return null,
             .inst = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .r, .pseudo_cfi_def_cfa_register_r => .{ .r = .{
+        .r, .pseudo_cfi_def_cfa_register_r, .pseudo_cfi_restore_r => .{ .r = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
         } },
@@ -2846,6 +2861,82 @@ test "func_cache: a64MirToBlob -> serializeA64 -> deserializeA64 -> blobToA64Mir
 
     // Malformed #3: Missing extern_sym -> null, 0 leaks.
     try testing.expect((try blobToA64Mir(gpa, &dec_blob, &nav_table2, &uavs2, &lazy2, &.{})) == null);
+}
+
+test "Wave H2 Neon R1: x86_64 func_cache round-trips pseudo_cfi_restore_r from cold-rejoining shrink-wrap" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const sysv_cc = @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv);
+
+    var f = ir.Func.init("h2_cache_cfi_restore_r", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    f.abi_cc = .sysv;
+    const bb0 = try f.addBlock(gpa);
+    const bb_cold = try f.addBlock(gpa);
+    const bb_hot = try f.addBlock(gpa);
+    const owner = try f.addBlockParam(gpa, bb0, .ptr);
+    const val = try f.addBlockParam(gpa, bb0, .i64);
+    const kind = try f.addBlockParam(gpa, bb0, .ptr);
+
+    const narr = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = owner, .off = 0x23, .flags = ir.MemFlags.fromAlign(1) } });
+    const c32 = try f.addIconst(gpa, bb0, .i8, 32);
+    const full = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = narr, .b = c32 } });
+    _ = try f.addBrIf(gpa, bb0, full, bb_cold, &.{}, bb_hot, &.{});
+    _ = try f.addCall(gpa, bb_cold, .void, .nav, 42, sysv_cc, &.{});
+    _ = try f.addJmp(gpa, bb_cold, bb_hot, &.{});
+    const narr2 = try f.appendInst(gpa, bb_hot, .load, .i8, .{ .load = .{ .ptr = owner, .off = 0x23, .flags = ir.MemFlags.fromAlign(1) } });
+    const idx = try f.appendInst(gpa, bb_hot, .zext, .i64, .{ .un = .{ .a = narr2 } });
+    const c4 = try f.addIconst(gpa, bb_hot, .i64, 4);
+    const off = try f.appendInst(gpa, bb_hot, .shl, .i64, .{ .bin = .{ .a = idx, .b = c4 } });
+    const base = try f.appendInst(gpa, bb_hot, .ptr_add, .ptr, .{ .bin = .{ .a = owner, .b = off } });
+    _ = try f.appendInst(gpa, bb_hot, .store, .void, .{ .store = .{ .ptr = base, .val = val, .off = 0x28, .flags = ir.MemFlags.fromAlign(8) } });
+    _ = try f.appendInst(gpa, bb_hot, .store, .void, .{ .store = .{ .ptr = base, .val = kind, .off = 0x30, .flags = ir.MemFlags.fromAlign(8) } });
+    const c1 = try f.addIconst(gpa, bb_hot, .i8, 1);
+    const narr_next = try f.appendInst(gpa, bb_hot, .add, .i8, .{ .bin = .{ .a = narr2, .b = c1 } });
+    _ = try f.appendInst(gpa, bb_hot, .store, .void, .{ .store = .{ .ptr = owner, .off = 0x23, .val = narr_next, .flags = ir.MemFlags.fromAlign(1) } });
+    _ = try f.addRet(gpa, bb_hot, &.{});
+
+    var c = try cfg.Cfg.compute(gpa, &f);
+    defer c.deinit(gpa);
+    var isel_res = try x86_64.isel.select(gpa, &f, &c, .{});
+    defer isel_res.deinit(gpa);
+    _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+    var emit_res = try x86_64.emit_mir.emitMir(gpa, &f, &isel_res, &alloc, .{
+        .strip = true,
+        .omit_frame_pointer = true,
+    });
+    defer emit_res.mir.deinit(gpa);
+    try testing.expect(emit_res.shrink_wrapped);
+
+    // Ensure `.pseudo_cfi_restore_r` actually appeared in the cold-exit stub!
+    var saw_restore_r = false;
+    for (emit_res.mir.instructions.items(.ops)) |op| {
+        if (op == .pseudo_cfi_restore_r) saw_restore_r = true;
+    }
+    try testing.expect(saw_restore_r);
+
+    var nav_tbl: func_cache.NavTable = .{};
+    defer nav_tbl.deinit(gpa);
+    _ = try nav_tbl.intern(gpa, 42);
+
+    var blob = (try x86MirToBlob(gpa, &emit_res.mir, 0, &nav_tbl, &.{})) orelse
+        return error.TestExpectedSerialize;
+    defer {
+        freeTempMirBlob(gpa, blob.tags, blob.ops, blob.data, blob.extra, blob.table);
+        gpa.free(blob.patches);
+    }
+
+    var round_trip = (try blobToX86Mir(gpa, &blob, &nav_tbl, &.{})) orelse
+        return error.TestExpectedDeserialize;
+    defer round_trip.deinit(gpa);
+
+    try testing.expectEqual(emit_res.mir.instructions.len, round_trip.instructions.len);
+    for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), round_trip.instructions.items(.tag), round_trip.instructions.items(.ops)) |t1, o1, t2, o2| {
+        try testing.expectEqual(t1, t2);
+        try testing.expectEqual(o1, o2);
+    }
 }
 
 test {
