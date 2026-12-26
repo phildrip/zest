@@ -32933,3 +32933,128 @@ test "Wave H3b-D2: range folds div_s and sign-extract shifts when dividend is pr
         try testing.expectEqual(@as(u64, 0), f.instConst(s_u).data.imm64);
     }
 }
+
+test "Wave H3c R2: runColdMergeLoadPre survives func.insts reallocation with zero UAF" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // Build a diamond CFG where `p_hot` loads `[p + 0]` and jumps to `bb_merge`, `p_cold`
+    // calls a helper and jumps to `bb_merge`, and `bb_merge` loads `[p + 0]`. Pad `f.insts`
+    // to EXACT capacity (`f.insts.items.len == f.insts.capacity`) so hoisting `v_cold` inside
+    // `runColdMergeLoadPre` forces `func.insts` to reallocate immediately before inspecting
+    // `hot_term_op`!
+    var f = Func.init("h3c_loadpre_realloc_uaf", t64);
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const bb_hot = try f.addBlock(gpa);
+    const bb_cold = try f.addBlock(gpa);
+    const bb_merge = try f.addBlock(gpa);
+    const p = try f.addBlockParam(gpa, bb0, .ptr);
+    const flag = try f.addBlockParam(gpa, bb0, .i1);
+    _ = try f.addBrIf(gpa, bb0, flag, bb_hot, &.{}, bb_cold, &.{});
+    const ld_hot = try f.appendInst(gpa, bb_hot, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+    _ = ld_hot;
+    _ = try f.addJmp(gpa, bb_hot, bb_merge, &.{});
+    _ = try f.addCall(gpa, bb_cold, .void, .nav, 1, 0, &.{p});
+    _ = try f.addJmp(gpa, bb_cold, bb_merge, &.{});
+    const ld_merge = try f.appendInst(gpa, bb_merge, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+    _ = try f.addRet(gpa, bb_merge, &.{ld_merge});
+
+    // Shrink-to-fit / exact-capacity trigger: pad dead iconsts in `bb_cold`? No, append unused
+    // block then pad until `len == capacity` so `append(v_cold)` MUST realloc and free old buffer!
+    const bb_pad = try f.addBlock(gpa);
+    _ = try f.addIconst(gpa, bb_pad, .i64, 1);
+    while (f.insts.items.len + 1 < f.insts.capacity) {
+        _ = try f.addIconst(gpa, bb_pad, .i64, 1);
+    }
+    _ = try f.addRet(gpa, bb_pad, &.{f.blockConst(bb_pad).insts.items[0]});
+    // Now `f.insts` is literally at `len == capacity` with a valid terminator!
+    try testing.expectEqual(f.insts.capacity, f.insts.items.len);
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    _ = try gvn.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+}
+
+test "Wave H3c R2: func_cache hashes compiler_rt memcpy/memset self-recursion guard bits" {
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+    const names = [_][]const u8{
+        "copy_bytes",
+        "memcpy",
+        "compiler_rt.memcpyFast__anon_12",
+        "memset",
+        "compiler_rt.fastMemset__anon_99",
+        "compiler_rt.smallMemset",
+        "compiler_rt.shortMemset",
+        "compiler_rt.memsetSmallPowerOf2__anon_7",
+    };
+    const expect_cpy = [_]bool{ false, true, true, false, false, false, false, false };
+    const expect_set = [_]bool{ false, false, false, true, true, true, true, true };
+    for (names, expect_cpy, expect_set) |n, ec, es| {
+        try testing.expectEqual(ec, func_cache.isMemcpySelfName(n));
+        try testing.expectEqual(es, func_cache.isMemsetSelfName(n));
+    }
+
+    const base_cfg: func_cache.CacheConfig = .{
+        .compiler_version = "test",
+        .mir_schema_hash = @splat(0),
+        .optimize_mode = .ReleaseFast,
+        .pic = false,
+        .strip = true,
+        .any_error_tracing = false,
+        .allow_jump_table = true,
+        .needs_stack_probe = false,
+        .arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .gnu,
+        .ofmt = .elf,
+        .cpu_features = std.Target.Cpu.Feature.Set.empty,
+        .vec_cfg = .{
+            .vec_bytes = 16,
+            .unroll_factor = 1,
+            .has_int_mul_i16 = false,
+            .has_int_mul_i32 = false,
+            .has_float_vec = false,
+            .has_int_minmax = false,
+            .has_load_ext = false,
+            .has_fma = false,
+            .has_vselect = false,
+        },
+        .isel_opts = .{
+            .any_error_tracing = false,
+            .has_lzcnt = false,
+            .has_bmi = false,
+            .has_bmi2 = false,
+            .has_popcnt = false,
+            .has_ssse3 = false,
+            .has_sse4_1 = false,
+            .has_avx = false,
+            .has_avx2 = false,
+            .has_fma = false,
+            .needs_stack_probe = false,
+        },
+    };
+    const makeKey = struct {
+        fn run(alloc: std.mem.Allocator, name: []const u8, cfg: func_cache.CacheConfig) ![32]u8 {
+            var f = Func.init(name, t64);
+            defer f.deinit(alloc);
+            const bb0 = try f.addBlock(alloc);
+            const p = try f.addBlockParam(alloc, bb0, .ptr);
+            _ = try f.addRet(alloc, bb0, &.{p});
+            var k = try func_cache.computeKey(alloc, &f, cfg);
+            defer k.deinit(alloc);
+            return k.digest;
+        }
+    }.run;
+    const k_user = try makeKey(gpa, "copy_bytes", base_cfg);
+    const k_other_user = try makeKey(gpa, "copy_other", base_cfg);
+    const k_cpy = try makeKey(gpa, "memcpy", base_cfg);
+    const k_set = try makeKey(gpa, "compiler_rt.fastMemset__anon_42", base_cfg);
+    try testing.expectEqualSlices(u8, &k_user, &k_other_user);
+    try testing.expect(!std.mem.eql(u8, &k_user, &k_cpy));
+    try testing.expect(!std.mem.eql(u8, &k_user, &k_set));
+    try testing.expect(!std.mem.eql(u8, &k_cpy, &k_set));
+}

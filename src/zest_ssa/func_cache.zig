@@ -83,7 +83,7 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 39;
+pub const CACHE_FORMAT_VERSION: u32 = 40;
 pub const HEADER_SIZE: usize = 64;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
@@ -151,6 +151,7 @@ pub const IselFlags = struct {
     has_sse2: bool = true,
     c_abi_is_win64: bool = false,
     omit_frame_pointer: bool = false,
+    has_movbe: bool = false,
 };
 
 /// All compilation and target parameters that influence ZestSSA passes after `lower_air`.
@@ -189,7 +190,7 @@ pub const CacheConfig = struct {
 comptime {
     // Guard against silently omitting newly added VecConfig or IselFlags fields from computeKey.
     assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 9);
-    assert(@typeInfo(IselFlags).@"struct".field_names.len == 16);
+    assert(@typeInfo(IselFlags).@"struct".field_names.len == 17);
 }
 
 /// Bidirectional mapping between the current compilation's raw `Nav.Index` integers and
@@ -316,6 +317,40 @@ pub const KeyResult = struct {
     }
 };
 
+/// Strips leading module prefixes (`foo.bar.`) and trailing compiler specialization suffixes
+/// (`__anon_...`, `__func_...`) to match `compiler_rt`'s `memcpy`/`memset` implementations so
+/// ISel never emits a recursive self-call and `computeKey` keys the guard accurately.
+fn matchSelfHelper(name: []const u8, targets: []const []const u8) bool {
+    const after_dot = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
+    const base = if (std.mem.indexOf(u8, after_dot, "__anon_")) |du|
+        after_dot[0..du]
+    else if (std.mem.indexOf(u8, after_dot, "__func_")) |du|
+        after_dot[0..du]
+    else
+        after_dot;
+    for (targets) |t| {
+        if (std.mem.eql(u8, base, t)) return true;
+    }
+    return false;
+}
+
+/// Returns true when `name` identifies `compiler_rt`'s own `memcpy` implementation.
+pub fn isMemcpySelfName(name: []const u8) bool {
+    return matchSelfHelper(name, &.{ "memcpy", "__memcpy", "memcpySmall", "memcpyFast" });
+}
+
+/// Returns true when `name` identifies `compiler_rt`'s own `memset` implementation.
+pub fn isMemsetSelfName(name: []const u8) bool {
+    return matchSelfHelper(name, &.{
+        "memset",
+        "__memset",
+        "fastMemset",
+        "smallMemset",
+        "shortMemset",
+        "memsetSmallPowerOf2",
+    });
+}
+
 /// Computes the deterministic BLAKE3 cache key for `(func, config)` and populates a
 /// `NavTable` mapping the current compilation's raw `Nav.Index` IDs to dense local IDs.
 ///
@@ -381,9 +416,14 @@ pub fn computeKey(
     hashBool(&h, config.isel_opts.has_sse2);
     hashBool(&h, config.isel_opts.c_abi_is_win64);
     hashBool(&h, config.isel_opts.omit_frame_pointer);
+    hashBool(&h, config.isel_opts.has_movbe);
 
-    // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed so
-    //    structurally identical monomorphized generics can share a cache entry).
+    // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed in general
+    //    so structurally identical monomorphized generics can share a cache entry; only the
+    //    `compiler_rt` self-recursion guard bits are hashed so `memcpy`/`fastMemset` never
+    //    collide with ordinary user functions).
+    hashBool(&h, isMemcpySelfName(func.name));
+    hashBool(&h, isMemsetSelfName(func.name));
     hashU8(&h, func.target.ptr_bits);
     hashU8(&h, @backingInt(func.target.endian));
     hashU8(&h, @backingInt(func.abi_cc));

@@ -2495,11 +2495,11 @@ fn runColdMergeLoadPre(
                 const p_hot = ord[0];
                 const p_cold = ord[1];
                 const cold_term_id = func.blockConst(p_cold).terminator() orelse continue;
-                const cold_term = func.instConst(cold_term_id);
-                if (cold_term.op != .jmp or cold_term.data.jmp.target != bb) continue;
+                const cold_term_op = func.instConst(cold_term_id).op;
+                if (cold_term_op != .jmp or func.instConst(cold_term_id).data.jmp.target != bb) continue;
                 const hot_term_id = func.blockConst(p_hot).terminator() orelse continue;
-                const hot_term = func.instConst(hot_term_id);
-                if (hot_term.op != .jmp and hot_term.op != .br_if) continue;
+                const hot_term_op = func.instConst(hot_term_id).op;
+                if (hot_term_op != .jmp and hot_term_op != .br_if) continue;
                 if (!cfg.dominates(ptr_bb, p_cold) or !cfg.dominates(ptr_bb, p_hot)) continue;
 
                 // Scan `p_hot` backwards for an available load/store of the exact same address.
@@ -2572,7 +2572,7 @@ fn runColdMergeLoadPre(
                 }
 
                 // Append `v_hot` to every edge from `p_hot` targeting `bb`.
-                if (hot_term.op == .jmp) {
+                if (hot_term_op == .jmp) {
                     const old_range = func.instConst(hot_term_id).data.jmp.args;
                     const old_args = func.extraInsts(old_range);
                     const new_args = try gpa.alloc(InstId, old_args.len + 1);
