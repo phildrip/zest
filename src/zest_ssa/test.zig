@@ -32456,3 +32456,480 @@ test "Wave H3a-3b: gvn non-negative zext/masked offset range proves disjoint fro
         try verify_mod.verify(gpa, &f);
     }
 }
+
+test "Wave H3b-B1: gvn folds null-guarded select into direct load/store base (addr_space=generic, non-volatile)" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Positive: `load(select(icmp_ne(p, 0), ptr_add(p, -8), 0))` -> `load(ptr_add(p, -8))` (`pfree` shape)
+    {
+        var f = Func.init("h3b_null_sel_load", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const neg8 = try f.addIconst(gpa, bb0, .i64, @bitCast(@as(i64, -8)));
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p, .b = null_p } });
+        const pm8 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = neg8 } });
+        const sel = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = pm8, .f = null_p } });
+        const ld = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = sel, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb0, &.{ld});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try gvn.run(gpa, &f, &cfg);
+        try testing.expect(st.insts_simplified >= 1);
+        try testing.expectEqual(pm8, f.instConst(ld).data.load.ptr);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 2. Positive symmetric: `store(select(cond, 0, p), val)` -> `store(p, val)`
+    {
+        var f = Func.init("h3b_null_sel_store", t64);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const val = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const sel = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = null_p, .f = p } });
+        const store_i = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sel, .val = val, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try gvn.run(gpa, &f, &cfg);
+        try testing.expect(st.insts_simplified >= 1);
+        try testing.expectEqual(p, f.instConst(store_i).data.store.ptr);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 3. Negative guard: volatile load MUST keep select unchanged!
+    {
+        var f = Func.init("h3b_null_sel_volatile_neg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const sel = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = p, .f = null_p } });
+        const ld = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{
+            .ptr = sel,
+            .off = 0,
+            .flags = .{ .align_log2 = 3, .is_volatile = true },
+        } });
+        _ = try f.addRet(gpa, bb0, &.{ld});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try testing.expectEqual(sel, f.instConst(ld).data.load.ptr);
+        try verify_mod.verify(gpa, &f);
+    }
+}
+
+test "Wave H3b-B2: simplify_cfg folds identity null-check return diamond to direct ret" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Positive: `br_if(icmp_eq(res, null), bb_ret_null, bb_ret_res)` -> `ret res` (`repalloc_extended` shape)
+    {
+        var f = Func.init("h3b_id_ret_eq", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .ptr);
+        const bb0 = try f.addBlock(gpa);
+        const bb_null = try f.addBlock(gpa);
+        const bb_ok = try f.addBlock(gpa);
+        const res = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        const is_null = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = res, .b = null_p } });
+        _ = try f.addBrIf(gpa, bb0, is_null, bb_null, &.{}, bb_ok, &.{});
+        _ = try f.addRet(gpa, bb_null, &.{null_p});
+        _ = try f.addRet(gpa, bb_ok, &.{res});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        const term = f.instConst(f.blockConst(bb0).terminator().?);
+        try testing.expectEqual(ir.Opcode.ret, term.op);
+        try testing.expectEqual(res, f.extraInsts(term.data.ret.vals)[0]);
+    }
+
+    // 2. Positive: swapped `icmp_ne` + block-param return
+    {
+        var f = Func.init("h3b_id_ret_ne_param", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_ok = try f.addBlock(gpa);
+        const bb_zero = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const ne0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = c0, .b = x } });
+        _ = try f.addBrIf(gpa, bb0, ne0, bb_ok, &.{}, bb_zero, &.{c0});
+        _ = try f.addRet(gpa, bb_ok, &.{x});
+        const zp = try f.addBlockParam(gpa, bb_zero, .i64);
+        _ = try f.addRet(gpa, bb_zero, &.{zp});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        const term = f.instConst(f.blockConst(bb0).terminator().?);
+        try testing.expectEqual(ir.Opcode.ret, term.op);
+        try testing.expectEqual(x, f.extraInsts(term.data.ret.vals)[0]);
+    }
+
+    // 3. Negative guard: mismatched constant (if x == 0 return 1 else return x) MUST NOT fold!
+    {
+        var f = Func.init("h3b_id_ret_mismatch_neg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_one = try f.addBlock(gpa);
+        const bb_ok = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const eq0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, eq0, bb_one, &.{}, bb_ok, &.{});
+        _ = try f.addRet(gpa, bb_one, &.{c1});
+        _ = try f.addRet(gpa, bb_ok, &.{x});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        const term = f.instConst(f.blockConst(bb0).terminator().?);
+        try testing.expectEqual(ir.Opcode.br_if, term.op);
+    }
+}
+
+test "Wave H3b-B4: gvn combines add(mul/shl(x, c1), mul/shl(x, c2)) and splits {3,5,9}*2^k" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `shl(x, 3) + mul(x, 112)` -> `mul(x, 120)` (`CreateTemplateTupleDesc` shape)
+    {
+        var f = Func.init("h3b_mul_combine", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const c112 = try f.addIconst(gpa, bb0, .i64, 112);
+        const a = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = x, .b = c3 } });
+        const b = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = x, .b = c112 } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try gvn.run(gpa, &f, &cfg);
+        try testing.expect(st.insts_simplified >= 1);
+        const si = f.instConst(sum);
+        try testing.expectEqual(ir.Opcode.mul, si.op);
+        try testing.expectEqual(@as(u64, 120), f.instConst(si.data.bin.b).data.imm64);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 2. `mul(x, 72)` -> `shl(mul(x, 9), 3)` so SIB scale=8 matches everywhere (`pfree` shape)
+    {
+        var f = Func.init("h3b_mul_split_72", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c72 = try f.addIconst(gpa, bb0, .i64, 72);
+        const m = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = x, .b = c72 } });
+        _ = try f.addRet(gpa, bb0, &.{m});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        const mi = f.instConst(m);
+        try testing.expectEqual(ir.Opcode.shl, mi.op);
+        try testing.expectEqual(@as(u64, 3), f.instConst(mi.data.bin.b).data.imm64);
+        const inner = f.instConst(mi.data.bin.a);
+        try testing.expectEqual(ir.Opcode.mul, inner.op);
+        try testing.expectEqual(@as(u64, 9), f.instConst(inner.data.bin.b).data.imm64);
+        try verify_mod.verify(gpa, &f);
+    }
+}
+
+test "Wave H3b-C4: gvn cold-merge load-PRE hoists reload into cold predecessor" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // `GetCurrentTransactionId` shape:
+    //   bb0: x = load(p); if (x != 0) goto bb_ret else goto bb_cold
+    //   bb_cold: call helper(p); jmp bb_ret
+    //   bb_ret: x2 = load(p); ret x2
+    var f = Func.init("h3b_cold_merge_pre", t64);
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i32);
+    const bb0 = try f.addBlock(gpa);
+    const bb_cold = try f.addBlock(gpa);
+    const bb_ret = try f.addBlock(gpa);
+    const p = try f.addBlockParam(gpa, bb0, .ptr);
+    const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+    const x1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    const ne0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x1, .b = c0 } });
+    _ = try f.addBrIf(gpa, bb0, ne0, bb_ret, &.{}, bb_cold, &.{});
+    _ = try f.addCall(gpa, bb_cold, .void, .nav, 1, 0, &.{p});
+    _ = try f.addJmp(gpa, bb_cold, bb_ret, &.{});
+    const x2 = try f.appendInst(gpa, bb_ret, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try f.addRet(gpa, bb_ret, &.{x2});
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    const st = try gvn.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+    try testing.expect(st.gvn_hits >= 1);
+    // `bb_ret` must now have a block parameter replacing `x2`, and `bb_ret` must contain NO load!
+    try testing.expectEqual(@as(usize, 1), f.blockConst(bb_ret).params.items.len);
+    for (f.blockConst(bb_ret).insts.items) |iid| {
+        try testing.expect(f.instConst(iid).op != .load);
+    }
+    var saw_cold_load = false;
+    for (f.blockConst(bb_cold).insts.items) |iid| {
+        if (f.instConst(iid).op == .load) saw_cold_load = true;
+    }
+    try testing.expect(saw_cold_load);
+}
+
+test "Wave H3b Neon R1 #4 & #6: cold-merge Load-PRE barrier/trap/non-hoisted-load/RPO-latch guards" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // #4a: `.call_ret2` in `p_hot` MUST block Load-PRE (may alias/modify memory).
+    {
+        var f = Func.init("h3b_r1_pre_call_ret2_barrier", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_cold = try f.addBlock(gpa);
+        const bb_ret = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const x1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const c_id = try f.addCall(gpa, bb0, .i32, .nav, 1, 0, &.{p});
+        _ = try f.appendInst(gpa, bb0, .call_ret2, .i32, .{ .un = .{ .a = c_id } });
+        const ne0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x1, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, ne0, bb_ret, &.{}, bb_cold, &.{});
+        _ = try f.addCall(gpa, bb_cold, .void, .nav, 2, 0, &.{p});
+        _ = try f.addJmp(gpa, bb_cold, bb_ret, &.{});
+        const x2 = try f.appendInst(gpa, bb_ret, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb_ret, &.{x2});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), f.blockConst(bb_ret).params.items.len);
+    }
+
+    // #4b: `.div_s` before load in merge block `M` MUST block speculative hoisting into `p_cold`.
+    {
+        var f = Func.init("h3b_r1_pre_div_trap_barrier", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_cold = try f.addBlock(gpa);
+        const bb_ret = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const a = try f.addBlockParam(gpa, bb0, .i32);
+        const b = try f.addBlockParam(gpa, bb0, .i32);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const x1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const ne0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x1, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, ne0, bb_ret, &.{}, bb_cold, &.{});
+        _ = try f.addCall(gpa, bb_cold, .void, .nav, 1, 0, &.{p});
+        _ = try f.addJmp(gpa, bb_cold, bb_ret, &.{});
+        const q = try f.appendInst(gpa, bb_ret, .div_s, .i32, .{ .bin = .{ .a = a, .b = b } });
+        const x2 = try f.appendInst(gpa, bb_ret, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const sum = try f.appendInst(gpa, bb_ret, .add, .i32, .{ .bin = .{ .a = q, .b = x2 } });
+        _ = try f.addRet(gpa, bb_ret, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), f.blockConst(bb_ret).params.items.len);
+    }
+
+    // #4c: Earlier non-hoisted `.load(q)` in `M` MUST block hoisting later `.load(p)`.
+    {
+        var f = Func.init("h3b_r1_pre_earlier_load_guard", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_cold = try f.addBlock(gpa);
+        const bb_ret = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const q = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const x1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const ne0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = x1, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, ne0, bb_ret, &.{}, bb_cold, &.{});
+        _ = try f.addCall(gpa, bb_cold, .void, .nav, 1, 0, &.{p});
+        _ = try f.addJmp(gpa, bb_cold, bb_ret, &.{});
+        const y = try f.appendInst(gpa, bb_ret, .load, .i32, .{ .load = .{ .ptr = q, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const x2 = try f.appendInst(gpa, bb_ret, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const sum = try f.appendInst(gpa, bb_ret, .add, .i32, .{ .bin = .{ .a = y, .b = x2 } });
+        _ = try f.addRet(gpa, bb_ret, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 0), f.blockConst(bb_ret).params.items.len);
+    }
+
+    // #6: Loop header `bb_hdr` preceding its latch `bb_latch` in RPO: hoisting `v_cold` into
+    //     `bb_latch` MUST NOT cause `bb_latch` to re-hoist the newly appended `v_cold` when
+    //     `bb_latch` itself is later processed in RPO!
+    {
+        var f = Func.init("h3b_r1_pre_loop_latch_rpo", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_latch = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const x0 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        const xh = try f.appendInst(gpa, bb_hdr, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const ne = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = xh, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_hdr, ne, bb_latch, &.{}, bb_exit, &.{x0});
+
+        _ = try f.addCall(gpa, bb_latch, .void, .nav, 1, 0, &.{p});
+        _ = try f.addJmp(gpa, bb_latch, bb_hdr, &.{});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i32);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        // `bb_hdr` has 2 preds (`bb0` and `bb_latch`): at most 1 param added, zero orphans.
+        try testing.expect(f.blockConst(bb_hdr).params.items.len <= 1);
+    }
+}
+
+test "Wave H3b-D1: gvn eliminates double negation across shl and mul" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `sub(0, shl(sub(0, x), 3))` -> `shl(x, 3)`
+    {
+        var f = Func.init("h3b_neg_shl_neg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const nx = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = c0, .b = x } });
+        const sh = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = nx, .b = c3 } });
+        const res = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = c0, .b = sh } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try gvn.run(gpa, &f, &cfg);
+        try testing.expect(st.insts_simplified >= 1);
+        const ri = f.instConst(res);
+        try testing.expectEqual(ir.Opcode.shl, ri.op);
+        try testing.expectEqual(x, ri.data.bin.a);
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 2. `neg(mul(neg(x), 12))` -> `mul(x, 12)`
+    {
+        var f = Func.init("h3b_neg_mul_neg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c12 = try f.addIconst(gpa, bb0, .i64, 12);
+        const nx = try f.appendInst(gpa, bb0, .neg, .i64, .{ .un = .{ .a = x } });
+        const m = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = nx, .b = c12 } });
+        const res = try f.appendInst(gpa, bb0, .neg, .i64, .{ .un = .{ .a = m } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try gvn.run(gpa, &f, &cfg);
+        try testing.expect(st.insts_simplified >= 1);
+        const ri = f.instConst(res);
+        try testing.expect(ri.op == .mul or ri.op == .shl);
+        try verify_mod.verify(gpa, &f);
+        // Check that `res` is NOT a `neg` anymore.
+        try testing.expect(ri.op != .neg and ri.op != .sub);
+    }
+}
+
+test "Wave H3b-D2: range folds div_s and sign-extract shifts when dividend is proven non-negative" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Direct `div_s(x, 8)` when `x >= 0` -> `shr_u(x, 3)`
+    {
+        var f = Func.init("h3b_range_sdiv_pow2", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_pos = try f.addBlock(gpa);
+        const bb_neg = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c8 = try f.addIconst(gpa, bb0, .i32, 8);
+        const ge0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .sge, .a = x, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, ge0, bb_pos, &.{}, bb_neg, &.{});
+        const d = try f.appendInst(gpa, bb_pos, .div_s, .i32, .{ .bin = .{ .a = x, .b = c8 } });
+        _ = try f.addRet(gpa, bb_pos, &.{d});
+        _ = try f.addRet(gpa, bb_neg, &.{c0});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try range.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(ir.Opcode.shr_u, f.instConst(d).op);
+        try testing.expectEqual(@as(u64, 3), f.instConst(f.instConst(d).data.bin.b).data.imm64);
+    }
+
+    // 2. Post-GVN lowered `shr_s(x, 31)` / `shr_u(x, 31)` when `x >= 0` -> `iconst 0`
+    {
+        var f = Func.init("h3b_range_sign_bias_zero", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_pos = try f.addBlock(gpa);
+        const bb_neg = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c31 = try f.addIconst(gpa, bb0, .i32, 31);
+        const ge0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .sge, .a = x, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, ge0, bb_pos, &.{}, bb_neg, &.{});
+        const s_s = try f.appendInst(gpa, bb_pos, .shr_s, .i32, .{ .bin = .{ .a = x, .b = c31 } });
+        const s_u = try f.appendInst(gpa, bb_pos, .shr_u, .i32, .{ .bin = .{ .a = x, .b = c31 } });
+        const sum = try f.appendInst(gpa, bb_pos, .add, .i32, .{ .bin = .{ .a = s_s, .b = s_u } });
+        _ = try f.addRet(gpa, bb_pos, &.{sum});
+        _ = try f.addRet(gpa, bb_neg, &.{c0});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try range.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(ir.Opcode.iconst, f.instConst(s_s).op);
+        try testing.expectEqual(@as(u64, 0), f.instConst(s_s).data.imm64);
+        try testing.expectEqual(ir.Opcode.iconst, f.instConst(s_u).op);
+        try testing.expectEqual(@as(u64, 0), f.instConst(s_u).data.imm64);
+    }
+}

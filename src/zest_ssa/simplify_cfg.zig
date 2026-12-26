@@ -93,6 +93,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         var round_changed = false;
 
         if (try foldConstantAndUnreachBranches(gpa, func, &stats)) round_changed = true;
+        if (try foldIdentityCondReturns(gpa, func, &stats)) round_changed = true;
         if (try propagateDominatedEqualities(gpa, func, &stats)) round_changed = true;
         if (try removeUnusedBlockParams(gpa, func, &stats)) round_changed = true;
         if (try localizeBrTableEscapingParams(gpa, func)) round_changed = true;
@@ -123,6 +124,75 @@ fn isPureUnreachBlock(func: *const Func, bb: BlockId) bool {
     const blk = func.blockConst(bb);
     if (blk.insts.items.len != 1) return false;
     return func.instConst(blk.insts.items[0]).op == .unreach;
+}
+
+/// Extracts the returned SSA value from a bare single-`.ret` block (0 or 1 block param),
+/// substituting `edge_args[0]` when the block returns its own parameter.
+fn extractPureRetVal(func: *const Func, bb: BlockId, edge_args: ExtraRange) ?InstId {
+    const blk = func.blockConst(bb);
+    if (blk.insts.items.len != 1) return null;
+    const term = func.instConst(blk.insts.items[0]);
+    if (term.op != .ret) return null;
+    const rvals = func.extraInsts(term.data.ret.vals);
+    if (rvals.len != 1) return null;
+    const rv = rvals[0];
+    if (blk.params.items.len == 0) {
+        return rv;
+    }
+    if (blk.params.items.len == 1 and edge_args.len == 1) {
+        if (rv == blk.params.items[0]) {
+            return func.extraInsts(edge_args)[0];
+        }
+        if (func.instConst(rv).block != bb) return rv;
+    }
+    return null;
+}
+
+/// Folds identity conditional return diamonds directly into `ret x`:
+///   `br_if(icmp_eq(x, c), bb_ret_c, bb_ret_x)` -> `ret x`
+///   `br_if(icmp_ne(x, c), bb_ret_x, bb_ret_c)` -> `ret x`
+/// (symmetric in `(x, c)`). Unblocks sibling tail calls in wrappers such as
+/// `if (res == null) return null; return res;` (`repalloc_extended`).
+fn foldIdentityCondReturns(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    if (func.ret_types.items.len != 1) return false;
+    const ret_ty = func.ret_types.items[0];
+    var changed = false;
+    for (func.blocks.items) |*blk| {
+        if (blk.insts.items.len == 0) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instConst(term_id);
+        if (term.op != .br_if) continue;
+        const cond_i = func.instConst(term.data.br_if.cond);
+        if (cond_i.op != .icmp) continue;
+        const ic = cond_i.data.icmp;
+        if (ic.cond != .eq and ic.cond != .ne) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        const t_val = extractPureRetVal(func, br.then_bb, br.then_args) orelse continue;
+        const e_val = extractPureRetVal(func, br.else_bb, br.else_args) orelse continue;
+        const a = ic.a;
+        const b = ic.b;
+        const x_val: ?InstId = if (ic.cond == .eq) blk_eq: {
+            if (t_val == b and e_val == a) break :blk_eq a;
+            if (t_val == a and e_val == b) break :blk_eq b;
+            break :blk_eq null;
+        } else blk_ne: {
+            if (t_val == a and e_val == b) break :blk_ne a;
+            if (t_val == b and e_val == a) break :blk_ne b;
+            break :blk_ne null;
+        };
+        if (x_val) |rv| {
+            if (func.instConst(rv).ty != ret_ty) continue;
+            const one = [1]InstId{rv};
+            const r = try func.addInstList(gpa, &one);
+            const term_p = func.instPtr(term_id);
+            term_p.op = .ret;
+            term_p.ty = .void;
+            term_p.data = .{ .ret = .{ .vals = r } };
+            stats.branches_folded += 1;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 fn extraArgsEqual(func: *const Func, a: ExtraRange, b: ExtraRange) bool {

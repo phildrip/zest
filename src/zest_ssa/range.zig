@@ -253,6 +253,7 @@ const Ctx = struct {
     bool_undo: std.ArrayListUnmanaged(BoolUndo) = .empty,
     rel_undo: std.ArrayListUnmanaged(RelUndo) = .empty,
     zbit_undo: std.ArrayListUnmanaged(ZeroBitUndo) = .empty,
+    hoisted_consts: std.ArrayListUnmanaged(InstId) = .empty,
     stats: *Stats,
 
     fn deinit(self: *Ctx) void {
@@ -261,6 +262,7 @@ const Ctx = struct {
         self.bool_undo.deinit(self.gpa);
         self.rel_undo.deinit(self.gpa);
         self.zbit_undo.deinit(self.gpa);
+        self.hoisted_consts.deinit(self.gpa);
     }
 
     fn mark(self: *const Ctx) ScopeMark {
@@ -1099,6 +1101,17 @@ const Ctx = struct {
                 }
                 return r;
             },
+            .shr_s => {
+                const ra = self.getRange(inst.data.bin.a);
+                const rb = self.func.instConst(inst.data.bin.b);
+                if (ra.isValid() and ra.s_lo >= 0 and rb.op == .iconst and rb.data.imm64 < bits) {
+                    const sh: u6 = @intCast(rb.data.imm64);
+                    var r = IntRange.full(bits);
+                    r = r.tightenUnsigned(ra.u_lo >> sh, ra.u_hi >> sh);
+                    return r;
+                }
+                return IntRange.full(bits);
+            },
             .shr_u => {
                 const ra = self.getRange(inst.data.bin.a);
                 const rb = self.func.instConst(inst.data.bin.b);
@@ -1268,6 +1281,60 @@ const Ctx = struct {
                         self.stats.u2f_narrowed += 1;
                     }
                 },
+                .div_s => {
+                    // When `range` proves the dividend is non-negative (`s_lo >= 0`), signed
+                    // division by `2^k` (`1 <= k < bits`) is exact unsigned right-shift `x >>u k`.
+                    const a_id = inst.data.bin.a;
+                    const b_i = self.func.instConst(inst.data.bin.b);
+                    const bits = intOrPtrBits(inst.ty, self.func.target);
+                    if (bits > 1 and bits <= 64 and b_i.op == .iconst) {
+                        const sb = signExtend(b_i.data.imm64, bits);
+                        const ra = self.getRange(a_id);
+                        if (ra.isValid() and ra.s_lo >= 0 and sb > 1 and std.math.isPowerOfTwo(@as(u64, @intCast(sb)))) {
+                            const k: u64 = @ctz(@as(u64, @intCast(sb)));
+                            if (k >= 1 and k < bits) {
+                                const k_id = InstId.fromIndex(@intCast(self.func.insts.items.len));
+                                try self.func.insts.append(self.gpa, .{
+                                    .op = .iconst,
+                                    .ty = inst.ty,
+                                    .block = BlockId.fromIndex(0),
+                                    .data = .{ .imm64 = k },
+                                });
+                                try self.hoisted_consts.append(self.gpa, k_id);
+                                const p = self.func.instPtr(iid);
+                                p.op = .shr_u;
+                                p.data = .{ .bin = .{ .a = a_id, .b = k_id } };
+                                var r = IntRange.full(bits);
+                                r = r.tightenUnsigned(ra.u_lo >> @intCast(k), ra.u_hi >> @intCast(k));
+                                try self.setRange(iid, r);
+                                self.stats.icmps_folded += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    const r = self.computeInstRange(inst);
+                    if (r.isValid()) try self.setRange(iid, r);
+                },
+                .shr_s, .shr_u => {
+                    // When `x >= 0` (`s_lo >= 0`), both `shr_s(x, W-1)` and `shr_u(x, W-1)`
+                    // (the sign-bias terms emitted by GVN for `div_s(x, 2^k)`) are identically 0.
+                    const a_id = inst.data.bin.a;
+                    const b_i = self.func.instConst(inst.data.bin.b);
+                    const bits = intOrPtrBits(inst.ty, self.func.target);
+                    if (bits > 1 and bits <= 64 and b_i.op == .iconst and b_i.data.imm64 == bits - 1) {
+                        const ra = self.getRange(a_id);
+                        if (ra.isValid() and ra.s_lo >= 0) {
+                            const p = self.func.instPtr(iid);
+                            p.op = .iconst;
+                            p.data = .{ .imm64 = 0 };
+                            try self.setRange(iid, IntRange.singleton(bits, 0));
+                            self.stats.icmps_folded += 1;
+                            continue;
+                        }
+                    }
+                    const r = self.computeInstRange(inst);
+                    if (r.isValid()) try self.setRange(iid, r);
+                },
                 else => {
                     const r = self.computeInstRange(inst);
                     if (r.isValid()) {
@@ -1390,6 +1457,10 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
             const done = stack.pop().?;
             ctx.rollback(done.mark);
         }
+    }
+
+    if (ctx.hoisted_consts.items.len > 0) {
+        try func.blockPtr(root).insts.insertSlice(gpa, 0, ctx.hoisted_consts.items);
     }
 
     return stats;
