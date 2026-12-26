@@ -1,0 +1,25 @@
+//! Spike 3A Core Zest (`-fzest`-verified) Vega 8 `8 x 8` Register-Tiled FP32 GEMM.
+//!
+//! Instantiates `gemm_portable.Kernel(S_64x64_8x8)` (`64 x 64 x 16` block tile, `8 x 8`
+//! threads = 1 Wave64 per workgroup, `64` scalar FP32 accumulators per thread) for zero-LLVM
+//! AMDGCN `gfx90c` codegen with zero VGPR spills.
+
+const std = @import("std");
+const schedule = std.zest.gpu.schedule;
+const portable = @import("gemm_portable");
+
+/// `64 x 64 x 16` tile owned by a single Wave64 (`8 x 8` threads, `tm = 8, tn = 8`).
+pub const sched_64x64_8x8: schedule.GemmSchedule = .{
+    .bm = 64,
+    .bn = 64,
+    .bk = 16,
+    .tm = 8,
+    .tn = 8,
+    .smem_pad = 1,
+};
+
+const K = portable.Kernel(sched_64x64_8x8);
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = K.workgroup_x, .y = K.workgroup_y, .z = K.workgroup_z } }) void {
+    K.run();
+}

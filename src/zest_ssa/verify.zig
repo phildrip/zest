@@ -527,6 +527,12 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.bin.a).ty != .f32) return error.TypeMismatch;
             if (func.instConst(inst.data.bin.b).ty != .f32) return error.TypeMismatch;
         },
+        .gpu_pk_fma_f16 => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.a).ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.b).ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.c).ty != .i32) return error.TypeMismatch;
+        },
         .icmp => {
             if (inst.ty != .i1) return error.TypeMismatch;
             const aty = func.instConst(inst.data.icmp.a).ty;

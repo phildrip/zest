@@ -367,7 +367,10 @@ pub const MemFlags = packed struct(u16) {
     align_log2: u4 = 0,
     /// Address space for memory accesses (`.generic` for CPU, `.global`/`.shared` for GPU).
     addr_space: AddrSpace = .generic,
-    _pad: u7 = 0,
+    /// When set on `.gpu_atomic`, lane 0 performs the global atomic and broadcasts the old
+    /// value through a compiler-reserved 4B LDS slot so the result is `.group_uniform`.
+    is_wg_uniform: bool = false,
+    _pad: u6 = 0,
 
     pub fn alignment(self: MemFlags) u32 {
         return @as(u32, 1) << self.align_log2;
@@ -643,6 +646,10 @@ pub const Opcode = enum(u8) {
     ret,
     trap,
     unreach,
+    /// Packed 2×FP16 fused multiply-add (`a_lo*b_lo + c_lo`, `a_hi*b_hi + c_hi`) returning
+    /// packed `i32` (`gfx90c` `v_pk_fma_f16`). Appended after `unreach` to preserve all
+    /// existing opcode ordinals for `func_cache` keys.
+    gpu_pk_fma_f16,
 
     pub fn isTerminator(self: Opcode) bool {
         return switch (self) {
@@ -1706,7 +1713,7 @@ pub const Func = struct {
                 try cb(ctx, inst.data.select.t);
                 try cb(ctx, inst.data.select.f);
             },
-            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+            .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 try cb(ctx, inst.data.fma.a);
                 try cb(ctx, inst.data.fma.b);
                 try cb(ctx, inst.data.fma.c);

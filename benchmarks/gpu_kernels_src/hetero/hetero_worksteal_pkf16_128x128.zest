@@ -1,0 +1,318 @@
+//! Spike 4 Core Zest (`-fzest`-verified) Coherent UMA Atomic Work-Stealing Packed 2xFP16 GEMM (128x128).
+//!
+//! Combines Vega 8 `v_pk_fma_f16` (`128 x 128`, `32` `u32` accumulators/thread, batched LDS reads)
+//! with Zen 3 AVX2 `cpu_exec.gemmF16PkTile` over a single coherent UMA tile counter (`queue[0]`).
+//!
+//! Why: `128 x 128` tiling maximizes register reuse (`32` `v_pk_fma_f16` / `12` `ds_read_b32`)
+//! and cuts atomic queue claims by 4x vs `64 x 64` while keeping LDS at `12,356 B` (unpadded
+//! `stride_a = 16`, `8,192 B` + padded `stride_b = 65`, `4,160 B` + 4B atomic broadcast; fits 4 WGs/CU).
+//!
+//! How:
+//! - Launches `W_gpu` persistent workgroups (`256` threads = `16 x 16`).
+//! - Each workgroup claims a tile via `queue.workgroupAtomicAdd(0, 1)` (`global_atomic_add glc slc`
+//!   + 4-byte LDS broadcast), computes it in a split two-burst 2x16 `v_pk_fma_f16` `kk` schedule
+//!   (`a0..a3` + `b0..b3`, then `a4..a7`, keeping VGPRs `<= 128` for 2 waves/SIMD on `gfx90c`),
+//!   unpacks to `f32`, and closes the writeback diamond with a trailing `barrierWorkgroup()` before looping back.
+//! - At exit, thread 0 adds `wg_claimed` once into separate cache line `queue[16]` for exact
+//!   `gpu_tiles + cpu_tiles == total_tiles` accounting.
+//! - Full `u64` overflow-safe bounds checks; zero raw pointers, zero VGPR spills.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant root (96 bytes exact, zero implicit padding).
+pub const WorkstealPkF16Push = extern struct {
+    a_f16: gk.ConstGlobalSlice(u16),
+    b_pk: gk.ConstGlobalSlice(u32),
+    c: gk.GlobalSlice(f32),
+    queue: gk.GlobalSlice(u32),
+    m: u32,
+    n: u32,
+    k: u32,
+    total_tiles: u32,
+    tiles_n: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(WorkstealPkF16Push) != 96) @compileError("WorkstealPkF16Push must be 96 bytes");
+}
+
+const bm: u32 = 128;
+const bn_pairs: u32 = 64; // 128 FP16 columns packed 2 per u32
+const bk: u32 = 16;
+const wg_x: u32 = 16;
+const wg_y: u32 = 16;
+const threads: u32 = 256;
+const stride_a: u32 = bk; // power-of-2 row stride (<< 4): drops VGPRs below 128 cliff (2 waves/SIMD!).
+const stride_b: u32 = bn_pairs + 1;
+
+const pc = gk.PushRoot(WorkstealPkF16Push, "pc");
+const tile_a = gk.SharedBuf(u32, bm * stride_a, "tile_a");
+const tile_b = gk.SharedBuf(u32, bk * stride_b, "tile_b");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }) void {
+    const a_f16 = pc.field("a_f16");
+    const b_pk = pc.field("b_pk");
+    const c = pc.field("c");
+    const queue = pc.field("queue");
+    const m = pc.field("m");
+    const n = pc.field("n");
+    const k = pc.field("k");
+    const total_tiles = pc.field("total_tiles");
+    const tiles_n = pc.field("tiles_n");
+    const n_pairs = n >> 1;
+
+    const mk: u64 = @as(u64, m) *% @as(u64, k);
+    const knp: u64 = @as(u64, k) *% @as(u64, n_pairs);
+    const mn: u64 = @as(u64, m) *% @as(u64, n);
+    const exp_tiles_m: u64 = if (m == 0) 0 else @as(u64, (m -% 1) / bm) +% 1;
+    const exp_tiles_n: u64 = if (n_pairs == 0) 0 else @as(u64, (n_pairs -% 1) / bn_pairs) +% 1;
+    const max_tiles: u64 = exp_tiles_m *% exp_tiles_n;
+    const bad = (@intFromBool(m == 0) |
+        @intFromBool(n == 0) |
+        @intFromBool((n & 1) != 0) |
+        @intFromBool(k == 0) |
+        @intFromBool(total_tiles == 0) |
+        @intFromBool(tiles_n == 0) |
+        @intFromBool(m > std.math.maxInt(u32) - bm) |
+        @intFromBool(n_pairs > std.math.maxInt(u32) - bn_pairs) |
+        @intFromBool(k > std.math.maxInt(u32) - bk) |
+        @intFromBool(@as(u64, tiles_n) != exp_tiles_n) |
+        @intFromBool(@as(u64, total_tiles) > max_tiles) |
+        @intFromBool(mk > @as(u64, a_f16.length())) |
+        @intFromBool(knp > @as(u64, b_pk.length())) |
+        @intFromBool(mn > @as(u64, c.length())) |
+        @intFromBool(queue.length() < 17)) != 0;
+    if (bad) return;
+
+    const tid = gk.Dispatch.localIdX();
+    const ty = tid / wg_x;
+    const tx = tid % wg_x;
+
+    var wg_claimed: u32 = 0;
+    while (true) {
+        const tile_id = queue.workgroupAtomicAdd(0, 1);
+        if (tile_id >= total_tiles) break;
+
+        wg_claimed +%= 1;
+        const tile_y = tile_id / tiles_n;
+        const tile_x = tile_id % tiles_n;
+        const base_row = tile_y *% bm;
+        const base_col_pair = tile_x *% bn_pairs;
+        const full_mn = (@intFromBool(base_row +% bm <= m) & @intFromBool(base_col_pair +% bn_pairs <= n_pairs)) != 0;
+
+        var acc0: u32 = 0;
+        var acc1: u32 = 0;
+        var acc2: u32 = 0;
+        var acc3: u32 = 0;
+        var acc4: u32 = 0;
+        var acc5: u32 = 0;
+        var acc6: u32 = 0;
+        var acc7: u32 = 0;
+        var acc8: u32 = 0;
+        var acc9: u32 = 0;
+        var acc10: u32 = 0;
+        var acc11: u32 = 0;
+        var acc12: u32 = 0;
+        var acc13: u32 = 0;
+        var acc14: u32 = 0;
+        var acc15: u32 = 0;
+        var acc16: u32 = 0;
+        var acc17: u32 = 0;
+        var acc18: u32 = 0;
+        var acc19: u32 = 0;
+        var acc20: u32 = 0;
+        var acc21: u32 = 0;
+        var acc22: u32 = 0;
+        var acc23: u32 = 0;
+        var acc24: u32 = 0;
+        var acc25: u32 = 0;
+        var acc26: u32 = 0;
+        var acc27: u32 = 0;
+        var acc28: u32 = 0;
+        var acc29: u32 = 0;
+        var acc30: u32 = 0;
+        var acc31: u32 = 0;
+
+        var tk: u32 = 0;
+        while (tk < k) : (tk +%= bk) {
+            if ((@intFromBool(full_mn) & @intFromBool(tk +% bk <= k)) != 0) {
+                // Split A into two 4-load batches to keep VGPRs <= 128 (2 waves/SIMD on gfx90c).
+                const b_br0 = tid >> 6;
+                const b_bc = tid & 63;
+                const b_lds = b_br0 *% stride_b +% b_bc;
+                const k16 = k << 4;
+                const np4 = n_pairs << 2;
+                const a_p0 = (base_row +% ty) *% k +% (tk +% tx);
+                const a_p1 = a_p0 +% k16;
+                const a_p2 = a_p1 +% k16;
+                const a_p3 = a_p2 +% k16;
+
+                const a_g0: u32 = @as(u32, a_f16.load(a_p0));
+                const a_g1: u32 = @as(u32, a_f16.load(a_p1));
+                const a_g2: u32 = @as(u32, a_f16.load(a_p2));
+                const a_g3: u32 = @as(u32, a_f16.load(a_p3));
+                const a_pk0 = a_g0 | (a_g0 << 16);
+                const a_pk1 = a_g1 | (a_g1 << 16);
+                const a_pk2 = a_g2 | (a_g2 << 16);
+                const a_pk3 = a_g3 | (a_g3 << 16);
+                tile_a.store(tid, a_pk0);
+                tile_a.store(tid +% 256, a_pk1);
+                tile_a.store(tid +% 512, a_pk2);
+                tile_a.store(tid +% 768, a_pk3);
+
+                const a_p4 = a_p3 +% k16;
+                const a_p5 = a_p4 +% k16;
+                const a_p6 = a_p5 +% k16;
+                const a_p7 = a_p6 +% k16;
+                const a_g4: u32 = @as(u32, a_f16.load(a_p4));
+                const a_g5: u32 = @as(u32, a_f16.load(a_p5));
+                const a_g6: u32 = @as(u32, a_f16.load(a_p6));
+                const a_g7: u32 = @as(u32, a_f16.load(a_p7));
+                const a_pk4 = a_g4 | (a_g4 << 16);
+                const a_pk5 = a_g5 | (a_g5 << 16);
+                const a_pk6 = a_g6 | (a_g6 << 16);
+                const a_pk7 = a_g7 | (a_g7 << 16);
+                tile_a.store(tid +% 1024, a_pk4);
+                tile_a.store(tid +% 1280, a_pk5);
+                tile_a.store(tid +% 1536, a_pk6);
+                tile_a.store(tid +% 1792, a_pk7);
+
+                const b_p0 = (tk +% b_br0) *% n_pairs +% (base_col_pair +% b_bc);
+                const b_p1 = b_p0 +% np4;
+                const b_p2 = b_p1 +% np4;
+                const b_p3 = b_p2 +% np4;
+                const b_g0: u32 = b_pk.load(b_p0);
+                const b_g1: u32 = b_pk.load(b_p1);
+                const b_g2: u32 = b_pk.load(b_p2);
+                const b_g3: u32 = b_pk.load(b_p3);
+
+                tile_b.store(b_lds, b_g0);
+                tile_b.store(b_lds +% stride_b *% 4, b_g1);
+                tile_b.store(b_lds +% stride_b *% 8, b_g2);
+                tile_b.store(b_lds +% stride_b *% 12, b_g3);
+            } else {
+                var la: u32 = 0;
+                while (la < 8) : (la +%= 1) {
+                    const idx = tid +% la *% threads;
+                    const ar = idx >> 4;
+                    const ac = idx & 15;
+                    const gr = base_row +% ar;
+                    const gc = tk +% ac;
+                    const h: u32 = if (gr < m and gc < k) @as(u32, a_f16.load(gr *% k +% gc)) else 0;
+                    tile_a.store(idx, h | (h << 16));
+                }
+                var lb: u32 = 0;
+                while (lb < 4) : (lb +%= 1) {
+                    const idx = tid +% lb *% threads;
+                    const br = idx >> 6;
+                    const bc = idx & 63;
+                    const gr = tk +% br;
+                    const gc_p = base_col_pair +% bc;
+                    const val: u32 = if (gr < k and gc_p < n_pairs) b_pk.load(gr *% n_pairs +% gc_p) else 0;
+                    tile_b.store(br *% stride_b +% bc, val);
+                }
+            }
+            gk.Dispatch.barrierWorkgroup();
+
+            var kk: u32 = 0;
+            while (kk < bk) : (kk +%= 1) {
+                const b_row = kk *% stride_b +% tx;
+                const b0 = tile_b.load(b_row);
+                const b1 = tile_b.load(b_row +% wg_x);
+                const b2 = tile_b.load(b_row +% wg_x *% 2);
+                const b3 = tile_b.load(b_row +% wg_x *% 3);
+
+                // First 4 A rows (8 live LDS VGPRs instead of 12 keeps ws128x128 <= 128 VGPRs = 2 waves/SIMD).
+                const a_base = (ty << 4) +% kk;
+                const a0 = tile_a.load(a_base);
+                const a1 = tile_a.load(a_base +% 256);
+                const a2 = tile_a.load(a_base +% 512);
+                const a3 = tile_a.load(a_base +% 768);
+
+                acc0 = gk.pkFmaF16(a0, b0, acc0);
+                acc1 = gk.pkFmaF16(a0, b1, acc1);
+                acc2 = gk.pkFmaF16(a0, b2, acc2);
+                acc3 = gk.pkFmaF16(a0, b3, acc3);
+
+                acc4 = gk.pkFmaF16(a1, b0, acc4);
+                acc5 = gk.pkFmaF16(a1, b1, acc5);
+                acc6 = gk.pkFmaF16(a1, b2, acc6);
+                acc7 = gk.pkFmaF16(a1, b3, acc7);
+
+                acc8 = gk.pkFmaF16(a2, b0, acc8);
+                acc9 = gk.pkFmaF16(a2, b1, acc9);
+                acc10 = gk.pkFmaF16(a2, b2, acc10);
+                acc11 = gk.pkFmaF16(a2, b3, acc11);
+
+                acc12 = gk.pkFmaF16(a3, b0, acc12);
+                acc13 = gk.pkFmaF16(a3, b1, acc13);
+                acc14 = gk.pkFmaF16(a3, b2, acc14);
+                acc15 = gk.pkFmaF16(a3, b3, acc15);
+
+                const a4 = tile_a.load(a_base +% 1024);
+                const a5 = tile_a.load(a_base +% 1280);
+                const a6 = tile_a.load(a_base +% 1536);
+                const a7 = tile_a.load(a_base +% 1792);
+
+                acc16 = gk.pkFmaF16(a4, b0, acc16);
+                acc17 = gk.pkFmaF16(a4, b1, acc17);
+                acc18 = gk.pkFmaF16(a4, b2, acc18);
+                acc19 = gk.pkFmaF16(a4, b3, acc19);
+
+                acc20 = gk.pkFmaF16(a5, b0, acc20);
+                acc21 = gk.pkFmaF16(a5, b1, acc21);
+                acc22 = gk.pkFmaF16(a5, b2, acc22);
+                acc23 = gk.pkFmaF16(a5, b3, acc23);
+
+                acc24 = gk.pkFmaF16(a6, b0, acc24);
+                acc25 = gk.pkFmaF16(a6, b1, acc25);
+                acc26 = gk.pkFmaF16(a6, b2, acc26);
+                acc27 = gk.pkFmaF16(a6, b3, acc27);
+
+                acc28 = gk.pkFmaF16(a7, b0, acc28);
+                acc29 = gk.pkFmaF16(a7, b1, acc29);
+                acc30 = gk.pkFmaF16(a7, b2, acc30);
+                acc31 = gk.pkFmaF16(a7, b3, acc31);
+            }
+            gk.Dispatch.barrierWorkgroup();
+            if (k -% tk <= bk) break;
+        }
+
+        const packed_acc = .{
+            acc0,  acc1,  acc2,  acc3,
+            acc4,  acc5,  acc6,  acc7,
+            acc8,  acc9,  acc10, acc11,
+            acc12, acc13, acc14, acc15,
+            acc16, acc17, acc18, acc19,
+            acc20, acc21, acc22, acc23,
+            acc24, acc25, acc26, acc27,
+            acc28, acc29, acc30, acc31,
+        };
+        inline for (0..8) |mi| {
+            const gr = base_row +% ty +% @as(u32, mi) *% wg_y;
+            if (gr < m) {
+                inline for (0..4) |ni| {
+                    const gc_pair = base_col_pair +% tx +% @as(u32, ni) *% wg_x;
+                    if (gc_pair < n_pairs) {
+                        const p = packed_acc[mi * 4 + ni];
+                        const lo = gk.Dispatch.f16ToF32(p);
+                        const hi = gk.Dispatch.f16ToF32(p >> 16);
+                        const out_idx = gr *% n +% (gc_pair << 1);
+                        c.store(out_idx, lo);
+                        c.store(out_idx +% 1, hi);
+                    }
+                }
+            }
+        }
+        // Keep the divergent writeback diamond cleanly closed before claiming the next tile.
+        gk.Dispatch.barrierWorkgroup();
+    }
+
+    if (tid == 0 and wg_claimed != 0) {
+        _ = queue.atomicAdd(16, wg_claimed);
+    }
+}

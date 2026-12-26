@@ -37,6 +37,7 @@ const ValidatedStats = struct {
     shared_size: ?u32 = null,
     shared_align: ?u32 = null,
     extern_shared_align: ?u32 = null,
+    has_wg_atomic_slot: bool = false,
     bar_sync_count: u32 = 0,
     bar_warp_count: u32 = 0,
     shfl_count: u32 = 0,
@@ -235,6 +236,11 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
             continue;
         }
         if (std.mem.startsWith(u8, line, ".shared .align ")) {
+            if (std.mem.eql(u8, line, ".shared .align 4 .b32 __zest_wg_atomic_slot;")) {
+                try testing.expect(!stats.has_wg_atomic_slot);
+                stats.has_wg_atomic_slot = true;
+                continue;
+            }
             try testing.expect(std.mem.endsWith(u8, line, "];"));
             const after_align = line[".shared .align ".len..];
             const sp = std.mem.indexOfScalar(u8, after_align, ' ') orelse return error.InvalidPtxShared;
@@ -424,7 +430,11 @@ fn validatePtx(gpa: std.mem.Allocator, ptx: []const u8, expected_entry: []const 
         } else if (std.mem.startsWith(u8, opcode, "ld.shared.") or std.mem.startsWith(u8, opcode, "st.shared.") or std.mem.startsWith(u8, opcode, "atom.shared.") or
             std.mem.startsWith(u8, opcode, "ld.volatile.shared.") or std.mem.startsWith(u8, opcode, "st.volatile.shared."))
         {
-            try testing.expect(stats.shared_size != null or stats.extern_shared_align != null);
+            if (std.mem.indexOf(u8, ops_str, "[__zest_wg_atomic_slot]") != null) {
+                try testing.expect(stats.has_wg_atomic_slot);
+            } else {
+                try testing.expect(stats.shared_size != null or stats.extern_shared_align != null);
+            }
         } else if (std.mem.startsWith(u8, opcode, "atom.") and std.mem.indexOf(u8, opcode, ".exch.") != null) {
             try testing.expectEqual(@as(usize, 3), tok_list.items.len);
             const want_class = if (std.mem.endsWith(u8, opcode, ".b64")) @TypeOf(parseVirtReg("%rd0").?.class).b64 else .b32;
@@ -1209,6 +1219,69 @@ test "ptx: neon round 1 regressions (pred select, volatile order, i1 const, narr
         try testing.expect(std.mem.indexOf(u8, ptx, "atom.global.exch.b64 ") != null);
     }
 
+    // `is_wg_uniform` atomics only allow `.add` on `.i32` global pointers.
+    {
+        var f = Func.init("atomic_wg_uniform_reject_op", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const flags: MemFlags = .{ .align_log2 = 2, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true };
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .min, .flags = flags, .ptr = ptr, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "atomic_wg_uniform_reject_op",
+        }));
+    }
+    {
+        var f = Func.init("atomic_wg_uniform_reject_i64", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        const flags: MemFlags = .{ .align_log2 = 3, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true };
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ptr, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "atomic_wg_uniform_reject_i64",
+        }));
+    }
+    {
+        var f = Func.init("atomic_wg_uniform_reject_i64_ty", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        const flags: MemFlags = .{ .align_log2 = 3, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true };
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i64, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ptr, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "atomic_wg_uniform_reject_i64_ty",
+        }));
+    }
+    {
+        var f = Func.init("atomic_wg_uniform_reject_shared", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 4, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const one = try f.addIconst(gpa, bb0, .i32, 1);
+        const flags: MemFlags = .{ .align_log2 = 2, .addr_space = .shared, .is_atomic = true, .is_wg_uniform = true };
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = sp, .val = one } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &f, .{
+            .workgroup_size = .{ 32, 1, 1 },
+            .push_const_size = 0,
+            .entry_name = "atomic_wg_uniform_reject_shared",
+        }));
+    }
+
     // 6. sm_75 .reqntid bounds and single-character "_" / "$" identifiers rejected.
     {
         var f = Func.init("limits", gpu_target);
@@ -1811,4 +1884,128 @@ test "emit_ptx: quad_add, quad_max (deltas 2,1) and gpu_pack_f16x2 (cvt.rn.f16x2
             .workgroup_size = .{ 32, 1, 1 },
         }));
     }
+}
+
+test "emit_ptx: workgroupAtomicAdd lowers to bar.sync + thread-0 sys global atomic + shared broadcast" {
+    const gpa = testing.allocator;
+    var func = Func.init("wg_atomic_ptx", gpu_target);
+    defer func.deinit(gpa);
+
+    const bb0 = try func.addBlock(gpa);
+    const ctr_ptr = try func.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const out_ptr = try func.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const one = try func.addIconst(gpa, bb0, .i32, 1);
+    const flags: MemFlags = .{ .align_log2 = 2, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true };
+    const old = try func.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = ctr_ptr, .val = one } });
+    _ = try func.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = old, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try func.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &func);
+
+    var stats = try emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 16,
+        .workgroup_size = .{ 8, 4, 2 },
+        .target_sm = "sm_60",
+    });
+    defer stats.deinit(gpa);
+
+    const v = try validatePtx(gpa, stats.ptx, "main");
+    try testing.expect(v.bar_sync_count >= 3);
+    // Finding 2: 4-byte __zest_wg_atomic_slot is counted in EmitStats.shared_bytes.
+    try testing.expectEqual(@as(u32, 4), stats.shared_bytes);
+    try testing.expectEqual(emit_ptx.SharedMemMode.static, stats.shared_mode);
+    // Finding 3: atom.acq_rel.sys.global.add.u32 requires sm_70+.
+    try testing.expectEqual(@as(u32, 70), v.target_sm);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ".target sm_70") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ".shared .align 4 .b32 __zest_wg_atomic_slot;") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "%tid.x") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "%tid.y") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "%tid.z") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "atom.acq_rel.sys.global.add.u32 ") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "st.shared.u32 [__zest_wg_atomic_slot], ") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "ld.shared.u32 ") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ", [__zest_wg_atomic_slot];") != null);
+
+    // Finding 2: 49152 B user smem + 4 B slot promotes __zest_smem to `.dynamic`.
+    {
+        var f_dyn = Func.init("wg_atomic_smem_dyn", gpu_target);
+        defer f_dyn.deinit(gpa);
+        _ = try f_dyn.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 12288, .alignment = 16 });
+        const b0 = try f_dyn.addBlock(gpa);
+        const gp = try f_dyn.appendInst(gpa, b0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const c1 = try f_dyn.addIconst(gpa, b0, .i32, 1);
+        _ = try f_dyn.appendInst(gpa, b0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = gp, .val = c1 } });
+        _ = try f_dyn.addRet(gpa, b0, &.{});
+        var s_dyn = try emit_ptx.emitPtxWithStats(gpa, &f_dyn, .{
+            .entry_name = "main_dyn",
+            .push_const_size = 8,
+            .workgroup_size = .{ 32, 1, 1 },
+        });
+        defer s_dyn.deinit(gpa);
+        _ = try validatePtx(gpa, s_dyn.ptx, "main_dyn");
+        try testing.expectEqual(emit_ptx.SharedMemMode.dynamic, s_dyn.shared_mode);
+        try testing.expectEqual(@as(u32, 49156), s_dyn.shared_bytes);
+        try testing.expect(std.mem.indexOf(u8, s_dyn.ptx, ".extern .shared .align 16 .b8 __zest_smem[];") != null);
+    }
+    // Finding 2: 101376 B user smem + 4 B slot overflows 99 KiB opt-in limit.
+    {
+        var f_ov = Func.init("wg_atomic_smem_ov", gpu_target);
+        defer f_ov.deinit(gpa);
+        _ = try f_ov.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 25344, .alignment = 16 });
+        const b0 = try f_ov.addBlock(gpa);
+        const gp = try f_ov.appendInst(gpa, b0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const c1 = try f_ov.addIconst(gpa, b0, .i32, 1);
+        _ = try f_ov.appendInst(gpa, b0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = flags, .ptr = gp, .val = c1 } });
+        _ = try f_ov.addRet(gpa, b0, &.{});
+        try testing.expectError(error.Unsupported, emit_ptx.emitPtxWithStats(gpa, &f_ov, .{
+            .entry_name = "main_ov",
+            .push_const_size = 8,
+            .workgroup_size = .{ 32, 1, 1 },
+        }));
+    }
+}
+
+test "emit_ptx: gpu_pk_fma_f16 emits fma.rn.f16x2 and rejects non-i32 operands" {
+    const gpa = testing.allocator;
+    var func = Func.init("pk_fma_ptx", gpu_target);
+    defer func.deinit(gpa);
+
+    const bb0 = try func.addBlock(gpa);
+    const out_ptr = try func.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const a = try func.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const b = try func.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 12 });
+    const c = try func.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 16 });
+    const res = try func.appendInst(gpa, bb0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = b, .c = c } });
+    _ = try func.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = res, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try func.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &func);
+
+    var stats = try emit_ptx.emitPtxWithStats(gpa, &func, .{
+        .entry_name = "main",
+        .push_const_size = 20,
+        .workgroup_size = .{ 32, 1, 1 },
+        .target_sm = "sm_50",
+    });
+    defer stats.deinit(gpa);
+
+    const v = try validatePtx(gpa, stats.ptx, "main");
+    // Finding 3: fma.rn.f16x2 requires sm_53+.
+    try testing.expectEqual(@as(u32, 53), v.target_sm);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, ".target sm_53") != null);
+    try testing.expect(std.mem.indexOf(u8, stats.ptx, "fma.rn.f16x2 ") != null);
+
+    // Negative: non-i32 operand fails closed.
+    var fbad = Func.init("pk_fma_bad", gpu_target);
+    defer fbad.deinit(gpa);
+    const b0 = try fbad.addBlock(gpa);
+    const af = try fbad.appendInst(gpa, b0, .gpu_push_const, .f32, .{ .gpu_push_const = 0 });
+    const bi = try fbad.appendInst(gpa, b0, .gpu_push_const, .i32, .{ .gpu_push_const = 4 });
+    const ci = try fbad.appendInst(gpa, b0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    _ = try fbad.appendInst(gpa, b0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = af, .b = bi, .c = ci } });
+    _ = try fbad.addRet(gpa, b0, &.{});
+    try testing.expectError(error.Unsupported, emit_ptx.emitPtx(gpa, &fbad, .{
+        .entry_name = "main",
+        .push_const_size = 12,
+        .workgroup_size = .{ 32, 1, 1 },
+    }));
 }

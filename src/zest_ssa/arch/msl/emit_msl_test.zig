@@ -789,6 +789,38 @@ test "MSL R1 regressions: entry params, self-loop, provenance holes, signed ptr 
         _ = try f.addRet(gpa, bb0, &.{});
         try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
     }
+    // `is_wg_uniform` atomics only allow `.add` on `.i32` global pointers.
+    {
+        var f = Func.init("atomic_wg_uniform_reject_op", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const gp = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .min, .flags = .{ .align_log2 = 2, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true }, .ptr = gp, .val = c1 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
+    }
+    {
+        var f = Func.init("atomic_wg_uniform_reject_i64", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const gp = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i64, .{ .gpu_atomic = .{ .op = .add, .flags = .{ .align_log2 = 3, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true }, .ptr = gp, .val = c1 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 8 }));
+    }
+    {
+        var f = Func.init("atomic_wg_uniform_reject_shared", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 4, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.appendInst(gpa, bb0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = .{ .align_log2 = 2, .addr_space = .shared, .is_atomic = true, .is_wg_uniform = true }, .ptr = sp, .val = c1 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f, .{ .workgroup_size = .{ 64, 1, 1 }, .push_const_size = 0 }));
+    }
 
     // Finding 5c: storing a shared pointer value fails closed.
     {
@@ -1044,6 +1076,7 @@ fn resolveZestBinMsl(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
 const metal_cpp20_stub =
     \\#pragma once
     \\#include <algorithm>
+    \\#include <atomic>
     \\#include <barrier>
     \\#include <bit>
     \\#include <cmath>
@@ -1093,6 +1126,52 @@ const metal_cpp20_stub =
     \\    }
     \\};
     \\static_assert(sizeof(half) == 2);
+    \\
+    \\struct half2 {
+    \\    half x, y;
+    \\};
+    \\static_assert(sizeof(half2) == 4);
+    \\
+    \\inline half float_to_half_rn(float f) noexcept {
+    \\    uint32_t x = std::bit_cast<uint32_t>(f);
+    \\    uint32_t sign = (x >> 16u) & 0x8000u;
+    \\    int exp = static_cast<int>((x >> 23u) & 0xffu) - 127 + 15;
+    \\    uint32_t mant = x & 0x7fffffu;
+    \\    if (exp <= 0) {
+    \\        if (exp < -10) return half(static_cast<uint16_t>(sign));
+    \\        mant |= 0x800000u;
+    \\        uint32_t shift = static_cast<uint32_t>(14 - exp);
+    \\        uint32_t h_m = mant >> shift;
+    \\        uint32_t rem = mant & ((1u << shift) - 1u);
+    \\        uint32_t halfway = 1u << (shift - 1u);
+    \\        if (rem > halfway || (rem == halfway && (h_m & 1u) != 0u)) h_m++;
+    \\        return half(static_cast<uint16_t>(sign | h_m));
+    \\    }
+    \\    if (exp >= 31) {
+    \\        if (((x >> 23u) & 0xffu) == 0xffu && mant != 0u) return half(static_cast<uint16_t>(sign | 0x7e00u));
+    \\        return half(static_cast<uint16_t>(sign | 0x7c00u));
+    \\    }
+    \\    uint32_t h_m = mant >> 13u;
+    \\    uint32_t rem = mant & 0x1fffu;
+    \\    if (rem > 0x1000u || (rem == 0x1000u && (h_m & 1u) != 0u)) {
+    \\        h_m++;
+    \\        if (h_m == 0x400u) { h_m = 0u; exp++; if (exp >= 31) return half(static_cast<uint16_t>(sign | 0x7c00u)); }
+    \\    }
+    \\    return half(static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | h_m));
+    \\}
+    \\
+    \\inline half2 fma(half2 a, half2 b, half2 c) noexcept {
+    \\    return half2{
+    \\        float_to_half_rn(std::fma(static_cast<float>(a.x), static_cast<float>(b.x), static_cast<float>(c.x))),
+    \\        float_to_half_rn(std::fma(static_cast<float>(a.y), static_cast<float>(b.y), static_cast<float>(c.y))),
+    \\    };
+    \\}
+    \\
+    \\using atomic_uint = std::atomic<uint>;
+    \\inline constexpr std::memory_order memory_order_relaxed = std::memory_order_relaxed;
+    \\inline uint atomic_fetch_add_explicit(atomic_uint* p, uint v, std::memory_order mo) noexcept {
+    \\    return p->fetch_add(v, mo);
+    \\}
     \\
     \\template <typename To, typename From>
     \\inline To as_type(From v) noexcept { return std::bit_cast<To>(v); }
@@ -1179,7 +1258,9 @@ fn compileAndRunMslCpp20(
     defer gpa.free(tmp1);
     const tmp2 = try std.mem.replaceOwned(u8, gpa, tmp1, "    threadgroup half _zest_mma_", "    static half _zest_mma_");
     defer gpa.free(tmp2);
-    const host_msl = try std.mem.replaceOwned(u8, gpa, tmp2, "    threadgroup float _zest_mma_", "    static float _zest_mma_");
+    const tmp3 = try std.mem.replaceOwned(u8, gpa, tmp2, "    threadgroup float _zest_mma_", "    static float _zest_mma_");
+    defer gpa.free(tmp3);
+    const host_msl = try std.mem.replaceOwned(u8, gpa, tmp3, "    threadgroup uint __zest_wg_atomic_slot;", "    static uint __zest_wg_atomic_slot;");
     defer gpa.free(host_msl);
 
     try cwd.writeFile(io, .{ .sub_path = stub_path, .data = metal_cpp20_stub });
@@ -1767,4 +1848,202 @@ test "MSL: end-to-end gemm_mma_f16.zest stages=2 (64x64x16) passes k=16, k=17, k
         \\}
     ;
     try compileAndRunMslCpp20(gpa, io, dir_path, msl, driver);
+}
+
+test "emit_msl: workgroupAtomicAdd lowers to threadgroup barrier broadcast with 64-thread parity" {
+    const gpa = testing.allocator;
+    var f = Func.init("wg_atomic_msl", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb_entry = try f.addBlock(gpa);
+    const bb_loop = try f.addBlock(gpa);
+    const bb_done = try f.addBlock(gpa);
+
+    const ctr_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const out_ptr = try f.appendInst(gpa, bb_entry, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+    const tid = try f.appendInst(gpa, bb_entry, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+    const c0 = try f.addIconst(gpa, bb_entry, .i32, 0);
+    const c1 = try f.addIconst(gpa, bb_entry, .i32, 1);
+    const c4 = try f.addIconst(gpa, bb_entry, .i32, 4);
+    _ = try f.addJmp(gpa, bb_entry, bb_loop, &.{c0});
+
+    const iter = try f.addBlockParam(gpa, bb_loop, .i32);
+    const wga_flags: MemFlags = .{ .align_log2 = 2, .addr_space = .global, .is_atomic = true, .is_wg_uniform = true };
+    const ticket = try f.appendInst(gpa, bb_loop, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = wga_flags, .ptr = ctr_ptr, .val = c1 } });
+    // out[iter * 64 + tid] = ticket
+    const c64 = try f.addIconst(gpa, bb_loop, .i32, 64);
+    const base = try f.appendInst(gpa, bb_loop, .mul, .i32, .{ .bin = .{ .a = iter, .b = c64 } });
+    const idx = try f.appendInst(gpa, bb_loop, .add, .i32, .{ .bin = .{ .a = base, .b = tid } });
+    const idx64 = try f.appendInst(gpa, bb_loop, .zext, .i64, .{ .un = .{ .a = idx } });
+    const off_bytes = try f.appendInst(gpa, bb_loop, .shl, .i64, .{ .bin = .{ .a = idx64, .b = try f.addIconst(gpa, bb_loop, .i64, 2) } });
+    const dst = try f.appendInst(gpa, bb_loop, .ptr_add, .ptr, .{ .bin = .{ .a = out_ptr, .b = off_bytes } });
+    _ = try f.appendInst(gpa, bb_loop, .store, .void, .{ .store = .{ .ptr = dst, .val = ticket, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    const next_iter = try f.appendInst(gpa, bb_loop, .add, .i32, .{ .bin = .{ .a = iter, .b = c1 } });
+    const more = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_iter, .b = c4 } });
+    _ = try f.addBrIf(gpa, bb_loop, more, bb_loop, &.{next_iter}, bb_done, &.{});
+    _ = try f.addRet(gpa, bb_done, &.{});
+    try verify_mod.verify(gpa, &f);
+
+    var stats = try emit_msl.emitMslWithStats(gpa, &f, .{
+        .entry_name = "main_wga",
+        .push_const_size = 16,
+        .workgroup_size = .{ 64, 1, 1 },
+    });
+    defer stats.deinit(gpa);
+    const msl = stats.msl;
+
+    // Finding 1: slot must be declared inside `kernel void`, never at program scope, and exactly once.
+    const slot_decl = "threadgroup uint __zest_wg_atomic_slot;";
+    const kernel_pos = std.mem.indexOf(u8, msl, "kernel void ") orelse return error.MissingKernelEntry;
+    const first_slot = std.mem.indexOf(u8, msl, slot_decl) orelse return error.MissingWgAtomicSlot;
+    try testing.expect(first_slot > kernel_pos);
+    try testing.expect(std.mem.indexOfPos(u8, msl, first_slot + slot_decl.len, slot_decl) == null);
+    // Finding 4: 4-byte __zest_wg_atomic_slot counted in EmitStats.shared_bytes.
+    try testing.expectEqual(@as(u32, 4), stats.shared_bytes);
+    // Finding 5: leading and broadcast barriers include mem_device | mem_threadgroup.
+    const dev_bar = "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);";
+    var dev_bar_cnt: u32 = 0;
+    var bar_scan: usize = 0;
+    while (std.mem.indexOfPos(u8, msl, bar_scan, dev_bar)) |p| {
+        dev_bar_cnt += 1;
+        bar_scan = p + dev_bar.len;
+    }
+    try testing.expect(dev_bar_cnt >= 2);
+    try testing.expect(std.mem.indexOf(u8, msl, "uint3 __zest_lid [[thread_position_in_threadgroup]]") != null);
+    try testing.expect(std.mem.indexOf(u8, msl, "(__zest_lid.x == 0u && __zest_lid.y == 0u && __zest_lid.z == 0u)") != null);
+    try testing.expect(std.mem.indexOf(u8, msl, "atomic_fetch_add_explicit(") != null);
+    try testing.expect(std.mem.indexOf(u8, msl, "memory_order_relaxed") != null);
+
+    // Finding 4: 32768 B user threadgroup memory + 4 B __zest_wg_atomic_slot overflows 32 KiB limit.
+    {
+        var f_full = Func.init("wg_atomic_smem_overflow", gpu_target);
+        defer f_full.deinit(gpa);
+        _ = try f_full.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 8192, .alignment = 16 });
+        const b0 = try f_full.addBlock(gpa);
+        const gp = try f_full.appendInst(gpa, b0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const one = try f_full.addIconst(gpa, b0, .i32, 1);
+        _ = try f_full.appendInst(gpa, b0, .gpu_atomic, .i32, .{ .gpu_atomic = .{ .op = .add, .flags = wga_flags, .ptr = gp, .val = one } });
+        _ = try f_full.addRet(gpa, b0, &.{});
+        try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &f_full, .{
+            .entry_name = "main_overflow",
+            .push_const_size = 8,
+            .workgroup_size = .{ 64, 1, 1 },
+        }));
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var dir_buf: [512]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+
+    const driver =
+        \\#include "shader.inc"
+        \\#include <array>
+        \\#include <cstdio>
+        \\int main() {
+        \\    std::atomic<uint32_t> ctr{0};
+        \\    std::array<uint32_t, 4 * 64> out{};
+        \\    struct PC { uint64_t ctr_p, out_p; } pc{
+        \\        reinterpret_cast<uint64_t>(&ctr),
+        \\        reinterpret_cast<uint64_t>(out.data()),
+        \\    };
+        \\    std::barrier<> tg_bar(64);
+        \\    metal::g_tg_bar = &tg_bar;
+        \\    std::vector<zest_host_thread> ths;
+        \\    for (uint32_t i = 0; i < 64; ++i) {
+        \\        ths.emplace_back([&, i]() {
+        \\            main_wga(reinterpret_cast<const uchar*>(&pc), metal::uint3{i, 0, 0});
+        \\        });
+        \\    }
+        \\    for (auto& t : ths) t.join();
+        \\    if (ctr.load() != 4u) {
+        \\        std::fprintf(stderr, "ctr=%u expected 4\n", ctr.load());
+        \\        return 1;
+        \\    }
+        \\    for (uint32_t it = 0; it < 4; ++it) {
+        \\        for (uint32_t t = 0; t < 64; ++t) {
+        \\            if (out[it * 64 + t] != it) {
+        \\                std::fprintf(stderr, "out[%u][%u]=%u expected %u\n", it, t, out[it * 64 + t], it);
+        \\                return 1;
+        \\            }
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    try compileAndRunMslCpp20(gpa, io, dir_path, msl, driver);
+}
+
+test "emit_msl: gpu_pk_fma_f16 emits half2 metal::fma with C++20 parity and rejects non-i32" {
+    const gpa = testing.allocator;
+    var f = Func.init("pk_fma_msl", gpu_target);
+    defer f.deinit(gpa);
+
+    const bb0 = try f.addBlock(gpa);
+    const out_ptr = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+    const a = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    const b = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 12 });
+    const c = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 16 });
+    const res = try f.appendInst(gpa, bb0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = a, .b = b, .c = c } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = res, .off = 0, .flags = MemFlags.fromAlign(4) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+    try verify_mod.verify(gpa, &f);
+
+    const msl = try emit_msl.emitMsl(gpa, &f, .{
+        .entry_name = "main_pkfma",
+        .push_const_size = 20,
+        .workgroup_size = .{ 32, 1, 1 },
+    });
+    defer gpa.free(msl);
+
+    try testing.expect(std.mem.indexOf(u8, msl, "as_type<uint>(metal::fma(as_type<half2>(") != null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var dir_buf: [512]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
+
+    const driver =
+        \\#include "shader.inc"
+        \\#include <cstdio>
+        \\static uint32_t pack2(float lo, float hi) {
+        \\    uint16_t h0 = metal::float_to_half_rn(lo).bits;
+        \\    uint16_t h1 = metal::float_to_half_rn(hi).bits;
+        \\    return uint32_t(h0) | (uint32_t(h1) << 16u);
+        \\}
+        \\int main() {
+        \\    uint32_t out = 0;
+        \\    struct PC { uint64_t out_p; uint32_t a, b, c; } pc{
+        \\        reinterpret_cast<uint64_t>(&out),
+        \\        pack2(1.5f, -2.0f),
+        \\        pack2(2.0f, 3.5f),
+        \\        pack2(0.25f, 1.0f),
+        \\    };
+        \\    main_pkfma(reinterpret_cast<const uchar*>(&pc));
+        \\    uint32_t expected = pack2(3.25f, -6.0f);
+        \\    if (out != expected) {
+        \\        std::fprintf(stderr, "out=0x%08x expected=0x%08x\n", out, expected);
+        \\        return 1;
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    try compileAndRunMslCpp20(gpa, io, dir_path, msl, driver);
+
+    // Negative: non-i32 operand fails closed.
+    var fbad = Func.init("pk_fma_bad_msl", gpu_target);
+    defer fbad.deinit(gpa);
+    const b0 = try fbad.addBlock(gpa);
+    const af = try fbad.appendInst(gpa, b0, .gpu_push_const, .f32, .{ .gpu_push_const = 0 });
+    const bi = try fbad.appendInst(gpa, b0, .gpu_push_const, .i32, .{ .gpu_push_const = 4 });
+    const ci = try fbad.appendInst(gpa, b0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+    _ = try fbad.appendInst(gpa, b0, .gpu_pk_fma_f16, .i32, .{ .fma = .{ .a = af, .b = bi, .c = ci } });
+    _ = try fbad.addRet(gpa, b0, &.{});
+    try testing.expectError(error.Unsupported, emit_msl.emitMsl(gpa, &fbad, .{
+        .entry_name = "main_bad",
+        .push_const_size = 12,
+        .workgroup_size = .{ 32, 1, 1 },
+    }));
 }

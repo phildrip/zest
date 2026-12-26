@@ -1,0 +1,296 @@
+//! Spike 3B-Turbo Core Zest (`-fzest`-verified) 128x128 Packed 2xFP16 `v_pk_fma_f16` GEMM.
+//!
+//! Computes `C_f32[m, n] = A_f16[m, k] * B_f16_packed[k, n]` where each `u32` word of
+//! `b_pk[k, n/2]` packs two adjacent IEEE-754 binary16 columns `(col, col + 1)`.
+//!
+//! Why: `128 x 128` output tiling (`8` rows x `4` packed pairs = `32` `u32` accumulators,
+//! `64` FP16 outputs per thread) reaches `32 / 12 = 2.67` `v_pk_fma_f16` per `ds_read_b32`
+//! (`128` FLOPs per `kk` step) while keeping LDS at `12,352 B` (unpadded `stride_a = 16`,
+//! `8,192 B` + padded `stride_b = 65`, `4,160 B`; fits up to 4 WGs/CU on Vega 8 `gfx90c`)
+//! and cutting global `A`/`B` traffic in half vs `64 x 64`.
+//!
+//! How:
+//! - `128 x 128` output tile (`128 x 64` packed `u32` columns), `bk = 16`, `256` threads (`16 x 16`).
+//! - Pre-broadcasts `A_f16` scalars into `f16x2` (`h | (h << 16)`) in unpadded power-of-2 LDS `tile_a`.
+//! - Batches all 4 `tile_b` loads and 8 `tile_a` loads BEFORE any `gk.pkFmaF16` so ZestSSA
+//!   emits a single `s_waitcnt lgkmcnt(0)` per `kk` step followed by 32 back-to-back
+//!   `v_pk_fma_f16` instructions.
+//! - Full `u64` overflow-safe bounds checks and `groupIdX/Y` guards; zero raw pointers, zero VGPR spills.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant root (64 bytes exact, zero implicit padding).
+pub const PkF16GemmPush = extern struct {
+    a_f16: gk.ConstGlobalSlice(u16),
+    b_pk: gk.ConstGlobalSlice(u32),
+    c: gk.GlobalSlice(f32),
+    m: u32,
+    n: u32,
+    k: u32,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(PkF16GemmPush) != 64) @compileError("PkF16GemmPush must be 64 bytes");
+}
+
+const bm: u32 = 128;
+const bn_pairs: u32 = 64; // 128 FP16 columns packed 2 per u32
+const bk: u32 = 16;
+const wg_x: u32 = 16;
+const wg_y: u32 = 16;
+const threads: u32 = 256;
+const stride_a: u32 = bk; // power-of-2 row stride (<< 4): drops VGPRs below 128 cliff (2 waves/SIMD!).
+const stride_b: u32 = bn_pairs + 1;
+
+const pc = gk.PushRoot(PkF16GemmPush, "pc");
+const tile_a = gk.SharedBuf(u32, bm * stride_a, "tile_a");
+const tile_b = gk.SharedBuf(u32, bk * stride_b, "tile_b");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }) void {
+    const a_f16 = pc.field("a_f16");
+    const b_pk = pc.field("b_pk");
+    const c = pc.field("c");
+    const m = pc.field("m");
+    const n = pc.field("n");
+    const k = pc.field("k");
+    const n_pairs = n >> 1;
+
+    const mk: u64 = @as(u64, m) *% @as(u64, k);
+    const knp: u64 = @as(u64, k) *% @as(u64, n_pairs);
+    const mn: u64 = @as(u64, m) *% @as(u64, n);
+    const bad = (@intFromBool(m == 0) |
+        @intFromBool(n == 0) |
+        @intFromBool((n & 1) != 0) |
+        @intFromBool(k == 0) |
+        @intFromBool(m > std.math.maxInt(u32) - bm) |
+        @intFromBool(n_pairs > std.math.maxInt(u32) - bn_pairs) |
+        @intFromBool(k > std.math.maxInt(u32) - bk) |
+        @intFromBool(mk > @as(u64, a_f16.length())) |
+        @intFromBool(knp > @as(u64, b_pk.length())) |
+        @intFromBool(mn > @as(u64, c.length()))) != 0;
+    if (bad) return;
+
+    const exp_tiles_m = (m -% 1) / bm +% 1;
+    const exp_tiles_n = (n_pairs -% 1) / bn_pairs +% 1;
+    if (gk.Dispatch.groupIdY() >= exp_tiles_m or gk.Dispatch.groupIdX() >= exp_tiles_n) return;
+
+    const tid = gk.Dispatch.localIdX();
+    const ty = tid / wg_x;
+    const tx = tid % wg_x;
+    const base_row = gk.Dispatch.groupIdY() *% bm;
+    const base_col_pair = gk.Dispatch.groupIdX() *% bn_pairs;
+    const full_mn = (@intFromBool(base_row +% bm <= m) & @intFromBool(base_col_pair +% bn_pairs <= n_pairs)) != 0;
+    const b_br0 = tid >> 6;
+    const b_bc = tid & 63;
+    const b_lds = b_br0 *% stride_b +% b_bc;
+    const k16 = k << 4;
+    const np4 = n_pairs << 2;
+
+    // 8 rows x 4 packed f16x2 pairs = 32 u32 accumulators (64 FP16 outputs per thread).
+    var acc0: u32 = 0;
+    var acc1: u32 = 0;
+    var acc2: u32 = 0;
+    var acc3: u32 = 0;
+    var acc4: u32 = 0;
+    var acc5: u32 = 0;
+    var acc6: u32 = 0;
+    var acc7: u32 = 0;
+    var acc8: u32 = 0;
+    var acc9: u32 = 0;
+    var acc10: u32 = 0;
+    var acc11: u32 = 0;
+    var acc12: u32 = 0;
+    var acc13: u32 = 0;
+    var acc14: u32 = 0;
+    var acc15: u32 = 0;
+    var acc16: u32 = 0;
+    var acc17: u32 = 0;
+    var acc18: u32 = 0;
+    var acc19: u32 = 0;
+    var acc20: u32 = 0;
+    var acc21: u32 = 0;
+    var acc22: u32 = 0;
+    var acc23: u32 = 0;
+    var acc24: u32 = 0;
+    var acc25: u32 = 0;
+    var acc26: u32 = 0;
+    var acc27: u32 = 0;
+    var acc28: u32 = 0;
+    var acc29: u32 = 0;
+    var acc30: u32 = 0;
+    var acc31: u32 = 0;
+
+    var tk: u32 = 0;
+    while (tk < k) : (tk +%= bk) {
+        if ((@intFromBool(full_mn) & @intFromBool(tk +% bk <= k)) != 0) {
+            // Issue an 8-load A wave then a 4-load B wave to maximize VMEM MLP inside 128 VGPRs.
+            const a_p0 = (base_row +% ty) *% k +% (tk +% tx);
+            const a_p1 = a_p0 +% k16;
+            const a_p2 = a_p1 +% k16;
+            const a_p3 = a_p2 +% k16;
+            const a_p4 = a_p3 +% k16;
+            const a_p5 = a_p4 +% k16;
+            const a_p6 = a_p5 +% k16;
+            const a_p7 = a_p6 +% k16;
+            const b_p0 = (tk +% b_br0) *% n_pairs +% (base_col_pair +% b_bc);
+            const b_p1 = b_p0 +% np4;
+            const b_p2 = b_p1 +% np4;
+            const b_p3 = b_p2 +% np4;
+
+            const a_g0: u32 = @as(u32, a_f16.load(a_p0));
+            const a_g1: u32 = @as(u32, a_f16.load(a_p1));
+            const a_g2: u32 = @as(u32, a_f16.load(a_p2));
+            const a_g3: u32 = @as(u32, a_f16.load(a_p3));
+            const a_g4: u32 = @as(u32, a_f16.load(a_p4));
+            const a_g5: u32 = @as(u32, a_f16.load(a_p5));
+            const a_g6: u32 = @as(u32, a_f16.load(a_p6));
+            const a_g7: u32 = @as(u32, a_f16.load(a_p7));
+
+            const a_pk0 = a_g0 | (a_g0 << 16);
+            const a_pk1 = a_g1 | (a_g1 << 16);
+            const a_pk2 = a_g2 | (a_g2 << 16);
+            const a_pk3 = a_g3 | (a_g3 << 16);
+            const a_pk4 = a_g4 | (a_g4 << 16);
+            const a_pk5 = a_g5 | (a_g5 << 16);
+            const a_pk6 = a_g6 | (a_g6 << 16);
+            const a_pk7 = a_g7 | (a_g7 << 16);
+
+            tile_a.store(tid, a_pk0);
+            tile_a.store(tid +% 256, a_pk1);
+            tile_a.store(tid +% 512, a_pk2);
+            tile_a.store(tid +% 768, a_pk3);
+            tile_a.store(tid +% 1024, a_pk4);
+            tile_a.store(tid +% 1280, a_pk5);
+            tile_a.store(tid +% 1536, a_pk6);
+            tile_a.store(tid +% 1792, a_pk7);
+
+            const b_g0: u32 = b_pk.load(b_p0);
+            const b_g1: u32 = b_pk.load(b_p1);
+            const b_g2: u32 = b_pk.load(b_p2);
+            const b_g3: u32 = b_pk.load(b_p3);
+
+            tile_b.store(b_lds, b_g0);
+            tile_b.store(b_lds +% stride_b *% 4, b_g1);
+            tile_b.store(b_lds +% stride_b *% 8, b_g2);
+            tile_b.store(b_lds +% stride_b *% 12, b_g3);
+        } else {
+            // Cooperative load of A (128 x 16 = 2048 u16 -> 8 loads/thread), pre-broadcast to f16x2.
+            var la: u32 = 0;
+            while (la < 8) : (la +%= 1) {
+                const idx = tid +% la *% threads;
+                const ar = idx >> 4;
+                const ac = idx & 15;
+                const gr = base_row +% ar;
+                const gc = tk +% ac;
+                const h: u32 = if (gr < m and gc < k) @as(u32, a_f16.load(gr *% k +% gc)) else 0;
+                tile_a.store(idx, h | (h << 16));
+            }
+
+            // Cooperative load of packed B (16 x 64 = 1024 u32 -> 4 loads/thread).
+            var lb: u32 = 0;
+            while (lb < 4) : (lb +%= 1) {
+                const idx = tid +% lb *% threads;
+                const br = idx >> 6;
+                const bc = idx & 63;
+                const gr = tk +% br;
+                const gc_p = base_col_pair +% bc;
+                const val: u32 = if (gr < k and gc_p < n_pairs) b_pk.load(gr *% n_pairs +% gc_p) else 0;
+                tile_b.store(br *% stride_b +% bc, val);
+            }
+        }
+
+        gk.Dispatch.barrierWorkgroup();
+
+        var kk: u32 = 0;
+        while (kk < bk) : (kk +%= 1) {
+            // Batch all 12 LDS loads before any pkFmaF16 -> single s_waitcnt lgkmcnt(0).
+            const b_row = kk *% stride_b +% tx;
+            const b0 = tile_b.load(b_row);
+            const b1 = tile_b.load(b_row +% wg_x);
+            const b2 = tile_b.load(b_row +% wg_x *% 2);
+            const b3 = tile_b.load(b_row +% wg_x *% 3);
+
+            const a_base = (ty << 4) +% kk;
+            const a0 = tile_a.load(a_base);
+            const a1 = tile_a.load(a_base +% 256);
+            const a2 = tile_a.load(a_base +% 512);
+            const a3 = tile_a.load(a_base +% 768);
+            const a4 = tile_a.load(a_base +% 1024);
+            const a5 = tile_a.load(a_base +% 1280);
+            const a6 = tile_a.load(a_base +% 1536);
+            const a7 = tile_a.load(a_base +% 1792);
+
+            acc0 = gk.pkFmaF16(a0, b0, acc0);
+            acc1 = gk.pkFmaF16(a0, b1, acc1);
+            acc2 = gk.pkFmaF16(a0, b2, acc2);
+            acc3 = gk.pkFmaF16(a0, b3, acc3);
+
+            acc4 = gk.pkFmaF16(a1, b0, acc4);
+            acc5 = gk.pkFmaF16(a1, b1, acc5);
+            acc6 = gk.pkFmaF16(a1, b2, acc6);
+            acc7 = gk.pkFmaF16(a1, b3, acc7);
+
+            acc8 = gk.pkFmaF16(a2, b0, acc8);
+            acc9 = gk.pkFmaF16(a2, b1, acc9);
+            acc10 = gk.pkFmaF16(a2, b2, acc10);
+            acc11 = gk.pkFmaF16(a2, b3, acc11);
+
+            acc12 = gk.pkFmaF16(a3, b0, acc12);
+            acc13 = gk.pkFmaF16(a3, b1, acc13);
+            acc14 = gk.pkFmaF16(a3, b2, acc14);
+            acc15 = gk.pkFmaF16(a3, b3, acc15);
+
+            acc16 = gk.pkFmaF16(a4, b0, acc16);
+            acc17 = gk.pkFmaF16(a4, b1, acc17);
+            acc18 = gk.pkFmaF16(a4, b2, acc18);
+            acc19 = gk.pkFmaF16(a4, b3, acc19);
+
+            acc20 = gk.pkFmaF16(a5, b0, acc20);
+            acc21 = gk.pkFmaF16(a5, b1, acc21);
+            acc22 = gk.pkFmaF16(a5, b2, acc22);
+            acc23 = gk.pkFmaF16(a5, b3, acc23);
+
+            acc24 = gk.pkFmaF16(a6, b0, acc24);
+            acc25 = gk.pkFmaF16(a6, b1, acc25);
+            acc26 = gk.pkFmaF16(a6, b2, acc26);
+            acc27 = gk.pkFmaF16(a6, b3, acc27);
+
+            acc28 = gk.pkFmaF16(a7, b0, acc28);
+            acc29 = gk.pkFmaF16(a7, b1, acc29);
+            acc30 = gk.pkFmaF16(a7, b2, acc30);
+            acc31 = gk.pkFmaF16(a7, b3, acc31);
+        }
+
+        gk.Dispatch.barrierWorkgroup();
+        if (k -% tk <= bk) break;
+    }
+
+    const packed_acc = .{
+        acc0,  acc1,  acc2,  acc3,
+        acc4,  acc5,  acc6,  acc7,
+        acc8,  acc9,  acc10, acc11,
+        acc12, acc13, acc14, acc15,
+        acc16, acc17, acc18, acc19,
+        acc20, acc21, acc22, acc23,
+        acc24, acc25, acc26, acc27,
+        acc28, acc29, acc30, acc31,
+    };
+    inline for (0..8) |mi| {
+        const gr = base_row +% ty +% @as(u32, mi) *% wg_y;
+        if (gr < m) {
+            inline for (0..4) |ni| {
+                const gc_pair = base_col_pair +% tx +% @as(u32, ni) *% wg_x;
+                if (gc_pair < n_pairs) {
+                    const p = packed_acc[mi * 4 + ni];
+                    const lo = gk.Dispatch.f16ToF32(p);
+                    const hi = gk.Dispatch.f16ToF32(p >> 16);
+                    const out_idx = gr *% n +% (gc_pair << 1);
+                    c.store(out_idx, lo);
+                    c.store(out_idx +% 1, hi);
+                }
+            }
+        }
+    }
+}

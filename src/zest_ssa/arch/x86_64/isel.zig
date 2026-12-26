@@ -1209,6 +1209,11 @@ pub fn select(
                     try dh.mark(inst.data.bin.a);
                     try dh.mark(inst.data.bin.b);
                 },
+                .gpu_pk_fma_f16 => {
+                    try dh.mark(inst.data.fma.a);
+                    try dh.mark(inst.data.fma.b);
+                    try dh.mark(inst.data.fma.c);
+                },
                 .gpu_mma => {
                     for (func.extraInsts(inst.data.gpu_mma.args)) |aid| try dh.mark(aid);
                 },
@@ -4791,7 +4796,7 @@ const Ctx = struct {
                     .{ .vreg = c_v, .kind = .use },
                 }, .{});
             },
-            .fexp, .f16_to_f32, .gpu_pack_f16x2, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
+            .fexp, .f16_to_f32, .gpu_pack_f16x2, .gpu_pk_fma_f16, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract => return error.Unsupported,
             .fneg, .fabs, .fsqrt => {
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.un.a);

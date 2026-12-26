@@ -283,9 +283,10 @@ pub fn emitMslWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions)
 
     const msl_bytes = em.finalizeModule() catch return error.OutOfMemory;
     // Include per-simdgroup MMA staging arrays (`half[256] + half[128] + float[128]` = 1280 B/sg)
-    // so callers and auto-tuners observe the true Metal threadgroup memory footprint.
+    // and the 4-byte `workgroupAtomicAdd` broadcast slot so callers observe the true footprint.
     const total_shared_bytes: u32 = shared.total_bytes +
-        if (em.has_mma) em.mma_max_sg * 1280 else 0;
+        (if (em.has_mma) em.mma_max_sg * 1280 else 0) +
+        (if (em.has_wg_atomic) @as(u32, 4) else 0);
     return .{
         .msl = msl_bytes,
         .sanitized_entry = sanitized,
@@ -488,7 +489,7 @@ fn computeUsedValues(gpa: Allocator, func: *const Func, cfg: *const Cfg) Allocat
                     used[inst.data.bin.a.index()] = true;
                     used[inst.data.bin.b.index()] = true;
                 },
-                .fma => {
+                .fma, .gpu_pk_fma_f16 => {
                     used[inst.data.fma.a.index()] = true;
                     used[inst.data.fma.b.index()] = true;
                     used[inst.data.fma.c.index()] = true;
@@ -632,6 +633,7 @@ const Emitter = struct {
     used_builtins: UsedBuiltins = .{},
     used_helpers: UsedHelpers = .{},
     has_barrier: bool = false,
+    has_wg_atomic: bool = false,
     has_simd_ops: bool = false,
     has_mma: bool = false,
     mma_max_sg: u32 = 0,
@@ -701,7 +703,6 @@ const Emitter = struct {
                     .undef,
                     .gpu_shared_ptr,
                     .gpu_barrier,
-                    .gpu_atomic,
                     .atomic_rmw,
                     .atomic_cmpxchg,
                     .ptr_add,
@@ -764,6 +765,29 @@ const Emitter = struct {
                     .trap,
                     .unreach,
                     => {},
+                    .gpu_atomic => {
+                        const at = inst.data.gpu_atomic;
+                        if (at.flags.is_wg_uniform) {
+                            if (at.op != .add or inst.ty != .i32 or self.func.instConst(at.val).ty != .i32) {
+                                return failWhy(self.opts, error.Unsupported, "workgroup-uniform gpu_atomic only supports .add on .i32");
+                            }
+                            if (at.flags.addr_space == .shared or self.is_shared[at.ptr.index()]) {
+                                return failWhy(self.opts, error.Unsupported, "workgroup-uniform gpu_atomic requires global pointer");
+                            }
+                            self.has_wg_atomic = true;
+                            self.has_barrier = true;
+                            self.used_builtins.lid = true;
+                        }
+                    },
+                    .gpu_pk_fma_f16 => {
+                        if (inst.ty != .i32 or
+                            self.func.instConst(inst.data.fma.a).ty != .i32 or
+                            self.func.instConst(inst.data.fma.b).ty != .i32 or
+                            self.func.instConst(inst.data.fma.c).ty != .i32)
+                        {
+                            return failWhy(self.opts, error.Unsupported, "MSL gpu_pk_fma_f16 requires (i32, i32, i32) -> i32");
+                        }
+                    },
                     .gpu_push_const => {
                         const elem_bytes = inst.ty.byteSize(self.func.target);
                         const byte_off = inst.data.gpu_push_const;
@@ -819,10 +843,6 @@ const Emitter = struct {
                             return failWhy(self.opts, error.Unsupported, "MSL simdgroup MMA requires workgroup_size divisible by 32");
                         }
                         const max_sg: u32 = @intCast(wg_total / 32);
-                        const stage_bytes: u64 = @as(u64, max_sg) * 1280;
-                        if (@as(u64, self.shared.total_bytes) + stage_bytes > max_shared_bytes) {
-                            return failWhy(self.opts, error.Unsupported, "MSL threadgroup memory + MMA staging exceeds 32 KiB limit");
-                        }
                         self.has_mma = true;
                         self.mma_max_sg = max_sg;
                         self.has_simd_ops = true;
@@ -884,6 +904,13 @@ const Emitter = struct {
                     }.cb);
                 }
             }
+        }
+        // Unified post-scan Metal 32 KiB threadgroup memory check including MMA staging
+        // and the 4-byte `workgroupAtomicAdd` broadcast slot.
+        const mma_stage_bytes: u64 = if (self.has_mma) @as(u64, self.mma_max_sg) * 1280 else 0;
+        const wg_atomic_bytes: u64 = if (self.has_wg_atomic) 4 else 0;
+        if (@as(u64, self.shared.total_bytes) + mma_stage_bytes + wg_atomic_bytes > max_shared_bytes) {
+            return failWhy(self.opts, error.Unsupported, "MSL threadgroup memory exceeds 32 KiB limit");
         }
     }
 
@@ -1140,6 +1167,9 @@ const Emitter = struct {
                 self.shared.max_align,
                 self.shared.total_bytes,
             });
+        }
+        if (self.has_wg_atomic) {
+            try w.writeAll("    threadgroup uint __zest_wg_atomic_slot;\n");
         }
         if (self.has_mma) {
             try w.print("    threadgroup half _zest_mma_a[{d}][256];\n", .{self.mma_max_sg});
@@ -1438,6 +1468,14 @@ const Emitter = struct {
                     inst.data.fma.c.index(),
                 });
             },
+            .gpu_pk_fma_f16 => {
+                try self.beginAssign(w, indent, iid, .i32);
+                try w.print("as_type<uint>(metal::fma(as_type<half2>(v{d}), as_type<half2>(v{d}), as_type<half2>(v{d})));\n", .{
+                    inst.data.fma.a.index(),
+                    inst.data.fma.b.index(),
+                    inst.data.fma.c.index(),
+                });
+            },
             .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp => {
                 if (inst.ty != .f32) return failWhy(self.opts, error.Unsupported, "MSL only supports f32 float math");
                 const a = inst.data.un.a.index();
@@ -1721,6 +1759,30 @@ const Emitter = struct {
     }
 
     fn emitGpuAtomic(self: *Emitter, w: *std.Io.Writer, indent: []const u8, iid: InstId, ty: ScalarType, at: anytype) InternalError!void {
+        if (at.flags.is_wg_uniform) {
+            if (at.op != .add or ty != .i32 or self.func.instConst(at.val).ty != .i32) {
+                return failWhy(self.opts, error.Unsupported, "workgroup-uniform gpu_atomic only supports .add on .i32");
+            }
+            const is_sh = try self.resolveAddrSpace(at.flags.addr_space, at.ptr);
+            if (is_sh) {
+                return failWhy(self.opts, error.Unsupported, "workgroup-uniform gpu_atomic requires global pointer");
+            }
+            // Leading barrier orders prior device/threadgroup accesses and protects slot reuse.
+            try w.print("{s}threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n", .{indent});
+            try w.print("{s}if (__zest_lid.x == 0u && __zest_lid.y == 0u && __zest_lid.z == 0u) {{\n", .{indent});
+            try w.print("{s}    __zest_wg_atomic_slot = atomic_fetch_add_explicit(", .{indent});
+            try writeTypedPtr(w, at.ptr, 0, false, "", "atomic_uint");
+            try w.print(", v{d}, memory_order_relaxed);\n", .{at.val.index()});
+            try w.print("{s}}}\n", .{indent});
+            try w.print("{s}threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n", .{indent});
+            if (self.is_used[iid.index()]) {
+                try self.beginAssign(w, indent, iid, .i32);
+                try w.writeAll("__zest_wg_atomic_slot;\n");
+            }
+            // Trailing barrier guarantees every thread has read the broadcast value before slot reuse.
+            try w.print("{s}threadgroup_barrier(mem_flags::mem_threadgroup);\n", .{indent});
+            return;
+        }
         // Fail closed on float and 64-bit atomics for MSL 2.4 compatibility.
         if (ty != .i32) {
             return failWhy(self.opts, error.Unsupported, "MSL 2.4 atomics only support i32 (float/i64 atomics rejected)");

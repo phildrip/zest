@@ -1,0 +1,161 @@
+//! Spike 3B Core Zest (`-fzest`-verified) Packed 2xFP16 `v_pk_fma_f16` GEMM for Vega 8 (`gfx90c`).
+//!
+//! Computes `C_f32[m, n] = A_f16[m, k] * B_f16_packed[k, n]` where each `u32` word of
+//! `b_pk[k, n/2]` stores two adjacent IEEE-754 binary16 columns `(col, col + 1)`.
+//!
+//! Why: Vega 8 (`gfx90c`) executes GFX9 VOP3P `v_pk_fma_f16` at 2x the FLOP/cycle rate of
+//! scalar `v_fma_f32`, halving accumulator VGPR footprint while feeding two FP16 outputs
+//! per packed `u32` instruction.
+//!
+//! How:
+//! - `64 x 64` output tile (`64 x 32` packed `u32` columns), `bk = 16`, `256` threads (`16 x 16`).
+//! - Pre-broadcasts each loaded `A_f16` scalar into both 16-bit halves (`a | (a << 16)`) when
+//!   storing into padded LDS `tile_a`, eliminating shift/or instructions from the inner K loop.
+//! - Each thread holds `4` rows x `2` packed pairs (`8` `u32` accumulators = `16` FP16 outputs).
+//! - On writeback, unpacks each `u32` pair to `f32` via hardware `v_cvt_f32_f16`.
+//! - Zero raw pointers, zero `@ptrFromInt`, zero `@extern`, zero VGPR spills.
+
+const std = @import("std");
+const gk = std.zest.gpu.kernel;
+
+/// Descriptor-free push-constant root (64 bytes exact, zero implicit padding).
+pub const PkF16GemmPush = extern struct {
+    a_f16: gk.ConstGlobalSlice(u16),
+    b_pk: gk.ConstGlobalSlice(u32),
+    c: gk.GlobalSlice(f32),
+    m: u32,
+    n: u32,
+    k: u32,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(PkF16GemmPush) != 64) @compileError("PkF16GemmPush must be 64 bytes");
+}
+
+const bm: u32 = 64;
+const bn_pairs: u32 = 32; // 64 FP16 columns packed 2 per u32
+const bk: u32 = 16;
+const wg_x: u32 = 16;
+const wg_y: u32 = 16;
+const threads: u32 = 256;
+const stride_a: u32 = bk + 1;
+const stride_b: u32 = bn_pairs + 1;
+
+const pc = gk.PushRoot(PkF16GemmPush, "pc");
+const tile_a = gk.SharedBuf(u32, bm * stride_a, "tile_a");
+const tile_b = gk.SharedBuf(u32, bk * stride_b, "tile_b");
+
+export fn main() callconv(.{ .spirv_kernel = .{ .x = threads, .y = 1, .z = 1 } }) void {
+    const a_f16 = pc.field("a_f16");
+    const b_pk = pc.field("b_pk");
+    const c = pc.field("c");
+    const m = pc.field("m");
+    const n = pc.field("n");
+    const k = pc.field("k");
+    const n_pairs = n >> 1;
+
+    const mk: u64 = @as(u64, m) *% @as(u64, k);
+    const knp: u64 = @as(u64, k) *% @as(u64, n_pairs);
+    const mn: u64 = @as(u64, m) *% @as(u64, n);
+    const bad = (@intFromBool(m == 0) |
+        @intFromBool(n == 0) |
+        @intFromBool((n & 1) != 0) |
+        @intFromBool(k == 0) |
+        @intFromBool(m > std.math.maxInt(u32) - bm) |
+        @intFromBool(n_pairs > std.math.maxInt(u32) - bn_pairs) |
+        @intFromBool(k > std.math.maxInt(u32) - bk) |
+        @intFromBool(mk > @as(u64, a_f16.length())) |
+        @intFromBool(knp > @as(u64, b_pk.length())) |
+        @intFromBool(mn > @as(u64, c.length()))) != 0;
+    if (bad) return;
+
+    const exp_tiles_m = (m -% 1) / bm +% 1;
+    const exp_tiles_n = (n_pairs -% 1) / bn_pairs +% 1;
+    if (gk.Dispatch.groupIdY() >= exp_tiles_m or gk.Dispatch.groupIdX() >= exp_tiles_n) return;
+
+    const tid = gk.Dispatch.localIdX();
+    const ty = tid / wg_x;
+    const tx = tid % wg_x;
+    const base_row = gk.Dispatch.groupIdY() *% bm;
+    const base_col_pair = gk.Dispatch.groupIdX() *% bn_pairs;
+
+    // 4 rows x 2 packed f16x2 pairs = 8 u32 accumulators (16 FP16 outputs per thread).
+    var acc0: u32 = 0;
+    var acc1: u32 = 0;
+    var acc2: u32 = 0;
+    var acc3: u32 = 0;
+    var acc4: u32 = 0;
+    var acc5: u32 = 0;
+    var acc6: u32 = 0;
+    var acc7: u32 = 0;
+
+    var tk: u32 = 0;
+    while (tk < k) : (tk +%= bk) {
+        // Cooperative load of A (64 x 16 = 1024 u16 -> 4 loads/thread), pre-broadcasting to f16x2.
+        inline for (0..4) |la| {
+            const idx = tid +% @as(u32, la) *% threads;
+            const ar = idx / bk;
+            const ac = idx % bk;
+            const gr = base_row +% ar;
+            const gc = tk +% ac;
+            const h: u32 = if (gr < m and gc < k) @as(u32, a_f16.load(gr *% k +% gc)) else 0;
+            tile_a.store(ar *% stride_a +% ac, h | (h << 16));
+        }
+
+        // Cooperative load of packed B (16 x 32 = 512 u32 -> 2 loads/thread).
+        inline for (0..2) |lb| {
+            const idx = tid +% @as(u32, lb) *% threads;
+            const br = idx / bn_pairs;
+            const bc = idx % bn_pairs;
+            const gr = tk +% br;
+            const gc_p = base_col_pair +% bc;
+            const val: u32 = if (gr < k and gc_p < n_pairs) b_pk.load(gr *% n_pairs +% gc_p) else 0;
+            tile_b.store(br *% stride_b +% bc, val);
+        }
+
+        gk.Dispatch.barrierWorkgroup();
+
+        var kk: u32 = 0;
+        while (kk < bk) : (kk +%= 1) {
+            // Batch all LDS reads before any pkFmaF16 so ZestSSA emits ONE s_waitcnt lgkmcnt(0).
+            const b_row = kk *% stride_b +% tx;
+            const b0 = tile_b.load(b_row);
+            const b1 = tile_b.load(b_row +% wg_x);
+            const a0 = tile_a.load(ty *% stride_a +% kk);
+            const a1 = tile_a.load((ty +% wg_y) *% stride_a +% kk);
+            const a2 = tile_a.load((ty +% wg_y *% 2) *% stride_a +% kk);
+            const a3 = tile_a.load((ty +% wg_y *% 3) *% stride_a +% kk);
+
+            acc0 = gk.pkFmaF16(a0, b0, acc0);
+            acc1 = gk.pkFmaF16(a0, b1, acc1);
+            acc2 = gk.pkFmaF16(a1, b0, acc2);
+            acc3 = gk.pkFmaF16(a1, b1, acc3);
+            acc4 = gk.pkFmaF16(a2, b0, acc4);
+            acc5 = gk.pkFmaF16(a2, b1, acc5);
+            acc6 = gk.pkFmaF16(a3, b0, acc6);
+            acc7 = gk.pkFmaF16(a3, b1, acc7);
+        }
+
+        gk.Dispatch.barrierWorkgroup();
+        if (k -% tk <= bk) break;
+    }
+
+    const packed_acc = .{ acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 };
+    inline for (0..4) |mi| {
+        const gr = base_row +% ty +% @as(u32, mi) *% wg_y;
+        if (gr < m) {
+            inline for (0..2) |ni| {
+                const gc_pair = base_col_pair +% tx +% @as(u32, ni) *% wg_x;
+                if (gc_pair < n_pairs) {
+                    const p = packed_acc[mi * 2 + ni];
+                    const lo = gk.Dispatch.f16ToF32(p);
+                    const hi = gk.Dispatch.f16ToF32(p >> 16);
+                    const out_idx = gr *% n +% (gc_pair << 1);
+                    c.store(out_idx, lo);
+                    c.store(out_idx +% 1, hi);
+                }
+            }
+        }
+    }
+}

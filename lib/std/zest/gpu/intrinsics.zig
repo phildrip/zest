@@ -20,6 +20,8 @@ extern fn __zest_gpu_subgroup_size() u32;
 extern fn __zest_gpu_f16_to_f32(bits: u32) f32;
 extern fn __zest_gpu_f16_to_f32_u16(bits: u16) f32;
 extern fn __zest_gpu_pack_f16x2(lo: f32, hi: f32) u32;
+extern fn __zest_gpu_pk_fma_f16(a: u32, b: u32, c: u32) u32;
+extern fn __zest_gpu_wg_atomic_add(ptr: *addrspace(.physical_storage_buffer) u32, val: u32) u32;
 extern fn __zest_gpu_mma_m16n8k16_f16_f32(
     a0: u32,
     a1: u32,
@@ -114,6 +116,18 @@ pub inline fn f16ToF32U16(bits: u16) f32 {
 /// `hi` in bits `[31:16]`) via hardware `cvt.rn.f16x2.f32` (`sm_80+` PTX only).
 pub inline fn packF16x2(lo: f32, hi: f32) u32 {
     return __zest_gpu_pack_f16x2(lo, hi);
+}
+
+/// Packed 2×FP16 fused multiply-add (`lo = a_lo*b_lo + c_lo`, `hi = a_hi*b_hi + c_hi`)
+/// lowered directly to GFX9 `v_pk_fma_f16` on AMDGCN.
+pub inline fn pkFmaF16(a: u32, b: u32, c: u32) u32 {
+    return __zest_gpu_pk_fma_f16(a, b, c);
+}
+
+/// Workgroup-uniform global `u32` atomic add: thread 0 executes `global_atomic_add glc slc`
+/// and broadcasts the previous value across all waves in the workgroup via a reserved LDS slot.
+pub inline fn wgAtomicAdd(ptr: *addrspace(.physical_storage_buffer) u32, val: u32) u32 {
+    return __zest_gpu_wg_atomic_add(ptr, val);
 }
 
 /// Executes warp-synchronous `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`

@@ -137,6 +137,7 @@ fn instFlops(func: *const Func, inst: *const Inst) u64 {
         .fmax,
         => 1,
         .fma => 2,
+        .gpu_pk_fma_f16 => 4,
         .vfma => blk: {
             const elem_b = inst.data.vfma.elem.byteSize();
             const vec_b = inst.ty.byteSize(func.target);

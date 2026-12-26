@@ -34,6 +34,14 @@ const schedule = @import("schedule.zest");
 /// keeping `pack_b` (`84 * 256 * 4 = 86,016 B`) comfortably inside L2 and OS thread stacks.
 const gemm_kc: usize = 84;
 const gemm_nc: usize = 256;
+/// L2-resident tile blocking for per-tile work-stealing microkernels (`gemmF16PkTile`,
+/// `gemmF32Tile`): `84 * 128 * 4 = 43,008 B` plus `a_buf` (`84 * 4 = 336 B`) fits comfortably
+/// inside 512 KiB Zen 3 L2 and matches the `64 x 128` GPU tile width in a single `jc` pass
+/// (halving `a_buf` FP16->FP32 decode work vs `tile_gemm_nc = 64` and doubling `gemmTileK7`
+/// inner loop trip count to 16 AVX2 vectors per `a0..a6` broadcast). `84 = 12 * 7` eliminates
+/// scalar K-tail iterations on every full K-panel.
+const tile_gemm_kc: usize = 84;
+const tile_gemm_nc: usize = 128;
 const max_worker_threads: usize = 64;
 
 /// Exact Q4_0 block geometry matching Gemma-4 26B Q4_0 (`2B f16 scale + 16B packed nibbles`).
@@ -1005,6 +1013,418 @@ pub fn gemmF16WeightNtCols(
         .accum_mode = @backingInt(accum),
     };
     gemmF16WeightNtRectDispatch(&job, 0, mu, col_start, col_count, num_threads);
+}
+
+/// Converts a normal IEEE-754 binary16 value (`exp` in `1..30`, pre-verified by caller)
+/// directly to `f32` with zero branches.
+inline fn f16NormalFast(h: u32) f32 {
+    return @bitCast(((h & 0x8000) << 16) | (((h & 0x7fff) << 13) +% (112 << 23)));
+}
+
+/// SWAR zero-branch check returning `true` iff both 16-bit halves of a packed 2xFP16
+/// `u32` word are normal IEEE-754 binary16 values (`exp` in `1..30`).
+///
+/// Proof: for `e = p & 0x7c00_7c00`, each half's bit 15 is 0 before arithmetic.
+/// - `e == 0` sets bit 15 via underflow in `e -% 0x0400_0400` (if in the low half, the
+///   borrow into bit 16 still leaves bit 15 = 1 so the pair safely takes the exact path).
+/// - `e == 0x7c00` sets bit 15 via `e +% 0x0400_0400 = 0x8000` (no carry into bit 16).
+/// - `1 <= exp <= 30` keeps both `sub` in `0x0000..0x7400` and `add` in `0x0800..0x7c00`
+///   with bit 15 = 0.
+inline fn packedIsNormalPair(p: u32) bool {
+    const e = p & 0x7c00_7c00;
+    const sub = e -% 0x0400_0400;
+    const add = e +% 0x0400_0400;
+    return ((sub | add) & 0x8000_8000) == 0;
+}
+
+/// Unpacks a `[kc_len x nc]` panel from row-major packed-2xFP16 matrix `b_row_base`
+/// (`(col, col + 1)` stored as `lo | (hi << 16)`) into contiguous L2-resident FP32 panel
+/// `pack_b[kc_len][nc]`.
+///
+/// Why: Decoding packed `u32` pairs once per `(jc, kc)` panel amortizes FP16->FP32 conversion
+/// across all `tile_m` rows of the tile and removes power-of-2 L1d cache-set aliasing so
+/// `gemmTileK7` executes at full AVX2 `vfmadd132ps` / NEON `fmla` throughput with zero
+/// ZestSSA fallback. Passing `b_row_base = b_pk + kc * n_pairs` keeps the parameter count
+/// at exactly 6 integer/pointer arguments (all in registers on x86_64 SysV ABI).
+/// The 2-pair SWAR fast path cuts panel-decode time ~33% vs per-element branching while
+/// remaining bit-exact for all `2^32` packed inputs (falling back to `f16BitsToF32` on any
+/// zero, subnormal, Inf, or NaN lane).
+noinline fn packPanelF16PkNn(
+    pack_b: [*]f32,
+    b_row_base: [*]const u32,
+    n_pairs: usize,
+    jc: usize,
+    nc: usize,
+    kc_len: usize,
+) void {
+    if ((jc & 1) == 0 and (nc & 1) == 0) {
+        const pair_start: usize = jc >> 1;
+        const pair_count: usize = nc >> 1;
+        var kk: usize = 0;
+        while (kk < kc_len) : (kk += 1) {
+            const src = b_row_base + kk * n_pairs + pair_start;
+            const dst = pack_b + kk * nc;
+            var jp: usize = 0;
+            while (jp + 2 <= pair_count) : (jp += 2) {
+                const p0 = src[jp + 0];
+                const p1 = src[jp + 1];
+                const lo0 = p0 & 0xffff;
+                const hi0 = p0 >> 16;
+                const lo1 = p1 & 0xffff;
+                const hi1 = p1 >> 16;
+                if (packedIsNormalPair(p0) and packedIsNormalPair(p1)) {
+                    dst[jp * 2 + 0] = f16NormalFast(lo0);
+                    dst[jp * 2 + 1] = f16NormalFast(hi0);
+                    dst[jp * 2 + 2] = f16NormalFast(lo1);
+                    dst[jp * 2 + 3] = f16NormalFast(hi1);
+                } else {
+                    dst[jp * 2 + 0] = f16BitsToF32(@truncate(lo0));
+                    dst[jp * 2 + 1] = f16BitsToF32(@truncate(hi0));
+                    dst[jp * 2 + 2] = f16BitsToF32(@truncate(lo1));
+                    dst[jp * 2 + 3] = f16BitsToF32(@truncate(hi1));
+                }
+            }
+            if (jp < pair_count) {
+                const p = src[jp];
+                const lo = p & 0xffff;
+                const hi = p >> 16;
+                if (packedIsNormalPair(p)) {
+                    dst[jp * 2 + 0] = f16NormalFast(lo);
+                    dst[jp * 2 + 1] = f16NormalFast(hi);
+                } else {
+                    dst[jp * 2 + 0] = f16BitsToF32(@truncate(lo));
+                    dst[jp * 2 + 1] = f16BitsToF32(@truncate(hi));
+                }
+            }
+        }
+        return;
+    }
+
+    // Scalar-edge path for odd `jc` or odd `nc`: handles leading high half, interior pairs,
+    // and trailing low half without out-of-bounds packed-word reads.
+    var kk: usize = 0;
+    while (kk < kc_len) : (kk += 1) {
+        const src_row = b_row_base + kk * n_pairs;
+        const dst = pack_b + kk * nc;
+        var col: usize = jc;
+        var j: usize = 0;
+        if ((col & 1) != 0 and j < nc) {
+            const p = src_row[col >> 1];
+            dst[j] = f16BitsToF32(@truncate(p >> 16));
+            col += 1;
+            j += 1;
+        }
+        while (j + 2 <= nc) : (j += 2) {
+            const p = src_row[col >> 1];
+            dst[j] = f16BitsToF32(@truncate(p));
+            dst[j + 1] = f16BitsToF32(@truncate(p >> 16));
+            col += 2;
+        }
+        if (j < nc) {
+            const p = src_row[col >> 1];
+            dst[j] = f16BitsToF32(@truncate(p));
+        }
+    }
+}
+
+/// Computes clamped output tile `[tile_row .. min(tile_row + tile_m, m)) x`
+/// `[tile_col .. min(tile_col + tile_n, n))` of `C_f32[m, n] = A_f16[m, k] * B_f16_pk[k, n]`
+/// where each `u32` of `b_pk[k, n/2]` packs `(col, col + 1)` as `lo | (hi << 16)`.
+///
+/// Designed for coherent UMA CPU+GPU work-stealing: zero heap allocations, L2-resident
+/// `pack_b[84 * 128]` + `a_buf[84]` stack buffers (`43,344 B`), SWAR 4-wide row decode,
+/// and `gemmTileK7` inner FMA loop compiled with zero ZestSSA backend fallback. Leaves all
+/// elements outside the clamped tile untouched; zeroes the tile when `k == 0`.
+pub fn gemmF16PkTile(
+    a_f16: []const u16,
+    b_pk: []const u32,
+    c: []f32,
+    m: u32,
+    n: u32,
+    k: u32,
+    tile_row: u32,
+    tile_col: u32,
+    tile_m: u32,
+    tile_n: u32,
+) void {
+    std.debug.assert((n & 1) == 0);
+    const nu: usize = n;
+    const ku: usize = k;
+    const n_pairs: usize = nu >> 1;
+    std.debug.assert(@as(u64, a_f16.len) >= @as(u64, m) * @as(u64, k));
+    std.debug.assert(@as(u64, b_pk.len) >= @as(u64, k) * @as(u64, n_pairs));
+    std.debug.assert(@as(u64, c.len) >= @as(u64, m) * @as(u64, n));
+
+    if (tile_row >= m or tile_col >= n or tile_m == 0 or tile_n == 0) return;
+
+    const r_begin: usize = tile_row;
+    const c_begin: usize = tile_col;
+    const r_end: usize = r_begin + @as(usize, @min(tile_m, m - tile_row));
+    const c_end: usize = c_begin + @as(usize, @min(tile_n, n - tile_col));
+
+    if (ku == 0) {
+        const c_len = c_end - c_begin;
+        var r = r_begin;
+        while (r < r_end) : (r += 1) {
+            @memset(c[r * nu + c_begin ..][0..c_len], 0.0);
+        }
+        return;
+    }
+
+    var pack_b: [tile_gemm_kc * tile_gemm_nc]f32 align(16) = undefined;
+    var a_buf: [tile_gemm_kc]f32 align(16) = undefined;
+
+    var jc: usize = c_begin;
+    while (jc < c_end) : (jc += tile_gemm_nc) {
+        const nc = @min(tile_gemm_nc, c_end - jc);
+        var kc: usize = 0;
+        while (kc < ku) : (kc += tile_gemm_kc) {
+            const kc_len = @min(tile_gemm_kc, ku - kc);
+            packPanelF16PkNn(&pack_b, b_pk.ptr + kc * n_pairs, n_pairs, jc, nc, kc_len);
+
+            var i = r_begin;
+            while (i < r_end) : (i += 1) {
+                const a_src = a_f16.ptr + i * ku + kc;
+                var kk: usize = 0;
+                while (kk + 4 <= kc_len) : (kk += 4) {
+                    const h0: u32 = a_src[kk + 0];
+                    const h1: u32 = a_src[kk + 1];
+                    const h2: u32 = a_src[kk + 2];
+                    const h3: u32 = a_src[kk + 3];
+                    const pair0 = h0 | (h1 << 16);
+                    const pair1 = h2 | (h3 << 16);
+                    if (packedIsNormalPair(pair0) and packedIsNormalPair(pair1)) {
+                        a_buf[kk + 0] = f16NormalFast(h0);
+                        a_buf[kk + 1] = f16NormalFast(h1);
+                        a_buf[kk + 2] = f16NormalFast(h2);
+                        a_buf[kk + 3] = f16NormalFast(h3);
+                    } else {
+                        a_buf[kk + 0] = f16BitsToF32(@truncate(h0));
+                        a_buf[kk + 1] = f16BitsToF32(@truncate(h1));
+                        a_buf[kk + 2] = f16BitsToF32(@truncate(h2));
+                        a_buf[kk + 3] = f16BitsToF32(@truncate(h3));
+                    }
+                }
+                while (kk < kc_len) : (kk += 1) {
+                    a_buf[kk] = f16BitsToF32(a_src[kk]);
+                }
+
+                const c_tile = c.ptr + i * nu + jc;
+                if (kc == 0) {
+                    @memset(c_tile[0..nc], 0.0);
+                }
+                gemmTileK7(c_tile, &pack_b, &a_buf, nc, nc, kc_len);
+            }
+        }
+    }
+}
+
+/// Multi-threaded packed-2xFP16 GEMM computing rows `[m_start .. m_start + m_count)` of
+/// `C_f32[m, n] = A_f16[m, k] * B_f16_pk[k, n]` via `g_pool.dispatch` and `gemmF16PkTile`.
+///
+/// Serves as the apples-to-apples CPU-solo baseline against Vega 8 `v_pk_fma_f16` and
+/// coherent UMA work-stealing. Partitions across rows when `row_count >= workers`, or
+/// across cache-line-aligned 64-column panels on very shallow-`M` shapes. Leaves all rows
+/// outside `[m_start .. m_start + m_count)` untouched and performs zero heap allocations.
+pub fn gemmF16PkRows(
+    a_f16: []const u16,
+    b_pk: []const u32,
+    c: []f32,
+    m_start: u32,
+    m_count: u32,
+    n: u32,
+    k: u32,
+    num_threads: u32,
+) void {
+    if (m_count == 0 or n == 0) return;
+    std.debug.assert((n & 1) == 0);
+
+    const row_start: usize = m_start;
+    const row_count: usize = m_count;
+    const row_end_u64: u64 = @as(u64, m_start) + @as(u64, m_count);
+    const nu: usize = n;
+    const n_pairs: usize = nu >> 1;
+
+    std.debug.assert(row_end_u64 <= std.math.maxInt(u32));
+    std.debug.assert(@as(u64, a_f16.len) >= row_end_u64 * @as(u64, k));
+    std.debug.assert(@as(u64, b_pk.len) >= @as(u64, k) * @as(u64, n_pairs));
+    std.debug.assert(@as(u64, c.len) >= row_end_u64 * @as(u64, n));
+
+    const m_total: u32 = @intCast(row_end_u64);
+    const requested: usize = if (num_threads == 0) 1 else @min(@as(usize, num_threads), max_worker_threads);
+    if (requested <= 1 or (row_count <= 4 and nu < 64)) {
+        gemmF16PkTile(a_f16, b_pk, c, m_total, n, k, m_start, 0, m_count, n);
+        return;
+    }
+
+    const use_row_split = row_count >= requested;
+    if (use_row_split) {
+        const RowTask = struct {
+            a_f16: []const u16,
+            b_pk: []const u32,
+            c: []f32,
+            m_total: u32,
+            n: u32,
+            k: u32,
+            row_start: usize,
+            row_count: usize,
+
+            fn run(wid: usize, total_w: usize, raw: *const anyopaque) void {
+                const self: *const @This() = @ptrCast(@alignCast(raw));
+                const base = self.row_count / total_w;
+                const extra = self.row_count % total_w;
+                const r0 = self.row_start + wid * base + @min(wid, extra);
+                const r_len = base + @as(usize, if (wid < extra) 1 else 0);
+                if (r_len == 0) return;
+                gemmF16PkTile(
+                    self.a_f16,
+                    self.b_pk,
+                    self.c,
+                    self.m_total,
+                    self.n,
+                    self.k,
+                    @intCast(r0),
+                    0,
+                    @intCast(r_len),
+                    self.n,
+                );
+            }
+        };
+        const task: RowTask = .{
+            .a_f16 = a_f16,
+            .b_pk = b_pk,
+            .c = c,
+            .m_total = m_total,
+            .n = n,
+            .k = k,
+            .row_start = row_start,
+            .row_count = row_count,
+        };
+        g_pool.dispatch(requested, RowTask.run, &task);
+        return;
+    }
+
+    const col_blocks: usize = (nu - 1) / 64 + 1;
+    const workers: usize = @min(requested, col_blocks);
+    if (workers <= 1) {
+        gemmF16PkTile(a_f16, b_pk, c, m_total, n, k, m_start, 0, m_count, n);
+        return;
+    }
+    const ColTask = struct {
+        a_f16: []const u16,
+        b_pk: []const u32,
+        c: []f32,
+        m_total: u32,
+        n: u32,
+        k: u32,
+        row_start: u32,
+        row_count: u32,
+        col_blocks: usize,
+
+        fn run(wid: usize, total_w: usize, raw: *const anyopaque) void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const base = self.col_blocks / total_w;
+            const extra = self.col_blocks % total_w;
+            const blk0 = wid * base + @min(wid, extra);
+            const blk_len = base + @as(usize, if (wid < extra) 1 else 0);
+            if (blk_len == 0) return;
+            const c0_usize: usize = blk0 * 64;
+            const c_end_usize: usize = @min(@as(usize, self.n), (blk0 + blk_len) * 64);
+            if (c0_usize >= c_end_usize) return;
+            const c0: u32 = @intCast(c0_usize);
+            const c_end: u32 = @intCast(c_end_usize);
+            gemmF16PkTile(
+                self.a_f16,
+                self.b_pk,
+                self.c,
+                self.m_total,
+                self.n,
+                self.k,
+                self.row_start,
+                c0,
+                self.row_count,
+                c_end - c0,
+            );
+        }
+    };
+    const task: ColTask = .{
+        .a_f16 = a_f16,
+        .b_pk = b_pk,
+        .c = c,
+        .m_total = m_total,
+        .n = n,
+        .k = k,
+        .row_start = m_start,
+        .row_count = m_count,
+        .col_blocks = col_blocks,
+    };
+    g_pool.dispatch(workers, ColTask.run, &task);
+}
+
+/// Computes clamped output tile `[tile_row .. min(tile_row + tile_m, m)) x`
+/// `[tile_col .. min(tile_col + tile_n, n))` of FP32 `C[m, n] = A[m, k] * B[k, n]`.
+///
+/// Why: Replaces unpacked power-of-2-aliasing loops in FP32 work-stealing benchmarks with
+/// the exact same L2-resident `pack_b[84 * 128]` + `gemmTileK7` AVX2/NEON microkernel used
+/// by `gemmF32Rows` and `gemmF16PkTile` (zero heap allocations, zero ZestSSA fallback).
+/// Leaves all elements outside the clamped tile untouched; zeroes the tile when `k == 0`.
+pub fn gemmF32Tile(
+    a: []const f32,
+    b: []const f32,
+    c: []f32,
+    m: u32,
+    n: u32,
+    k: u32,
+    tile_row: u32,
+    tile_col: u32,
+    tile_m: u32,
+    tile_n: u32,
+) void {
+    const nu: usize = n;
+    const ku: usize = k;
+    std.debug.assert(@as(u64, a.len) >= @as(u64, m) * @as(u64, k));
+    std.debug.assert(@as(u64, b.len) >= @as(u64, k) * @as(u64, n));
+    std.debug.assert(@as(u64, c.len) >= @as(u64, m) * @as(u64, n));
+
+    if (tile_row >= m or tile_col >= n or tile_m == 0 or tile_n == 0) return;
+
+    const r_begin: usize = tile_row;
+    const c_begin: usize = tile_col;
+    const r_end: usize = r_begin + @as(usize, @min(tile_m, m - tile_row));
+    const c_end: usize = c_begin + @as(usize, @min(tile_n, n - tile_col));
+
+    if (ku == 0) {
+        const c_len = c_end - c_begin;
+        var r = r_begin;
+        while (r < r_end) : (r += 1) {
+            @memset(c[r * nu + c_begin ..][0..c_len], 0.0);
+        }
+        return;
+    }
+
+    var pack_b: [tile_gemm_kc * tile_gemm_nc]f32 align(16) = undefined;
+
+    var jc: usize = c_begin;
+    while (jc < c_end) : (jc += tile_gemm_nc) {
+        const nc = @min(tile_gemm_nc, c_end - jc);
+        var kc: usize = 0;
+        while (kc < ku) : (kc += tile_gemm_kc) {
+            const kc_len = @min(tile_gemm_kc, ku - kc);
+            var kk: usize = 0;
+            while (kk < kc_len) : (kk += 1) {
+                @memcpy(pack_b[kk * nc ..][0..nc], (b.ptr + (kc + kk) * nu + jc)[0..nc]);
+            }
+
+            var i = r_begin;
+            while (i < r_end) : (i += 1) {
+                const c_tile = c.ptr + i * nu + jc;
+                if (kc == 0) {
+                    @memset(c_tile[0..nc], 0.0);
+                }
+                gemmTileK7(c_tile, &pack_b, a.ptr + i * ku + kc, nc, nc, kc_len);
+            }
+        }
+    }
 }
 
 /// Computes Q4_0 GEMV for a contiguous range of output rows `[row_begin .. row_end)`.

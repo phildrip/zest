@@ -1190,3 +1190,443 @@ test "runHeteroSplit nested and concurrent invocations execute inline under lock
         try testing.expect(@abs(c_inner[i] - c_ref[i]) <= 1e-4);
     }
 }
+
+fn packF16Cols(src_f16: []const u16, dst_pk: []u32, k: u32, n: u32) void {
+    const n_pairs: usize = @as(usize, n) >> 1;
+    var kk: usize = 0;
+    while (kk < k) : (kk += 1) {
+        var p: usize = 0;
+        while (p < n_pairs) : (p += 1) {
+            const lo: u32 = src_f16[kk * n + p * 2];
+            const hi: u32 = src_f16[kk * n + p * 2 + 1];
+            dst_pk[kk * n_pairs + p] = lo | (hi << 16);
+        }
+    }
+}
+
+fn refGemmF16PkRect(
+    a_f16: []const u16,
+    b_pk: []const u32,
+    c: []f32,
+    m: u32,
+    n: u32,
+    k: u32,
+    tile_row: u32,
+    tile_col: u32,
+    tile_m: u32,
+    tile_n: u32,
+) void {
+    if (tile_row >= m or tile_col >= n or tile_m == 0 or tile_n == 0) return;
+    const r_end: usize = @as(usize, tile_row) + @as(usize, @min(tile_m, m - tile_row));
+    const c_end: usize = @as(usize, tile_col) + @as(usize, @min(tile_n, n - tile_col));
+    const nu: usize = n;
+    const ku: usize = k;
+    const n_pairs: usize = nu >> 1;
+    var r: usize = tile_row;
+    while (r < r_end) : (r += 1) {
+        var col: usize = tile_col;
+        while (col < c_end) : (col += 1) {
+            var acc: f64 = 0.0;
+            const pair_col = col >> 1;
+            const is_hi = (col & 1) != 0;
+            var kk: usize = 0;
+            while (kk < ku) : (kk += 1) {
+                const av: f32 = @floatCast(@as(f16, @bitCast(a_f16[r * ku + kk])));
+                const bp = b_pk[kk * n_pairs + pair_col];
+                const b_bits: u16 = @truncate(if (is_hi) bp >> 16 else bp);
+                const bv: f32 = @floatCast(@as(f16, @bitCast(b_bits)));
+                acc += @as(f64, av) * @as(f64, bv);
+            }
+            c[r * nu + col] = @floatCast(acc);
+        }
+    }
+}
+
+test "gemmF16PkTile matches FP64 reference across aligned, partial, odd-k, odd-tile_col, k=0, and preserves canaries" {
+    const Case = struct {
+        m: u32,
+        n: u32,
+        k: u32,
+        tile_row: u32,
+        tile_col: u32,
+        tile_m: u32,
+        tile_n: u32,
+    };
+    const cases = [_]Case{
+        // Aligned exact tile
+        .{ .m = 128, .n = 128, .k = 128, .tile_row = 0, .tile_col = 64, .tile_m = 64, .tile_n = 64 },
+        // Partial boundary + odd k spanning multiple kc panels
+        .{ .m = 100, .n = 94, .k = 139, .tile_row = 64, .tile_col = 64, .tile_m = 64, .tile_n = 64 },
+        // Wide tile spanning > 1 nc panel with odd k
+        .{ .m = 70, .n = 150, .k = 141, .tile_row = 3, .tile_col = 0, .tile_m = 67, .tile_n = 140 },
+        // Odd tile_col and odd tile_n exercising unaligned packed-pair scalar edges
+        .{ .m = 40, .n = 76, .k = 37, .tile_row = 7, .tile_col = 13, .tile_m = 19, .tile_n = 31 },
+        // Single-column odd tile starting on high half of u32 pair
+        .{ .m = 12, .n = 16, .k = 23, .tile_row = 2, .tile_col = 5, .tile_m = 6, .tile_n = 1 },
+        // Single-column even tile starting on low half of u32 pair
+        .{ .m = 12, .n = 16, .k = 23, .tile_row = 2, .tile_col = 4, .tile_m = 6, .tile_n = 1 },
+        // k == 0 zeroes clamped tile only
+        .{ .m = 32, .n = 40, .k = 0, .tile_row = 8, .tile_col = 7, .tile_m = 15, .tile_n = 17 },
+        // Out-of-bounds / zero-size no-ops
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 32, .tile_col = 0, .tile_m = 16, .tile_n = 16 },
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 0, .tile_col = 32, .tile_m = 16, .tile_n = 16 },
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 0, .tile_col = 0, .tile_m = 0, .tile_n = 16 },
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 0, .tile_col = 0, .tile_m = 16, .tile_n = 0 },
+    };
+
+    const canary: f32 = -7777.25;
+    for (cases, 0..) |tc, idx| {
+        const n_pairs = tc.n >> 1;
+        const a_f16 = try testing.allocator.alloc(u16, @as(usize, tc.m) * @as(usize, tc.k));
+        defer testing.allocator.free(a_f16);
+        const b_f16 = try testing.allocator.alloc(u16, @as(usize, tc.k) * @as(usize, tc.n));
+        defer testing.allocator.free(b_f16);
+        const b_pk = try testing.allocator.alloc(u32, @as(usize, tc.k) * @as(usize, n_pairs));
+        defer testing.allocator.free(b_pk);
+        const c_got = try testing.allocator.alloc(f32, @as(usize, tc.m) * @as(usize, tc.n));
+        defer testing.allocator.free(c_got);
+        const c_ref = try testing.allocator.alloc(f32, @as(usize, tc.m) * @as(usize, tc.n));
+        defer testing.allocator.free(c_ref);
+
+        fillDeterministicF16(a_f16, @intCast(3100 + idx * 19));
+        fillDeterministicF16(b_f16, @intCast(3200 + idx * 29));
+        if (tc.k > 0) packF16Cols(b_f16, b_pk, tc.k, tc.n);
+
+        @memset(c_got, canary);
+        @memset(c_ref, canary);
+
+        cpu_exec.gemmF16PkTile(a_f16, b_pk, c_got, tc.m, tc.n, tc.k, tc.tile_row, tc.tile_col, tc.tile_m, tc.tile_n);
+        refGemmF16PkRect(a_f16, b_pk, c_ref, tc.m, tc.n, tc.k, tc.tile_row, tc.tile_col, tc.tile_m, tc.tile_n);
+
+        const r_end: usize = if (tc.tile_row >= tc.m or tc.tile_m == 0) 0 else @as(usize, tc.tile_row) + @as(usize, @min(tc.tile_m, tc.m - tc.tile_row));
+        const c_end: usize = if (tc.tile_col >= tc.n or tc.tile_n == 0) 0 else @as(usize, tc.tile_col) + @as(usize, @min(tc.tile_n, tc.n - tc.tile_col));
+
+        for (0..tc.m) |r| {
+            for (0..tc.n) |col| {
+                const off = r * tc.n + col;
+                const inside = (tc.tile_m > 0 and tc.tile_n > 0 and tc.tile_row < tc.m and tc.tile_col < tc.n) and
+                    (r >= tc.tile_row and r < r_end) and (col >= tc.tile_col and col < c_end);
+                if (!inside) {
+                    try testing.expectEqual(canary, c_got[off]);
+                } else {
+                    try testing.expect(std.math.isFinite(c_got[off]));
+                    try testing.expect(@abs(c_got[off] - c_ref[off]) <= 1e-4);
+                }
+            }
+        }
+    }
+}
+
+test "gemmF16PkTile decodes negative, zero, and subnormal FP16 inputs accurately" {
+    const m: u32 = 8;
+    const n: u32 = 12;
+    const k: u32 = 16;
+    const specials = [_]u16{
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x0001, // smallest positive subnormal (2^-24)
+        0x83ff, // largest negative subnormal
+        @bitCast(@as(f16, -3.5)),
+        @bitCast(@as(f16, 2.25)),
+        @bitCast(@as(f16, 0.0625)),
+        @bitCast(@as(f16, -0.125)),
+    };
+    var a_f16: [m * k]u16 = undefined;
+    var b_f16: [k * n]u16 = undefined;
+    var b_pk: [k * (n / 2)]u32 = undefined;
+    for (&a_f16, 0..) |*dst, i| dst.* = specials[(i * 3) % specials.len];
+    for (&b_f16, 0..) |*dst, i| dst.* = specials[(i * 5 + 1) % specials.len];
+    packF16Cols(&b_f16, &b_pk, k, n);
+
+    var c_got: [m * n]f32 = @splat(std.math.nan(f32));
+    var c_ref: [m * n]f32 = @splat(0.0);
+    cpu_exec.gemmF16PkTile(&a_f16, &b_pk, &c_got, m, n, k, 0, 0, m, n);
+    refGemmF16PkRect(&a_f16, &b_pk, &c_ref, m, n, k, 0, 0, m, n);
+    for (c_got, c_ref) |got, ref| {
+        try testing.expect(std.math.isFinite(got));
+        try testing.expect(@abs(got - ref) <= 1e-5);
+    }
+}
+
+test "gemmF16PkRows matches FP64 reference across multi-threaded, partial row slice, k=0, and num_threads=0" {
+    const m: u32 = 149;
+    const n: u32 = 194; // even, non-multiple of 64
+    const k: u32 = 135; // > 128, odd
+    const canary: f32 = 4321.5;
+
+    const a_f16 = try testing.allocator.alloc(u16, @as(usize, m) * @as(usize, k));
+    defer testing.allocator.free(a_f16);
+    const b_f16 = try testing.allocator.alloc(u16, @as(usize, k) * @as(usize, n));
+    defer testing.allocator.free(b_f16);
+    const b_pk = try testing.allocator.alloc(u32, @as(usize, k) * @as(usize, n >> 1));
+    defer testing.allocator.free(b_pk);
+    const c_got = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n));
+    defer testing.allocator.free(c_got);
+    const c_ref = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n));
+    defer testing.allocator.free(c_ref);
+
+    fillDeterministicF16(a_f16, 4101);
+    fillDeterministicF16(b_f16, 4202);
+    packF16Cols(b_f16, b_pk, k, n);
+
+    // 1. Full matrix across multiple threads
+    @memset(c_got, std.math.nan(f32));
+    @memset(c_ref, 0.0);
+    cpu_exec.gemmF16PkRows(a_f16, b_pk, c_got, 0, m, n, k, 8);
+    refGemmF16PkRect(a_f16, b_pk, c_ref, m, n, k, 0, 0, m, n);
+    for (c_got, c_ref) |got, ref| {
+        try testing.expect(std.math.isFinite(got));
+        try testing.expect(@abs(got - ref) <= 1e-4);
+    }
+
+    // 2. Partial row slice preserves surrounding rows
+    @memset(c_got, canary);
+    @memset(c_ref, canary);
+    cpu_exec.gemmF16PkRows(a_f16, b_pk, c_got, 19, 67, n, k, 4);
+    refGemmF16PkRect(a_f16, b_pk, c_ref, m, n, k, 19, 0, 67, n);
+    for (0..m) |r| {
+        for (0..n) |col| {
+            const off = r * n + col;
+            if (r < 19 or r >= 86) {
+                try testing.expectEqual(canary, c_got[off]);
+            } else {
+                try testing.expect(@abs(c_got[off] - c_ref[off]) <= 1e-4);
+            }
+        }
+    }
+
+    // 3. num_threads == 0 clamps to 1 and k == 0 zeroes slice
+    @memset(c_got, canary);
+    cpu_exec.gemmF16PkRows(a_f16, b_pk, c_got, 10, 12, n, 0, 0);
+    for (0..m) |r| {
+        for (0..n) |col| {
+            const expected: f32 = if (r >= 10 and r < 22) 0.0 else canary;
+            try testing.expectEqual(expected, c_got[r * n + col]);
+        }
+    }
+}
+
+test "gemmF32Tile matches exact reference across aligned, partial, odd-k, k=0, and preserves canaries" {
+    const Case = struct {
+        m: u32,
+        n: u32,
+        k: u32,
+        tile_row: u32,
+        tile_col: u32,
+        tile_m: u32,
+        tile_n: u32,
+    };
+    const cases = [_]Case{
+        .{ .m = 128, .n = 128, .k = 128, .tile_row = 64, .tile_col = 0, .tile_m = 64, .tile_n = 64 },
+        .{ .m = 100, .n = 93, .k = 145, .tile_row = 64, .tile_col = 64, .tile_m = 64, .tile_n = 64 },
+        .{ .m = 45, .n = 150, .k = 133, .tile_row = 5, .tile_col = 7, .tile_m = 29, .tile_n = 137 },
+        .{ .m = 32, .n = 40, .k = 0, .tile_row = 6, .tile_col = 9, .tile_m = 13, .tile_n = 19 },
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 32, .tile_col = 0, .tile_m = 8, .tile_n = 8 },
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 0, .tile_col = 32, .tile_m = 8, .tile_n = 8 },
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 0, .tile_col = 0, .tile_m = 0, .tile_n = 8 },
+        .{ .m = 32, .n = 32, .k = 16, .tile_row = 0, .tile_col = 0, .tile_m = 8, .tile_n = 0 },
+    };
+
+    const canary: f32 = 9191.5;
+    for (cases, 0..) |tc, idx| {
+        const a = try testing.allocator.alloc(f32, @as(usize, tc.m) * @as(usize, tc.k));
+        defer testing.allocator.free(a);
+        const b = try testing.allocator.alloc(f32, @as(usize, tc.k) * @as(usize, tc.n));
+        defer testing.allocator.free(b);
+        const c_got = try testing.allocator.alloc(f32, @as(usize, tc.m) * @as(usize, tc.n));
+        defer testing.allocator.free(c_got);
+        const c_ref = try testing.allocator.alloc(f32, @as(usize, tc.m) * @as(usize, tc.n));
+        defer testing.allocator.free(c_ref);
+
+        fillDeterministicMatrix(a, @intCast(5100 + idx * 17));
+        fillDeterministicMatrix(b, @intCast(5200 + idx * 31));
+        @memset(c_got, canary);
+        @memset(c_ref, canary);
+
+        cpu_exec.gemmF32Tile(a, b, c_got, tc.m, tc.n, tc.k, tc.tile_row, tc.tile_col, tc.tile_m, tc.tile_n);
+
+        const active = tc.tile_row < tc.m and tc.tile_col < tc.n and tc.tile_m > 0 and tc.tile_n > 0;
+        const r_end: usize = if (!active) 0 else @as(usize, tc.tile_row) + @as(usize, @min(tc.tile_m, tc.m - tc.tile_row));
+        const c_end: usize = if (!active) 0 else @as(usize, tc.tile_col) + @as(usize, @min(tc.tile_n, tc.n - tc.tile_col));
+
+        if (active) {
+            var r: usize = tc.tile_row;
+            while (r < r_end) : (r += 1) {
+                var col: usize = tc.tile_col;
+                while (col < c_end) : (col += 1) {
+                    var acc: f64 = 0.0;
+                    var kk: usize = 0;
+                    while (kk < tc.k) : (kk += 1) {
+                        acc += @as(f64, a[r * tc.k + kk]) * @as(f64, b[kk * tc.n + col]);
+                    }
+                    c_ref[r * tc.n + col] = @floatCast(acc);
+                }
+            }
+        }
+
+        for (0..tc.m) |r| {
+            for (0..tc.n) |col| {
+                const off = r * tc.n + col;
+                const inside = active and r >= tc.tile_row and r < r_end and col >= tc.tile_col and col < c_end;
+                if (!inside) {
+                    try testing.expectEqual(canary, c_got[off]);
+                } else {
+                    try testing.expect(std.math.isFinite(c_got[off]));
+                    try testing.expect(@abs(c_got[off] - c_ref[off]) <= 1e-4);
+                }
+            }
+        }
+    }
+}
+
+test "gemmF16PkRows shallow-M column-split path (ColTask) preserves outside rows and matches FP64 reference" {
+    const m: u32 = 12;
+    const n: u32 = 194; // even, spans 4 x 64-col blocks across 8 requested threads
+    const k: u32 = 91; // > 84, odd
+    const m_start: u32 = 5;
+    const m_count: u32 = 3; // m_count < num_threads triggers ColTask branch
+    const canary: f32 = -6161.25;
+
+    const a_f16 = try testing.allocator.alloc(u16, @as(usize, m) * @as(usize, k));
+    defer testing.allocator.free(a_f16);
+    const b_f16 = try testing.allocator.alloc(u16, @as(usize, k) * @as(usize, n));
+    defer testing.allocator.free(b_f16);
+    const b_pk = try testing.allocator.alloc(u32, @as(usize, k) * @as(usize, n >> 1));
+    defer testing.allocator.free(b_pk);
+    const c_got = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n));
+    defer testing.allocator.free(c_got);
+    const c_ref = try testing.allocator.alloc(f32, @as(usize, m) * @as(usize, n));
+    defer testing.allocator.free(c_ref);
+
+    fillDeterministicF16(a_f16, 6101);
+    fillDeterministicF16(b_f16, 6202);
+    packF16Cols(b_f16, b_pk, k, n);
+    @memset(c_got, canary);
+    @memset(c_ref, canary);
+
+    cpu_exec.gemmF16PkRows(a_f16, b_pk, c_got, m_start, m_count, n, k, 8);
+    refGemmF16PkRect(a_f16, b_pk, c_ref, m, n, k, m_start, 0, m_count, n);
+
+    for (0..m) |r| {
+        for (0..n) |col| {
+            const off = r * n + col;
+            if (r < m_start or r >= m_start + m_count) {
+                try testing.expectEqual(canary, c_got[off]);
+            } else {
+                try testing.expect(std.math.isFinite(c_got[off]));
+                try testing.expect(@abs(c_got[off] - c_ref[off]) <= 1e-4);
+            }
+        }
+    }
+}
+
+test "gemmF16PkTile SWAR normal boundaries, cross-half specials, Inf/NaN, and maxInt(u32) tile clamping" {
+    // 1. SWAR exact boundaries: min/max normal (0x0400, 0x7bff, 0x8400, 0xfbff),
+    //    cross-half normal+zero/subnormal in BOTH low and high halves, plus +-Inf and qNaN/sNaN.
+    const one_f16: u16 = @bitCast(@as(f16, 1.0));
+    const b_cases = [_]u16{
+        0x0400, // min positive normal (2^-14)
+        0x7bff, // max positive normal (65504.0)
+        0x8400, // min-magnitude negative normal (-2^-14)
+        0xfbff, // max-magnitude negative normal (-65504.0)
+        0x0000, // +0.0 (low half special paired with normal)
+        0x0400,
+        0x7bff, // normal paired with +0.0 in high half
+        0x8000, // -0.0
+        0x0001, // min positive subnormal paired with normal
+        0x8400,
+        0xfbff, // normal paired with max-mag negative subnormal
+        0x83ff,
+        0x7c00, // +Inf
+        0xfc00, // -Inf
+        0x7c01, // +sNaN
+        0x7e00, // +qNaN
+        0xfc01, // -sNaN
+        0x0400, // normal paired with -sNaN
+    };
+    const n: u32 = b_cases.len; // 18 (even)
+    const m: u32 = 1;
+    const k: u32 = 1;
+    var a_one = [_]u16{one_f16};
+    var b_pk: [n / 2]u32 = undefined;
+    packF16Cols(&b_cases, &b_pk, k, n);
+    var c_out: [n]f32 = @splat(0.0);
+
+    cpu_exec.gemmF16PkTile(&a_one, &b_pk, &c_out, m, n, k, 0, 0, m, n);
+    for (b_cases, 0..) |hb, col| {
+        const expected: f32 = @floatCast(@as(f16, @bitCast(hb)));
+        const got = c_out[col];
+        if (std.math.isNan(expected)) {
+            try testing.expect(std.math.isNan(got));
+        } else if (std.math.isInf(expected)) {
+            try testing.expect(std.math.isInf(got));
+            try testing.expectEqual(std.math.signbit(expected), std.math.signbit(got));
+        } else if (expected == 0.0) {
+            // IEEE-754: `@mulAdd(f32, 1.0, -0.0, +0.0)` yields +0.0.
+            try testing.expectEqual(@as(f32, 0.0), got);
+        } else {
+            try testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
+        }
+    }
+
+    // 2. Also verify A-row SWAR 4-wide decode preserves Inf, NaN, and boundary normals.
+    const a_specials = [_]u16{ 0x0400, 0x7bff, 0x7c00, 0x7e00, 0x8400, 0xfbff, 0xfc00, 0xfc01 };
+    var b_ident_pk: [4]u32 = @splat(@as(u32, one_f16) | (@as(u32, one_f16) << 16));
+    var c_a: [2]f32 = undefined;
+    cpu_exec.gemmF16PkTile(a_specials[0..4], b_ident_pk[0..4], &c_a, 1, 2, 4, 0, 0, 1, 2);
+    try testing.expect(std.math.isNan(c_a[0]));
+    cpu_exec.gemmF16PkTile(a_specials[4..8], b_ident_pk[0..4], &c_a, 1, 2, 4, 0, 0, 1, 2);
+    try testing.expect(std.math.isNan(c_a[0]));
+
+    // 3. maxInt(u32) tile_m/tile_n clamping (zero arithmetic overflow, preserves outside canaries).
+    const cm: u32 = 16;
+    const cn: u32 = 20;
+    const ck: u32 = 13;
+    const canary: f32 = 8080.5;
+    var a_f16: [cm * ck]u16 = undefined;
+    var b_f16: [ck * cn]u16 = undefined;
+    var b_pk2: [ck * (cn / 2)]u32 = undefined;
+    var c_pk_got: [cm * cn]f32 = @splat(canary);
+    var c_pk_ref: [cm * cn]f32 = @splat(canary);
+    fillDeterministicF16(&a_f16, 7101);
+    fillDeterministicF16(&b_f16, 7202);
+    packF16Cols(&b_f16, &b_pk2, ck, cn);
+
+    cpu_exec.gemmF16PkTile(&a_f16, &b_pk2, &c_pk_got, cm, cn, ck, 5, 7, std.math.maxInt(u32), std.math.maxInt(u32));
+    refGemmF16PkRect(&a_f16, &b_pk2, &c_pk_ref, cm, cn, ck, 5, 7, cm - 5, cn - 7);
+    for (0..cm) |r| {
+        for (0..cn) |col| {
+            const off = r * cn + col;
+            if (r < 5 or col < 7) {
+                try testing.expectEqual(canary, c_pk_got[off]);
+            } else {
+                try testing.expect(@abs(c_pk_got[off] - c_pk_ref[off]) <= 1e-4);
+            }
+        }
+    }
+
+    var a_f32: [cm * ck]f32 = undefined;
+    var b_f32: [ck * cn]f32 = undefined;
+    var c_f32_got: [cm * cn]f32 = @splat(canary);
+    var c_f32_ref: [cm * cn]f32 = @splat(canary);
+    fillDeterministicMatrix(&a_f32, 7303);
+    fillDeterministicMatrix(&b_f32, 7404);
+    cpu_exec.gemmF32Tile(&a_f32, &b_f32, &c_f32_got, cm, cn, ck, 4, 6, std.math.maxInt(u32), std.math.maxInt(u32));
+    for (4..cm) |r| {
+        for (6..cn) |col| {
+            var acc: f64 = 0.0;
+            for (0..ck) |kk| acc += @as(f64, a_f32[r * ck + kk]) * @as(f64, b_f32[kk * cn + col]);
+            c_f32_ref[r * cn + col] = @floatCast(acc);
+        }
+    }
+    for (0..cm) |r| {
+        for (0..cn) |col| {
+            const off = r * cn + col;
+            if (r < 4 or col < 6) {
+                try testing.expectEqual(canary, c_f32_got[off]);
+            } else {
+                try testing.expect(@abs(c_f32_got[off] - c_f32_ref[off]) <= 1e-4);
+            }
+        }
+    }
+}

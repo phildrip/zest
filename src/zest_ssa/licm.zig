@@ -1056,6 +1056,7 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .a64_sha256h,
         .a64_sha256h2,
         .fma,
+        .gpu_pk_fma_f16,
         .fneg,
         .fabs,
         .fsqrt,
@@ -3504,7 +3505,7 @@ fn remapClonedInst(
             p.data.select.t = mapInst(inst_map, p.data.select.t);
             p.data.select.f = mapInst(inst_map, p.data.select.f);
         },
-        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+        .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             const p = func.instPtr(new_iid);
             p.data.fma.a = mapInst(inst_map, p.data.fma.a);
             p.data.fma.b = mapInst(inst_map, p.data.fma.b);
@@ -3670,6 +3671,7 @@ fn isSinkablePureOp(op: Opcode) bool {
         .a64_sha256h,
         .a64_sha256h2,
         .fma,
+        .gpu_pk_fma_f16,
         .fneg,
         .fabs,
         .fsqrt,
@@ -3840,6 +3842,7 @@ fn isLocalLoadSinkBarrier(inst: *const Inst) bool {
         .fmul,
         .fdiv,
         .fma,
+        .gpu_pk_fma_f16,
         .a64_sha256su0,
         .a64_sha256su1,
         .a64_sha256h,
@@ -4143,6 +4146,7 @@ fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
         .a64_sha256h,
         .a64_sha256h2,
         .fma,
+        .gpu_pk_fma_f16,
         => true,
         .load => !inst.data.load.flags.is_volatile and !inst.data.load.flags.is_atomic,
         else => false,
@@ -4280,7 +4284,7 @@ fn cloneHeaderTestInto(
                 data.select.t = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.t);
                 data.select.f = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.f);
             },
-            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+            .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 data.fma.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.a);
                 data.fma.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.b);
                 data.fma.c = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.c);
@@ -4955,7 +4959,7 @@ fn cloneInstForUnroll(
             data.select.t = remapUnrollVal(data.select.t, val_map);
             data.select.f = remapUnrollVal(data.select.f, val_map);
         },
-        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+        .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             data.fma.a = remapUnrollVal(data.fma.a, val_map);
             data.fma.b = remapUnrollVal(data.fma.b, val_map);
             data.fma.c = remapUnrollVal(data.fma.c, val_map);

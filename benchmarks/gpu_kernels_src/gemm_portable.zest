@@ -54,8 +54,8 @@ pub fn Kernel(comptime S: schedule.GemmSchedule) type {
             @compileError("GemmSchedule workgroup thread count must be non-zero and fit in u32");
         }
         const n_acc = S.tm * S.tn;
-        if (n_acc != 1 and n_acc != 4 and n_acc != 8 and n_acc != 16 and n_acc != 32) {
-            @compileError("GemmSchedule tm*tn must be 1, 4, 8, 16, or 32 for scalar SROA");
+        if (n_acc != 1 and n_acc != 4 and n_acc != 8 and n_acc != 16 and n_acc != 32 and n_acc != 64) {
+            @compileError("GemmSchedule tm*tn must be 1, 4, 8, 16, 32, or 64 for scalar SROA");
         }
         if (S.tn != 1 and S.tn != 2 and S.tn != 4 and S.tn != 8) {
             @compileError("GemmSchedule tn must be 1, 2, 4, or 8");
@@ -336,6 +336,82 @@ pub fn Kernel(comptime S: schedule.GemmSchedule) type {
                         &c8,  &c9,  &c10, &c11, &c12, &c13, &c14, &c15,
                         &c16, &c17, &c18, &c19, &c20, &c21, &c22, &c23,
                         &c24, &c25, &c26, &c27, &c28, &c29, &c30, &c31,
+                    });
+                },
+                64 => {
+                    var c0: f32 = 0.0;
+                    var c1: f32 = 0.0;
+                    var c2: f32 = 0.0;
+                    var c3: f32 = 0.0;
+                    var c4: f32 = 0.0;
+                    var c5: f32 = 0.0;
+                    var c6: f32 = 0.0;
+                    var c7: f32 = 0.0;
+                    var c8: f32 = 0.0;
+                    var c9: f32 = 0.0;
+                    var c10: f32 = 0.0;
+                    var c11: f32 = 0.0;
+                    var c12: f32 = 0.0;
+                    var c13: f32 = 0.0;
+                    var c14: f32 = 0.0;
+                    var c15: f32 = 0.0;
+                    var c16: f32 = 0.0;
+                    var c17: f32 = 0.0;
+                    var c18: f32 = 0.0;
+                    var c19: f32 = 0.0;
+                    var c20: f32 = 0.0;
+                    var c21: f32 = 0.0;
+                    var c22: f32 = 0.0;
+                    var c23: f32 = 0.0;
+                    var c24: f32 = 0.0;
+                    var c25: f32 = 0.0;
+                    var c26: f32 = 0.0;
+                    var c27: f32 = 0.0;
+                    var c28: f32 = 0.0;
+                    var c29: f32 = 0.0;
+                    var c30: f32 = 0.0;
+                    var c31: f32 = 0.0;
+                    var c32: f32 = 0.0;
+                    var c33: f32 = 0.0;
+                    var c34: f32 = 0.0;
+                    var c35: f32 = 0.0;
+                    var c36: f32 = 0.0;
+                    var c37: f32 = 0.0;
+                    var c38: f32 = 0.0;
+                    var c39: f32 = 0.0;
+                    var c40: f32 = 0.0;
+                    var c41: f32 = 0.0;
+                    var c42: f32 = 0.0;
+                    var c43: f32 = 0.0;
+                    var c44: f32 = 0.0;
+                    var c45: f32 = 0.0;
+                    var c46: f32 = 0.0;
+                    var c47: f32 = 0.0;
+                    var c48: f32 = 0.0;
+                    var c49: f32 = 0.0;
+                    var c50: f32 = 0.0;
+                    var c51: f32 = 0.0;
+                    var c52: f32 = 0.0;
+                    var c53: f32 = 0.0;
+                    var c54: f32 = 0.0;
+                    var c55: f32 = 0.0;
+                    var c56: f32 = 0.0;
+                    var c57: f32 = 0.0;
+                    var c58: f32 = 0.0;
+                    var c59: f32 = 0.0;
+                    var c60: f32 = 0.0;
+                    var c61: f32 = 0.0;
+                    var c62: f32 = 0.0;
+                    var c63: f32 = 0.0;
+                    executeWithAcc(.{
+                        &c0,  &c1,  &c2,  &c3,  &c4,  &c5,  &c6,  &c7,
+                        &c8,  &c9,  &c10, &c11, &c12, &c13, &c14, &c15,
+                        &c16, &c17, &c18, &c19, &c20, &c21, &c22, &c23,
+                        &c24, &c25, &c26, &c27, &c28, &c29, &c30, &c31,
+                        &c32, &c33, &c34, &c35, &c36, &c37, &c38, &c39,
+                        &c40, &c41, &c42, &c43, &c44, &c45, &c46, &c47,
+                        &c48, &c49, &c50, &c51, &c52, &c53, &c54, &c55,
+                        &c56, &c57, &c58, &c59, &c60, &c61, &c62, &c63,
                     });
                 },
                 else => comptime unreachable,
